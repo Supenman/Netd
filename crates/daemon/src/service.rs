@@ -1,0 +1,94 @@
+use std::ffi::OsString;
+use std::io;
+use std::time::Duration;
+
+use tokio::sync::watch;
+use windows_service::{
+    define_windows_service,
+    service::{
+        ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus,
+        ServiceType,
+    },
+    service_control_handler::{self, ServiceControlHandlerResult, ServiceStatusHandle},
+    service_dispatcher,
+};
+
+use crate::{ipc::Login, run};
+
+pub const SERVICE_NAME: &str = "NetdService";
+const WAIT_HINT: Duration = Duration::from_secs(10);
+
+define_windows_service!(ffi_service_main, service_main);
+
+pub fn dispatch() -> io::Result<()> {
+    service_dispatcher::start(SERVICE_NAME, ffi_service_main).map_err(service_error)
+}
+
+fn service_main(_: Vec<OsString>) {
+    if let Err(error) = run_service() {
+        log::error!("{SERVICE_NAME}: {error}");
+    }
+}
+
+fn run_service() -> io::Result<()> {
+    let (stop, mut stopped) = watch::channel(());
+    let status = service_control_handler::register(SERVICE_NAME, move |control| match control {
+        ServiceControl::Stop | ServiceControl::Shutdown | ServiceControl::Preshutdown => {
+            stop.send_replace(());
+            ServiceControlHandlerResult::NoError
+        }
+        ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+        _ => ServiceControlHandlerResult::NotImplemented,
+    })
+    .map_err(service_error)?;
+
+    let result = (|| {
+        set_status(&status, ServiceState::StartPending, 0)?;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(run(
+                Login::ActiveConsole,
+                || set_status(&status, ServiceState::Running, 0),
+                async {
+                    stopped.changed().await.map_err(io::Error::other)?;
+                    set_status(&status, ServiceState::StopPending, 0)
+                },
+            ))
+    })();
+    let exit_code = u32::from(result.is_err());
+    set_status(&status, ServiceState::Stopped, exit_code)?;
+    result
+}
+
+fn set_status(handle: &ServiceStatusHandle, state: ServiceState, exit_code: u32) -> io::Result<()> {
+    let pending = matches!(
+        state,
+        ServiceState::StartPending | ServiceState::StopPending
+    );
+    let controls_accepted = if state == ServiceState::Running {
+        ServiceControlAccept::STOP
+            | ServiceControlAccept::SHUTDOWN
+            | ServiceControlAccept::PRESHUTDOWN
+    } else {
+        ServiceControlAccept::empty()
+    };
+    handle
+        .set_service_status(ServiceStatus {
+            service_type: ServiceType::OWN_PROCESS,
+            current_state: state,
+            controls_accepted,
+            exit_code: ServiceExitCode::Win32(exit_code),
+            checkpoint: u32::from(pending),
+            wait_hint: if pending { WAIT_HINT } else { Duration::ZERO },
+            process_id: None,
+        })
+        .map_err(service_error)
+}
+
+fn service_error(error: windows_service::Error) -> io::Error {
+    match error {
+        windows_service::Error::Winapi(error) => error,
+        error => io::Error::other(error),
+    }
+}
