@@ -1,0 +1,251 @@
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Write};
+use std::path::{Path, PathBuf};
+
+use netd_protocol::Phase;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub const JOURNAL_PATH: &str = r"C:\ProgramData\Netd\journal.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeKind {
+    Adapter,
+    InterfaceAddress,
+    Route,
+    InterfaceDns,
+}
+
+/// Values describe the exact resource identified by (kind, resource_id).
+/// Use durable identifiers and return None for an absent resource. An ID used
+/// to create a resource must belong to Netd so it can be deleted after a crash.
+pub trait NetworkBackend {
+    fn read(&mut self, kind: ChangeKind, resource_id: &str) -> io::Result<Option<Value>>;
+
+    /// None deletes the resource. Deletion must be safe to repeat.
+    fn write(
+        &mut self,
+        kind: ChangeKind,
+        resource_id: &str,
+        value: Option<&Value>,
+    ) -> io::Result<()>;
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RestoreReport {
+    pub restored: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub remaining: usize,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Change {
+    kind: ChangeKind,
+    resource_id: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    old_value: Option<Value>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    expected_value: Option<Value>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot {
+    phase: Phase,
+    changes: Vec<Change>,
+}
+
+pub struct Journal {
+    path: PathBuf,
+    snapshot: Snapshot,
+    _lock: File,
+}
+
+impl Journal {
+    /// The caller provisions the journal directory with restricted write access.
+    /// Keep the lock file in place so all instances lock the same file.
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("lock"))?;
+        lock.try_lock().map_err(io::Error::from)?;
+
+        let snapshot = match fs::read(&path) {
+            Ok(bytes) => {
+                let snapshot: Snapshot = serde_json::from_slice(&bytes)
+                    .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+                if snapshot.phase == Phase::Idle {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "unexpected idle journal",
+                    ));
+                }
+                snapshot
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => Snapshot {
+                phase: Phase::Idle,
+                changes: Vec::new(),
+            },
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            path,
+            snapshot,
+            _lock: lock,
+        })
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.snapshot.phase
+    }
+
+    /// On daemon startup, call restore before serving commands or beginning a session.
+    pub fn begin(&mut self) -> io::Result<()> {
+        if self.phase() != Phase::Idle {
+            return Err(io::Error::other(
+                "the journal must be recovered before starting",
+            ));
+        }
+        self.set_phase(Phase::Preparing)
+    }
+
+    pub fn activate(&mut self) -> io::Result<()> {
+        if self.phase() != Phase::Preparing {
+            return Err(io::Error::other("activation requires the preparing phase"));
+        }
+        self.set_phase(Phase::Active)
+    }
+
+    /// Record the intent before applying it. If the write fails, recover the
+    /// pending transaction before using the network state.
+    pub fn apply(
+        &mut self,
+        backend: &mut impl NetworkBackend,
+        kind: ChangeKind,
+        resource_id: &str,
+        expected_value: Option<Value>,
+    ) -> io::Result<()> {
+        if !matches!(self.phase(), Phase::Preparing | Phase::Active) {
+            return Err(io::Error::other(
+                "network changes require a prepared session",
+            ));
+        }
+        let old_value = backend.read(kind, resource_id)?;
+        if old_value == expected_value {
+            return Ok(());
+        }
+
+        // JSON null represents absence on disk.
+        if old_value.as_ref().is_some_and(Value::is_null)
+            || expected_value.as_ref().is_some_and(Value::is_null)
+        {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "network value cannot be JSON null",
+            ));
+        }
+        self.snapshot.changes.push(Change {
+            kind,
+            resource_id: resource_id.to_owned(),
+            old_value,
+            expected_value,
+        });
+        if let Err(error) = self.save() {
+            self.snapshot.changes.pop();
+            return Err(error);
+        }
+        let change = self.snapshot.changes.last().unwrap();
+        backend.write(kind, resource_id, change.expected_value.as_ref())
+    }
+
+    /// Recover interrupted preparation, stop an active session, or retry a
+    /// prior rollback. Keep failed entries in Restoring for a subsequent pass.
+    pub fn restore(&mut self, backend: &mut impl NetworkBackend) -> io::Result<RestoreReport> {
+        let mut report = RestoreReport::default();
+        if self.phase() == Phase::Idle {
+            return Ok(report);
+        }
+        if self.phase() != Phase::Restoring {
+            self.set_phase(Phase::Restoring)?;
+        }
+
+        let mut failed_resources = HashSet::new();
+        for index in (0..self.snapshot.changes.len()).rev() {
+            let change = &self.snapshot.changes[index];
+            let resource = (change.kind, change.resource_id.clone());
+            // Retry earlier changes to this resource after the failed change.
+            if failed_resources.contains(&resource) {
+                continue;
+            }
+            match change.restore(backend) {
+                Ok(true) => report.restored += 1,
+                Ok(false) => report.skipped += 1,
+                Err(error) => {
+                    log::warn!(
+                        "failed to restore {:?} {}: {error}",
+                        change.kind,
+                        change.resource_id
+                    );
+                    report.failed += 1;
+                    failed_resources.insert(resource);
+                    continue;
+                }
+            }
+            let completed = self.snapshot.changes.remove(index);
+            if let Err(error) = self.save() {
+                self.snapshot.changes.insert(index, completed);
+                return Err(error);
+            }
+        }
+        report.remaining = self.snapshot.changes.len();
+        if report.remaining == 0 {
+            fs::remove_file(&self.path)?;
+            self.snapshot.phase = Phase::Idle;
+        }
+        Ok(report)
+    }
+
+    fn set_phase(&mut self, phase: Phase) -> io::Result<()> {
+        let previous = std::mem::replace(&mut self.snapshot.phase, phase);
+        if let Err(error) = self.save() {
+            self.snapshot.phase = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn save(&self) -> io::Result<()> {
+        let temporary = self.path.with_extension("json.tmp");
+        let mut file = File::create(&temporary)?;
+        serde_json::to_writer(&mut file, &self.snapshot).map_err(io::Error::other)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(temporary, &self.path)
+    }
+}
+
+impl Change {
+    fn restore(&self, backend: &mut impl NetworkBackend) -> io::Result<bool> {
+        if self.old_value.is_some()
+            && backend.read(self.kind, &self.resource_id)? != self.expected_value
+        {
+            return Ok(false);
+        }
+
+        match backend.write(self.kind, &self.resource_id, self.old_value.as_ref()) {
+            Err(error) if self.old_value.is_none() && error.kind() == ErrorKind::NotFound => {
+                Ok(true)
+            }
+            result => result.map(|()| true),
+        }
+    }
+}
