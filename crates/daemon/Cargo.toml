@@ -13,7 +13,6 @@ serde_json.workspace = true
 tokio.workspace = true
 toml = "1"
 serde.workspace = true
-socks5-impl = { version = "0.10.3", default-features = false, features = ["client"] }
 tun2proxy = { version = "=0.8.7", default-features = false }
 windows-service = "0.8"
 windows-sys = { workspace = true, features = [

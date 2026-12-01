@@ -1,13 +1,13 @@
 use std::fs::File;
 use std::io::{self, ErrorKind, Read};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::time::Duration;
 
 use netd_netctl::{Journal, PacketDevice, RouteKey, RouteMonitor, WindowsNetwork};
 use serde::Deserialize;
-use socks5_impl::client::SocksDatagram;
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -87,27 +87,14 @@ impl Config {
     }
 
     pub async fn bypass_addresses(&self) -> io::Result<Vec<IpAddr>> {
-        let relay = tokio::time::timeout(INIT_TIMEOUT, async {
-            let stream = TcpStream::connect(self.upstream).await?;
-            let bind = if self.upstream.is_ipv4() {
-                "0.0.0.0:0"
-            } else {
-                "[::]:0"
-            };
-            let datagram = SocksDatagram::udp_associate(
-                stream,
-                UdpSocket::bind(bind).await?,
-                self.credentials(),
-            )
-            .await
-            .map_err(|_| io::Error::other("SOCKS5 upstream rejected UDP ASSOCIATE"))?;
-            SocketAddr::try_from(datagram.proxy_addr()).map_err(|_| {
-                io::Error::new(
-                    ErrorKind::InvalidData,
-                    "SOCKS5 UDP relay must return an IP address",
-                )
-            })
-        })
+        let auth = self
+            .username
+            .as_deref()
+            .zip(self.password.as_deref());
+        let relay = tokio::time::timeout(
+            INIT_TIMEOUT,
+            probe_socks5_udp_relay(self.upstream, auth),
+        )
         .await
         .map_err(|_| {
             io::Error::new(ErrorKind::TimedOut, "SOCKS5 UDP ASSOCIATE probe timed out")
@@ -138,6 +125,82 @@ impl Config {
             ..Default::default()
         }
     }
+}
+
+async fn probe_socks5_udp_relay(
+    upstream: SocketAddr,
+    credentials: Option<(&str, &str)>,
+) -> io::Result<SocketAddr> {
+    let mut stream = TcpStream::connect(upstream).await?;
+    let method = if credentials.is_some() { 0x02 } else { 0x00 };
+    stream.write_all(&[0x05, 0x01, method]).await?;
+
+    let mut chosen = [0u8; 2];
+    stream.read_exact(&mut chosen).await?;
+    if chosen != [0x05, method] {
+        return Err(io::Error::other(
+            "SOCKS5 upstream rejected authentication method",
+        ));
+    }
+
+    if let Some((username, password)) = credentials {
+        let user_bytes = username.as_bytes();
+        let pass_bytes = password.as_bytes();
+        let mut auth = Vec::with_capacity(3 + user_bytes.len() + pass_bytes.len());
+        auth.push(0x01);
+        auth.push(user_bytes.len() as u8);
+        auth.extend_from_slice(user_bytes);
+        auth.push(pass_bytes.len() as u8);
+        auth.extend_from_slice(pass_bytes);
+        stream.write_all(&auth).await?;
+
+        let mut auth_reply = [0u8; 2];
+        stream.read_exact(&mut auth_reply).await?;
+        if auth_reply != [0x01, 0x00] {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "SOCKS5 upstream rejected credentials",
+            ));
+        }
+    }
+
+    if upstream.is_ipv4() {
+        stream
+            .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await?;
+    } else {
+        let mut request = [0u8; 22];
+        request[0..4].copy_from_slice(&[0x05, 0x03, 0x00, 0x04]);
+        stream.write_all(&request).await?;
+    }
+
+    let mut header = [0u8; 4];
+    stream.read_exact(&mut header).await?;
+    if header[0] != 0x05 || header[1] != 0x00 {
+        return Err(io::Error::other("SOCKS5 upstream rejected UDP ASSOCIATE"));
+    }
+
+    let ip = match header[3] {
+        0x01 => {
+            let mut octets = [0u8; 4];
+            stream.read_exact(&mut octets).await?;
+            IpAddr::V4(Ipv4Addr::from(octets))
+        }
+        0x04 => {
+            let mut octets = [0u8; 16];
+            stream.read_exact(&mut octets).await?;
+            IpAddr::V6(Ipv6Addr::from(octets))
+        }
+        _ => {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "SOCKS5 UDP relay must return an IP address",
+            ));
+        }
+    };
+    let mut port = [0u8; 2];
+    stream.read_exact(&mut port).await?;
+    Ok(SocketAddr::new(ip, u16::from_be_bytes(port)))
 }
 
 fn validate_relay(relay: SocketAddr, dns: IpAddr) -> io::Result<()> {
@@ -369,6 +432,75 @@ mod tests {
             config.bypass_addresses().await.unwrap(),
             ["192.0.2.11".parse::<IpAddr>().unwrap()]
         );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn udp_probe_supports_username_password_auth_and_ipv6_relay() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = server.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = server.accept().await.unwrap();
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 1, 2]);
+            stream.write_all(&[5, 2]).await.unwrap();
+
+            let mut auth = [0; 9];
+            stream.read_exact(&mut auth).await.unwrap();
+            assert_eq!(&auth, b"\x01\x03bob\x03pwd");
+            stream.write_all(&[1, 0]).await.unwrap();
+
+            let mut request = [0; 10];
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[0..4], [5, 3, 0, 1]);
+
+            let mut reply = [0u8; 22];
+            reply[0..4].copy_from_slice(&[5, 0, 0, 4]);
+            reply[4..20].copy_from_slice(&"2001:db8::9".parse::<Ipv6Addr>().unwrap().octets());
+            reply[20..22].copy_from_slice(&1080u16.to_be_bytes());
+            stream.write_all(&reply).await.unwrap();
+        });
+        let config = Config {
+            upstream,
+            dns_server: "192.0.2.53".parse().unwrap(),
+            username: Some("bob".to_owned()),
+            password: Some("pwd".to_owned()),
+        };
+        assert_eq!(
+            config.bypass_addresses().await.unwrap(),
+            ["2001:db8::9".parse::<IpAddr>().unwrap()]
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn udp_probe_rejects_domain_relay_endpoint() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = server.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = server.accept().await.unwrap();
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).await.unwrap();
+            stream.write_all(&[5, 0]).await.unwrap();
+            let mut request = [0; 10];
+            stream.read_exact(&mut request).await.unwrap();
+            stream.write_all(&[5, 0, 0, 3, 4, b't', b'e', b's', b't', 4, 56]).await.unwrap();
+        });
+        let config = Config {
+            upstream,
+            dns_server: "192.0.2.53".parse().unwrap(),
+            username: None,
+            password: None,
+        };
+        let error = config.bypass_addresses().await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
         server.await.unwrap();
     }
 }

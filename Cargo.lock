@@ -1085,7 +1085,6 @@ dependencies = [
  "netd-protocol",
  "serde",
  "serde_json",
- "socks5-impl",
  "tempfile",
  "tokio",
  "toml",
