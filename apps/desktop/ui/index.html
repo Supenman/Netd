@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Netd</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <main class="panel">
+    <header class="header">
+      <h1>Netd</h1>
+      <span id="phase-badge" class="badge badge-idle">offline</span>
+    </header>
+
+    <section class="metrics">
+      <div class="metric">
+        <span class="label">运行时间</span>
+        <strong id="uptime">0s</strong>
+      </div>
+      <div class="metric">
+        <span class="label">旁路路由</span>
+        <strong id="bypasses">0</strong>
+      </div>
+      <div class="metric">
+        <span class="label">待清理日志</span>
+        <strong id="journal">0</strong>
+      </div>
+    </section>
+
+    <section class="actions">
+      <button id="btn-start" class="btn btn-primary">启动隧道</button>
+      <button id="btn-stop" class="btn">停止隧道</button>
+      <button id="btn-recover" class="btn btn-warn">手动恢复</button>
+    </section>
+
+    <section class="status-box">
+      <div class="label">最近状态 / 错误</div>
+      <pre id="message">等待连接 NetdService...</pre>
+    </section>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,18 @@
+[package]
+name = "netd-desktop"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.90"
+
+# Standalone package so the headless root workspace stays free of WebView2/Tauri deps.
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+netd-protocol = { path = "../../../crates/protocol" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tauri = { version = "2", features = ["tray-icon"] }
