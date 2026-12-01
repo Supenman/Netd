@@ -38,6 +38,14 @@ function Assert-Admin {
     }
 }
 
+function Get-Diagnostics {
+    $res = Invoke-Cli "diagnostics"
+    if ($res.ExitCode -ne 0) {
+        throw "diagnostics command failed: $($res.Output)"
+    }
+    return ($res.Output | ConvertFrom-Json)
+}
+
 function Invoke-Cli([string]$Command) {
     $out = & $CliExe $Command 2>&1
     $code = $LASTEXITCODE
@@ -133,13 +141,14 @@ function Test-ForceKillRecovery {
         # Restart netd to verify journal self-healing back to idle.
         $restarted = Start-NetdConsole
         try {
+            $diagAfterRestart = Get-Diagnostics
             $statusAfterRestart = Invoke-Cli "status"
             $journalRemaining = Test-Path $journalPath
         } finally {
             Stop-NetdGraceful $restarted.Process
         }
 
-        $passed = ($leftoverAdapters -eq 0) -and $probeAfterKill.Ok -and ($statusAfterRestart.Output -eq "idle") -and (-not $journalRemaining)
+        $passed = ($leftoverAdapters -eq 0) -and $probeAfterKill.Ok -and ($statusAfterRestart.Output -eq "idle") -and ($diagAfterRestart.pending_journal_changes -eq 0) -and (-not $journalRemaining)
         return [pscustomobject]@{
             Test              = "ForceKill"
             Passed            = $passed
@@ -318,10 +327,11 @@ function Watch-NetworkSwitch {
     Write-Host "`n[Assisted] Upstream 3s recovery & NIC-switch bypass watcher (Ctrl+C to stop)..." -ForegroundColor Cyan
     Write-Host "Disconnect/reconnect upstream SOCKS5 or switch Ethernet/Wi-Fi now." -ForegroundColor Yellow
     while ($true) {
-        $status = Invoke-Cli "status"
+        $diag = Get-Diagnostics
         $probe = Test-TcpProbe -HostAddr $ProbeHost -Port $ProbePort -TimeoutMs 3000
         $ts = (Get-Date).ToString("HH:mm:ss.fff")
-        Write-Host ("[{0}] phase={1} probe_ok={2} latency={3}ms" -f $ts, $status.Output, $probe.Ok, $probe.ElapsedMs)
+        $errText = if ($diag.last_error) { " last_error='$($diag.last_error)'" } else { "" }
+        Write-Host ("[{0}] phase={1} uptime={2}s bypasses={3} journal={4} probe_ok={5} latency={6}ms{7}" -f $ts, $diag.phase, $diag.uptime_secs, $diag.bypass_routes, $diag.pending_journal_changes, $probe.Ok, $probe.ElapsedMs, $errText)
         Start-Sleep -Milliseconds 500
     }
 }
