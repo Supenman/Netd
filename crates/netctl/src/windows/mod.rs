@@ -1,0 +1,355 @@
+mod ip;
+mod monitor;
+mod packet;
+
+use std::fs::OpenOptions;
+use std::io::{self, ErrorKind, Read};
+use std::net::IpAddr;
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::oneshot;
+use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, ERROR_OBJECT_ALREADY_EXISTS};
+use windows_sys::Win32::{
+    NetworkManagement::{IpHelper::ConvertInterfaceAliasToLuid, Ndis::NET_LUID_LH},
+    Storage::FileSystem::FILE_SHARE_READ,
+    System::{
+        Com::CoCreateGuid,
+        LibraryLoader::{LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32},
+    },
+};
+use windows_sys::core::GUID;
+
+use crate::{ChangeKind, Journal, NetworkBackend};
+use ip::{AddressKey, DnsKey, parse_key, parse_value, read_value};
+
+pub use ip::RouteKey;
+pub use monitor::RouteMonitor;
+pub use packet::PacketDevice;
+
+const OFFICIAL_WINTUN_AMD64_SHA256: &str =
+    "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce";
+
+pub struct WindowsNetwork {
+    dll: PathBuf,
+    driver: Option<wintun::Wintun>,
+    adapter: Option<(String, Arc<wintun::Adapter>)>,
+}
+
+impl WindowsNetwork {
+    pub fn new(dll: PathBuf) -> Self {
+        Self {
+            dll,
+            driver: None,
+            adapter: None,
+        }
+    }
+
+    pub fn create_adapter(&mut self, journal: &mut Journal) -> io::Result<String> {
+        let mut id = GUID::default();
+        // SAFETY: id is writable storage for CoCreateGuid.
+        let result = unsafe { CoCreateGuid(&mut id) };
+        if result < 0 {
+            return Err(io::Error::other(format!(
+                "CoCreateGuid failed ({result:#x})"
+            )));
+        }
+        let encoded = (u128::from(id.data1) << 96)
+            | (u128::from(id.data2) << 80)
+            | (u128::from(id.data3) << 64)
+            | u128::from(u64::from_be_bytes(id.data4));
+        let key = format!("{encoded:032x}");
+        if self.read(ChangeKind::Adapter, &key)?.is_some() {
+            return Err(io::Error::new(
+                ErrorKind::AlreadyExists,
+                "Netd adapter identity is already in use",
+            ));
+        }
+        journal.apply(self, ChangeKind::Adapter, &key, Some(json!(true)))?;
+        let (_, adapter) = self
+            .adapter
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Netd adapter was not created"))?;
+        ip::interface_guid(adapter.get_luid())
+    }
+
+    pub fn configure_addresses(
+        &mut self,
+        journal: &mut Journal,
+        interface: &str,
+    ) -> io::Result<()> {
+        for ip in tunnel_addresses() {
+            let key = AddressKey {
+                interface: interface.to_owned(),
+                ip,
+            };
+            let prefix: u8 = if ip.is_ipv4() { 32 } else { 128 };
+            journal.apply(
+                self,
+                ChangeKind::InterfaceAddress,
+                &key_id(&key)?,
+                Some(json!(prefix)),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn addresses_ready(&self, interface: &str) -> io::Result<bool> {
+        for address in tunnel_addresses() {
+            if !ip::address_ready(interface, address)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn configure_dns(
+        &mut self,
+        journal: &mut Journal,
+        interface: &str,
+        server: IpAddr,
+    ) -> io::Result<()> {
+        let key = DnsKey {
+            interface: interface.to_owned(),
+            ipv6: server.is_ipv6(),
+        };
+        journal.apply(
+            self,
+            ChangeKind::InterfaceDns,
+            &key_id(&key)?,
+            Some(json!(server.to_string())),
+        )
+    }
+
+    pub fn open_device(
+        &self,
+        interface: &str,
+    ) -> io::Result<(PacketDevice, u16, oneshot::Receiver<()>)> {
+        let (_, adapter) = self
+            .adapter
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Netd adapter is unavailable"))?;
+        let mtu = ip::interface_mtu(interface)?;
+        let (device, released) = PacketDevice::new(adapter.start_session(0x80000)?)?;
+        Ok((device, mtu, released))
+    }
+
+    pub fn bypass_route(
+        &self,
+        ip: IpAddr,
+        interface: Option<&str>,
+        exclude: &[RouteKey],
+    ) -> io::Result<RouteKey> {
+        ip::bypass_route(ip, interface, exclude)
+    }
+
+    pub fn route_metric(&self, route: &RouteKey) -> io::Result<Option<u32>> {
+        ip::read_route(route)
+    }
+
+    pub fn selected_interface(&self, destination: IpAddr) -> io::Result<String> {
+        Ok(ip::bypass_route(destination, None, &[])?.interface)
+    }
+
+    pub fn apply_route(
+        &mut self,
+        journal: &mut Journal,
+        route: &RouteKey,
+        metric: Option<u32>,
+    ) -> io::Result<()> {
+        journal.apply(
+            self,
+            ChangeKind::Route,
+            &route.id()?,
+            metric.map(|value| json!(value)),
+        )
+    }
+
+    fn driver(&mut self) -> io::Result<&wintun::Wintun> {
+        if self.driver.is_none() {
+            self.driver = Some(load_official_driver(&self.dll)?);
+        }
+        Ok(self.driver.as_ref().unwrap())
+    }
+
+    fn write_adapter(&mut self, id: &str, value: Option<&Value>) -> io::Result<()> {
+        let requested = id_to_u128(id)?;
+        let name = adapter_name(id);
+        if let Some(value) = value {
+            if value != &json!(true) || self.adapter.is_some() {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "invalid adapter creation",
+                ));
+            }
+            let adapter = wintun::Adapter::create(self.driver()?, &name, "Netd", Some(requested))?;
+            self.adapter = Some((id.to_owned(), adapter));
+            return Ok(());
+        }
+
+        if self
+            .adapter
+            .as_ref()
+            .is_some_and(|(active, _)| active == id)
+        {
+            drop(self.adapter.take());
+        } else if adapter_exists(id)? {
+            // Wintun schedules its orphan cleanup when opening a previously created adapter.
+            // Never delete arbitrary devices by interface index or by driver type alone.
+            if let Err(error) = wintun::Adapter::open(self.driver()?, &name) {
+                log::debug!("waiting for Wintun orphan cleanup: {error}");
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while adapter_exists(id)? {
+            if Instant::now() >= deadline {
+                return Err(io::Error::other(
+                    "the journaled Wintun adapter is still present",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Ok(())
+    }
+}
+
+impl NetworkBackend for WindowsNetwork {
+    fn read(&mut self, kind: ChangeKind, id: &str) -> io::Result<Option<Value>> {
+        match kind {
+            ChangeKind::Adapter => Ok(adapter_exists(id)?.then_some(Value::Bool(true))),
+            ChangeKind::Route => read_value(ip::read_route(&parse_key(id)?)?),
+            ChangeKind::InterfaceAddress => read_value(ip::read_address(&parse_key(id)?)?),
+            ChangeKind::InterfaceDns => read_value(ip::read_dns(&parse_key(id)?)?),
+        }
+    }
+
+    fn write(&mut self, kind: ChangeKind, id: &str, value: Option<&Value>) -> io::Result<()> {
+        match kind {
+            ChangeKind::Adapter => self.write_adapter(id, value),
+            ChangeKind::Route => ip::write_route(&parse_key(id)?, parse_value(value)?),
+            ChangeKind::InterfaceAddress => ip::write_address(&parse_key(id)?, parse_value(value)?),
+            ChangeKind::InterfaceDns => {
+                let server: String = parse_value(value)?.unwrap_or_default();
+                ip::write_dns(&parse_key(id)?, &server)
+            }
+        }
+    }
+}
+
+fn adapter_name(id: &str) -> String {
+    format!("Netd-{id}")
+}
+
+fn adapter_exists(id: &str) -> io::Result<bool> {
+    id_to_u128(id)?;
+    let name: Vec<_> = adapter_name(id).encode_utf16().chain([0]).collect();
+    let mut luid = NET_LUID_LH::default();
+    // SAFETY: the alias is NUL-terminated and the output LUID is writable.
+    let status = unsafe { ConvertInterfaceAliasToLuid(name.as_ptr(), &mut luid) };
+    if ip::missing(status) || status == ERROR_INVALID_PARAMETER {
+        return Ok(false);
+    }
+    check(status)?;
+    Ok(true)
+}
+
+fn load_official_driver(path: &Path) -> io::Result<wintun::Wintun> {
+    if !path.is_absolute() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "Wintun DLL path must be absolute",
+        ));
+    }
+    // Hold the file open without write/delete sharing until the loader takes it.
+    let mut file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)?;
+    let mut bytes = Vec::new();
+    (&mut file).take(4 * 1024 * 1024).read_to_end(&mut bytes)?;
+    if format!("{:x}", Sha256::digest(&bytes)) != OFFICIAL_WINTUN_AMD64_SHA256 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "expected the official Wintun 0.14.1 amd64 DLL",
+        ));
+    }
+    // SAFETY: the pinned DLL was verified while holding a read-only sharing handle.
+    // The loader searches only the protected DLL directory and System32 for dependencies.
+    let library = unsafe {
+        libloading::os::windows::Library::load_with_flags(
+            path,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    }
+    .map_err(io::Error::other)?;
+    // SAFETY: the pinned Wintun DLL implements the binding's published ABI.
+    unsafe { wintun::load_from_library(library) }.map_err(io::Error::from)
+}
+
+fn tunnel_addresses() -> [IpAddr; 2] {
+    [
+        std::net::Ipv4Addr::new(198, 18, 0, 1).into(),
+        std::net::Ipv6Addr::new(0xfd4e, 0x6574, 0x6400, 0, 0, 0, 0, 1).into(),
+    ]
+}
+
+pub(super) fn check(status: u32) -> io::Result<()> {
+    match status {
+        0 => Ok(()),
+        status if ip::missing(status) => Err(io::Error::new(
+            ErrorKind::NotFound,
+            io::Error::from_raw_os_error(status as i32),
+        )),
+        ERROR_OBJECT_ALREADY_EXISTS => Err(io::Error::new(
+            ErrorKind::AlreadyExists,
+            "network resource already exists",
+        )),
+        status => Err(io::Error::from_raw_os_error(status as i32)),
+    }
+}
+
+fn guid(id: &str) -> io::Result<GUID> {
+    id_to_u128(id).map(GUID::from_u128)
+}
+
+fn id_to_u128(id: &str) -> io::Result<u128> {
+    if id.len() != 32 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "invalid interface GUID",
+        ));
+    }
+    u128::from_str_radix(id, 16).map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
+}
+
+fn key_id(value: &impl Serialize) -> io::Result<String> {
+    serde_json::to_string(value).map_err(io::Error::other)
+}
+
+fn encode(value: impl Serialize) -> io::Result<Value> {
+    serde_json::to_value(value).map_err(io::Error::other)
+}
+
+fn decode<T: DeserializeOwned>(value: &Value) -> io::Result<T> {
+    T::deserialize(value).map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unverified_dll_before_loading_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("wintun.dll");
+        std::fs::write(&path, b"not the official driver").unwrap();
+        let error = load_official_driver(&path).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(error.to_string().contains("official Wintun"));
+    }
+}

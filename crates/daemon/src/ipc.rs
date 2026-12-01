@@ -39,6 +39,8 @@ pub async fn serve(
 
     let mut refresh = tokio::time::interval(Duration::from_secs(1));
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut network = tokio::time::interval(Duration::from_millis(200));
+    network.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             biased;
@@ -51,16 +53,11 @@ pub async fn serve(
                     sid = updated;
                 }
             }
+            _ = network.tick(), if control.needs_maintenance() => control.maintain().await,
             result = pipe.connect() => {
                 result?;
-                tokio::select! {
-                    biased;
-                    result = &mut shutdown => return result,
-                    _ = tokio::time::timeout(
-                        Duration::from_secs(2),
-                        serve_client(&mut pipe, control, login, sid.as_deref()),
-                    ) => {}
-                }
+                // Finish a bounded command before processing service shutdown.
+                let _ = serve_client(&mut pipe, control, login, sid.as_deref()).await;
                 disconnect(&pipe)?;
             }
         }
@@ -103,23 +100,28 @@ async fn serve_client(
     login: Login,
     sid: Option<&str>,
 ) -> io::Result<()> {
-    let request = read_frame::<Request>(pipe).await;
+    let request = tokio::time::timeout(Duration::from_secs(2), read_frame::<Request>(pipe))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC request read timed out"))?;
     // Reject a connection accepted under the previous user's ACL.
     if matches!(login, Login::ActiveConsole) && login.sid()?.as_deref() != sid {
         return Ok(());
     }
     let response = match request {
-        Ok(request) => control.handle(request),
+        Ok(request) => control.handle(request).await,
         Err(error) if error.kind() == io::ErrorKind::InvalidData => Response::Error {
             message: "invalid IPC request".to_owned(),
         },
         Err(error) => return Err(error),
     };
-    write_frame(pipe, &response).await?;
-    // DisconnectNamedPipe discards unread bytes. Allow the client to read the
-    // reply and close its end before reusing the instance.
-    let _ = pipe.read_u8().await;
-    Ok(())
+    tokio::time::timeout(Duration::from_secs(2), async {
+        write_frame(pipe, &response).await?;
+        // DisconnectNamedPipe discards unread bytes. Let the client close first.
+        let _ = pipe.read_u8().await;
+        Ok(())
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC response timed out"))?
 }
 
 #[cfg(test)]
@@ -134,7 +136,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let journal_path = directory.path().join("journal.json");
         Journal::open(&journal_path).unwrap().begin().unwrap();
-        let mut control = Control::open(&journal_path).unwrap();
+        let mut control = Control::open(&journal_path).await.unwrap();
         assert!(!journal_path.exists());
 
         let path = format!(r"\\.\pipe\netd-test-{}-commands", std::process::id());
@@ -170,7 +172,7 @@ mod tests {
             let response = request(&path, &Request { command }).await.unwrap();
             match command {
                 Command::Start => assert!(
-                    matches!(response, Response::Error { message } if message.contains("TUN data plane"))
+                    matches!(response, Response::Error { message } if message.contains("read Netd configuration"))
                 ),
                 _ => assert_eq!(response, Response::Ok { phase: Phase::Idle }),
             }

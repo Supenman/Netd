@@ -25,6 +25,7 @@ pub trait NetworkBackend {
     fn read(&mut self, kind: ChangeKind, resource_id: &str) -> io::Result<Option<Value>>;
 
     /// None deletes the resource. Deletion must be safe to repeat.
+    /// A rejected creation can return AlreadyExists if it made no changes.
     fn write(
         &mut self,
         kind: ChangeKind,
@@ -163,7 +164,20 @@ impl Journal {
             return Err(error);
         }
         let change = self.snapshot.changes.last().unwrap();
-        backend.write(kind, resource_id, change.expected_value.as_ref())
+        let result = backend.write(kind, resource_id, change.expected_value.as_ref());
+        if change.old_value.is_none()
+            && result
+                .as_ref()
+                .is_err_and(|error| error.kind() == ErrorKind::AlreadyExists)
+        {
+            // The backend did not create this resource. Do not delete the competing one.
+            let rejected = self.snapshot.changes.pop().unwrap();
+            if let Err(error) = self.save() {
+                self.snapshot.changes.push(rejected);
+                return Err(error);
+            }
+        }
+        result
     }
 
     /// Recover interrupted preparation, stop an active session, or retry a

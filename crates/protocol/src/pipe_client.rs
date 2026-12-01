@@ -12,7 +12,7 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::{Request, Response, read_frame, write_frame};
+use crate::{Command, Request, Response, read_frame, write_frame};
 
 // GENERIC_WRITE includes FILE_CREATE_PIPE_INSTANCE on named pipes.
 pub const PIPE_CLIENT_ACCESS: u32 =
@@ -28,7 +28,11 @@ pub fn open_pipe(path: &str) -> io::Result<NamedPipeClient> {
 }
 
 pub async fn request(path: &str, request: &Request) -> io::Result<Response> {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    let budget = match request.command {
+        Command::Start => Duration::from_secs(40),
+        _ => Duration::from_secs(10),
+    };
+    tokio::time::timeout(budget, async {
         let mut pipe = loop {
             match open_pipe(path) {
                 Ok(pipe) => break pipe,

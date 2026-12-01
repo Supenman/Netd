@@ -3,6 +3,7 @@ mod events;
 mod ipc;
 mod security;
 mod service;
+mod tunnel;
 
 use std::future::Future;
 use std::io;
@@ -86,8 +87,8 @@ async fn run(
             )
         },
     )?;
-    let mut control = Control::open(journal)?;
+    let mut control = Control::open(journal).await?;
     let result = ipc::serve(PIPE_PATH, &mut control, login, ready, shutdown).await;
-    let recovery = control.recover();
+    let recovery = control.recover().await;
     result.and(recovery)
 }

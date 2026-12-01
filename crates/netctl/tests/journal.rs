@@ -14,6 +14,7 @@ struct TestNetwork {
     writes: Vec<String>,
     fail_write_for: Option<&'static str>,
     verify_intent_in: Option<PathBuf>,
+    competing_create: bool,
 }
 
 impl NetworkBackend for TestNetwork {
@@ -37,6 +38,10 @@ impl NetworkBackend for TestNetwork {
         }
         let key = (kind, id.to_owned());
         if let Some(value) = value {
+            if self.competing_create {
+                self.values.insert(key, json!(99));
+                return Err(io::Error::from(ErrorKind::AlreadyExists));
+            }
             self.values.insert(key, value.clone());
         } else if self.values.remove(&key).is_none() {
             return Err(io::Error::from(ErrorKind::NotFound));
@@ -268,6 +273,32 @@ fn only_one_instance_can_hold_the_journal() {
     assert!(Journal::open(&path).is_err());
     drop(journal);
     assert_eq!(Journal::open(&path).unwrap().phase(), Phase::Idle);
+}
+
+#[test]
+fn a_rejected_creation_does_not_make_a_foreign_route_owned_by_netd() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("journal.json");
+    let mut journal = Journal::open(&path).unwrap();
+    let mut network = TestNetwork {
+        competing_create: true,
+        ..TestNetwork::default()
+    };
+    journal.begin().unwrap();
+    assert_eq!(
+        journal
+            .apply(&mut network, ChangeKind::Route, "bypass", Some(json!(0)))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AlreadyExists
+    );
+    drop(journal);
+    let mut journal = Journal::open(&path).unwrap();
+    assert_eq!(journal.restore(&mut network).unwrap().remaining, 0);
+    assert_eq!(
+        network.read(ChangeKind::Route, "bypass").unwrap(),
+        Some(json!(99))
+    );
 }
 
 #[test]
