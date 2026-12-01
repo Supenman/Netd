@@ -259,8 +259,13 @@ fn recovery_reverses_route_replacement_while_active() {
     drop(journal);
 
     let mut journal = Journal::open(&path).unwrap();
+    network.writes.clear();
+    // Simulate an unplugged interface where recreating old-bypass would fail.
+    network.fail_write_for = Some("old-bypass");
     let report = journal.restore(&mut network).unwrap();
-    assert_eq!(report.restored, 3);
+    assert_eq!(report.restored, 1);
+    assert_eq!(report.failed, 0);
+    assert_eq!(network.writes, ["new-bypass"]);
     assert!(network.values.is_empty());
     assert_eq!(journal.phase(), Phase::Idle);
 }

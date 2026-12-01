@@ -13,6 +13,7 @@ pub struct PacketDevice {
     received: mpsc::Receiver<io::Result<wintun::Packet>>,
     reader: Option<JoinHandle<()>>,
     released: Option<oneshot::Sender<()>>,
+    shutdown_signaled: bool,
 }
 
 impl PacketDevice {
@@ -37,6 +38,7 @@ impl PacketDevice {
                 received,
                 reader: Some(reader),
                 released: Some(released),
+                shutdown_signaled: false,
             },
             wait_for_release,
         ))
@@ -95,17 +97,27 @@ impl AsyncWrite for PacketDevice {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(self.session.shutdown().map_err(io::Error::from))
+    fn poll_shutdown(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.shutdown_signaled {
+            return Poll::Ready(Ok(()));
+        }
+        let result = self.session.shutdown().map_err(io::Error::from);
+        if result.is_ok() {
+            self.shutdown_signaled = true;
+        }
+        Poll::Ready(result)
     }
 }
 
 impl Drop for PacketDevice {
     fn drop(&mut self) {
         self.received.close();
-        if let Err(error) = self.session.shutdown() {
-            log::warn!("could not signal Wintun shutdown: {error}");
-            return;
+        if !self.shutdown_signaled {
+            if let Err(error) = self.session.shutdown() {
+                log::warn!("could not signal Wintun shutdown: {error}");
+                return;
+            }
+            self.shutdown_signaled = true;
         }
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();

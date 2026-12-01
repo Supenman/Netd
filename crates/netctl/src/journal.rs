@@ -153,6 +153,39 @@ impl Journal {
                 "network value cannot be JSON null",
             ));
         }
+
+        // Deleting a resource created by Netd in this session cancels its
+        // creation entry instead of appending a delete that restore() would
+        // later have to recreate on a possibly disconnected interface.
+        if expected_value.is_none() {
+            let created_index = {
+                let mut matching = self
+                    .snapshot
+                    .changes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, change)| {
+                        change.kind == kind && change.resource_id == resource_id
+                    });
+                match (matching.next(), matching.next()) {
+                    (Some((index, change)), None) if change.old_value.is_none() => Some(index),
+                    _ => None,
+                }
+            };
+            if let Some(index) = created_index {
+                match backend.write(kind, resource_id, None) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+                let removed = self.snapshot.changes.remove(index);
+                if let Err(error) = self.save() {
+                    self.snapshot.changes.insert(index, removed);
+                    return Err(error);
+                }
+                return Ok(());
+            }
+        }
         self.snapshot.changes.push(Change {
             kind,
             resource_id: resource_id.to_owned(),
