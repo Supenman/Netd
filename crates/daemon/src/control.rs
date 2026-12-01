@@ -2,7 +2,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use netd_netctl::{Journal, RouteKey, WindowsNetwork};
-use netd_protocol::{Command, Phase, Request, Response};
+use netd_protocol::{Command, Diagnostics, Phase, Request, Response};
 
 use crate::tunnel::{Config, Tunnel, wait_for_addresses};
 
@@ -11,6 +11,7 @@ pub struct Control {
     network: WindowsNetwork,
     config: PathBuf,
     tunnel: Option<Tunnel>,
+    last_error: Option<String>,
 }
 
 impl Control {
@@ -20,24 +21,52 @@ impl Control {
             network: WindowsNetwork::new(path.with_file_name("wintun.dll")),
             config: path.with_file_name("netd.local.toml"),
             tunnel: None,
+            last_error: None,
         };
         control.recover().await?;
         Ok(control)
     }
 
     pub async fn handle(&mut self, request: Request) -> Response {
+        if request.command == Command::Diagnostics {
+            return Response::Diagnostics {
+                diagnostics: self.diagnostics(),
+            };
+        }
         let result = match request.command {
             Command::Start => self.start().await,
             Command::Stop | Command::Recover => self.recover().await,
             Command::Status => Ok(()),
+            Command::Diagnostics => unreachable!(),
         };
         match result {
-            Ok(()) => Response::Ok {
-                phase: self.journal.phase(),
-            },
-            Err(error) => Response::Error {
-                message: error.to_string(),
-            },
+            Ok(()) => {
+                if matches!(request.command, Command::Start | Command::Recover) {
+                    self.last_error = None;
+                }
+                Response::Ok {
+                    phase: self.journal.phase(),
+                }
+            }
+            Err(error) => {
+                let message = error.to_string();
+                self.last_error = Some(message.clone());
+                Response::Error { message }
+            }
+        }
+    }
+
+    pub fn diagnostics(&self) -> Diagnostics {
+        let (uptime_secs, bypass_routes) = self
+            .tunnel
+            .as_ref()
+            .map_or((0, 0), |tunnel| (tunnel.uptime_secs(), tunnel.bypass_count()));
+        Diagnostics {
+            phase: self.journal.phase(),
+            uptime_secs,
+            bypass_routes,
+            pending_journal_changes: self.journal.pending_changes(),
+            last_error: self.last_error.clone(),
         }
     }
 
@@ -107,9 +136,12 @@ impl Control {
             tunnel.refresh_routes(&mut self.network, &mut self.journal)
         };
         if let Err(error) = result {
-            log::warn!("stopping TUN after failure: {error}");
+            let reason = error.to_string();
+            log::warn!("stopping TUN after failure: {reason}");
+            self.last_error = Some(reason);
             if let Err(error) = self.recover().await {
                 log::error!("TUN recovery failed: {error}");
+                self.last_error = Some(error.to_string());
             }
         }
     }

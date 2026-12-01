@@ -1098,6 +1098,7 @@ name = "netd-cli"
 version = "0.1.0"
 dependencies = [
  "netd-protocol",
+ "serde_json",
  "tokio",
 ]
 

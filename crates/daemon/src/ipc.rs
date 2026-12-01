@@ -167,6 +167,7 @@ mod tests {
             Command::Start,
             Command::Stop,
             Command::Recover,
+            Command::Diagnostics,
             Command::Status,
         ] {
             let response = request(&path, &Request { command }).await.unwrap();
@@ -174,6 +175,15 @@ mod tests {
                 Command::Start => assert!(
                     matches!(response, Response::Error { message } if message.contains("read Netd configuration"))
                 ),
+                Command::Diagnostics => assert!(matches!(
+                    response,
+                    Response::Diagnostics { diagnostics }
+                        if diagnostics.phase == Phase::Idle
+                            && diagnostics.uptime_secs == 0
+                            && diagnostics.bypass_routes == 0
+                            && diagnostics.pending_journal_changes == 0
+                            && diagnostics.last_error.is_none()
+                )),
                 _ => assert_eq!(response, Response::Ok { phase: Phase::Idle }),
             }
         }

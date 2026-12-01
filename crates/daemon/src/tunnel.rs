@@ -223,6 +223,7 @@ pub struct Tunnel {
     bypasses: Vec<Bypass>,
     monitor: RouteMonitor,
     refresh: Option<Refresh>,
+    started_at: Instant,
     cancel: CancellationToken,
     task: JoinHandle<tun2proxy::Result<usize>>,
     device_released: oneshot::Receiver<()>,
@@ -256,6 +257,7 @@ impl Tunnel {
             bypasses: Vec::new(),
             monitor,
             refresh: None,
+            started_at: Instant::now(),
             cancel,
             task,
             device_released,
@@ -264,6 +266,14 @@ impl Tunnel {
 
     pub fn failed(&self) -> bool {
         self.task.is_finished()
+    }
+
+    pub fn uptime_secs(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
+
+    pub fn bypass_count(&self) -> usize {
+        self.bypasses.len()
     }
 
     pub async fn stop(mut self) {

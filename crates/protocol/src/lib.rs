@@ -38,6 +38,7 @@ pub enum Command {
     Stop,
     Status,
     Recover,
+    Diagnostics,
 }
 
 impl FromStr for Command {
@@ -49,7 +50,8 @@ impl FromStr for Command {
             "stop" => Ok(Self::Stop),
             "status" => Ok(Self::Status),
             "recover" => Ok(Self::Recover),
-            _ => Err("expected start, stop, status, or recover"),
+            "diagnostics" => Ok(Self::Diagnostics),
+            _ => Err("expected start, stop, status, recover, or diagnostics"),
         }
     }
 }
@@ -60,10 +62,21 @@ pub struct Request {
     pub command: Command,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Diagnostics {
+    pub phase: Phase,
+    pub uptime_secs: u64,
+    pub bypass_routes: usize,
+    pub pending_journal_changes: usize,
+    pub last_error: Option<String>,
+}
+
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Response {
     Ok { phase: Phase },
+    Diagnostics { diagnostics: Diagnostics },
     Error { message: String },
 }
 
@@ -78,6 +91,7 @@ mod tests {
             ("stop", Command::Stop),
             ("status", Command::Status),
             ("recover", Command::Recover),
+            ("diagnostics", Command::Diagnostics),
         ] {
             let json = format!(r#"{{"command":"{name}"}}"#);
             let request: Request = serde_json::from_str(&json).unwrap();
@@ -99,5 +113,26 @@ mod tests {
         let json = serde_json::to_string(&response).unwrap();
         assert_eq!(json, r#"{"result":"ok","phase":"restoring"}"#);
         assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), response);
+    }
+
+    #[test]
+    fn diagnostics_response_round_trips_and_rejects_unknown_fields() {
+        let response = Response::Diagnostics {
+            diagnostics: Diagnostics {
+                phase: Phase::Active,
+                uptime_secs: 42,
+                bypass_routes: 2,
+                pending_journal_changes: 6,
+                last_error: Some("route refresh timed out".to_owned()),
+            },
+        };
+        let json = serde_json::to_string(&response).unwrap();
+        assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), response);
+        assert!(
+            serde_json::from_str::<Response>(
+                r#"{"result":"diagnostics","diagnostics":{"phase":"idle","uptime_secs":0,"bypass_routes":0,"pending_journal_changes":0,"last_error":null,"extra":1}}"#
+            )
+            .is_err()
+        );
     }
 }

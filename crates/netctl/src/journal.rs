@@ -108,6 +108,10 @@ impl Journal {
         self.snapshot.phase
     }
 
+    pub fn pending_changes(&self) -> usize {
+        self.snapshot.changes.len()
+    }
+
     /// On daemon startup, call restore before serving commands or beginning a session.
     pub fn begin(&mut self) -> io::Result<()> {
         if self.phase() != Phase::Idle {
