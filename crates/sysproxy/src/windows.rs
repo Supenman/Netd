@@ -1,0 +1,242 @@
+use std::env;
+use std::io::{self, ErrorKind};
+use std::path::PathBuf;
+use std::ptr::null_mut;
+
+use windows_sys::Win32::{
+    Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
+    Networking::WinInet::{
+        INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED, InternetSetOptionW,
+    },
+    System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_SZ,
+        REG_VALUE_TYPE, RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+        RegSetValueExW,
+    },
+};
+
+use crate::{ProxyState, SysProxyBackend};
+
+const INTERNET_SETTINGS_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
+pub fn default_journal_path() -> io::Result<PathBuf> {
+    let base = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "LOCALAPPDATA is not set"))?;
+    Ok(base.join("Netd").join("sysproxy-journal.json"))
+}
+
+pub struct WindowsSysProxy;
+
+impl WindowsSysProxy {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for WindowsSysProxy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SysProxyBackend for WindowsSysProxy {
+    fn read(&mut self) -> io::Result<ProxyState> {
+        let key = RegKey::open(KEY_QUERY_VALUE)?;
+        let enabled = key.read_dword("ProxyEnable")?.unwrap_or(0) != 0;
+        let server = key.read_string("ProxyServer")?;
+        let bypass = key.read_string("ProxyOverride")?;
+        Ok(ProxyState {
+            enabled,
+            server,
+            bypass,
+        })
+    }
+
+    fn write(&mut self, state: &ProxyState) -> io::Result<()> {
+        let key = RegKey::open(KEY_SET_VALUE)?;
+        key.write_dword("ProxyEnable", u32::from(state.enabled))?;
+        match &state.server {
+            Some(value) => key.write_string("ProxyServer", value)?,
+            None => key.delete_value("ProxyServer")?,
+        }
+        match &state.bypass {
+            Some(value) => key.write_string("ProxyOverride", value)?,
+            None => key.delete_value("ProxyOverride")?,
+        }
+        notify_wininet()
+    }
+}
+
+struct RegKey(HKEY);
+
+impl RegKey {
+    fn open(access: u32) -> io::Result<Self> {
+        let subkey = wide(INTERNET_SETTINGS_SUBKEY);
+        let mut handle: HKEY = null_mut();
+        // SAFETY: subkey is NUL-terminated and handle points to writable HKEY storage.
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                access,
+                &mut handle,
+            )
+        };
+        check_reg(status)?;
+        Ok(Self(handle))
+    }
+
+    fn read_dword(&self, name: &str) -> io::Result<Option<u32>> {
+        let name = wide(name);
+        let mut value: u32 = 0;
+        let mut size = size_of::<u32>() as u32;
+        let mut kind: REG_VALUE_TYPE = 0;
+        // SAFETY: output buffers are valid for size bytes.
+        let status = unsafe {
+            RegQueryValueExW(
+                self.0,
+                name.as_ptr(),
+                null_mut(),
+                &mut kind,
+                std::ptr::from_mut(&mut value).cast(),
+                &mut size,
+            )
+        };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        check_reg(status)?;
+        if kind != REG_DWORD {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "unexpected registry type for ProxyEnable",
+            ));
+        }
+        Ok(Some(value))
+    }
+
+    fn read_string(&self, name: &str) -> io::Result<Option<String>> {
+        let name = wide(name);
+        let mut size: u32 = 0;
+        let mut kind: REG_VALUE_TYPE = 0;
+        // SAFETY: querying required byte length with null data pointer.
+        let status = unsafe {
+            RegQueryValueExW(
+                self.0,
+                name.as_ptr(),
+                null_mut(),
+                &mut kind,
+                null_mut(),
+                &mut size,
+            )
+        };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        check_reg(status)?;
+        if kind != REG_SZ {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "unexpected registry string value type",
+            ));
+        }
+        let words = (size as usize).div_ceil(2);
+        let mut buffer = vec![0u16; words];
+        // SAFETY: buffer holds at least size bytes.
+        let status = unsafe {
+            RegQueryValueExW(
+                self.0,
+                name.as_ptr(),
+                null_mut(),
+                &mut kind,
+                buffer.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        check_reg(status)?;
+        let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+        let text = String::from_utf16(&buffer[..len])
+            .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+        Ok(Some(text))
+    }
+
+    fn write_dword(&self, name: &str, value: u32) -> io::Result<()> {
+        let name = wide(name);
+        let bytes = value.to_ne_bytes();
+        // SAFETY: bytes is valid for 4 bytes and name is NUL-terminated.
+        let status = unsafe {
+            RegSetValueExW(
+                self.0,
+                name.as_ptr(),
+                0,
+                REG_DWORD,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+            )
+        };
+        check_reg(status)
+    }
+
+    fn write_string(&self, name: &str, value: &str) -> io::Result<()> {
+        let name = wide(name);
+        let data = wide(value);
+        let byte_len = (data.len() * size_of::<u16>()) as u32;
+        // SAFETY: data is NUL-terminated UTF-16 and byte_len matches its byte size.
+        let status = unsafe {
+            RegSetValueExW(
+                self.0,
+                name.as_ptr(),
+                0,
+                REG_SZ,
+                data.as_ptr().cast(),
+                byte_len,
+            )
+        };
+        check_reg(status)
+    }
+
+    fn delete_value(&self, name: &str) -> io::Result<()> {
+        let name = wide(name);
+        // SAFETY: name is NUL-terminated.
+        let status = unsafe { RegDeleteValueW(self.0, name.as_ptr()) };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        check_reg(status)
+    }
+}
+
+impl Drop for RegKey {
+    fn drop(&mut self) {
+        // SAFETY: handle was returned by RegOpenKeyExW.
+        unsafe { RegCloseKey(self.0) };
+    }
+}
+
+fn notify_wininet() -> io::Result<()> {
+    // SAFETY: both option codes take a null handle and zero-length buffer.
+    let changed = unsafe { InternetSetOptionW(null_mut(), INTERNET_OPTION_SETTINGS_CHANGED, null_mut(), 0) };
+    if changed == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let refreshed = unsafe { InternetSetOptionW(null_mut(), INTERNET_OPTION_REFRESH, null_mut(), 0) };
+    if refreshed == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn check_reg(status: u32) -> io::Result<()> {
+    if status == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(status as i32))
+    }
+}
+
+fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain([0]).collect()
+}
