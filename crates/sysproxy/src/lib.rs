@@ -3,6 +3,8 @@ mod windows;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -122,11 +124,7 @@ impl SysProxyJournal {
         } else {
             RestoreOutcome::SkippedExternalChange
         };
-        match fs::remove_file(&self.path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
+        robust_remove(&self.path)?;
         self.record = None;
         Ok(outcome)
     }
@@ -138,8 +136,42 @@ impl SysProxyJournal {
         file.write_all(b"\n")?;
         file.sync_all()?;
         drop(file);
-        fs::rename(temporary, &self.path)
+        robust_rename(&temporary, &self.path)
     }
+}
+
+const ROBUST_IO_BUDGET: Duration = Duration::from_secs(2);
+
+fn is_transient_windows_lock(error: &io::Error) -> bool {
+    // ERROR_ACCESS_DENIED (5) or ERROR_SHARING_VIOLATION (32) from AV/indexers.
+    matches!(error.raw_os_error(), Some(5 | 32))
+}
+
+fn retry_while_busy(mut op: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    let deadline = Instant::now() + ROBUST_IO_BUDGET;
+    let mut backoff = Duration::from_millis(1);
+    loop {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(error) if is_transient_windows_lock(&error) && Instant::now() < deadline => {
+                thread::sleep(backoff);
+                backoff = (backoff * 2).min(Duration::from_millis(100));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn robust_rename(from: &Path, to: &Path) -> io::Result<()> {
+    retry_while_busy(|| fs::rename(from, to))
+}
+
+fn robust_remove(path: &Path) -> io::Result<()> {
+    retry_while_busy(|| match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    })
 }
 
 #[cfg(test)]
