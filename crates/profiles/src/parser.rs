@@ -345,7 +345,7 @@ mod tests {
         let list = "\
 socks5://user:pass@198.51.100.1:1080#My%20Socks\n\
 vless://11111111-2222-3333-4444-555555555555@203.0.113.10:443?security=tls&sni=example.com&type=tcp#Tokyo\n\
-trojan://secret@203.0.113.11:443?sni=trojan.example.com%23SG\n\
+trojan://secret@203.0.113.11:443?sni=trojan.example.com#SG\n\
 ss://YWVzLTI1Ni1nY206c2VjcmV0@203.0.113.12:8388#HK\n";
         let nodes = parse_subscription_text(list).unwrap();
         assert_eq!(nodes.len(), 4);
