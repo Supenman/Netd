@@ -1,18 +1,17 @@
 use std::fs::File;
 use std::io::{self, ErrorKind, Read};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::time::Duration;
 
 use netd_netctl::{Journal, PacketDevice, RouteKey, RouteMonitor, WfpDnsGuard, WindowsNetwork};
 use serde::Deserialize;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use crate::forwarder::{ForwarderConfig, ForwarderHandle, start_forwarder};
 use crate::sidecar_manager::SidecarConfig;
+use crate::socks5;
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(4);
 const ROUTE_DEBOUNCE: Duration = Duration::from_millis(350);
@@ -103,9 +102,9 @@ impl Config {
             .username
             .as_deref()
             .zip(self.password.as_deref());
-        let relay = tokio::time::timeout(
+        let (_, relay) = tokio::time::timeout(
             INIT_TIMEOUT,
-            probe_socks5_udp_relay(self.upstream, auth),
+            socks5::udp_associate(self.upstream, auth),
         )
         .await
         .map_err(|_| {
@@ -129,82 +128,6 @@ impl Config {
         self.strict_dns
     }
 
-}
-
-async fn probe_socks5_udp_relay(
-    upstream: SocketAddr,
-    credentials: Option<(&str, &str)>,
-) -> io::Result<SocketAddr> {
-    let mut stream = TcpStream::connect(upstream).await?;
-    let method = if credentials.is_some() { 0x02 } else { 0x00 };
-    stream.write_all(&[0x05, 0x01, method]).await?;
-
-    let mut chosen = [0u8; 2];
-    stream.read_exact(&mut chosen).await?;
-    if chosen != [0x05, method] {
-        return Err(io::Error::other(
-            "SOCKS5 upstream rejected authentication method",
-        ));
-    }
-
-    if let Some((username, password)) = credentials {
-        let user_bytes = username.as_bytes();
-        let pass_bytes = password.as_bytes();
-        let mut auth = Vec::with_capacity(3 + user_bytes.len() + pass_bytes.len());
-        auth.push(0x01);
-        auth.push(user_bytes.len() as u8);
-        auth.extend_from_slice(user_bytes);
-        auth.push(pass_bytes.len() as u8);
-        auth.extend_from_slice(pass_bytes);
-        stream.write_all(&auth).await?;
-
-        let mut auth_reply = [0u8; 2];
-        stream.read_exact(&mut auth_reply).await?;
-        if auth_reply != [0x01, 0x00] {
-            return Err(io::Error::new(
-                ErrorKind::PermissionDenied,
-                "SOCKS5 upstream rejected credentials",
-            ));
-        }
-    }
-
-    if upstream.is_ipv4() {
-        stream
-            .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-            .await?;
-    } else {
-        let mut request = [0u8; 22];
-        request[0..4].copy_from_slice(&[0x05, 0x03, 0x00, 0x04]);
-        stream.write_all(&request).await?;
-    }
-
-    let mut header = [0u8; 4];
-    stream.read_exact(&mut header).await?;
-    if header[0] != 0x05 || header[1] != 0x00 {
-        return Err(io::Error::other("SOCKS5 upstream rejected UDP ASSOCIATE"));
-    }
-
-    let ip = match header[3] {
-        0x01 => {
-            let mut octets = [0u8; 4];
-            stream.read_exact(&mut octets).await?;
-            IpAddr::V4(Ipv4Addr::from(octets))
-        }
-        0x04 => {
-            let mut octets = [0u8; 16];
-            stream.read_exact(&mut octets).await?;
-            IpAddr::V6(Ipv6Addr::from(octets))
-        }
-        _ => {
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                "SOCKS5 UDP relay must return an IP address",
-            ));
-        }
-    };
-    let mut port = [0u8; 2];
-    stream.read_exact(&mut port).await?;
-    Ok(SocketAddr::new(ip, u16::from_be_bytes(port)))
 }
 
 fn validate_relay(relay: SocketAddr, dns: IpAddr) -> io::Result<()> {
@@ -447,6 +370,7 @@ mod tests {
     #[tokio::test]
     async fn udp_probe_supports_username_password_auth_and_ipv6_relay() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use std::net::Ipv6Addr;
         use tokio::net::TcpListener;
 
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();

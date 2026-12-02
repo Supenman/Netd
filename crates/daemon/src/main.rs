@@ -5,6 +5,7 @@ mod ipc;
 mod security;
 mod service;
 mod sidecar_manager;
+mod socks5;
 mod tunnel;
 
 use std::future::Future;

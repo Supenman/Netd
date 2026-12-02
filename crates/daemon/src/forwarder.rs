@@ -1,119 +1,259 @@
-use std::net::{IpAddr, SocketAddr};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
 
-#[cfg_attr(not(feature = "tun2proxy-forwarder"), allow(dead_code))]
+use ipstack::{IpStack, IpStackConfig, IpStackStream, IpStackTcpStream, IpStackUdpStream, TcpConfig};
+use netd_netctl::PacketDevice;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UdpSocket;
+use tokio::sync::watch;
+use tokio::task::{JoinHandle, JoinSet};
+
+use crate::socks5;
+
+const TCP_TIMEOUT: Duration = Duration::from_secs(60);
+const UDP_TIMEOUT: Duration = Duration::from_secs(30);
+const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_SESSIONS: usize = 1024;
+const DNS_PORT: u16 = 53;
+
+#[derive(Clone)]
 pub struct ForwarderConfig {
     pub upstream: SocketAddr,
     pub dns_server: IpAddr,
     pub credentials: Option<(String, String)>,
 }
 
-#[cfg(feature = "tun2proxy-forwarder")]
-mod backend {
-    use std::io;
-    use std::time::Duration;
+impl ForwarderConfig {
+    fn auth(&self) -> Option<(&str, &str)> {
+        self.credentials
+            .as_ref()
+            .map(|(user, pass)| (user.as_str(), pass.as_str()))
+    }
+}
 
-    use netd_netctl::PacketDevice;
-    use tokio::task::JoinHandle;
-    use tun2proxy::{ArgDns, Args, CancellationToken, ProxyParameters, ProxyType, UserKey};
+pub struct ForwarderHandle {
+    shutdown: watch::Sender<bool>,
+    task: Option<JoinHandle<io::Result<()>>>,
+}
 
-    use super::ForwarderConfig;
-
-    pub struct ForwarderHandle {
-        cancel: CancellationToken,
-        task: Option<JoinHandle<tun2proxy::Result<usize>>>,
+impl ForwarderHandle {
+    pub fn is_finished(&self) -> bool {
+        self.task.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
-    impl ForwarderHandle {
-        pub fn is_finished(&self) -> bool {
-            self.task.as_ref().is_none_or(JoinHandle::is_finished)
+    pub async fn stop(&mut self) {
+        let _ = self.shutdown.send(true);
+        let Some(mut task) = self.task.take() else {
+            return;
+        };
+        match tokio::time::timeout(Duration::from_secs(3), &mut task).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(error))) => log::warn!("TUN forwarder stopped with an error: {error}"),
+            Ok(Err(error)) => log::warn!("TUN forwarder task failed: {error}"),
+            Err(_) => {
+                task.abort();
+                let _ = task.await;
+                log::warn!("TUN forwarder exceeded its shutdown budget");
+            }
         }
+    }
+}
 
-        pub async fn stop(&mut self) {
-            self.cancel.cancel();
-            let Some(mut task) = self.task.take() else {
-                return;
-            };
-            match tokio::time::timeout(Duration::from_secs(3), &mut task).await {
-                Ok(Ok(Ok(_))) => {}
-                Ok(Ok(Err(error))) => log::warn!("TUN forwarder stopped with an error: {error}"),
-                Ok(Err(error)) => log::warn!("TUN forwarder task failed: {error}"),
-                Err(_) => {
-                    task.abort();
-                    let _ = task.await;
-                    log::warn!("TUN forwarder exceeded its shutdown budget");
+impl Drop for ForwarderHandle {
+    fn drop(&mut self) {
+        let _ = self.shutdown.send(true);
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+pub fn start_forwarder(
+    device: PacketDevice,
+    mtu: u16,
+    config: &ForwarderConfig,
+) -> io::Result<ForwarderHandle> {
+    let mut stack_cfg = IpStackConfig::default();
+    stack_cfg
+        .mtu(mtu)
+        .map_err(|error| io::Error::other(format!("configure ipstack MTU: {error}")))?;
+    let mut tcp_cfg = TcpConfig::default();
+    tcp_cfg.timeout = TCP_TIMEOUT;
+    stack_cfg.with_tcp_config(tcp_cfg);
+    stack_cfg.udp_timeout(UDP_TIMEOUT);
+
+    let stack = IpStack::new(stack_cfg, device);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let config = Arc::new(config.clone());
+    let task = tokio::spawn(run_loop(stack, config, shutdown_rx));
+    Ok(ForwarderHandle {
+        shutdown: shutdown_tx,
+        task: Some(task),
+    })
+}
+
+async fn run_loop(
+    mut stack: IpStack,
+    config: Arc<ForwarderConfig>,
+    mut shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    let mut sessions = JoinSet::new();
+    let result = loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break Ok(());
+                }
+            }
+            Some(_) = sessions.join_next(), if !sessions.is_empty() => {}
+            stream = stack.accept() => {
+                let stream = match stream {
+                    Ok(stream) => stream,
+                    Err(error) => break Err(io::Error::other(format!("ipstack accept failed: {error}"))),
+                };
+                if sessions.len() >= MAX_SESSIONS {
+                    log::warn!("dropping TUN session: active session limit ({MAX_SESSIONS}) reached");
+                    continue;
+                }
+                let cfg = config.clone();
+                let stop = shutdown.clone();
+                match stream {
+                    IpStackStream::Tcp(tcp) => {
+                        sessions.spawn(async move {
+                            if let Err(error) = handle_tcp(tcp, cfg).await {
+                                log::debug!("TCP session closed: {error}");
+                            }
+                        });
+                    }
+                    IpStackStream::Udp(udp) => {
+                        sessions.spawn(async move {
+                            if let Err(error) = handle_udp(udp, cfg, stop).await {
+                                log::debug!("UDP session closed: {error}");
+                            }
+                        });
+                    }
+                    IpStackStream::UnknownTransport(_) | IpStackStream::UnknownNetwork(_) => {}
+                }
+            }
+        }
+    };
+    sessions.abort_all();
+    while sessions.join_next().await.is_some() {}
+    drop(stack);
+    result
+}
+
+async fn handle_tcp(mut local: IpStackTcpStream, config: Arc<ForwarderConfig>) -> io::Result<()> {
+    let target = local.peer_addr();
+    let mut remote = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        socks5::connect(config.upstream, config.auth(), target),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 TCP connect timed out"))??;
+    let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await?;
+    Ok(())
+}
+
+async fn handle_udp(
+    mut local: IpStackUdpStream,
+    config: Arc<ForwarderConfig>,
+    mut shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    let target = local.peer_addr();
+    if target.port() == DNS_PORT {
+        return handle_dns_over_tcp(local, config).await;
+    }
+
+    let (mut control, relay) = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        socks5::udp_associate(config.upstream, config.auth()),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 UDP associate timed out"))??;
+
+    let bind_addr = if relay.is_ipv4() {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+    } else {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+    };
+    let socket = UdpSocket::bind(bind_addr).await?;
+    socket.connect(relay).await?;
+
+    let mut local_buf = vec![0u8; 65535];
+    let mut remote_buf = vec![0u8; 65535];
+    let mut control_buf = [0u8; 16];
+
+    loop {
+        tokio::select! {
+            _ = shutdown.changed(), if *shutdown.borrow() => break,
+            ctrl = control.read(&mut control_buf) => {
+                match ctrl {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            read_res = tokio::time::timeout(UDP_TIMEOUT, local.read(&mut local_buf)) => {
+                let n = match read_res {
+                    Ok(Ok(0)) | Err(_) => break,
+                    Ok(Ok(n)) => n,
+                    Ok(Err(error)) => return Err(error),
+                };
+                let packet = socks5::encode_udp_datagram(target, &local_buf[..n]);
+                socket.send(&packet).await?;
+            }
+            recv_res = socket.recv(&mut remote_buf) => {
+                let n = recv_res?;
+                if let Ok((_, payload)) = socks5::decode_udp_datagram(&remote_buf[..n]) {
+                    local.write_all(payload).await?;
                 }
             }
         }
     }
-
-    impl Drop for ForwarderHandle {
-        fn drop(&mut self) {
-            self.cancel.cancel();
-            if let Some(task) = self.task.take() {
-                task.abort();
-            }
-        }
-    }
-
-    pub fn start_forwarder(
-        device: PacketDevice,
-        mtu: u16,
-        config: &ForwarderConfig,
-    ) -> io::Result<ForwarderHandle> {
-        let credentials = config
-            .credentials
-            .as_ref()
-            .map(|(user, pass)| UserKey::new(user.clone(), pass.clone()));
-        let args = Args {
-            proxy: ProxyParameters::new(
-                ProxyType::Socks5,
-                Some(config.upstream.into()),
-                credentials,
-            ),
-            dns: ArgDns::OverTcp,
-            dns_addr: config.dns_server,
-            ipv6_enabled: true,
-            setup: false,
-            exit_on_fatal_error: false,
-            ..Default::default()
-        };
-        let cancel = CancellationToken::new();
-        let task = tokio::spawn(tun2proxy::run(device, mtu, args, cancel.clone()));
-        Ok(ForwarderHandle {
-            cancel,
-            task: Some(task),
-        })
-    }
+    Ok(())
 }
 
-#[cfg(not(feature = "tun2proxy-forwarder"))]
-mod backend {
-    use std::io::{self, ErrorKind};
-
-    use netd_netctl::PacketDevice;
-
-    use super::ForwarderConfig;
-
-    pub struct ForwarderHandle;
-
-    impl ForwarderHandle {
-        pub fn is_finished(&self) -> bool {
-            true
-        }
-
-        pub async fn stop(&mut self) {}
+async fn handle_dns_over_tcp(
+    mut local: IpStackUdpStream,
+    config: Arc<ForwarderConfig>,
+) -> io::Result<()> {
+    let mut query_buf = vec![0u8; 4096];
+    let n = tokio::time::timeout(DNS_TIMEOUT, local.read(&mut query_buf))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS query read timed out"))??;
+    if n == 0 || n > u16::MAX as usize {
+        return Ok(());
     }
 
-    pub fn start_forwarder(
-        _device: PacketDevice,
-        _mtu: u16,
-        _config: &ForwarderConfig,
-    ) -> io::Result<ForwarderHandle> {
-        Err(io::Error::new(
-            ErrorKind::Unsupported,
-            "built without tun2proxy-forwarder; attach a pure-MIT or sidecar data plane",
-        ))
+    let dns_target = SocketAddr::new(config.dns_server, DNS_PORT);
+    let mut remote = tokio::time::timeout(
+        DNS_TIMEOUT,
+        socks5::connect(config.upstream, config.auth(), dns_target),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS-over-TCP connect timed out"))??;
+
+    let mut framed = Vec::with_capacity(2 + n);
+    framed.extend_from_slice(&(n as u16).to_be_bytes());
+    framed.extend_from_slice(&query_buf[..n]);
+    remote.write_all(&framed).await?;
+
+    let mut len_buf = [0u8; 2];
+    tokio::time::timeout(DNS_TIMEOUT, remote.read_exact(&mut len_buf))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS-over-TCP reply timed out"))??;
+    let resp_len = usize::from(u16::from_be_bytes(len_buf));
+    if resp_len == 0 || resp_len > 65535 {
+        return Ok(());
     }
+    let mut resp = vec![0u8; resp_len];
+    tokio::time::timeout(DNS_TIMEOUT, remote.read_exact(&mut resp))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS-over-TCP body timed out"))??;
+    local.write_all(&resp).await?;
+    Ok(())
 }
-
-pub use backend::{ForwarderHandle, start_forwarder};
