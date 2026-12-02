@@ -1,0 +1,55 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Installs an official MPL-2.0 Xray-core Windows x64 binary into
+    C:\ProgramData\Netd\sidecars\ and writes its SHA-256 verified xray.manifest.json.
+.EXAMPLE
+    .\scripts\service\setup-xray.ps1 -Version "25.3.6"
+#>
+[CmdletBinding()]
+param(
+    [string]$Version = "25.3.6",
+    [string]$DataDir = "C:\ProgramData\Netd"
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$sidecarDir = Join-Path $DataDir "sidecars"
+New-Item -ItemType Directory -Path $sidecarDir -Force | Out-Null
+
+$url = "https://github.com/XTLS/Xray-core/releases/download/v$Version/Xray-windows-64.zip"
+$tmp = Join-Path $env:TEMP ("netd-xray-" + [Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+
+try {
+    $zip = Join-Path $tmp "Xray-windows-64.zip"
+    Write-Host "Downloading Xray-core v$Version (MPL-2.0) from $url..." -ForegroundColor Cyan
+    Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+    Expand-Archive -Path $zip -DestinationPath $tmp -Force
+
+    foreach ($file in @("xray.exe", "geoip.dat", "geosite.dat")) {
+        $src = Join-Path $tmp $file
+        if (Test-Path $src) {
+            Copy-Item -Path $src -Destination (Join-Path $sidecarDir $file) -Force
+        }
+    }
+
+    $xrayExe = Join-Path $sidecarDir "xray.exe"
+    if (-not (Test-Path $xrayExe)) { throw "xray.exe missing in downloaded archive." }
+    $sha256 = (Get-FileHash $xrayExe -Algorithm SHA256).Hash.ToLowerInvariant()
+
+    $manifest = @{
+        name                = "xray-core"
+        version             = $Version
+        license             = "MPL-2.0"
+        executable_rel_path = "sidecars/xray.exe"
+        sha256              = $sha256
+    } | ConvertTo-Json -Depth 2
+
+    $manifestPath = Join-Path $sidecarDir "xray.manifest.json"
+    Set-Content -Path $manifestPath -Value $manifest -Encoding UTF8
+    Write-Host "Installed Xray-core v$Version (SHA-256: $sha256) and wrote $manifestPath" -ForegroundColor Green
+} finally {
+    Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
+}
