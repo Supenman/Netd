@@ -9,7 +9,7 @@ use std::fs;
 use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use tauri::{
-    Manager, WindowEvent,
+    AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
@@ -191,53 +191,58 @@ fn save_config_draft(draft: ConfigDraft) -> Result<String, String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
+fn show_or_create_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.set_focus();
+        return;
+    }
+    if let Ok(window) = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("Netd")
+        .inner_size(420.0, 620.0)
+        .resizable(false)
+        .center()
+        .build()
+    {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
 fn main() {
     // Self-heal any leftover user-session system proxy state on UI startup.
     restore_sysproxy_if_active();
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .setup(|app| {
             let show = MenuItem::with_id(app, "show", "Open Netd", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit UI", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &quit])?;
 
-            TrayIconBuilder::new()
-                .menu(&menu)
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => {
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                        }
-                    }
-                    "quit" => {
-                        restore_sysproxy_if_active();
-                        app.exit(0);
-                    }
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        if let Some(window) = tray.app_handle().get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                        }
-                    }
-                })
-                .build(app)?;
-            Ok(())
-        })
-        .on_window_event(|window, event| {
-            // Hide to tray instead of quitting UI; background NetdService stays unaffected.
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+            let mut tray = TrayIconBuilder::new().menu(&menu);
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
             }
+            tray.on_menu_event(|app, event| match event.id.as_ref() {
+                "show" => show_or_create_main_window(app),
+                "quit" => {
+                    restore_sysproxy_if_active();
+                    app.exit(0);
+                }
+                _ => {}
+            })
+            .on_tray_icon_event(|tray, event| {
+                if let TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } = event
+                {
+                    show_or_create_main_window(tray.app_handle());
+                }
+            })
+            .build(app)?;
+            Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             netd_status,
@@ -250,6 +255,14 @@ fn main() {
             sysproxy_disable,
             save_config_draft,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Netd desktop UI");
+        .build(tauri::generate_context!())
+        .expect("error while building Netd desktop UI");
+
+    app.run(|_app_handle, event| {
+        // When the user closes the main window, let WebView2 shut down to free
+        // ~300 MiB of RAM while keeping the lightweight Rust tray process alive.
+        if let RunEvent::ExitRequested { code: None, api, .. } = event {
+            api.prevent_exit();
+        }
+    });
 }

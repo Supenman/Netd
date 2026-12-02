@@ -19,9 +19,18 @@ $rows = New-Object System.Collections.Generic.List[object]
 
 foreach ($name in $targets) {
     $procs = @(Get-Process -Name $name -ErrorAction SilentlyContinue)
-    $wsMb = [math]::Round((($procs | Measure-Object -Property WorkingSet64 -Sum).Sum) / 1MB, 2)
-    $privMb = [math]::Round((($procs | Measure-Object -Property PrivateMemorySize64 -Sum).Sum) / 1MB, 2)
-    $handles = [int](($procs | Measure-Object -Property HandleCount -Sum).Sum)
+    if ($procs.Count -eq 0) {
+        $wsMb = 0.0
+        $privMb = 0.0
+        $handles = 0
+    } else {
+        $wsSum = ($procs | Measure-Object -Property WorkingSet64 -Sum).Sum
+        $privSum = ($procs | Measure-Object -Property PrivateMemorySize64 -Sum).Sum
+        $handleSum = ($procs | Measure-Object -Property HandleCount -Sum).Sum
+        $wsMb = [math]::Round(($wsSum) / 1MB, 2)
+        $privMb = [math]::Round(($privSum) / 1MB, 2)
+        $handles = [int]$handleSum
+    }
     $rows.Add([pscustomobject]@{
         Timestamp    = (Get-Date).ToString("o")
         Label        = $Label
