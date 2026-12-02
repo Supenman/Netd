@@ -34,7 +34,6 @@ pub struct RoutingPreferences {
     pub bypass_cn: bool,
     #[serde(default)]
     pub direct_domains: Vec<String>,
-    pub proxy_domains: Vec<String>,
     #[serde(default)]
     pub proxy_domains: Vec<String>,
 }
@@ -51,7 +50,6 @@ impl Default for RoutingPreferences {
             auto_bypass_lan: true,
             bypass_cn: true,
             direct_domains: Vec::new(),
-            proxy_domains: Vec::new(),
             proxy_domains: Vec::new(),
         }
     }
@@ -83,6 +81,7 @@ pub struct RenderOptions {
     pub auto_bypass_lan: bool,
     pub route_mode: RouteMode,
     pub direct_domains: Vec<String>,
+    pub proxy_domains: Vec<String>,
     pub sidecar_socks_port: u16,
     pub sidecar_manifest: String,
     pub xray_config_path: String,
@@ -97,6 +96,7 @@ impl Default for RenderOptions {
             auto_bypass_lan: true,
             route_mode: RouteMode::Global,
             direct_domains: Vec::new(),
+            proxy_domains: Vec::new(),
             sidecar_socks_port: 10808,
             sidecar_manifest: "sidecars/xray.manifest.json".to_owned(),
             xray_config_path: r"C:\ProgramData\Netd\sidecars\xray.local.json".to_owned(),
