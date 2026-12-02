@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 use std::process::Command as StdCommand;
-use netd_profiles::{ProfileStore, RenderOptions, RouteMode, default_store_path, render_node_configs, tcp_ping_ms};
+use netd_profiles::{ProfileStore, RenderOptions, RouteMode, default_store_path, fetch_subscription_url, render_node_configs, tcp_ping_ms};
 use netd_protocol::{Command, ConnectionEntry, Diagnostics, PIPE_PATH, Request, Response, request};
 use netd_sysproxy::{
     DEFAULT_BYPASS, ProxyState, SysProxyBackend, SysProxyJournal, WindowsSysProxy,
@@ -232,6 +232,65 @@ async fn netd_connections() -> Result<Vec<ConnectionEntry>, String> {
     }
 }
 
+
+#[tauri::command]
+fn profiles_import_url(url: String) -> Result<ProfileStore, String> {
+    let body = fetch_subscription_url(&url).map_err(|e| format!("fetch subscription: {e}"))?;
+    let path = default_store_path().map_err(|e| format!("resolve profiles path: {e}"))?;
+    let mut store = ProfileStore::load(&path).map_err(|e| format!("load profiles: {e}"))?;
+    store
+        .import_text(&body)
+        .map_err(|e| format!("parse subscription: {e}"))?;
+    store.save(&path).map_err(|e| format!("save profiles: {e}"))?;
+    Ok(store)
+}
+
+#[tauri::command]
+fn autostart_status() -> Result<bool, String> {
+    let out = StdCommand::new("reg.exe")
+        .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "NetdDesktop"])
+        .output()
+        .map_err(|e| format!("query autostart: {e}"))?;
+    Ok(out.status.success())
+}
+
+#[tauri::command]
+fn autostart_set(enabled: bool) -> Result<bool, String> {
+    if enabled {
+        let exe = std::env::current_exe().map_err(|e| format!("resolve exe path: {e}"))?;
+        let cmd = format!("\"{}\" --minimized", exe.display());
+        let status = StdCommand::new("reg.exe")
+            .args([
+                "add",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "NetdDesktop",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &cmd,
+                "/f",
+            ])
+            .status()
+            .map_err(|e| format!("enable autostart: {e}"))?;
+        if !status.success() {
+            return Err("failed to write HKCU Run key".to_owned());
+        }
+        Ok(true)
+    } else {
+        let _ = StdCommand::new("reg.exe")
+            .args([
+                "delete",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "NetdDesktop",
+                "/f",
+            ])
+            .status();
+        Ok(false)
+    }
+}
+
 #[tauri::command]
 fn profiles_list() -> Result<ProfileStore, String> {
     let path = default_store_path().map_err(|e| format!("resolve profiles path: {e}"))?;
@@ -399,6 +458,11 @@ fn main() {
                 }
             })
             .build(app)?;
+            if std::env::args().any(|arg| arg == "--minimized") {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.close();
+                }
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -407,6 +471,9 @@ fn main() {
             netd_connections,
             profiles_list,
             profiles_import,
+            profiles_import_url,
+            autostart_status,
+            autostart_set,
             profile_ping,
             profile_remove,
             profile_select_and_export,

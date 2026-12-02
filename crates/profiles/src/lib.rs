@@ -273,6 +273,30 @@ fn escape_toml(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+
+/// Fetches a remote HTTP(S) subscription URL using Windows' built-in `curl.exe`
+/// (native TLS, zero extra Rust HTTP/TLS dependencies) and imports its nodes.
+pub fn fetch_subscription_url(url: &str) -> io::Result<String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "subscription URL must start with https:// or http://",
+        ));
+    }
+    let output = std::process::Command::new("curl.exe")
+        .args(["-fsSL", "--max-time", "15", "--max-filesize", "2097152", trimmed])
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "fetch subscription failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    String::from_utf8(output.stdout)
+        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

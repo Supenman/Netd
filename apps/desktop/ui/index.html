@@ -10,7 +10,10 @@
   <main class="panel">
     <header class="header">
       <h1>Netd</h1>
-      <span id="phase-badge" class="badge badge-idle">offline</span>
+      <div class="row checks">
+        <label title="登录后静默驻留托盘（不启动 WebView2）"><input id="chk-autostart" type="checkbox" /> 自启</label>
+        <span id="phase-badge" class="badge badge-idle">offline</span>
+      </div>
     </header>
 
     <nav class="tabs">
@@ -69,6 +72,11 @@
         </div>
       </section>
       <div class="row">
+        <input id="sub-url-input" class="input" type="text" placeholder="或输入订阅链接 https://..." />
+        <button id="btn-fetch-sub" class="btn btn-sm">拉取</button>
+      </div>
+      <div class="row">
+        <button id="btn-ping-all" class="btn btn-sm">全部测速</button>
         <button id="btn-apply-elevated" class="btn btn-primary" style="flex:1">一键提权应用当前选中配置</button>
       </div>
       <section id="node-list" class="node-list">

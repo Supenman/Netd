@@ -17,6 +17,8 @@ const messageEl = document.getElementById("message");
 const nodeListEl = document.getElementById("node-list");
 const connListEl = document.getElementById("conn-list");
 const subInput = document.getElementById("sub-input");
+const subUrlInput = document.getElementById("sub-url-input");
+const chkAutostart = document.getElementById("chk-autostart");
 const cfgStrictDns = document.getElementById("cfg-strict-dns");
 const cfgExitLock = document.getElementById("cfg-exit-lock");
 const cfgBypassLan = document.getElementById("cfg-bypass-lan");
@@ -206,3 +208,32 @@ document.getElementById("btn-apply-elevated").onclick = () => invoke?.("apply_dr
 refresh();
 invoke?.("uwp_status").then(renderUwp).catch(() => {});
 setInterval(refresh, 1500);
+
+document.getElementById("btn-fetch-sub").onclick = async () => {
+  if (!invoke) return;
+  const url = subUrlInput.value.trim();
+  if (!url) return;
+  messageEl.textContent = "正在拉取订阅...";
+  try {
+    const store = await invoke("profiles_import_url", { url });
+    renderProfiles(store);
+    messageEl.textContent = `订阅拉取成功，当前共 ${store.nodes.length} 个节点`;
+  } catch (error) {
+    messageEl.textContent = String(error);
+  }
+};
+
+document.getElementById("btn-ping-all").onclick = async () => {
+  const buttons = Array.from(nodeListEl.querySelectorAll("button")).filter((b) => b.textContent === "测速" || b.textContent.endsWith("ms") || b.textContent === "超时");
+  await Promise.all(buttons.map((b) => b.click()));
+};
+
+chkAutostart.onchange = async () => {
+  if (!invoke) return;
+  try {
+    chkAutostart.checked = await invoke("autostart_set", { enabled: chkAutostart.checked });
+  } catch (error) {
+    messageEl.textContent = String(error);
+  }
+};
+invoke?.("autostart_status").then((v) => (chkAutostart.checked = Boolean(v))).catch(() => {});
