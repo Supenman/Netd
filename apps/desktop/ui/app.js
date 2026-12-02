@@ -18,6 +18,11 @@ const btnStop = document.getElementById("btn-stop");
 const btnRecover = document.getElementById("btn-recover");
 const btnSpEnable = document.getElementById("btn-sp-enable");
 const btnSpDisable = document.getElementById("btn-sp-disable");
+const cfgUpstream = document.getElementById("cfg-upstream");
+const cfgDns = document.getElementById("cfg-dns");
+const cfgStrictDns = document.getElementById("cfg-strict-dns");
+const cfgBypassLan = document.getElementById("cfg-bypass-lan");
+const btnSaveDraft = document.getElementById("btn-save-draft");
 
 function formatBytes(n) {
   const units = ["B", "KB", "MB", "GB"];
@@ -120,6 +125,23 @@ btnSpDisable.addEventListener("click", async () => {
   try {
     const sp = await invoke("sysproxy_disable");
     renderSysProxy(sp);
+  } catch (error) {
+    messageEl.textContent = String(error);
+  }
+});
+
+btnSaveDraft.addEventListener("click", async () => {
+  if (!invoke) return;
+  try {
+    const saved = await invoke("save_config_draft", {
+      draft: {
+        upstream: cfgUpstream.value,
+        dns_server: cfgDns.value,
+        strict_dns: cfgStrictDns.checked,
+        bypass_lan: cfgBypassLan.checked,
+      },
+    });
+    messageEl.textContent = `配置草稿已保存至 ${saved}（可用 apply-config.ps1 校验并安装）`;
   } catch (error) {
     messageEl.textContent = String(error);
   }

@@ -5,7 +5,9 @@ use netd_sysproxy::{
     DEFAULT_BYPASS, ProxyState, SysProxyBackend, SysProxyJournal, WindowsSysProxy,
     default_journal_path,
 };
-use serde::Serialize;
+use std::fs;
+use std::path::PathBuf;
+use serde::{Deserialize, Serialize};
 use tauri::{
     Manager, WindowEvent,
     menu::{Menu, MenuItem},
@@ -153,6 +155,42 @@ fn sysproxy_disable() -> Result<SysProxyStatus, String> {
     read_sysproxy_status()
 }
 
+
+#[derive(Debug, Deserialize)]
+struct ConfigDraft {
+    upstream: String,
+    dns_server: String,
+    strict_dns: bool,
+    bypass_lan: bool,
+}
+
+#[tauri::command]
+fn save_config_draft(draft: ConfigDraft) -> Result<String, String> {
+    let upstream = draft.upstream.trim();
+    let dns = draft.dns_server.trim();
+    if upstream.is_empty() || dns.is_empty() {
+        return Err("upstream and dns_server are required".to_owned());
+    }
+    if upstream.contains('"') || upstream.contains('\n') || dns.contains('"') || dns.contains('\n') {
+        return Err("invalid characters in upstream or dns_server".to_owned());
+    }
+    let mut toml = format!(
+        "upstream = \"{upstream}\"\ndns_server = \"{dns}\"\nstrict_dns = {}\n",
+        draft.strict_dns
+    );
+    if draft.bypass_lan {
+        toml.push_str("bypass_cidrs = [\"10.0.0.0/8\", \"172.16.0.0/12\", \"192.168.0.0/16\"]\n");
+    }
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .ok_or_else(|| "LOCALAPPDATA is not set".to_owned())?;
+    let dir = base.join("Netd");
+    fs::create_dir_all(&dir).map_err(|e| format!("create draft dir: {e}"))?;
+    let path = dir.join("netd.draft.toml");
+    fs::write(&path, toml).map_err(|e| format!("write draft file: {e}"))?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
 fn main() {
     // Self-heal any leftover user-session system proxy state on UI startup.
     restore_sysproxy_if_active();
@@ -210,6 +248,7 @@ fn main() {
             sysproxy_status,
             sysproxy_enable,
             sysproxy_disable,
+            save_config_draft,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Netd desktop UI");

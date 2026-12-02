@@ -68,6 +68,19 @@
       <div id="sysproxy-detail" class="subtext">未接管当前用户系统代理</div>
     </section>
 
+    <section class="card">
+      <div class="label">配置草稿生成（保存后用管理员运行 apply-config.ps1 生效）</div>
+      <div class="row">
+        <input id="cfg-upstream" class="input" type="text" placeholder="SOCKS5 IP:Port (如 192.168.1.2:1080)" />
+        <input id="cfg-dns" class="input" type="text" value="1.1.1.1" placeholder="DNS IP" />
+      </div>
+      <div class="row checks">
+        <label><input id="cfg-strict-dns" type="checkbox" checked /> 严格防 DNS 泄漏</label>
+        <label><input id="cfg-bypass-lan" type="checkbox" checked /> 局域网直连旁路</label>
+        <button id="btn-save-draft" class="btn btn-sm">导出草稿</button>
+      </div>
+    </section>
+
     <section class="status-box">
       <div class="label">最近状态 / 错误</div>
       <pre id="message">等待连接 NetdService...</pre>
