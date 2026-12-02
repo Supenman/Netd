@@ -207,21 +207,58 @@ async fn run_loop(
 }
 
 async fn handle_tcp(
-    mut local: IpStackTcpStream,
+    local: IpStackTcpStream,
     config: Arc<ForwarderConfig>,
     stats: Arc<ForwarderStats>,
 ) -> io::Result<()> {
     let target = local.peer_addr();
-    let mut remote = tokio::time::timeout(
+    let remote = tokio::time::timeout(
         CONNECT_TIMEOUT,
         socks5::connect(config.upstream, config.auth(), target),
     )
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 TCP connect timed out"))??;
-    let (tx, rx) = tokio::io::copy_bidirectional(&mut local, &mut remote).await?;
-    stats.record_tx(tx);
-    stats.record_rx(rx);
-    Ok(())
+    pump_bidirectional(local, remote, stats).await
+}
+
+async fn pump_bidirectional<L, R>(local: L, remote: R, stats: Arc<ForwarderStats>) -> io::Result<()>
+where
+    L: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (mut local_rx, mut local_tx) = tokio::io::split(local);
+    let (mut remote_rx, mut remote_tx) = tokio::io::split(remote);
+
+    let tx_stats = stats.clone();
+    let client_to_remote = async move {
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            let n = local_rx.read(&mut buf).await?;
+            if n == 0 {
+                let _ = remote_tx.shutdown().await;
+                return Ok::<(), io::Error>(());
+            }
+            remote_tx.write_all(&buf[..n]).await?;
+            tx_stats.record_tx(n as u64);
+        }
+    };
+
+    let rx_stats = stats;
+    let remote_to_client = async move {
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            let n = remote_rx.read(&mut buf).await?;
+            if n == 0 {
+                let _ = tokio::time::timeout(Duration::from_millis(500), local_tx.shutdown()).await;
+                return Ok::<(), io::Error>(());
+            }
+            local_tx.write_all(&buf[..n]).await?;
+            rx_stats.record_rx(n as u64);
+        }
+    };
+
+    let (tx_res, rx_res) = tokio::join!(client_to_remote, remote_to_client);
+    tx_res.or(rx_res)
 }
 
 async fn handle_udp(
@@ -327,4 +364,40 @@ async fn handle_dns_over_tcp(
     local.write_all(&resp).await?;
     stats.record_rx(resp.len() as u64);
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bidirectional_pump_records_live_tx_and_rx_across_half_close() {
+        let (mut client, local_end) = tokio::io::duplex(4096);
+        let (remote_end, mut server) = tokio::io::duplex(4096);
+        let stats = Arc::new(ForwarderStats::default());
+
+        let pump = tokio::spawn(pump_bidirectional(local_end, remote_end, stats.clone()));
+        let echo_server = tokio::spawn(async move {
+            let mut req = Vec::new();
+            server.read_to_end(&mut req).await.unwrap();
+            assert_eq!(req, b"hello-half-close");
+            server.write_all(&req).await.unwrap();
+            server.shutdown().await.unwrap();
+        });
+
+        client.write_all(b"hello-half-close").await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        assert_eq!(resp, b"hello-half-close");
+
+        echo_server.await.unwrap();
+        pump.await.unwrap().unwrap();
+
+        let snap = stats.snapshot();
+        assert_eq!(snap.tx_bytes, 16);
+        assert_eq!(snap.rx_bytes, 16);
+    }
 }
