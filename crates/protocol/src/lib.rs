@@ -40,6 +40,7 @@ pub enum Command {
     Recover,
     Diagnostics,
     Connections,
+    Logs,
 }
 
 impl FromStr for Command {
@@ -53,7 +54,8 @@ impl FromStr for Command {
             "recover" => Ok(Self::Recover),
             "diagnostics" => Ok(Self::Diagnostics),
             "connections" => Ok(Self::Connections),
-            _ => Err("expected start, stop, status, recover, diagnostics, or connections"),
+            "logs" => Ok(Self::Logs),
+            _ => Err("expected start, stop, status, recover, diagnostics, connections, or logs"),
         }
     }
 }
@@ -90,6 +92,14 @@ pub struct Diagnostics {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct LogEntry {
+    pub timestamp_secs: u64,
+    pub level: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConnectionEntry {
     pub id: u64,
     pub protocol: String,
@@ -105,6 +115,7 @@ pub enum Response {
     Ok { phase: Phase },
     Diagnostics { diagnostics: Diagnostics },
     Connections { connections: Vec<ConnectionEntry> },
+    Logs { entries: Vec<LogEntry> },
     Error { message: String },
 }
 
@@ -121,6 +132,7 @@ mod tests {
             ("recover", Command::Recover),
             ("diagnostics", Command::Diagnostics),
             ("connections", Command::Connections),
+            ("logs", Command::Logs),
         ] {
             let json = format!(r#"{{"command":"{name}"}}"#);
             let request: Request = serde_json::from_str(&json).unwrap();

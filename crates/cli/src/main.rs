@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use netd_protocol::{Command, PIPE_PATH, Request, Response, request};
 use serde_json::json;
 
-const USAGE: &str = "Usage: netd-cli [--json] <start|stop|status|recover|diagnostics|connections> | netd-cli mcp";
+const USAGE: &str = "Usage: netd-cli [--json] <start|stop|status|recover|diagnostics|connections|logs> | netd-cli mcp";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
@@ -81,6 +81,18 @@ async fn main() -> ExitCode {
                 }
                 Err(error) => {
                     eprintln!("netd-cli: format connections failed: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Ok(Response::Logs { entries }) => {
+            match serde_json::to_string_pretty(&entries) {
+                Ok(json) => {
+                    println!("{json}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("netd-cli: format logs failed: {error}");
                     ExitCode::FAILURE
                 }
             }

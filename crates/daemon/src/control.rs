@@ -41,11 +41,16 @@ impl Control {
                 connections: self.tunnel.as_ref().map_or_else(Vec::new, Tunnel::connections),
             };
         }
+        if request.command == Command::Logs {
+            return Response::Logs {
+                entries: crate::events::recent_logs(),
+            };
+        }
         let result = match request.command {
             Command::Start => self.start().await,
             Command::Stop | Command::Recover => self.recover().await,
             Command::Status => Ok(()),
-            Command::Diagnostics | Command::Connections => unreachable!(),
+            Command::Diagnostics | Command::Connections | Command::Logs => unreachable!(),
         };
         match result {
             Ok(()) => {
