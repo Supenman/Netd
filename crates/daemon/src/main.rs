@@ -11,7 +11,7 @@ mod tunnel;
 
 use std::future::Future;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use netd_netctl::JOURNAL_PATH;
@@ -19,6 +19,8 @@ use netd_protocol::PIPE_PATH;
 use windows_sys::Win32::Foundation::ERROR_FAILED_SERVICE_CONTROLLER_CONNECT;
 
 use control::Control;
+use netd_sidecar::{SidecarManifest, verify_binary};
+use tunnel::Config;
 use ipc::Login;
 
 fn main() -> ExitCode {
@@ -38,12 +40,17 @@ fn main() -> ExitCode {
             events::init(true);
             run_console()
         }
+        [arg] if arg == "--check-config" => {
+            let path = Path::new(JOURNAL_PATH).with_file_name("netd.local.toml");
+            check_config(&path)
+        }
+        [arg, path] if arg == "--check-config" => check_config(Path::new(path)),
         [arg] if arg == "--help" || arg == "-h" => {
-            println!("Usage: netd [--console]");
+            println!("Usage: netd [--console | --check-config [path]]");
             return ExitCode::SUCCESS;
         }
         _ => {
-            eprintln!("Usage: netd [--console]");
+            eprintln!("Usage: netd [--console | --check-config [path]]");
             return ExitCode::from(2);
         }
     };
@@ -95,4 +102,29 @@ async fn run(
     let result = ipc::serve(PIPE_PATH, &mut control, login, ready, shutdown).await;
     let recovery = control.recover().await;
     result.and(recovery)
+}
+
+fn check_config(path: &Path) -> io::Result<()> {
+    let config = Config::read(path)?;
+    if let Some(sidecar) = &config.sidecar {
+        let protected_dir: PathBuf = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| Path::new(JOURNAL_PATH).parent().unwrap().to_path_buf());
+        let manifest_path = protected_dir.join(&sidecar.manifest);
+        let manifest = SidecarManifest::read(&manifest_path)?;
+        if protected_dir.is_absolute() {
+            let _ = verify_binary(&protected_dir, &manifest)?;
+        }
+        println!(
+            "config ok (strict_dns={}, sidecar={} {})",
+            config.strict_dns(),
+            manifest.name,
+            manifest.version
+        );
+    } else {
+        println!("config ok (strict_dns={}, engine=external-socks5)", config.strict_dns());
+    }
+    Ok(())
 }
