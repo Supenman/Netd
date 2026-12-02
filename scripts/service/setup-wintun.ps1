@@ -1,0 +1,50 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Downloads official Wintun 0.14.1 amd64 from wintun.net, verifies the pinned
+    SHA-256 checksum, and installs wintun.dll into C:\ProgramData\Netd.
+.EXAMPLE
+    .\scripts\service\setup-wintun.ps1
+#>
+[CmdletBinding()]
+param(
+    [string]$DataDir = "C:\ProgramData\Netd"
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$ExpectedSha256 = "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce"
+$DownloadUrl = "https://www.wintun.net/builds/wintun-0.14.1.zip"
+$TargetDll = Join-Path $DataDir "wintun.dll"
+
+if (Test-Path $TargetDll) {
+    $existing = (Get-FileHash $TargetDll -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($existing -eq $ExpectedSha256) {
+        Write-Host "Official Wintun 0.14.1 amd64 is already installed and verified at $TargetDll." -ForegroundColor Green
+        return
+    }
+}
+
+$tmpRoot = Join-Path $env:TEMP ("netd-wintun-" + [Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $tmpRoot -Force | Out-Null
+try {
+    $zipPath = Join-Path $tmpRoot "wintun-0.14.1.zip"
+    Write-Host "Downloading official Wintun 0.14.1 from $DownloadUrl..." -ForegroundColor Cyan
+    Invoke-WebRequest -Uri $DownloadUrl -OutFile $zipPath -UseBasicParsing
+    Expand-Archive -Path $zipPath -DestinationPath $tmpRoot -Force
+
+    $dllSrc = Join-Path $tmpRoot "wintun\bin\amd64\wintun.dll"
+    if (-not (Test-Path $dllSrc)) { throw "wintun\bin\amd64\wintun.dll not found in archive." }
+
+    $actual = (Get-FileHash $dllSrc -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $ExpectedSha256) {
+        throw "SHA-256 mismatch! Expected $ExpectedSha256, got $actual"
+    }
+
+    New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
+    Copy-Item -Path $dllSrc -Destination $TargetDll -Force
+    Write-Host "Verified and installed Wintun 0.14.1 amd64 to $TargetDll" -ForegroundColor Green
+} finally {
+    Remove-Item -Path $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
