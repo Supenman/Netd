@@ -47,11 +47,17 @@ function Get-Diagnostics {
 }
 
 function Invoke-Cli([string]$Command) {
-    $out = & $CliExe $Command 2>&1
-    $code = $LASTEXITCODE
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $out = & $CliExe $Command 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prev
+    }
     return [pscustomobject]@{
         ExitCode = $code
-        Output   = ($out -join "`n").Trim()
+        Output   = (($out | ForEach-Object { $_.ToString() }) -join "`n").Trim()
     }
 }
 
