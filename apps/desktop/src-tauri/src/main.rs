@@ -76,6 +76,7 @@ async fn netd_diagnostics() -> Result<Diagnostics, String> {
             pending_journal_changes: 0,
             last_error: None,
             strict_dns: false,
+            exit_lock: false,
             sidecar_restarts: 0,
             engine: None,
             active_sessions: 0,

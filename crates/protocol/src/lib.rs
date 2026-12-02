@@ -73,6 +73,8 @@ pub struct Diagnostics {
     #[serde(default)]
     pub strict_dns: bool,
     #[serde(default)]
+    pub exit_lock: bool,
+    #[serde(default)]
     pub sidecar_restarts: u32,
     #[serde(default)]
     pub engine: Option<String>,
@@ -137,6 +139,7 @@ mod tests {
                 pending_journal_changes: 6,
                 last_error: Some("route refresh timed out".to_owned()),
                 strict_dns: true,
+                exit_lock: false,
                 sidecar_restarts: 1,
                 engine: Some("xray-core".to_owned()),
                 active_sessions: 3,

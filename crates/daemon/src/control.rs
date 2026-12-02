@@ -60,13 +60,14 @@ impl Control {
     }
 
     pub fn diagnostics(&self) -> Diagnostics {
-        let (uptime_secs, bypass_routes, strict_dns, traffic) = self.tunnel.as_ref().map_or(
-            (0, 0, false, Default::default()),
+        let (uptime_secs, bypass_routes, strict_dns, exit_lock, traffic) = self.tunnel.as_ref().map_or(
+            (0, 0, false, false, Default::default()),
             |tunnel| {
                 (
                     tunnel.uptime_secs(),
                     tunnel.bypass_count(),
                     tunnel.strict_dns_enabled(),
+                    tunnel.exit_lock_enabled(),
                     tunnel.traffic(),
                 )
             },
@@ -78,6 +79,7 @@ impl Control {
             pending_journal_changes: self.journal.pending_changes(),
             last_error: self.last_error.clone(),
             strict_dns,
+            exit_lock,
             sidecar_restarts: self.driver.as_ref().map_or(0, |d| d.restarts()),
             engine: self.driver.as_ref().map(|d| d.engine_name().to_owned()),
             active_sessions: traffic.active_sessions,
@@ -182,6 +184,9 @@ impl Control {
             .configure_dns(&mut self.journal, &interface, config.dns_server())?;
         if config.strict_dns() {
             self.tunnel.as_mut().unwrap().enable_strict_dns(config.dns_bypass_apps())?;
+        }
+        if config.exit_lock() {
+            self.tunnel.as_mut().unwrap().enable_exit_lock(config.dns_bypass_apps())?;
         }
         self.journal.activate()
     }

@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 use std::io;
+use std::net::IpAddr;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::{
@@ -8,8 +9,10 @@ use windows_sys::Win32::{
         FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE,
         FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0,
         FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET, FWP_UINT8, FWP_UINT16, FWP_UINT32, FWP_UINT64,
-        FWP_VALUE0, FWP_VALUE0_0, FWPM_ACTION0, FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_FLAGS,
-        FWPM_CONDITION_IP_LOCAL_INTERFACE, FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0,
+        FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0,
+        FWP_VALUE0_0, FWPM_ACTION0, FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_FLAGS,
+        FWPM_CONDITION_IP_LOCAL_INTERFACE, FWPM_CONDITION_IP_REMOTE_ADDRESS,
+        FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0,
         FWPM_FILTER0, FWPM_FILTER_CONDITION0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
         FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0,
         FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFreeMemory0,
@@ -314,5 +317,213 @@ fn cond_app_id(blob: *mut FWP_BYTE_BLOB) -> FWPM_FILTER_CONDITION0 {
             r#type: FWP_BYTE_BLOB_TYPE,
             Anonymous: FWP_CONDITION_VALUE0_0 { byteBlob: blob },
         },
+    }
+}
+
+
+/// Dynamic WFP Exit Lock (Kill Switch) session (`FWPM_SESSION_FLAG_DYNAMIC`).
+/// Blocks all outbound IPv4/IPv6 connections outside the Netd Wintun interface,
+/// loopback, and explicitly allowed bypass CIDRs / apps.
+///
+/// Automatically torn down by the Windows BFE kernel on `Drop` or `taskkill /F`.
+pub struct WfpExitLock {
+    engine: HANDLE,
+}
+
+// SAFETY: owned exclusively by one WfpExitLock instance and closed on Drop.
+unsafe impl Send for WfpExitLock {}
+
+impl WfpExitLock {
+    pub fn enable(
+        interface_guid: &str,
+        allowed_cidrs: &[(IpAddr, u8)],
+        allowed_apps: &[String],
+    ) -> io::Result<Self> {
+        let luid = ip::luid(interface_guid)?;
+        // SAFETY: Value is the u64 representation of NET_LUID_LH.
+        let mut tun_luid: u64 = unsafe { luid.Value };
+
+        let mut name = wide("Netd Exit Lock");
+        let mut desc = wide("Dynamic WFP session blocking direct outbound leaks outside Netd TUN");
+        let session = FWPM_SESSION0 {
+            displayData: FWPM_DISPLAY_DATA0 {
+                name: name.as_mut_ptr(),
+                description: desc.as_mut_ptr(),
+            },
+            flags: FWPM_SESSION_FLAG_DYNAMIC,
+            ..Default::default()
+        };
+
+        let mut engine: HANDLE = null_mut();
+        // SAFETY: session and display buffers live through FwpmEngineOpen0.
+        check_wfp(unsafe {
+            FwpmEngineOpen0(
+                null(),
+                RPC_C_AUTHN_DEFAULT as u32,
+                null(),
+                &session,
+                &mut engine,
+            )
+        })?;
+        let guard = Self { engine };
+
+        // SAFETY: engine is a valid open WFP handle.
+        check_wfp(unsafe { FwpmTransactionBegin0(guard.engine, 0) })?;
+        let install = (|| -> io::Result<()> {
+            let sublayer_key = new_guid()?;
+            let mut sl_name = wide("Netd Exit Lock Sublayer");
+            let mut sl_desc = wide("Dynamic sublayer for Netd outbound exit lock");
+            let sublayer = FWPM_SUBLAYER0 {
+                subLayerKey: sublayer_key,
+                displayData: FWPM_DISPLAY_DATA0 {
+                    name: sl_name.as_mut_ptr(),
+                    description: sl_desc.as_mut_ptr(),
+                },
+                weight: u16::MAX - 1,
+                ..Default::default()
+            };
+            // SAFETY: sublayer lives through FwpmSubLayerAdd0.
+            check_wfp(unsafe { FwpmSubLayerAdd0(guard.engine, &sublayer, null_mut()) })?;
+
+            for layer in [
+                FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+            ] {
+                // 1. Permit outbound traffic via Netd Wintun interface.
+                let mut permit_tun = [cond_local_interface(&mut tun_luid)];
+                add_filter(
+                    guard.engine,
+                    layer,
+                    sublayer_key,
+                    "Netd Exit Lock Permit TUN",
+                    FWP_ACTION_PERMIT,
+                    WEIGHT_PERMIT,
+                    &mut permit_tun,
+                )?;
+
+                // 2. Permit loopback traffic.
+                let mut permit_loopback = [cond_loopback()];
+                add_filter(
+                    guard.engine,
+                    layer,
+                    sublayer_key,
+                    "Netd Exit Lock Permit Loopback",
+                    FWP_ACTION_PERMIT,
+                    WEIGHT_PERMIT,
+                    &mut permit_loopback,
+                )?;
+
+                // 3. Permit explicitly allowed bypass apps.
+                for app_path in allowed_apps {
+                    let app_id = AppIdBlob::from_path(app_path)?;
+                    let mut permit_app = [cond_app_id(app_id.as_ptr())];
+                    add_filter(
+                        guard.engine,
+                        layer,
+                        sublayer_key,
+                        "Netd Exit Lock Permit App",
+                        FWP_ACTION_PERMIT,
+                        WEIGHT_PERMIT,
+                        &mut permit_app,
+                    )?;
+                }
+
+                // 4. Block all other direct outbound traffic.
+                add_filter(
+                    guard.engine,
+                    layer,
+                    sublayer_key,
+                    "Netd Exit Lock Block Direct",
+                    FWP_ACTION_BLOCK,
+                    WEIGHT_BLOCK,
+                    &mut [],
+                )?;
+            }
+
+            // 5. Permit pinned bypass CIDRs (upstream SOCKS5, UDP relay, LAN/VPN).
+            for &(ip_addr, prefix) in allowed_cidrs {
+                match ip_addr {
+                    IpAddr::V4(v4) => {
+                        let mask = u32::MAX.checked_shl(u32::from(32 - prefix)).unwrap_or(0);
+                        let mut addr_mask = FWP_V4_ADDR_AND_MASK {
+                            addr: u32::from(v4) & mask,
+                            mask,
+                        };
+                        let mut conds = [FWPM_FILTER_CONDITION0 {
+                            fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                            matchType: FWP_MATCH_EQUAL,
+                            conditionValue: FWP_CONDITION_VALUE0 {
+                                r#type: FWP_V4_ADDR_MASK,
+                                Anonymous: FWP_CONDITION_VALUE0_0 {
+                                    v4AddrMask: &mut addr_mask,
+                                },
+                            },
+                        }];
+                        add_filter(
+                            guard.engine,
+                            FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                            sublayer_key,
+                            "Netd Exit Lock Permit Bypass V4",
+                            FWP_ACTION_PERMIT,
+                            WEIGHT_PERMIT,
+                            &mut conds,
+                        )?;
+                    }
+                    IpAddr::V6(v6) => {
+                        let mut addr_mask = FWP_V6_ADDR_AND_MASK {
+                            addr: v6.octets(),
+                            prefixLength: prefix,
+                        };
+                        let mut conds = [FWPM_FILTER_CONDITION0 {
+                            fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                            matchType: FWP_MATCH_EQUAL,
+                            conditionValue: FWP_CONDITION_VALUE0 {
+                                r#type: FWP_V6_ADDR_MASK,
+                                Anonymous: FWP_CONDITION_VALUE0_0 {
+                                    v6AddrMask: &mut addr_mask,
+                                },
+                            },
+                        }];
+                        add_filter(
+                            guard.engine,
+                            FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+                            sublayer_key,
+                            "Netd Exit Lock Permit Bypass V6",
+                            FWP_ACTION_PERMIT,
+                            WEIGHT_PERMIT,
+                            &mut conds,
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        match install {
+            Ok(()) => {
+                // SAFETY: active transaction on valid engine handle.
+                check_wfp(unsafe { FwpmTransactionCommit0(guard.engine) })?;
+                Ok(guard)
+            }
+            Err(error) => {
+                // SAFETY: abort failed transaction before Drop closes engine.
+                unsafe {
+                    let _ = FwpmTransactionAbort0(guard.engine);
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Drop for WfpExitLock {
+    fn drop(&mut self) {
+        if !self.engine.is_null() {
+            // SAFETY: dynamic session close removes all filters atomically.
+            unsafe {
+                let _ = FwpmEngineClose0(self.engine);
+            }
+            self.engine = null_mut();
+        }
     }
 }

@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::time::Duration;
 
-use netd_netctl::{Journal, PacketDevice, RouteKey, RouteMonitor, WfpDnsGuard, WindowsNetwork};
+use netd_netctl::{Journal, PacketDevice, RouteKey, RouteMonitor, WfpDnsGuard, WfpExitLock, WindowsNetwork};
 use serde::Deserialize;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
@@ -27,6 +27,8 @@ pub struct Config {
     password: Option<String>,
     #[serde(default)]
     strict_dns: bool,
+    #[serde(default)]
+    exit_lock: bool,
     #[serde(default)]
     dns_bypass_apps: Vec<String>,
     #[serde(default)]
@@ -177,6 +179,10 @@ impl Config {
         self.strict_dns
     }
 
+    pub fn exit_lock(&self) -> bool {
+        self.exit_lock
+    }
+
     pub fn dns_bypass_apps(&self) -> &[String] {
         &self.dns_bypass_apps
     }
@@ -250,6 +256,7 @@ pub struct Tunnel {
     bypasses: Vec<Bypass>,
     monitor: RouteMonitor,
     dns_guard: Option<WfpDnsGuard>,
+    exit_lock: Option<WfpExitLock>,
     refresh: Option<Refresh>,
     started_at: Instant,
     forwarder: ForwarderHandle,
@@ -282,6 +289,7 @@ impl Tunnel {
             bypasses: Vec::new(),
             monitor,
             dns_guard: None,
+            exit_lock: None,
             refresh: None,
             started_at: Instant::now(),
             forwarder,
@@ -303,6 +311,18 @@ impl Tunnel {
 
     pub fn strict_dns_enabled(&self) -> bool {
         self.dns_guard.is_some()
+    }
+
+    pub fn exit_lock_enabled(&self) -> bool {
+        self.exit_lock.is_some()
+    }
+
+    pub fn enable_exit_lock(&mut self, bypass_apps: &[String]) -> io::Result<()> {
+        if self.exit_lock.is_none() {
+            let cidrs: Vec<(IpAddr, u8)> = self.targets.iter().map(|t| (t.ip, t.prefix)).collect();
+            self.exit_lock = Some(WfpExitLock::enable(&self.interface, &cidrs, bypass_apps)?);
+        }
+        Ok(())
     }
 
     pub fn traffic(&self) -> TrafficSnapshot {
@@ -466,6 +486,7 @@ mod tests {
             username: None,
             password: None,
             strict_dns: false,
+            exit_lock: false,
             dns_bypass_apps: Vec::new(),
             bypass_cidrs: Vec::new(),
             auto_bypass_lan: false,
@@ -514,6 +535,7 @@ mod tests {
             username: Some("bob".to_owned()),
             password: Some("pwd".to_owned()),
             strict_dns: false,
+            exit_lock: false,
             dns_bypass_apps: Vec::new(),
             bypass_cidrs: Vec::new(),
             auto_bypass_lan: false,
@@ -548,6 +570,7 @@ mod tests {
             username: None,
             password: None,
             strict_dns: false,
+            exit_lock: false,
             dns_bypass_apps: Vec::new(),
             bypass_cidrs: Vec::new(),
             auto_bypass_lan: false,
