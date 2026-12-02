@@ -18,6 +18,9 @@ const btnStop = document.getElementById("btn-stop");
 const btnRecover = document.getElementById("btn-recover");
 const btnSpEnable = document.getElementById("btn-sp-enable");
 const btnSpDisable = document.getElementById("btn-sp-disable");
+const uwpDetailEl = document.getElementById("uwp-detail");
+const btnUwpExempt = document.getElementById("btn-uwp-exempt");
+const btnUwpRestore = document.getElementById("btn-uwp-restore");
 const cfgUpstream = document.getElementById("cfg-upstream");
 const cfgDns = document.getElementById("cfg-dns");
 const cfgStrictDns = document.getElementById("cfg-strict-dns");
@@ -49,6 +52,10 @@ function renderPhase(phase) {
     phase === "offline" ? "badge-offline" :
     "badge-busy"
   );
+}
+
+function renderUwp(u) {
+  uwpDetailEl.textContent = `UWP 回环豁免：${u.currently_exempt}/${u.total_containers}（Netd 新增 ${u.added_by_netd}）`;
 }
 
 function renderSysProxy(sp) {
@@ -147,5 +154,33 @@ btnSaveDraft.addEventListener("click", async () => {
   }
 });
 
+async function refreshUwp() {
+  if (!invoke) return;
+  try {
+    renderUwp(await invoke("uwp_status"));
+  } catch (error) {
+    uwpDetailEl.textContent = `UWP 状态不可用：${error}`;
+  }
+}
+
+btnUwpExempt.addEventListener("click", async () => {
+  if (!invoke) return;
+  try {
+    renderUwp(await invoke("uwp_exempt"));
+  } catch (error) {
+    messageEl.textContent = String(error);
+  }
+});
+
+btnUwpRestore.addEventListener("click", async () => {
+  if (!invoke) return;
+  try {
+    renderUwp(await invoke("uwp_restore"));
+  } catch (error) {
+    messageEl.textContent = String(error);
+  }
+});
+
 refresh();
+refreshUwp();
 setInterval(refresh, 1500);

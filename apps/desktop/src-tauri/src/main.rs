@@ -156,6 +156,28 @@ fn sysproxy_disable() -> Result<SysProxyStatus, String> {
 }
 
 
+
+#[tauri::command]
+fn uwp_status() -> Result<netd_sysproxy::uwp::UwpLoopbackStatus, String> {
+    let path = netd_sysproxy::uwp::default_uwp_journal_path()
+        .map_err(|e| format!("resolve uwp journal: {e}"))?;
+    netd_sysproxy::uwp::status(&path).map_err(|e| format!("read uwp loopback status: {e}"))
+}
+
+#[tauri::command]
+fn uwp_exempt() -> Result<netd_sysproxy::uwp::UwpLoopbackStatus, String> {
+    let path = netd_sysproxy::uwp::default_uwp_journal_path()
+        .map_err(|e| format!("resolve uwp journal: {e}"))?;
+    netd_sysproxy::uwp::exempt_all(&path).map_err(|e| format!("exempt uwp apps failed: {e}"))
+}
+
+#[tauri::command]
+fn uwp_restore() -> Result<netd_sysproxy::uwp::UwpLoopbackStatus, String> {
+    let path = netd_sysproxy::uwp::default_uwp_journal_path()
+        .map_err(|e| format!("resolve uwp journal: {e}"))?;
+    netd_sysproxy::uwp::restore(&path).map_err(|e| format!("restore uwp apps failed: {e}"))
+}
+
 #[derive(Debug, Deserialize)]
 struct ConfigDraft {
     upstream: String,
@@ -253,6 +275,9 @@ fn main() {
             sysproxy_status,
             sysproxy_enable,
             sysproxy_disable,
+            uwp_status,
+            uwp_exempt,
+            uwp_restore,
             save_config_draft,
         ])
         .build(tauri::generate_context!())
