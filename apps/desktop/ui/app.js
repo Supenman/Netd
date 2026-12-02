@@ -4,6 +4,8 @@ const phaseBadge = document.getElementById("phase-badge");
 const uptimeEl = document.getElementById("uptime");
 const bypassesEl = document.getElementById("bypasses");
 const journalEl = document.getElementById("journal");
+const strictDnsEl = document.getElementById("strict-dns");
+const restartsEl = document.getElementById("restarts");
 const messageEl = document.getElementById("message");
 const btnStart = document.getElementById("btn-start");
 const btnStop = document.getElementById("btn-stop");
@@ -37,6 +39,8 @@ async function refresh() {
     uptimeEl.textContent = `${diag.uptime_secs}s`;
     bypassesEl.textContent = String(diag.bypass_routes);
     journalEl.textContent = String(diag.pending_journal_changes);
+    strictDnsEl.textContent = diag.strict_dns ? "开" : "关";
+    restartsEl.textContent = String(diag.sidecar_restarts ?? 0);
     messageEl.textContent = diag.last_error || "NetdService 正常在线";
   } catch (error) {
     renderPhase("offline");

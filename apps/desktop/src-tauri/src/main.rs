@@ -32,6 +32,8 @@ async fn netd_diagnostics() -> Result<Diagnostics, String> {
             bypass_routes: 0,
             pending_journal_changes: 0,
             last_error: None,
+            strict_dns: false,
+            sidecar_restarts: 0,
         }),
         Response::Error { message } => Err(message),
     }
