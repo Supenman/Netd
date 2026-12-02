@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 use std::process::Command as StdCommand;
-use netd_profiles::{ProfileStore, RenderOptions, RouteMode, default_store_path, fetch_subscription_url, render_node_configs, tcp_ping_ms};
-use netd_protocol::{Command, ConnectionEntry, Diagnostics, PIPE_PATH, Request, Response, request};
+use netd_profiles::{PingResult, ProfileStore, RenderOptions, RouteMode, RoutingPreferences, default_store_path, fetch_subscription_url, ping_all_nodes, render_node_configs, tcp_ping_ms};
+use netd_protocol::{Command, ConnectionEntry, Diagnostics, LogEntry, PIPE_PATH, Request, Response, request};
 use netd_sysproxy::{
     DEFAULT_BYPASS, ProxyState, SysProxyBackend, SysProxyJournal, WindowsSysProxy,
     default_journal_path,
@@ -64,7 +64,7 @@ async fn netd_status() -> Result<String, String> {
     match send_command(Command::Status).await? {
         Response::Ok { phase } => Ok(phase.to_string()),
         Response::Diagnostics { diagnostics } => Ok(diagnostics.phase.to_string()),
-        Response::Connections { .. } => Err("unexpected connections response".to_owned()),
+        Response::Connections { .. } | Response::Logs { .. } => Err("unexpected response variant".to_owned()),
         Response::Error { message } => Err(message),
     }
 }
@@ -87,7 +87,7 @@ async fn netd_diagnostics() -> Result<Diagnostics, String> {
             tx_bytes: 0,
             rx_bytes: 0,
         }),
-        Response::Connections { .. } => Err("unexpected connections response".to_owned()),
+        Response::Connections { .. } | Response::Logs { .. } => Err("unexpected response variant".to_owned()),
         Response::Error { message } => Err(message),
     }
 }
@@ -97,7 +97,7 @@ async fn netd_start() -> Result<String, String> {
     match send_command(Command::Start).await? {
         Response::Ok { phase } => Ok(phase.to_string()),
         Response::Diagnostics { diagnostics } => Ok(diagnostics.phase.to_string()),
-        Response::Connections { .. } => Err("unexpected connections response".to_owned()),
+        Response::Connections { .. } | Response::Logs { .. } => Err("unexpected response variant".to_owned()),
         Response::Error { message } => Err(message),
     }
 }
@@ -107,7 +107,7 @@ async fn netd_stop() -> Result<String, String> {
     match send_command(Command::Stop).await? {
         Response::Ok { phase } => Ok(phase.to_string()),
         Response::Diagnostics { diagnostics } => Ok(diagnostics.phase.to_string()),
-        Response::Connections { .. } => Err("unexpected connections response".to_owned()),
+        Response::Connections { .. } | Response::Logs { .. } => Err("unexpected response variant".to_owned()),
         Response::Error { message } => Err(message),
     }
 }
@@ -117,7 +117,7 @@ async fn netd_recover() -> Result<String, String> {
     match send_command(Command::Recover).await? {
         Response::Ok { phase } => Ok(phase.to_string()),
         Response::Diagnostics { diagnostics } => Ok(diagnostics.phase.to_string()),
-        Response::Connections { .. } => Err("unexpected connections response".to_owned()),
+        Response::Connections { .. } | Response::Logs { .. } => Err("unexpected response variant".to_owned()),
         Response::Error { message } => Err(message),
     }
 }
@@ -223,6 +223,32 @@ fn save_config_draft(draft: ConfigDraft) -> Result<String, String> {
 }
 
 
+
+#[tauri::command]
+async fn netd_logs() -> Result<Vec<LogEntry>, String> {
+    match send_command(Command::Logs).await? {
+        Response::Logs { entries } => Ok(entries),
+        Response::Error { message } => Err(message),
+        _ => Ok(Vec::new()),
+    }
+}
+
+#[tauri::command]
+async fn profiles_ping_all() -> Result<Vec<PingResult>, String> {
+    let path = default_store_path().map_err(|e| format!("resolve profiles path: {e}"))?;
+    let store = ProfileStore::load(&path).map_err(|e| format!("load profiles: {e}"))?;
+    Ok(ping_all_nodes(&store.nodes, Duration::from_secs(3)).await)
+}
+
+#[tauri::command]
+fn routing_save(prefs: RoutingPreferences) -> Result<RoutingPreferences, String> {
+    let path = default_store_path().map_err(|e| format!("resolve profiles path: {e}"))?;
+    let mut store = ProfileStore::load(&path).map_err(|e| format!("load profiles: {e}"))?;
+    store.routing = prefs.clone();
+    store.save(&path).map_err(|e| format!("save profiles: {e}"))?;
+    Ok(prefs)
+}
+
 #[tauri::command]
 async fn netd_connections() -> Result<Vec<ConnectionEntry>, String> {
     match send_command(Command::Connections).await? {
@@ -314,6 +340,7 @@ async fn export_support_bundle() -> Result<String, String> {
     let env_status = environment_status();
     let diag = netd_diagnostics().await.ok();
     let conns = netd_connections().await.unwrap_or_default();
+    let logs = netd_logs().await.unwrap_or_default();
     let sp = read_sysproxy_status().ok();
     let uwp = netd_sysproxy::uwp::default_uwp_journal_path()
         .ok()
@@ -326,6 +353,7 @@ async fn export_support_bundle() -> Result<String, String> {
         "connections_count": conns.len(),
         "sysproxy": sp,
         "uwp_loopback": uwp,
+        "recent_logs": logs,
     });
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -493,11 +521,18 @@ fn profile_select_and_export(
     store.active_id = Some(id);
     store.save(&path).map_err(|e| format!("save profiles: {e}"))?;
 
+    store.routing.strict_dns = strict_dns;
+    store.routing.exit_lock = exit_lock;
+    store.routing.auto_bypass_lan = auto_bypass_lan;
+    store.routing.bypass_cn = bypass_cn;
+    store.save(&path).map_err(|e| format!("save profiles: {e}"))?;
     let opts = RenderOptions {
         strict_dns,
         exit_lock,
         auto_bypass_lan,
         route_mode: if bypass_cn { RouteMode::BypassCn } else { RouteMode::Global },
+        direct_domains: store.routing.direct_domains.clone(),
+        proxy_domains: store.routing.proxy_domains.clone(),
         ..RenderOptions::default()
     };
     let rendered = render_node_configs(&node, &opts).map_err(|e| format!("render config: {e}"))?;
@@ -575,6 +610,9 @@ fn main() {
             netd_status,
             netd_diagnostics,
             netd_connections,
+            netd_logs,
+            profiles_ping_all,
+            routing_save,
             profiles_list,
             profiles_import,
             environment_status,

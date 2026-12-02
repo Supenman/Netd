@@ -16,6 +16,9 @@ const uwpDetailEl = document.getElementById("uwp-detail");
 const messageEl = document.getElementById("message");
 const nodeListEl = document.getElementById("node-list");
 const connListEl = document.getElementById("conn-list");
+const logListEl = document.getElementById("log-list");
+const directDomainsEl = document.getElementById("direct-domains");
+const proxyDomainsEl = document.getElementById("proxy-domains");
 const subInput = document.getElementById("sub-input");
 const subUrlInput = document.getElementById("sub-url-input");
 const chkAutostart = document.getElementById("chk-autostart");
@@ -33,7 +36,7 @@ document.querySelectorAll(".tab").forEach((btn) => {
     document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b === btn));
     document.querySelectorAll(".tab-pane").forEach((p) => p.classList.toggle("active", p.id === `tab-${activeTab}`));
     if (activeTab === "profiles") loadProfiles();
-    if (activeTab === "connections") refreshConnections();
+    if (activeTab === "connections") { refreshConnections(); refreshLogs(); }
   });
 });
 
@@ -120,6 +123,14 @@ async function loadProfiles() {
   if (!invoke) return;
   try {
     const store = await invoke("profiles_list");
+    if (store.routing) {
+      cfgStrictDns.checked = Boolean(store.routing.strict_dns);
+      cfgExitLock.checked = Boolean(store.routing.exit_lock);
+      cfgBypassLan.checked = Boolean(store.routing.auto_bypass_lan);
+      cfgBypassCn.checked = Boolean(store.routing.bypass_cn);
+      directDomainsEl.value = (store.routing.direct_domains || []).join(", ");
+      proxyDomainsEl.value = (store.routing.proxy_domains || []).join(", ");
+    }
     renderProfiles(store);
   } catch (error) {
     messageEl.textContent = String(error);
@@ -224,8 +235,47 @@ document.getElementById("btn-fetch-sub").onclick = async () => {
 };
 
 document.getElementById("btn-ping-all").onclick = async () => {
-  const buttons = Array.from(nodeListEl.querySelectorAll("button")).filter((b) => b.textContent === "测速" || b.textContent.endsWith("ms") || b.textContent === "超时");
-  await Promise.all(buttons.map((b) => b.click()));
+  if (!invoke) return;
+  messageEl.textContent = "正在并发测速并筛选最快节点...";
+  try {
+    const results = await invoke("profiles_ping_all");
+    const fastest = results.find((r) => r.latency_ms !== null && r.latency_ms !== undefined);
+    if (!fastest) {
+      messageEl.textContent = "全部节点测速超时或不可达";
+      return;
+    }
+    const saved = await invoke("profile_select_and_export", {
+      id: fastest.id,
+      strictDns: cfgStrictDns.checked,
+      exitLock: cfgExitLock.checked,
+      autoBypassLan: cfgBypassLan.checked,
+      bypassCn: cfgBypassCn.checked,
+    });
+    messageEl.textContent = `已自动选中最快节点 (${fastest.latency_ms}ms) 并生成草稿 ${saved}`;
+    loadProfiles();
+  } catch (e) {
+    messageEl.textContent = String(e);
+  }
+};
+
+document.getElementById("btn-save-rules").onclick = async () => {
+  if (!invoke) return;
+  const parseList = (s) => s.split(",").map((x) => x.trim()).filter(Boolean);
+  try {
+    await invoke("routing_save", {
+      prefs: {
+        strict_dns: cfgStrictDns.checked,
+        exit_lock: cfgExitLock.checked,
+        auto_bypass_lan: cfgBypassLan.checked,
+        bypass_cn: cfgBypassCn.checked,
+        direct_domains: parseList(directDomainsEl.value),
+        proxy_domains: parseList(proxyDomainsEl.value),
+      },
+    });
+    messageEl.textContent = "自定义分流规则已保存";
+  } catch (e) {
+    messageEl.textContent = String(e);
+  }
 };
 
 chkAutostart.onchange = async () => {
@@ -280,3 +330,21 @@ document.getElementById("btn-export-bundle").onclick = async () => {
 };
 
 refreshEnv();
+
+async function refreshLogs() {
+  if (!invoke) return;
+  try {
+    const logs = await invoke("netd_logs");
+    if (!logs.length) {
+      logListEl.innerHTML = '<div class="subtext">暂无告警日志</div>';
+      return;
+    }
+    logListEl.innerHTML = "";
+    for (const entry of logs.slice().reverse()) {
+      const div = document.createElement("div");
+      div.className = "conn-item";
+      div.textContent = `[${entry.level}] ${entry.message}`;
+      logListEl.appendChild(div);
+    }
+  } catch {}
+}

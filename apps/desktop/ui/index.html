@@ -85,9 +85,17 @@
         <button id="btn-refresh-subs" class="btn btn-sm">刷新订阅</button>
       </div>
       <div class="row">
-        <button id="btn-ping-all" class="btn btn-sm">全部测速</button>
+        <button id="btn-ping-all" class="btn btn-sm">测速选最快</button>
         <button id="btn-apply-elevated" class="btn btn-primary" style="flex:1">一键提权应用当前选中配置</button>
       </div>
+      <section class="card">
+        <div class="label">自定义域名规则（逗号分隔，如 domain:corp.local）</div>
+        <div class="row">
+          <input id="direct-domains" class="input" type="text" placeholder="强制直连域名..." />
+          <input id="proxy-domains" class="input" type="text" placeholder="强制代理域名..." />
+          <button id="btn-save-rules" class="btn btn-sm">保存</button>
+        </div>
+      </section>
       <section id="node-list" class="node-list">
         <div class="subtext">暂无节点，请在上方粘贴链接导入。</div>
       </section>
@@ -98,6 +106,12 @@
         <div class="label">最近 64 条转发连接</div>
         <div id="conn-list" class="conn-list">
           <div class="subtext">暂无连接记录</div>
+        </div>
+      </section>
+      <section class="card">
+        <div class="label">守护进程最近告警 / 日志</div>
+        <div id="log-list" class="conn-list">
+          <div class="subtext">暂无告警日志</div>
         </div>
       </section>
     </div>
