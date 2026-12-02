@@ -9,9 +9,9 @@ use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use tun2proxy::{ArgDns, Args, CancellationToken, ProxyParameters, ProxyType, UserKey};
+
+use crate::forwarder::{ForwarderConfig, ForwarderHandle, start_forwarder};
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(4);
 const ROUTE_DEBOUNCE: Duration = Duration::from_millis(350);
@@ -81,11 +81,16 @@ impl Config {
         Ok(())
     }
 
-    fn credentials(&self) -> Option<UserKey> {
-        self.username
-            .as_ref()
-            .zip(self.password.as_ref())
-            .map(|(user, pass)| UserKey::new(user.clone(), pass.clone()))
+    fn forwarder_config(&self) -> ForwarderConfig {
+        ForwarderConfig {
+            upstream: self.upstream,
+            dns_server: self.dns_server,
+            credentials: self
+                .username
+                .as_ref()
+                .zip(self.password.as_ref())
+                .map(|(user, pass)| (user.clone(), pass.clone())),
+        }
     }
 
     pub async fn bypass_addresses(&self) -> io::Result<Vec<IpAddr>> {
@@ -116,21 +121,6 @@ impl Config {
         self.strict_dns
     }
 
-    fn args(&self) -> Args {
-        Args {
-            proxy: ProxyParameters::new(
-                ProxyType::Socks5,
-                Some(self.upstream.into()),
-                self.credentials(),
-            ),
-            dns: ArgDns::OverTcp,
-            dns_addr: self.dns_server,
-            ipv6_enabled: true,
-            setup: false,
-            exit_on_fatal_error: false,
-            ..Default::default()
-        }
-    }
 }
 
 async fn probe_socks5_udp_relay(
@@ -231,8 +221,7 @@ pub struct Tunnel {
     dns_guard: Option<WfpDnsGuard>,
     refresh: Option<Refresh>,
     started_at: Instant,
-    cancel: CancellationToken,
-    task: JoinHandle<tun2proxy::Result<usize>>,
+    forwarder: ForwarderHandle,
     device_released: oneshot::Receiver<()>,
 }
 
@@ -255,9 +244,7 @@ impl Tunnel {
     ) -> io::Result<Self> {
         let (device, mtu, device_released) = device;
         let monitor = RouteMonitor::new()?;
-        let args = config.args();
-        let cancel = CancellationToken::new();
-        let task = tokio::spawn(tun2proxy::run(device, mtu, args, cancel.clone()));
+        let forwarder = start_forwarder(device, mtu, &config.forwarder_config())?;
         Ok(Self {
             interface,
             addresses,
@@ -266,14 +253,13 @@ impl Tunnel {
             dns_guard: None,
             refresh: None,
             started_at: Instant::now(),
-            cancel,
-            task,
+            forwarder,
             device_released,
         })
     }
 
     pub fn failed(&self) -> bool {
-        self.task.is_finished()
+        self.forwarder.is_finished()
     }
 
     pub fn uptime_secs(&self) -> u64 {
@@ -292,17 +278,7 @@ impl Tunnel {
     }
 
     pub async fn stop(mut self) {
-        self.cancel.cancel();
-        match tokio::time::timeout(Duration::from_secs(3), &mut self.task).await {
-            Ok(Ok(Ok(_))) => {}
-            Ok(Ok(Err(error))) => log::warn!("TUN forwarder stopped with an error: {error}"),
-            Ok(Err(error)) => log::warn!("TUN forwarder task failed: {error}"),
-            Err(_) => {
-                self.task.abort();
-                let _ = (&mut self.task).await;
-                log::warn!("TUN forwarder exceeded its shutdown budget");
-            }
-        }
+        self.forwarder.stop().await;
         // The IP stack owns the device in its own task. Wait for that task to
         // drop the session before synchronous adapter rollback.
         if !matches!(
@@ -390,12 +366,6 @@ impl Tunnel {
     }
 }
 
-impl Drop for Tunnel {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-        self.task.abort();
-    }
-}
 
 pub async fn wait_for_addresses(network: &WindowsNetwork, interface: &str) -> io::Result<()> {
     tokio::time::timeout(INIT_TIMEOUT, async {

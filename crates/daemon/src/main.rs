@@ -1,5 +1,6 @@
 mod control;
 mod events;
+mod forwarder;
 mod ipc;
 mod security;
 mod service;
