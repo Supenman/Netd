@@ -8,7 +8,7 @@ use netd_sysproxy::{
     default_journal_path,
 };
 
-const USAGE: &str = "Usage: netd-sysproxy <status|enable <server> [--bypass <list>]|disable|recover|watch <server> [--bypass <list>]>";
+const USAGE: &str = "Usage: netd-sysproxy <status|enable <server> [--bypass <list>]|disable|recover|watch <server> [--bypass <list>]|uwp <status|exempt|restore>>";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
@@ -62,6 +62,20 @@ async fn run(args: &[String]) -> io::Result<()> {
         Some("watch") => {
             let target = parse_target(&args[1..])?;
             watch_with_netd(target).await
+        }
+        Some("uwp") if args.len() == 2 => {
+            let path = netd_sysproxy::uwp::default_uwp_journal_path()?;
+            let result = match args[1].as_str() {
+                "status" => netd_sysproxy::uwp::status(&path)?,
+                "exempt" => netd_sysproxy::uwp::exempt_all(&path)?,
+                "restore" => netd_sysproxy::uwp::restore(&path)?,
+                _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&result).map_err(io::Error::other)?
+            );
+            Ok(())
         }
         _ => Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
     }

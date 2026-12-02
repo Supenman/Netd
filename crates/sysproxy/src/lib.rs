@@ -1,3 +1,4 @@
+pub mod uwp;
 mod windows;
 
 use std::fs::{self, File, OpenOptions};
@@ -162,11 +163,11 @@ fn retry_while_busy(mut op: impl FnMut() -> io::Result<()>) -> io::Result<()> {
     }
 }
 
-fn robust_rename(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn robust_rename(from: &Path, to: &Path) -> io::Result<()> {
     retry_while_busy(|| fs::rename(from, to))
 }
 
-fn robust_remove(path: &Path) -> io::Result<()> {
+pub(crate) fn robust_remove(path: &Path) -> io::Result<()> {
     retry_while_busy(|| match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
