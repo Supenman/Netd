@@ -63,10 +63,14 @@
         <div class="row checks">
           <label><input id="cfg-strict-dns" type="checkbox" checked /> 严格 DNS</label>
           <label><input id="cfg-exit-lock" type="checkbox" /> 出口锁定</label>
-          <label><input id="cfg-bypass-lan" type="checkbox" checked /> 内网直连</label>
+          <label><input id="cfg-bypass-lan" type="checkbox" checked /> 内网</label>
+          <label><input id="cfg-bypass-cn" type="checkbox" checked /> 绕过大陆</label>
           <button id="btn-import-sub" class="btn btn-sm btn-primary">导入</button>
         </div>
       </section>
+      <div class="row">
+        <button id="btn-apply-elevated" class="btn btn-primary" style="flex:1">一键提权应用当前选中配置</button>
+      </div>
       <section id="node-list" class="node-list">
         <div class="subtext">暂无节点，请在上方粘贴链接导入。</div>
       </section>

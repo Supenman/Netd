@@ -1,7 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::time::Duration;
-use netd_profiles::{ProfileStore, RenderOptions, default_store_path, render_node_configs, tcp_ping_ms};
+use std::process::Command as StdCommand;
+use netd_profiles::{ProfileStore, RenderOptions, RouteMode, default_store_path, render_node_configs, tcp_ping_ms};
 use netd_protocol::{Command, ConnectionEntry, Diagnostics, PIPE_PATH, Request, Response, request};
 use netd_sysproxy::{
     DEFAULT_BYPASS, ProxyState, SysProxyBackend, SysProxyJournal, WindowsSysProxy,
@@ -256,7 +257,66 @@ async fn profile_ping(host: String, port: u16) -> Result<u64, String> {
 }
 
 #[tauri::command]
-fn profile_select_and_export(id: String, strict_dns: bool, exit_lock: bool, auto_bypass_lan: bool) -> Result<String, String> {
+fn profile_remove(id: String) -> Result<ProfileStore, String> {
+    let path = default_store_path().map_err(|e| format!("resolve profiles path: {e}"))?;
+    let mut store = ProfileStore::load(&path).map_err(|e| format!("load profiles: {e}"))?;
+    store.remove_node(&id);
+    store.save(&path).map_err(|e| format!("save profiles: {e}"))?;
+    Ok(store)
+}
+
+#[tauri::command]
+fn apply_draft_elevated() -> Result<String, String> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .ok_or_else(|| "LOCALAPPDATA is not set".to_owned())?;
+    let dir = base.join("Netd");
+    let draft = dir.join("netd.draft.toml");
+    if !draft.exists() {
+        return Err("请先选中一个节点生成配置草稿".to_owned());
+    }
+    let xray_draft = dir.join("xray.draft.json");
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Netd"));
+    let script = exe_dir.join("scripts").join("apply-config.ps1");
+    if !script.exists() {
+        return Err(format!("未找到应用脚本：{}", script.display()));
+    }
+    let mut ps_args = format!(
+        "-NoProfile -ExecutionPolicy Bypass -File \"{}\" -ConfigFile \"{}\" -NetdExe \"{}\" -CliExe \"{}\" -RestartTunnel",
+        script.display(),
+        draft.display(),
+        exe_dir.join("netd.exe").display(),
+        exe_dir.join("netd-cli.exe").display(),
+    );
+    if xray_draft.exists() {
+        ps_args.push_str(&format!(" -XrayConfigFile \"{}\"", xray_draft.display()));
+    }
+    let cmd = format!(
+        "$p = Start-Process powershell.exe -Verb RunAs -PassThru -Wait -ArgumentList '{}'; exit $p.ExitCode",
+        ps_args.replace(''', "''")
+    );
+    let status = StdCommand::new("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &cmd])
+        .status()
+        .map_err(|e| format!("launch UAC helper failed: {e}"))?;
+    if status.success() {
+        Ok("配置已通过校验并原子生效".to_owned())
+    } else {
+        Err("管理员授权被取消或配置校验未通过".to_owned())
+    }
+}
+
+#[tauri::command]
+fn profile_select_and_export(
+    id: String,
+    strict_dns: bool,
+    exit_lock: bool,
+    auto_bypass_lan: bool,
+    bypass_cn: bool,
+) -> Result<String, String> {
     let path = default_store_path().map_err(|e| format!("resolve profiles path: {e}"))?;
     let mut store = ProfileStore::load(&path).map_err(|e| format!("load profiles: {e}"))?;
     let node = store
@@ -272,6 +332,7 @@ fn profile_select_and_export(id: String, strict_dns: bool, exit_lock: bool, auto
         strict_dns,
         exit_lock,
         auto_bypass_lan,
+        route_mode: if bypass_cn { RouteMode::BypassCn } else { RouteMode::Global },
         ..RenderOptions::default()
     };
     let rendered = render_node_configs(&node, &opts).map_err(|e| format!("render config: {e}"))?;
@@ -347,7 +408,9 @@ fn main() {
             profiles_list,
             profiles_import,
             profile_ping,
+            profile_remove,
             profile_select_and_export,
+            apply_draft_elevated,
             netd_start,
             netd_stop,
             netd_recover,

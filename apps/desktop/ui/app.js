@@ -20,8 +20,10 @@ const subInput = document.getElementById("sub-input");
 const cfgStrictDns = document.getElementById("cfg-strict-dns");
 const cfgExitLock = document.getElementById("cfg-exit-lock");
 const cfgBypassLan = document.getElementById("cfg-bypass-lan");
+const cfgBypassCn = document.getElementById("cfg-bypass-cn");
 
 let activeTab = "overview";
+let prevTraffic = null;
 
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.addEventListener("click", () => {
@@ -72,8 +74,17 @@ async function refresh() {
     strictDnsEl.textContent = diag.strict_dns ? "开" : "关";
     restartsEl.textContent = String(diag.sidecar_restarts ?? 0);
     engineSessionsEl.textContent = `${diag.engine || "-"} (${diag.active_sessions ?? 0})`;
-    txTotalEl.textContent = formatBytes(diag.tx_bytes);
-    rxTotalEl.textContent = formatBytes(diag.rx_bytes);
+    const now = Date.now();
+    let txSpeed = "";
+    let rxSpeed = "";
+    if (prevTraffic && now > prevTraffic.ts && diag.tx_bytes >= prevTraffic.tx && diag.rx_bytes >= prevTraffic.rx) {
+      const dt = (now - prevTraffic.ts) / 1000;
+      txSpeed = ` (${formatBytes((diag.tx_bytes - prevTraffic.tx) / dt)}/s)`;
+      rxSpeed = ` (${formatBytes((diag.rx_bytes - prevTraffic.rx) / dt)}/s)`;
+    }
+    prevTraffic = { ts: now, tx: diag.tx_bytes, rx: diag.rx_bytes };
+    txTotalEl.textContent = formatBytes(diag.tx_bytes) + txSpeed;
+    rxTotalEl.textContent = formatBytes(diag.rx_bytes) + rxSpeed;
     messageEl.textContent = diag.last_error || "NetdService 正常在线";
   } catch (error) {
     renderPhase("offline");
@@ -150,6 +161,7 @@ function renderProfiles(store) {
           strictDns: cfgStrictDns.checked,
           exitLock: cfgExitLock.checked,
           autoBypassLan: cfgBypassLan.checked,
+          bypassCn: cfgBypassCn.checked,
         });
         messageEl.textContent = `已生成配置草稿 ${saved}（管理员运行 apply-config.ps1 即可生效）`;
         loadProfiles();
@@ -158,7 +170,13 @@ function renderProfiles(store) {
       }
     };
 
-    btns.append(pingBtn, useBtn);
+    const delBtn = document.createElement("button");
+    delBtn.className = "btn btn-sm";
+    delBtn.textContent = "删";
+    delBtn.onclick = async () => {
+      try { renderProfiles(await invoke("profile_remove", { id: node.id })); } catch (e) { messageEl.textContent = String(e); }
+    };
+    btns.append(pingBtn, useBtn, delBtn);
     row.append(info, btns);
     nodeListEl.appendChild(row);
   }
@@ -182,6 +200,8 @@ document.getElementById("btn-import-sub").onclick = async () => {
     messageEl.textContent = String(error);
   }
 };
+
+document.getElementById("btn-apply-elevated").onclick = () => invoke?.("apply_draft_elevated").then((m) => { messageEl.textContent = m; refresh(); }).catch((e) => (messageEl.textContent = String(e)));
 
 refresh();
 invoke?.("uwp_status").then(renderUwp).catch(() => {});
