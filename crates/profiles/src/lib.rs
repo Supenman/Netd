@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -13,10 +13,21 @@ use tokio::net::TcpStream;
 
 pub use parser::{NodeKind, NodeProfile, parse_node_uri, parse_subscription_text};
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SubscriptionSource {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub last_updated_secs: u64,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ProfileStore {
     pub active_id: Option<String>,
     pub nodes: Vec<NodeProfile>,
+    #[serde(default)]
+    pub subscriptions: Vec<SubscriptionSource>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
@@ -116,6 +127,43 @@ impl ProfileStore {
             self.active_id = self.nodes.first().map(|n| n.id.clone());
         }
         self.nodes.len() != before
+    }
+
+    pub fn upsert_subscription(&mut self, name: &str, url: &str) -> io::Result<SubscriptionSource> {
+        let trimmed_url = url.trim();
+        if !(trimmed_url.starts_with("https://") || trimmed_url.starts_with("http://")) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "subscription URL must start with https:// or http://",
+            ));
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let label = if name.trim().is_empty() {
+            trimmed_url.to_owned()
+        } else {
+            name.trim().to_owned()
+        };
+        if let Some(existing) = self.subscriptions.iter_mut().find(|s| s.url == trimmed_url) {
+            existing.name = label;
+            existing.last_updated_secs = now;
+            return Ok(existing.clone());
+        }
+        let sub = SubscriptionSource {
+            id: format!("sub-{}", self.subscriptions.len() + 1),
+            name: label,
+            url: trimmed_url.to_owned(),
+            last_updated_secs: now,
+        };
+        self.subscriptions.push(sub.clone());
+        Ok(sub)
+    }
+
+    pub fn remove_subscription(&mut self, id: &str) -> bool {
+        let before = self.subscriptions.len();
+        self.subscriptions.retain(|s| s.id != id);
+        self.subscriptions.len() != before
     }
 }
 
@@ -344,5 +392,18 @@ mod tests {
         assert!(rules.iter().any(|r| r["domain"] == json!(["geosite:cn"])));
         assert!(rules.iter().any(|r| r["ip"] == json!(["geoip:cn"])));
         assert!(rules.iter().any(|r| r["domain"] == json!(["domain:example.local"])));
+    }
+
+    #[test]
+    fn manages_saved_subscriptions_with_dedup_and_validation() {
+        let mut store = ProfileStore::default();
+        assert!(store.upsert_subscription("bad", "ftp://example.com").is_err());
+        let s1 = store.upsert_subscription("Main", "https://example.com/sub").unwrap();
+        let s2 = store.upsert_subscription("Main Renamed", "https://example.com/sub").unwrap();
+        assert_eq!(s1.id, s2.id);
+        assert_eq!(store.subscriptions.len(), 1);
+        assert_eq!(store.subscriptions[0].name, "Main Renamed");
+        assert!(store.remove_subscription(&s1.id));
+        assert!(store.subscriptions.is_empty());
     }
 }
