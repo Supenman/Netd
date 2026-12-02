@@ -1,6 +1,7 @@
 mod ip;
 mod monitor;
 mod packet;
+mod wfp;
 
 use std::fs::OpenOptions;
 use std::io::{self, ErrorKind, Read};
@@ -31,6 +32,7 @@ use ip::{AddressKey, DnsKey, parse_key, parse_value, read_value};
 pub use ip::RouteKey;
 pub use monitor::RouteMonitor;
 pub use packet::PacketDevice;
+pub use wfp::WfpDnsGuard;
 
 const OFFICIAL_WINTUN_AMD64_SHA256: &str =
     "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce";

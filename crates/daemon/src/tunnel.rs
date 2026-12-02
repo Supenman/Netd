@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::time::Duration;
 
-use netd_netctl::{Journal, PacketDevice, RouteKey, RouteMonitor, WindowsNetwork};
+use netd_netctl::{Journal, PacketDevice, RouteKey, RouteMonitor, WfpDnsGuard, WindowsNetwork};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -25,6 +25,8 @@ pub struct Config {
     dns_server: IpAddr,
     username: Option<String>,
     password: Option<String>,
+    #[serde(default)]
+    strict_dns: bool,
 }
 
 impl Config {
@@ -108,6 +110,10 @@ impl Config {
 
     pub fn dns_server(&self) -> IpAddr {
         self.dns_server
+    }
+
+    pub fn strict_dns(&self) -> bool {
+        self.strict_dns
     }
 
     fn args(&self) -> Args {
@@ -222,6 +228,7 @@ pub struct Tunnel {
     addresses: Vec<IpAddr>,
     bypasses: Vec<Bypass>,
     monitor: RouteMonitor,
+    dns_guard: Option<WfpDnsGuard>,
     refresh: Option<Refresh>,
     started_at: Instant,
     cancel: CancellationToken,
@@ -256,6 +263,7 @@ impl Tunnel {
             addresses,
             bypasses: Vec::new(),
             monitor,
+            dns_guard: None,
             refresh: None,
             started_at: Instant::now(),
             cancel,
@@ -274,6 +282,13 @@ impl Tunnel {
 
     pub fn bypass_count(&self) -> usize {
         self.bypasses.len()
+    }
+
+    pub fn enable_strict_dns(&mut self) -> io::Result<()> {
+        if self.dns_guard.is_none() {
+            self.dns_guard = Some(WfpDnsGuard::enable(&self.interface)?);
+        }
+        Ok(())
     }
 
     pub async fn stop(mut self) {
@@ -437,6 +452,7 @@ mod tests {
             dns_server: "192.0.2.53".parse().unwrap(),
             username: None,
             password: None,
+            strict_dns: false,
         };
         assert_eq!(
             config.bypass_addresses().await.unwrap(),
@@ -479,6 +495,7 @@ mod tests {
             dns_server: "192.0.2.53".parse().unwrap(),
             username: Some("bob".to_owned()),
             password: Some("pwd".to_owned()),
+            strict_dns: false,
         };
         assert_eq!(
             config.bypass_addresses().await.unwrap(),
@@ -508,6 +525,7 @@ mod tests {
             dns_server: "192.0.2.53".parse().unwrap(),
             username: None,
             password: None,
+            strict_dns: false,
         };
         let error = config.bypass_addresses().await.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidData);

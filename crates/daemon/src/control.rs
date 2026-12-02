@@ -119,6 +119,9 @@ impl Control {
         }
         self.network
             .configure_dns(&mut self.journal, &interface, config.dns_server())?;
+        if config.strict_dns() {
+            self.tunnel.as_mut().unwrap().enable_strict_dns()?;
+        }
         self.journal.activate()
     }
 
