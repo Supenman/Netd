@@ -19,12 +19,22 @@ pub struct ProfileStore {
     pub nodes: Vec<NodeProfile>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteMode {
+    #[default]
+    Global,
+    BypassCn,
+}
+
 #[derive(Debug, Clone)]
 pub struct RenderOptions {
     pub dns_server: String,
     pub strict_dns: bool,
     pub exit_lock: bool,
     pub auto_bypass_lan: bool,
+    pub route_mode: RouteMode,
+    pub direct_domains: Vec<String>,
     pub sidecar_socks_port: u16,
     pub sidecar_manifest: String,
     pub xray_config_path: String,
@@ -37,6 +47,8 @@ impl Default for RenderOptions {
             strict_dns: true,
             exit_lock: false,
             auto_bypass_lan: true,
+            route_mode: RouteMode::Global,
+            direct_domains: Vec::new(),
             sidecar_socks_port: 10808,
             sidecar_manifest: "sidecars/xray.manifest.json".to_owned(),
             xray_config_path: r"C:\ProgramData\Netd\sidecars\xray.local.json".to_owned(),
@@ -96,6 +108,15 @@ impl ProfileStore {
         }
         Ok(added)
     }
+
+    pub fn remove_node(&mut self, id: &str) -> bool {
+        let before = self.nodes.len();
+        self.nodes.retain(|n| n.id != id);
+        if self.active_id.as_deref() == Some(id) {
+            self.active_id = self.nodes.first().map(|n| n.id.clone());
+        }
+        self.nodes.len() != before
+    }
 }
 
 /// Measures TCP handshake latency in milliseconds to a node's host:port.
@@ -126,7 +147,7 @@ pub fn render_node_configs(node: &NodeProfile, opts: &RenderOptions) -> io::Resu
             })
         }
         NodeKind::Vless { .. } | NodeKind::Trojan { .. } | NodeKind::Shadowsocks { .. } => {
-            let xray_json = serde_json::to_string_pretty(&build_xray_config(node, opts.sidecar_socks_port))
+            let xray_json = serde_json::to_string_pretty(&build_xray_config(node, opts))
                 .map_err(io::Error::other)?;
             let mut toml = format!(
                 "upstream = \"127.0.0.1:{}\"\ndns_server = \"{}\"\nstrict_dns = {}\nexit_lock = {}\nauto_bypass_lan = {}\n\n[sidecar]\nmanifest = \"{}\"\nargs = [\"run\", \"-c\", \"{}\"]\n",
@@ -149,7 +170,7 @@ pub fn render_node_configs(node: &NodeProfile, opts: &RenderOptions) -> io::Resu
     }
 }
 
-fn build_xray_config(node: &NodeProfile, socks_port: u16) -> serde_json::Value {
+fn build_xray_config(node: &NodeProfile, opts: &RenderOptions) -> serde_json::Value {
     let outbound = match &node.kind {
         NodeKind::Vless {
             uuid,
@@ -196,18 +217,47 @@ fn build_xray_config(node: &NodeProfile, socks_port: u16) -> serde_json::Value {
         NodeKind::Socks5 { .. } => unreachable!(),
     };
 
+    let mut rules = vec![json!({
+        "type": "field",
+        "ip": ["geoip:private"],
+        "outboundTag": "direct"
+    })];
+    if !opts.direct_domains.is_empty() {
+        rules.push(json!({
+            "type": "field",
+            "domain": opts.direct_domains,
+            "outboundTag": "direct"
+        }));
+    }
+    if opts.route_mode == RouteMode::BypassCn {
+        rules.push(json!({
+            "type": "field",
+            "domain": ["geosite:cn"],
+            "outboundTag": "direct"
+        }));
+        rules.push(json!({
+            "type": "field",
+            "ip": ["geoip:cn"],
+            "outboundTag": "direct"
+        }));
+    }
+
     json!({
         "log": { "loglevel": "warning" },
         "inbounds": [{
             "listen": "127.0.0.1",
-            "port": socks_port,
+            "port": opts.sidecar_socks_port,
             "protocol": "socks",
             "settings": { "auth": "noauth", "udp": true, "ip": "127.0.0.1" }
         }],
         "outbounds": [
             outbound,
             { "tag": "direct", "protocol": "freedom" }
-        ]
+        ],
+        "routing": {
+            "domainStrategy": "IPIfNonMatch",
+            "rules": rules
+        }
     })
 }
 
@@ -254,5 +304,21 @@ mod tests {
         let reloaded = ProfileStore::load(&path).unwrap();
         assert_eq!(reloaded.nodes.len(), 1);
         assert_eq!(reloaded.nodes[0].name, "OneUpdated");
+    }
+
+    #[test]
+    fn bypass_cn_mode_emits_xray_geosite_and_geoip_direct_rules() {
+        let node = parse_node_uri("trojan://secret@203.0.113.11:443#SG").unwrap();
+        let opts = RenderOptions {
+            route_mode: RouteMode::BypassCn,
+            direct_domains: vec!["domain:example.local".to_owned()],
+            ..RenderOptions::default()
+        };
+        let rendered = render_node_configs(&node, &opts).unwrap();
+        let xray: serde_json::Value = serde_json::from_str(rendered.xray_json.as_deref().unwrap()).unwrap();
+        let rules = xray["routing"]["rules"].as_array().unwrap();
+        assert!(rules.iter().any(|r| r["domain"] == json!(["geosite:cn"])));
+        assert!(rules.iter().any(|r| r["ip"] == json!(["geoip:cn"])));
+        assert!(rules.iter().any(|r| r["domain"] == json!(["domain:example.local"])));
     }
 }
