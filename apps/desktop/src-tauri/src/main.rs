@@ -61,6 +61,7 @@ async fn netd_status() -> Result<String, String> {
     match send_command(Command::Status).await? {
         Response::Ok { phase } => Ok(phase.to_string()),
         Response::Diagnostics { diagnostics } => Ok(diagnostics.phase.to_string()),
+        Response::Connections { .. } => Err("unexpected connections response".to_owned()),
         Response::Error { message } => Err(message),
     }
 }
@@ -83,6 +84,7 @@ async fn netd_diagnostics() -> Result<Diagnostics, String> {
             tx_bytes: 0,
             rx_bytes: 0,
         }),
+        Response::Connections { .. } => Err("unexpected connections response".to_owned()),
         Response::Error { message } => Err(message),
     }
 }
@@ -92,6 +94,7 @@ async fn netd_start() -> Result<String, String> {
     match send_command(Command::Start).await? {
         Response::Ok { phase } => Ok(phase.to_string()),
         Response::Diagnostics { diagnostics } => Ok(diagnostics.phase.to_string()),
+        Response::Connections { .. } => Err("unexpected connections response".to_owned()),
         Response::Error { message } => Err(message),
     }
 }
@@ -101,6 +104,7 @@ async fn netd_stop() -> Result<String, String> {
     match send_command(Command::Stop).await? {
         Response::Ok { phase } => Ok(phase.to_string()),
         Response::Diagnostics { diagnostics } => Ok(diagnostics.phase.to_string()),
+        Response::Connections { .. } => Err("unexpected connections response".to_owned()),
         Response::Error { message } => Err(message),
     }
 }
@@ -110,6 +114,7 @@ async fn netd_recover() -> Result<String, String> {
     match send_command(Command::Recover).await? {
         Response::Ok { phase } => Ok(phase.to_string()),
         Response::Diagnostics { diagnostics } => Ok(diagnostics.phase.to_string()),
+        Response::Connections { .. } => Err("unexpected connections response".to_owned()),
         Response::Error { message } => Err(message),
     }
 }

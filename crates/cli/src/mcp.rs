@@ -77,6 +77,11 @@ async fn handle_message(msg: &Value) -> Option<Value> {
                         "name": "netd_diagnostics",
                         "description": "Read-only diagnostics from NetdService (phase, engine, uptime, bypass routes, strict DNS, traffic bytes, sidecar restarts, last sanitized error).",
                         "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+                    },
+                    {
+                        "name": "netd_connections",
+                        "description": "Read-only list of active and recent forwarded connections (protocol, destination, tx/rx bytes).",
+                        "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
                     }
                 ]
             }
@@ -90,6 +95,7 @@ async fn handle_message(msg: &Value) -> Option<Value> {
             let cmd = match name {
                 "netd_status" => Some(Command::Status),
                 "netd_diagnostics" => Some(Command::Diagnostics),
+                "netd_connections" => Some(Command::Connections),
                 _ => None,
             };
             match cmd {
@@ -146,7 +152,7 @@ mod tests {
             .await
             .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 2);
+        assert_eq!(tools.len(), 3);
         assert_eq!(tools[0]["name"], "netd_status");
         assert_eq!(tools[1]["name"], "netd_diagnostics");
 

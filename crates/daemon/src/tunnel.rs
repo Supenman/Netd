@@ -329,6 +329,10 @@ impl Tunnel {
         self.forwarder.traffic()
     }
 
+    pub fn connections(&self) -> Vec<netd_protocol::ConnectionEntry> {
+        self.forwarder.connections()
+    }
+
     pub fn enable_strict_dns(&mut self, bypass_apps: &[String]) -> io::Result<()> {
         if self.dns_guard.is_none() {
             self.dns_guard = Some(WfpDnsGuard::enable(&self.interface, bypass_apps)?);

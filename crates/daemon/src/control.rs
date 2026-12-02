@@ -36,11 +36,16 @@ impl Control {
                 diagnostics: self.diagnostics(),
             };
         }
+        if request.command == Command::Connections {
+            return Response::Connections {
+                connections: self.tunnel.as_ref().map_or_else(Vec::new, Tunnel::connections),
+            };
+        }
         let result = match request.command {
             Command::Start => self.start().await,
             Command::Stop | Command::Recover => self.recover().await,
             Command::Status => Ok(()),
-            Command::Diagnostics => unreachable!(),
+            Command::Diagnostics | Command::Connections => unreachable!(),
         };
         match result {
             Ok(()) => {

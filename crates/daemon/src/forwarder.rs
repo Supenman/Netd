@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex as StdMutex;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -7,6 +8,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use netd_netctl::PacketDevice;
+use netd_protocol::ConnectionEntry;
 use netstack_smoltcp::{StackBuilder, TcpListener, TcpStream, UdpSocket, udp::UdpMsg};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket as TokioUdpSocket;
@@ -36,11 +38,15 @@ impl ForwarderConfig {
     }
 }
 
+const MAX_TRACKED_CONNECTIONS: usize = 64;
+
 #[derive(Default)]
 pub struct ForwarderStats {
     active_sessions: AtomicUsize,
     tx_bytes: AtomicU64,
     rx_bytes: AtomicU64,
+    next_conn_id: AtomicU64,
+    connections: StdMutex<VecDeque<ConnectionEntry>>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -65,6 +71,57 @@ impl ForwarderStats {
 
     fn record_rx(&self, bytes: u64) {
         self.rx_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub fn connections(&self) -> Vec<ConnectionEntry> {
+        self.connections
+            .lock()
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn open_connection(&self, protocol: &str, destination: SocketAddr) -> u64 {
+        let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Ok(mut q) = self.connections.lock() {
+            if q.len() >= MAX_TRACKED_CONNECTIONS {
+                q.pop_front();
+            }
+            q.push_back(ConnectionEntry {
+                id,
+                protocol: protocol.to_owned(),
+                destination: destination.to_string(),
+                active: true,
+                tx_bytes: 0,
+                rx_bytes: 0,
+            });
+        }
+        id
+    }
+
+    fn record_conn_tx(&self, id: u64, bytes: u64) {
+        self.record_tx(bytes);
+        if let Ok(mut q) = self.connections.lock() {
+            if let Some(entry) = q.iter_mut().rev().find(|e| e.id == id) {
+                entry.tx_bytes = entry.tx_bytes.saturating_add(bytes);
+            }
+        }
+    }
+
+    fn record_conn_rx(&self, id: u64, bytes: u64) {
+        self.record_rx(bytes);
+        if let Ok(mut q) = self.connections.lock() {
+            if let Some(entry) = q.iter_mut().rev().find(|e| e.id == id) {
+                entry.rx_bytes = entry.rx_bytes.saturating_add(bytes);
+            }
+        }
+    }
+
+    fn close_connection(&self, id: u64) {
+        if let Ok(mut q) = self.connections.lock() {
+            if let Some(entry) = q.iter_mut().rev().find(|e| e.id == id) {
+                entry.active = false;
+            }
+        }
     }
 }
 
@@ -96,6 +153,10 @@ impl ForwarderHandle {
 
     pub fn traffic(&self) -> TrafficSnapshot {
         self.stats.snapshot()
+    }
+
+    pub fn connections(&self) -> Vec<ConnectionEntry> {
+        self.stats.connections()
     }
 
     pub async fn stop(&mut self) {
@@ -270,16 +331,36 @@ async fn handle_tcp(
     config: Arc<ForwarderConfig>,
     stats: Arc<ForwarderStats>,
 ) -> io::Result<()> {
-    let remote = tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        socks5::connect(config.upstream, config.auth(), target),
-    )
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 TCP connect timed out"))??;
-    pump_bidirectional(local, remote, stats).await
+    let conn_id = stats.open_connection("tcp", target);
+    let result = async {
+        let remote = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            socks5::connect(config.upstream, config.auth(), target),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 TCP connect timed out"))??;
+        pump_bidirectional_tracked(local, remote, stats.clone(), Some(conn_id)).await
+    }
+    .await;
+    stats.close_connection(conn_id);
+    result
 }
 
+#[cfg(test)]
 async fn pump_bidirectional<L, R>(local: L, remote: R, stats: Arc<ForwarderStats>) -> io::Result<()>
+where
+    L: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    pump_bidirectional_tracked(local, remote, stats, None).await
+}
+
+async fn pump_bidirectional_tracked<L, R>(
+    local: L,
+    remote: R,
+    stats: Arc<ForwarderStats>,
+    conn_id: Option<u64>,
+) -> io::Result<()>
 where
     L: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     R: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -297,7 +378,7 @@ where
                 return Ok::<(), io::Error>(());
             }
             remote_tx.write_all(&buf[..n]).await?;
-            tx_stats.record_tx(n as u64);
+            match conn_id { Some(id) => tx_stats.record_conn_tx(id, n as u64), None => tx_stats.record_tx(n as u64) }
         }
     };
 
@@ -311,7 +392,7 @@ where
                 return Ok::<(), io::Error>(());
             }
             local_tx.write_all(&buf[..n]).await?;
-            rx_stats.record_rx(n as u64);
+            match conn_id { Some(id) => rx_stats.record_conn_rx(id, n as u64), None => rx_stats.record_rx(n as u64) }
         }
     };
 
