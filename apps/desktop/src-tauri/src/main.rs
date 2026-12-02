@@ -76,6 +76,9 @@ async fn netd_diagnostics() -> Result<Diagnostics, String> {
             strict_dns: false,
             sidecar_restarts: 0,
             engine: None,
+            active_sessions: 0,
+            tx_bytes: 0,
+            rx_bytes: 0,
         }),
         Response::Error { message } => Err(message),
     }

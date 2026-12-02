@@ -60,13 +60,14 @@ impl Control {
     }
 
     pub fn diagnostics(&self) -> Diagnostics {
-        let (uptime_secs, bypass_routes, strict_dns) = self.tunnel.as_ref().map_or(
-            (0, 0, false),
+        let (uptime_secs, bypass_routes, strict_dns, traffic) = self.tunnel.as_ref().map_or(
+            (0, 0, false, Default::default()),
             |tunnel| {
                 (
                     tunnel.uptime_secs(),
                     tunnel.bypass_count(),
                     tunnel.strict_dns_enabled(),
+                    tunnel.traffic(),
                 )
             },
         );
@@ -79,6 +80,9 @@ impl Control {
             strict_dns,
             sidecar_restarts: self.driver.as_ref().map_or(0, |d| d.restarts()),
             engine: self.driver.as_ref().map(|d| d.engine_name().to_owned()),
+            active_sessions: traffic.active_sessions,
+            tx_bytes: traffic.tx_bytes,
+            rx_bytes: traffic.rx_bytes,
         }
     }
 

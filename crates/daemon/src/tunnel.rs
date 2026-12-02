@@ -9,7 +9,7 @@ use serde::Deserialize;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-use crate::forwarder::{ForwarderConfig, ForwarderHandle, start_forwarder};
+use crate::forwarder::{ForwarderConfig, ForwarderHandle, TrafficSnapshot, start_forwarder};
 use crate::sidecar_manager::SidecarConfig;
 use crate::socks5;
 
@@ -203,6 +203,10 @@ impl Tunnel {
 
     pub fn strict_dns_enabled(&self) -> bool {
         self.dns_guard.is_some()
+    }
+
+    pub fn traffic(&self) -> TrafficSnapshot {
+        self.forwarder.traffic()
     }
 
     pub fn enable_strict_dns(&mut self) -> io::Result<()> {

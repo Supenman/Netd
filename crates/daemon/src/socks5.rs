@@ -214,4 +214,108 @@ mod tests {
             ErrorKind::Unsupported
         );
     }
+
+    #[tokio::test]
+    async fn connect_succeeds_with_no_auth_and_transfers_bytes() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap();
+        let target: SocketAddr = "198.51.100.7:443".parse().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut greeting = [0u8; 3];
+            stream.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 1, 0]);
+            stream.write_all(&[5, 0]).await.unwrap();
+
+            let mut req = [0u8; 10];
+            stream.read_exact(&mut req).await.unwrap();
+            assert_eq!(req, [5, 1, 0, 1, 198, 51, 100, 7, 1, 187]);
+            stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await.unwrap();
+
+            let mut echo = [0u8; 4];
+            stream.read_exact(&mut echo).await.unwrap();
+            stream.write_all(&echo).await.unwrap();
+        });
+
+        let mut client = connect(upstream, None, target).await.unwrap();
+        client.write_all(b"ping").await.unwrap();
+        let mut reply = [0u8; 4];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ping");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_bad_credentials_with_permission_denied() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut greeting = [0u8; 3];
+            stream.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 1, 2]);
+            stream.write_all(&[5, 2]).await.unwrap();
+
+            let mut auth = [0u8; 9];
+            stream.read_exact(&mut auth).await.unwrap();
+            assert_eq!(&auth, b"\x01\x03bob\x03bad");
+            stream.write_all(&[1, 1]).await.unwrap();
+        });
+
+        let error = connect(upstream, Some(("bob", "bad")), "198.51.100.7:80".parse().unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn udp_associate_and_relay_round_trip_datagram() {
+        use tokio::net::{TcpListener, UdpSocket};
+
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = tcp_listener.local_addr().unwrap();
+        let relay_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay_sock.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut ctrl, _) = tcp_listener.accept().await.unwrap();
+            let mut greeting = [0u8; 3];
+            ctrl.read_exact(&mut greeting).await.unwrap();
+            ctrl.write_all(&[5, 0]).await.unwrap();
+            let mut req = [0u8; 10];
+            ctrl.read_exact(&mut req).await.unwrap();
+            assert_eq!(req[0..4], [5, 3, 0, 1]);
+
+            let mut rep = Vec::new();
+            rep.extend_from_slice(&[5, 0, 0]);
+            write_addr(&mut rep, relay_addr);
+            ctrl.write_all(&rep).await.unwrap();
+
+            let mut buf = [0u8; 256];
+            let (n, peer) = relay_sock.recv_from(&mut buf).await.unwrap();
+            let (dst, payload) = decode_udp_datagram(&buf[..n]).unwrap();
+            assert_eq!(dst, "198.51.100.9:5353".parse::<SocketAddr>().unwrap());
+            assert_eq!(payload, b"hello");
+            let reply = encode_udp_datagram(dst, b"world");
+            relay_sock.send_to(&reply, peer).await.unwrap();
+        });
+
+        let (_ctrl, returned_relay) = udp_associate(upstream, None).await.unwrap();
+        assert_eq!(returned_relay, relay_addr);
+        let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client_udp.connect(returned_relay).await.unwrap();
+        let pkt = encode_udp_datagram("198.51.100.9:5353".parse().unwrap(), b"hello");
+        client_udp.send(&pkt).await.unwrap();
+        let mut resp = [0u8; 256];
+        let n = client_udp.recv(&mut resp).await.unwrap();
+        let (_, payload) = decode_udp_datagram(&resp[..n]).unwrap();
+        assert_eq!(payload, b"world");
+        server.await.unwrap();
+    }
 }

@@ -76,6 +76,12 @@ pub struct Diagnostics {
     pub sidecar_restarts: u32,
     #[serde(default)]
     pub engine: Option<String>,
+    #[serde(default)]
+    pub active_sessions: usize,
+    #[serde(default)]
+    pub tx_bytes: u64,
+    #[serde(default)]
+    pub rx_bytes: u64,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -133,6 +139,9 @@ mod tests {
                 strict_dns: true,
                 sidecar_restarts: 1,
                 engine: Some("xray-core".to_owned()),
+                active_sessions: 3,
+                tx_bytes: 1024,
+                rx_bytes: 4096,
             },
         };
         let json = serde_json::to_string(&response).unwrap();

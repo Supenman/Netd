@@ -1,6 +1,7 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ipstack::{IpStack, IpStackConfig, IpStackStream, IpStackTcpStream, IpStackUdpStream, TcpConfig};
@@ -34,14 +35,66 @@ impl ForwarderConfig {
     }
 }
 
+#[derive(Default)]
+pub struct ForwarderStats {
+    active_sessions: AtomicUsize,
+    tx_bytes: AtomicU64,
+    rx_bytes: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TrafficSnapshot {
+    pub active_sessions: usize,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+}
+
+impl ForwarderStats {
+    pub fn snapshot(&self) -> TrafficSnapshot {
+        TrafficSnapshot {
+            active_sessions: self.active_sessions.load(Ordering::Relaxed),
+            tx_bytes: self.tx_bytes.load(Ordering::Relaxed),
+            rx_bytes: self.rx_bytes.load(Ordering::Relaxed),
+        }
+    }
+
+    fn record_tx(&self, bytes: u64) {
+        self.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn record_rx(&self, bytes: u64) {
+        self.rx_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+struct SessionGuard(Arc<ForwarderStats>);
+
+impl SessionGuard {
+    fn enter(stats: Arc<ForwarderStats>) -> Self {
+        stats.active_sessions.fetch_add(1, Ordering::Relaxed);
+        Self(stats)
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        self.0.active_sessions.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub struct ForwarderHandle {
     shutdown: watch::Sender<bool>,
+    stats: Arc<ForwarderStats>,
     task: Option<JoinHandle<io::Result<()>>>,
 }
 
 impl ForwarderHandle {
     pub fn is_finished(&self) -> bool {
         self.task.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    pub fn traffic(&self) -> TrafficSnapshot {
+        self.stats.snapshot()
     }
 
     pub async fn stop(&mut self) {
@@ -88,9 +141,11 @@ pub fn start_forwarder(
     let stack = IpStack::new(stack_cfg, device);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let config = Arc::new(config.clone());
-    let task = tokio::spawn(run_loop(stack, config, shutdown_rx));
+    let stats = Arc::new(ForwarderStats::default());
+    let task = tokio::spawn(run_loop(stack, config, stats.clone(), shutdown_rx));
     Ok(ForwarderHandle {
         shutdown: shutdown_tx,
+        stats,
         task: Some(task),
     })
 }
@@ -98,6 +153,7 @@ pub fn start_forwarder(
 async fn run_loop(
     mut stack: IpStack,
     config: Arc<ForwarderConfig>,
+    stats: Arc<ForwarderStats>,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let mut sessions = JoinSet::new();
@@ -120,18 +176,21 @@ async fn run_loop(
                     continue;
                 }
                 let cfg = config.clone();
+                let st = stats.clone();
                 let stop = shutdown.clone();
                 match stream {
                     IpStackStream::Tcp(tcp) => {
                         sessions.spawn(async move {
-                            if let Err(error) = handle_tcp(tcp, cfg).await {
+                            let _guard = SessionGuard::enter(st.clone());
+                            if let Err(error) = handle_tcp(tcp, cfg, st).await {
                                 log::debug!("TCP session closed: {error}");
                             }
                         });
                     }
                     IpStackStream::Udp(udp) => {
                         sessions.spawn(async move {
-                            if let Err(error) = handle_udp(udp, cfg, stop).await {
+                            let _guard = SessionGuard::enter(st.clone());
+                            if let Err(error) = handle_udp(udp, cfg, st, stop).await {
                                 log::debug!("UDP session closed: {error}");
                             }
                         });
@@ -147,7 +206,11 @@ async fn run_loop(
     result
 }
 
-async fn handle_tcp(mut local: IpStackTcpStream, config: Arc<ForwarderConfig>) -> io::Result<()> {
+async fn handle_tcp(
+    mut local: IpStackTcpStream,
+    config: Arc<ForwarderConfig>,
+    stats: Arc<ForwarderStats>,
+) -> io::Result<()> {
     let target = local.peer_addr();
     let mut remote = tokio::time::timeout(
         CONNECT_TIMEOUT,
@@ -155,18 +218,21 @@ async fn handle_tcp(mut local: IpStackTcpStream, config: Arc<ForwarderConfig>) -
     )
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 TCP connect timed out"))??;
-    let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await?;
+    let (tx, rx) = tokio::io::copy_bidirectional(&mut local, &mut remote).await?;
+    stats.record_tx(tx);
+    stats.record_rx(rx);
     Ok(())
 }
 
 async fn handle_udp(
     mut local: IpStackUdpStream,
     config: Arc<ForwarderConfig>,
+    stats: Arc<ForwarderStats>,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let target = local.peer_addr();
     if target.port() == DNS_PORT {
-        return handle_dns_over_tcp(local, config).await;
+        return handle_dns_over_tcp(local, config, stats).await;
     }
 
     let (mut control, relay) = tokio::time::timeout(
@@ -205,11 +271,13 @@ async fn handle_udp(
                 };
                 let packet = socks5::encode_udp_datagram(target, &local_buf[..n]);
                 socket.send(&packet).await?;
+                stats.record_tx(n as u64);
             }
             recv_res = socket.recv(&mut remote_buf) => {
                 let n = recv_res?;
                 if let Ok((_, payload)) = socks5::decode_udp_datagram(&remote_buf[..n]) {
                     local.write_all(payload).await?;
+                    stats.record_rx(payload.len() as u64);
                 }
             }
         }
@@ -220,6 +288,7 @@ async fn handle_udp(
 async fn handle_dns_over_tcp(
     mut local: IpStackUdpStream,
     config: Arc<ForwarderConfig>,
+    stats: Arc<ForwarderStats>,
 ) -> io::Result<()> {
     let mut query_buf = vec![0u8; 4096];
     let n = tokio::time::timeout(DNS_TIMEOUT, local.read(&mut query_buf))
@@ -241,6 +310,7 @@ async fn handle_dns_over_tcp(
     framed.extend_from_slice(&(n as u16).to_be_bytes());
     framed.extend_from_slice(&query_buf[..n]);
     remote.write_all(&framed).await?;
+    stats.record_tx(n as u64);
 
     let mut len_buf = [0u8; 2];
     tokio::time::timeout(DNS_TIMEOUT, remote.read_exact(&mut len_buf))
@@ -255,5 +325,6 @@ async fn handle_dns_over_tcp(
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS-over-TCP body timed out"))??;
     local.write_all(&resp).await?;
+    stats.record_rx(resp.len() as u64);
     Ok(())
 }
