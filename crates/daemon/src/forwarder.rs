@@ -1,19 +1,20 @@
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use ipstack::{IpStack, IpStackConfig, IpStackStream, IpStackTcpStream, IpStackUdpStream, TcpConfig};
+use futures_util::{SinkExt, StreamExt};
 use netd_netctl::PacketDevice;
+use netstack_smoltcp::{StackBuilder, TcpListener, TcpStream, UdpSocket, udp::UdpMsg};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UdpSocket;
-use tokio::sync::watch;
+use tokio::net::UdpSocket as TokioUdpSocket;
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::socks5;
 
-const TCP_TIMEOUT: Duration = Duration::from_secs(60);
 const UDP_TIMEOUT: Duration = Duration::from_secs(30);
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -129,20 +130,30 @@ pub fn start_forwarder(
     mtu: u16,
     config: &ForwarderConfig,
 ) -> io::Result<ForwarderHandle> {
-    let mut stack_cfg = IpStackConfig::default();
-    stack_cfg
-        .mtu(mtu)
-        .map_err(|error| io::Error::other(format!("configure ipstack MTU: {error}")))?;
-    let mut tcp_cfg = TcpConfig::default();
-    tcp_cfg.timeout = TCP_TIMEOUT;
-    stack_cfg.with_tcp_config(tcp_cfg);
-    stack_cfg.udp_timeout(UDP_TIMEOUT);
+    let (stack, runner, udp_socket, tcp_listener) = StackBuilder::default()
+        .enable_tcp(true)
+        .enable_udp(true)
+        .mtu(usize::from(mtu))
+        .build()?;
+    let runner = runner.ok_or_else(|| io::Error::other("smoltcp runner unavailable"))?;
+    let udp_socket = udp_socket.ok_or_else(|| io::Error::other("smoltcp UDP unavailable"))?;
+    let tcp_listener =
+        tcp_listener.ok_or_else(|| io::Error::other("smoltcp TCP listener unavailable"))?;
 
-    let stack = IpStack::new(stack_cfg, device);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let config = Arc::new(config.clone());
     let stats = Arc::new(ForwarderStats::default());
-    let task = tokio::spawn(run_loop(stack, config, stats.clone(), shutdown_rx));
+    let task = tokio::spawn(run_loop(
+        device,
+        mtu,
+        stack,
+        runner,
+        tcp_listener,
+        udp_socket,
+        config,
+        stats.clone(),
+        shutdown_rx,
+    ));
     Ok(ForwarderHandle {
         shutdown: shutdown_tx,
         stats,
@@ -150,12 +161,45 @@ pub fn start_forwarder(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_loop(
-    mut stack: IpStack,
+    device: PacketDevice,
+    mtu: u16,
+    stack: netstack_smoltcp::Stack,
+    runner: netstack_smoltcp::Runner,
+    mut tcp_listener: TcpListener,
+    udp_socket: UdpSocket,
     config: Arc<ForwarderConfig>,
     stats: Arc<ForwarderStats>,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
+    let (mut dev_rx, mut dev_tx) = tokio::io::split(device);
+    let (mut stack_sink, mut stack_stream) = stack.split();
+
+    let mut runner_task = tokio::spawn(runner);
+    let mut rx_bridge = tokio::spawn(async move {
+        let mut buf = vec![0u8; usize::from(mtu).max(65535)];
+        loop {
+            let n = dev_rx.read(&mut buf).await?;
+            if n == 0 {
+                return Ok::<(), io::Error>(());
+            }
+            stack_sink.send(buf[..n].to_vec()).await?;
+        }
+    });
+    let mut tx_bridge = tokio::spawn(async move {
+        while let Some(pkt) = stack_stream.next().await {
+            let pkt = pkt?;
+            dev_tx.write_all(&pkt).await?;
+        }
+        Ok::<(), io::Error>(())
+    });
+
+    let udp_cfg = config.clone();
+    let udp_stats = stats.clone();
+    let udp_stop = shutdown.clone();
+    let udp_task = tokio::spawn(run_udp_loop(udp_socket, udp_cfg, udp_stats, udp_stop));
+
     let mut sessions = JoinSet::new();
     let result = loop {
         tokio::select! {
@@ -165,53 +209,67 @@ async fn run_loop(
                     break Ok(());
                 }
             }
+            res = &mut rx_bridge => {
+                break match res {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(error)) => Err(error),
+                    Err(error) => Err(io::Error::other(format!("TUN RX bridge failed: {error}"))),
+                };
+            }
+            res = &mut tx_bridge => {
+                break match res {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(error)) => Err(error),
+                    Err(error) => Err(io::Error::other(format!("TUN TX bridge failed: {error}"))),
+                };
+            }
+            res = &mut runner_task => {
+                break match res {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(error)) => Err(error),
+                    Err(error) => Err(io::Error::other(format!("smoltcp runner failed: {error}"))),
+                };
+            }
             Some(_) = sessions.join_next(), if !sessions.is_empty() => {}
-            stream = stack.accept() => {
-                let stream = match stream {
-                    Ok(stream) => stream,
-                    Err(error) => break Err(io::Error::other(format!("ipstack accept failed: {error}"))),
+            accepted = tcp_listener.next() => {
+                let Some((stream, _local_addr, remote_addr)) = accepted else {
+                    break Ok(());
                 };
                 if sessions.len() >= MAX_SESSIONS {
-                    log::warn!("dropping TUN session: active session limit ({MAX_SESSIONS}) reached");
+                    log::warn!("dropping TCP session: active session limit ({MAX_SESSIONS}) reached");
                     continue;
                 }
                 let cfg = config.clone();
                 let st = stats.clone();
-                let stop = shutdown.clone();
-                match stream {
-                    IpStackStream::Tcp(tcp) => {
-                        sessions.spawn(async move {
-                            let _guard = SessionGuard::enter(st.clone());
-                            if let Err(error) = handle_tcp(tcp, cfg, st).await {
-                                log::debug!("TCP session closed: {error}");
-                            }
-                        });
+                sessions.spawn(async move {
+                    let _guard = SessionGuard::enter(st.clone());
+                    if let Err(error) = handle_tcp(stream, remote_addr, cfg, st).await {
+                        log::debug!("TCP session closed: {error}");
                     }
-                    IpStackStream::Udp(udp) => {
-                        sessions.spawn(async move {
-                            let _guard = SessionGuard::enter(st.clone());
-                            if let Err(error) = handle_udp(udp, cfg, st, stop).await {
-                                log::debug!("UDP session closed: {error}");
-                            }
-                        });
-                    }
-                    IpStackStream::UnknownTransport(_) | IpStackStream::UnknownNetwork(_) => {}
-                }
+                });
             }
         }
     };
+
+    rx_bridge.abort();
+    tx_bridge.abort();
+    runner_task.abort();
+    udp_task.abort();
     sessions.abort_all();
+    let _ = rx_bridge.await;
+    let _ = tx_bridge.await;
+    let _ = runner_task.await;
+    let _ = udp_task.await;
     while sessions.join_next().await.is_some() {}
-    drop(stack);
     result
 }
 
 async fn handle_tcp(
-    local: IpStackTcpStream,
+    local: TcpStream,
+    target: SocketAddr,
     config: Arc<ForwarderConfig>,
     stats: Arc<ForwarderStats>,
 ) -> io::Result<()> {
-    let target = local.peer_addr();
     let remote = tokio::time::timeout(
         CONNECT_TIMEOUT,
         socks5::connect(config.upstream, config.auth(), target),
@@ -249,7 +307,7 @@ where
         loop {
             let n = remote_rx.read(&mut buf).await?;
             if n == 0 {
-                let _ = tokio::time::timeout(Duration::from_millis(500), local_tx.shutdown()).await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), local_tx.shutdown()).await;
                 return Ok::<(), io::Error>(());
             }
             local_tx.write_all(&buf[..n]).await?;
@@ -261,17 +319,93 @@ where
     tx_res.or(rx_res)
 }
 
-async fn handle_udp(
-    mut local: IpStackUdpStream,
+async fn run_udp_loop(
+    udp_socket: UdpSocket,
+    config: Arc<ForwarderConfig>,
+    stats: Arc<ForwarderStats>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let (mut udp_rx, udp_tx) = udp_socket.split();
+    let udp_tx = Arc::new(Mutex::new(udp_tx));
+    let mut nat: HashMap<SocketAddr, mpsc::Sender<(SocketAddr, Vec<u8>)>> = HashMap::new();
+    let mut tasks = JoinSet::new();
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            item = udp_rx.next() => {
+                let Some((payload, local_addr, remote_addr)) = item else {
+                    break;
+                };
+                if remote_addr.port() == DNS_PORT {
+                    if tasks.len() >= MAX_SESSIONS {
+                        continue;
+                    }
+                    let cfg = config.clone();
+                    let st = stats.clone();
+                    let tx = udp_tx.clone();
+                    tasks.spawn(async move {
+                        let _guard = SessionGuard::enter(st.clone());
+                        if let Err(error) = handle_dns_over_tcp(payload, local_addr, remote_addr, tx, cfg, st).await {
+                            log::debug!("DNS-over-TCP closed: {error}");
+                        }
+                    });
+                    continue;
+                }
+
+                nat.retain(|_, sender| !sender.is_closed());
+                let payload = if let Some(sender) = nat.get(&local_addr) {
+                    match sender.try_send((remote_addr, payload)) {
+                        Ok(()) => continue,
+                        Err(mpsc::error::TrySendError::Full((_, p)))
+                        | Err(mpsc::error::TrySendError::Closed((_, p))) => {
+                            nat.remove(&local_addr);
+                            p
+                        }
+                    }
+                } else {
+                    payload
+                };
+                if nat.len() >= MAX_SESSIONS / 2 {
+                    continue;
+                }
+
+                let (pkt_tx, pkt_rx) = mpsc::channel(64);
+                let _ = pkt_tx.try_send((remote_addr, payload));
+                nat.insert(local_addr, pkt_tx);
+
+                let cfg = config.clone();
+                let st = stats.clone();
+                let tx = udp_tx.clone();
+                let stop = shutdown.clone();
+                tasks.spawn(async move {
+                    let _guard = SessionGuard::enter(st.clone());
+                    if let Err(error) = handle_udp_nat(local_addr, pkt_rx, tx, cfg, st, stop).await {
+                        log::debug!("UDP NAT session closed: {error}");
+                    }
+                });
+            }
+        }
+    }
+
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+}
+
+async fn handle_udp_nat(
+    local_addr: SocketAddr,
+    mut pkt_rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+    udp_tx: Arc<Mutex<netstack_smoltcp::udp::WriteHalf>>,
     config: Arc<ForwarderConfig>,
     stats: Arc<ForwarderStats>,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
-    let target = local.peer_addr();
-    if target.port() == DNS_PORT {
-        return handle_dns_over_tcp(local, config, stats).await;
-    }
-
     let (mut control, relay) = tokio::time::timeout(
         CONNECT_TIMEOUT,
         socks5::udp_associate(config.upstream, config.auth()),
@@ -284,10 +418,9 @@ async fn handle_udp(
     } else {
         SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
     };
-    let socket = UdpSocket::bind(bind_addr).await?;
+    let socket = TokioUdpSocket::bind(bind_addr).await?;
     socket.connect(relay).await?;
 
-    let mut local_buf = vec![0u8; 65535];
     let mut remote_buf = vec![0u8; 65535];
     let mut control_buf = [0u8; 16];
 
@@ -300,20 +433,23 @@ async fn handle_udp(
                     Ok(_) => {}
                 }
             }
-            read_res = tokio::time::timeout(UDP_TIMEOUT, local.read(&mut local_buf)) => {
-                let n = match read_res {
-                    Ok(Ok(0)) | Err(_) => break,
-                    Ok(Ok(n)) => n,
-                    Ok(Err(error)) => return Err(error),
+            next_pkt = tokio::time::timeout(UDP_TIMEOUT, pkt_rx.recv()) => {
+                let Some((dst, payload)) = (match next_pkt {
+                    Ok(Some(item)) => Some(item),
+                    Ok(None) | Err(_) => None,
+                }) else {
+                    break;
                 };
-                let packet = socks5::encode_udp_datagram(target, &local_buf[..n]);
-                socket.send(&packet).await?;
-                stats.record_tx(n as u64);
+                let framed = socks5::encode_udp_datagram(dst, &payload);
+                socket.send(&framed).await?;
+                stats.record_tx(payload.len() as u64);
             }
             recv_res = socket.recv(&mut remote_buf) => {
                 let n = recv_res?;
-                if let Ok((_, payload)) = socks5::decode_udp_datagram(&remote_buf[..n]) {
-                    local.write_all(payload).await?;
+                if let Ok((src_addr, payload)) = socks5::decode_udp_datagram(&remote_buf[..n]) {
+                    let msg: UdpMsg = (payload.to_vec(), src_addr, local_addr);
+                    let mut sink = udp_tx.lock().await;
+                    sink.send(msg).await?;
                     stats.record_rx(payload.len() as u64);
                 }
             }
@@ -323,15 +459,14 @@ async fn handle_udp(
 }
 
 async fn handle_dns_over_tcp(
-    mut local: IpStackUdpStream,
+    query: Vec<u8>,
+    local_addr: SocketAddr,
+    remote_addr: SocketAddr,
+    udp_tx: Arc<Mutex<netstack_smoltcp::udp::WriteHalf>>,
     config: Arc<ForwarderConfig>,
     stats: Arc<ForwarderStats>,
 ) -> io::Result<()> {
-    let mut query_buf = vec![0u8; 4096];
-    let n = tokio::time::timeout(DNS_TIMEOUT, local.read(&mut query_buf))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS query read timed out"))??;
-    if n == 0 || n > u16::MAX as usize {
+    if query.is_empty() || query.len() > u16::MAX as usize {
         return Ok(());
     }
 
@@ -343,11 +478,11 @@ async fn handle_dns_over_tcp(
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS-over-TCP connect timed out"))??;
 
-    let mut framed = Vec::with_capacity(2 + n);
-    framed.extend_from_slice(&(n as u16).to_be_bytes());
-    framed.extend_from_slice(&query_buf[..n]);
+    let mut framed = Vec::with_capacity(2 + query.len());
+    framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
+    framed.extend_from_slice(&query);
     remote.write_all(&framed).await?;
-    stats.record_tx(n as u64);
+    stats.record_tx(query.len() as u64);
 
     let mut len_buf = [0u8; 2];
     tokio::time::timeout(DNS_TIMEOUT, remote.read_exact(&mut len_buf))
@@ -361,11 +496,12 @@ async fn handle_dns_over_tcp(
     tokio::time::timeout(DNS_TIMEOUT, remote.read_exact(&mut resp))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS-over-TCP body timed out"))??;
-    local.write_all(&resp).await?;
+
+    let mut sink = udp_tx.lock().await;
+    sink.send((resp.clone(), remote_addr, local_addr)).await?;
     stats.record_rx(resp.len() as u64);
     Ok(())
 }
-
 
 #[cfg(test)]
 mod tests {

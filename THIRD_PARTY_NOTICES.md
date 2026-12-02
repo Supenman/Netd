@@ -23,7 +23,7 @@ This file tracks externally distributed binaries and direct third-party crates u
 | `tempfile` | `3.27.0` | `MIT OR Apache-2.0` | [Stebalien/tempfile](https://github.com/Stebalien/tempfile) | Dev-dependency for tests |
 | `tokio` | `1.54.1` | `MIT` | [tokio-rs/tokio](https://github.com/tokio-rs/tokio) | Async runtime and Windows Named Pipe I/O |
 | `toml` | `1.2.3+spec-1.1.0` | `MIT OR Apache-2.0` | [toml-rs/toml](https://github.com/toml-rs/toml) | Local configuration parsing |
-| `ipstack` | `1.0.1` | `Apache-2.0` | [narrowlink/ipstack](https://github.com/narrowlink/ipstack) | Pure-permissive L3 TCP/UDP packet engine paired with Netd's MIT RFC 1928/1929 SOCKS5 forwarder (zero GPL dependencies) |
+| `netstack-smoltcp` | `0.2.5` | `MIT OR Apache-2.0` | [cavivie/netstack-smoltcp](https://github.com/cavivie/netstack-smoltcp) | RFC 793 half-close capable TCP/UDP TUN netstack backed by `smoltcp 0.14.0` (`0BSD`), paired with Netd's MIT SOCKS5 forwarder (zero GPL dependencies) |
 | `windows-service` | `0.8.1` | `MIT OR Apache-2.0` | [mullvad/windows-service-rs](https://github.com/mullvad/windows-service-rs) | Windows Service Control Manager integration |
 | `windows-sys` | `0.61.2` | `MIT OR Apache-2.0` | [microsoft/windows-rs](https://github.com/microsoft/windows-rs) | Win32 FFI bindings |
 | `wintun-bindings` | `0.7.40` | `MIT` | [tun2proxy/wintun-bindings](https://github.com/tun2proxy/wintun-bindings) | Safe Rust wrapper for Wintun |
