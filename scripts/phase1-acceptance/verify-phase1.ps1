@@ -127,6 +127,17 @@ function Test-TcpProbe([string]$HostAddr, [int]$Port, [int]$TimeoutMs = 3000) {
 function Test-ForceKillRecovery {
     Write-Host "`n[1/4] ForceKill recovery test (taskkill /F)..." -ForegroundColor Cyan
     $journalPath = Join-Path $DataDir "journal.json"
+    $effectiveHost = $ProbeHost
+    $effectivePort = $ProbePort
+    $baselineProbe = Test-TcpProbe -HostAddr $effectiveHost -Port $effectivePort -TimeoutMs 2500
+    if (-not $baselineProbe.Ok) {
+        Write-Host "  Note: baseline TCP probe to ${effectiveHost}:${effectivePort} is unreachable on this network; checking 223.5.5.5:443..." -ForegroundColor Yellow
+        $fallback = Test-TcpProbe -HostAddr "223.5.5.5" -Port 443 -TimeoutMs 2500
+        if ($fallback.Ok) {
+            $effectiveHost = "223.5.5.5"
+            $effectivePort = 443
+        }
+    }
     $inst = Start-NetdConsole
     try {
         $startRes = Invoke-Cli "start"
@@ -142,7 +153,7 @@ function Test-ForceKillRecovery {
         Start-Sleep -Seconds 2
 
         $leftoverAdapters = (Get-NetdAdapterCount)
-        $probeAfterKill = Test-TcpProbe -HostAddr $ProbeHost -Port $ProbePort -TimeoutMs 3000
+        $probeAfterKill = Test-TcpProbe -HostAddr $effectiveHost -Port $effectivePort -TimeoutMs 3000
 
         # Restart netd to verify journal self-healing back to idle.
         $restarted = Start-NetdConsole

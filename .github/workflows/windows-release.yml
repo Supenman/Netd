@@ -1,0 +1,99 @@
+name: Windows Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build Installer & Portable Bundle (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: License gate (forbid GPL/AGPL crates)
+        shell: pwsh
+        run: |
+          $meta = cargo metadata --format-version 1 --locked | ConvertFrom-Json
+          $forbidden = @()
+          foreach ($pkg in $meta.packages) {
+            $lic = [string]$pkg.license
+            if ($lic -match '\bA?GPL\b') {
+              $forbidden += "$($pkg.name) $($pkg.version) ($lic)"
+            }
+          }
+          if ($forbidden.Count -gt 0) {
+            Write-Error ("Forbidden copyleft dependencies detected:`n" + ($forbidden -join "`n"))
+            exit 1
+          }
+
+      - name: Run workspace tests
+        run: cargo test --workspace --target x86_64-pc-windows-msvc --locked
+
+      - name: Build headless release binaries
+        run: cargo build --workspace --release --target x86_64-pc-windows-msvc --locked
+
+      - name: Build Tauri v2 desktop shell
+        run: cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml --release --target x86_64-pc-windows-msvc
+
+      - name: Copy desktop binary for Inno Setup
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path apps\desktop\src-tauri\target\release -Force | Out-Null
+          Copy-Item apps\desktop\src-tauri\target\x86_64-pc-windows-msvc\release\netd-desktop.exe apps\desktop\src-tauri\target\release\netd-desktop.exe -Force
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $iscc = (Get-Command iscc.exe -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) { $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
+          & $iscc scripts\installer\netd.iss
+
+      - name: Package portable ZIP and SHA256SUMS
+        shell: pwsh
+        run: |
+          $stage = "target\release-bundle"
+          $portable = "$stage\portable"
+          New-Item -ItemType Directory -Path $portable -Force | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\netd.exe $portable\
+          Copy-Item target\x86_64-pc-windows-msvc\release\netd-cli.exe $portable\
+          Copy-Item target\x86_64-pc-windows-msvc\release\netd-sysproxy.exe $portable\
+          Copy-Item apps\desktop\src-tauri\target\release\netd-desktop.exe $portable\
+          Copy-Item LICENSE, THIRD_PARTY_NOTICES.md $portable\
+          Compress-Archive -Path "$portable\*" -DestinationPath "$stage\Netd-Portable-x64.zip" -Force
+          Copy-Item target\installer\Netd-Setup-*.exe $stage\
+          Get-ChildItem $stage -File | Where-Object { $_.Extension -in ".exe", ".zip" } | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
+          } | Set-Content -Path "$stage\SHA256SUMS.txt" -Encoding ASCII
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: netd-release-x64
+          path: |
+            target/release-bundle/Netd-Setup-*.exe
+            target/release-bundle/Netd-Portable-x64.zip
+            target/release-bundle/SHA256SUMS.txt
+
+      - name: Publish GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            target/release-bundle/Netd-Setup-*.exe
+            target/release-bundle/Netd-Portable-x64.zip
+            target/release-bundle/SHA256SUMS.txt
