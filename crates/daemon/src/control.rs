@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use netd_netctl::{Journal, RouteKey, WindowsNetwork};
 use netd_protocol::{Command, Diagnostics, Phase, Request, Response};
 
+use crate::sidecar_manager::SidecarSupervisor;
 use crate::tunnel::{Config, Tunnel, wait_for_addresses};
 
 pub struct Control {
@@ -11,6 +12,7 @@ pub struct Control {
     network: WindowsNetwork,
     config: PathBuf,
     tunnel: Option<Tunnel>,
+    sidecar: Option<SidecarSupervisor>,
     last_error: Option<String>,
 }
 
@@ -21,6 +23,7 @@ impl Control {
             network: WindowsNetwork::new(path.with_file_name("wintun.dll")),
             config: path.with_file_name("netd.local.toml"),
             tunnel: None,
+            sidecar: None,
             last_error: None,
         };
         control.recover().await?;
@@ -57,16 +60,24 @@ impl Control {
     }
 
     pub fn diagnostics(&self) -> Diagnostics {
-        let (uptime_secs, bypass_routes) = self
-            .tunnel
-            .as_ref()
-            .map_or((0, 0), |tunnel| (tunnel.uptime_secs(), tunnel.bypass_count()));
+        let (uptime_secs, bypass_routes, strict_dns) = self.tunnel.as_ref().map_or(
+            (0, 0, false),
+            |tunnel| {
+                (
+                    tunnel.uptime_secs(),
+                    tunnel.bypass_count(),
+                    tunnel.strict_dns_enabled(),
+                )
+            },
+        );
         Diagnostics {
             phase: self.journal.phase(),
             uptime_secs,
             bypass_routes,
             pending_journal_changes: self.journal.pending_changes(),
             last_error: self.last_error.clone(),
+            strict_dns,
+            sidecar_restarts: self.sidecar.as_ref().map_or(0, SidecarSupervisor::restarts),
         }
     }
 
@@ -80,7 +91,23 @@ impl Control {
             ));
         }
         let config = Config::read(&self.config)?;
-        let bypass = config.bypass_addresses().await?;
+        if let Some(sidecar_cfg) = config.sidecar.clone() {
+            let protected_dir = self
+                .config
+                .parent()
+                .ok_or_else(|| io::Error::other("Netd configuration has no parent directory"))?
+                .to_path_buf();
+            self.sidecar = Some(SidecarSupervisor::start(protected_dir, sidecar_cfg)?);
+        }
+        let bypass = match self.probe_upstream_with_retry(&config).await {
+            Ok(bypass) => bypass,
+            Err(error) => {
+                if let Some(sidecar) = self.sidecar.take() {
+                    sidecar.stop();
+                }
+                return Err(error);
+            }
+        };
         self.journal.begin()?;
         if let Err(error) = self.prepare(&config, bypass).await {
             if let Err(recovery) = self.recover().await {
@@ -92,6 +119,27 @@ impl Control {
             return Err(error);
         }
         Ok(())
+    }
+
+    async fn probe_upstream_with_retry(&mut self, config: &Config) -> io::Result<Vec<std::net::IpAddr>> {
+        if self.sidecar.is_none() {
+            return config.bypass_addresses().await;
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+        loop {
+            match config.bypass_addresses().await {
+                Ok(bypass) => return Ok(bypass),
+                Err(error) => {
+                    if let Some(sidecar) = &mut self.sidecar {
+                        sidecar.maintain()?;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(error);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                }
+            }
+        }
     }
 
     async fn prepare(&mut self, config: &Config, bypass: Vec<std::net::IpAddr>) -> io::Result<()> {
@@ -133,7 +181,13 @@ impl Control {
         let Some(tunnel) = &mut self.tunnel else {
             return;
         };
-        let result = if tunnel.failed() {
+        let sidecar_result = match &mut self.sidecar {
+            Some(sidecar) => sidecar.maintain(),
+            None => Ok(()),
+        };
+        let result = if let Err(error) = sidecar_result {
+            Err(error)
+        } else if tunnel.failed() {
             Err(io::Error::other("TUN forwarder exited"))
         } else {
             tunnel.refresh_routes(&mut self.network, &mut self.journal)
@@ -152,6 +206,9 @@ impl Control {
     pub async fn recover(&mut self) -> io::Result<()> {
         if let Some(tunnel) = self.tunnel.take() {
             tunnel.stop().await;
+        }
+        if let Some(sidecar) = self.sidecar.take() {
+            sidecar.stop();
         }
         let report = self.journal.restore(&mut self.network)?;
         if report.remaining != 0 {

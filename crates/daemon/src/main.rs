@@ -4,6 +4,7 @@ mod forwarder;
 mod ipc;
 mod security;
 mod service;
+mod sidecar_manager;
 mod tunnel;
 
 use std::future::Future;

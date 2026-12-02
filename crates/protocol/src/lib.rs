@@ -70,6 +70,10 @@ pub struct Diagnostics {
     pub bypass_routes: usize,
     pub pending_journal_changes: usize,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub strict_dns: bool,
+    #[serde(default)]
+    pub sidecar_restarts: u32,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -124,6 +128,8 @@ mod tests {
                 bypass_routes: 2,
                 pending_journal_changes: 6,
                 last_error: Some("route refresh timed out".to_owned()),
+                strict_dns: true,
+                sidecar_restarts: 1,
             },
         };
         let json = serde_json::to_string(&response).unwrap();

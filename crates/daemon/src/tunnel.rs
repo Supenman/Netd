@@ -12,6 +12,7 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use crate::forwarder::{ForwarderConfig, ForwarderHandle, start_forwarder};
+use crate::sidecar_manager::SidecarConfig;
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(4);
 const ROUTE_DEBOUNCE: Duration = Duration::from_millis(350);
@@ -27,6 +28,7 @@ pub struct Config {
     password: Option<String>,
     #[serde(default)]
     strict_dns: bool,
+    pub sidecar: Option<SidecarConfig>,
 }
 
 impl Config {
@@ -64,6 +66,9 @@ impl Config {
                 ErrorKind::InvalidData,
                 "SOCKS5 username and password must both be set or omitted",
             ));
+        }
+        if let Some(sidecar) = &self.sidecar {
+            sidecar.validate()?;
         }
         if self.upstream.port() == 0
             || self.upstream.ip().is_unspecified()
@@ -108,6 +113,9 @@ impl Config {
         })??;
         validate_relay(relay, self.dns_server)?;
         let mut bypass = vec![self.upstream.ip(), relay.ip()];
+        if let Some(sidecar) = &self.sidecar {
+            bypass.extend(sidecar.extra_bypass_ips.iter().copied());
+        }
         bypass.retain(|ip| !ip.is_loopback());
         bypass.dedup();
         Ok(bypass)
@@ -270,6 +278,10 @@ impl Tunnel {
         self.bypasses.len()
     }
 
+    pub fn strict_dns_enabled(&self) -> bool {
+        self.dns_guard.is_some()
+    }
+
     pub fn enable_strict_dns(&mut self) -> io::Result<()> {
         if self.dns_guard.is_none() {
             self.dns_guard = Some(WfpDnsGuard::enable(&self.interface)?);
@@ -423,6 +435,7 @@ mod tests {
             username: None,
             password: None,
             strict_dns: false,
+            sidecar: None,
         };
         assert_eq!(
             config.bypass_addresses().await.unwrap(),
@@ -466,6 +479,7 @@ mod tests {
             username: Some("bob".to_owned()),
             password: Some("pwd".to_owned()),
             strict_dns: false,
+            sidecar: None,
         };
         assert_eq!(
             config.bypass_addresses().await.unwrap(),
@@ -496,6 +510,7 @@ mod tests {
             username: None,
             password: None,
             strict_dns: false,
+            sidecar: None,
         };
         let error = config.bypass_addresses().await.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidData);
