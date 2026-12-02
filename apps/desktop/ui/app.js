@@ -348,3 +348,20 @@ async function refreshLogs() {
     }
   } catch {}
 }
+
+document.getElementById("btn-check-update").onclick = async () => {
+  messageEl.textContent = "正在检查 GitHub 最新版本...";
+  try {
+    const info = await invoke("check_for_updates");
+    messageEl.textContent = info.update_available
+      ? `发现新版本 v${info.latest_version}（当前 v${info.current_version}）：${info.release_url}`
+      : `当前已是最新版本 v${info.current_version}`;
+  } catch (e) { messageEl.textContent = String(e); }
+};
+
+document.getElementById("btn-backup").onclick = async () => {
+  try {
+    const out = await invoke("profiles_export_backup");
+    messageEl.textContent = `节点与分流规则已备份至 ${out}`;
+  } catch (e) { messageEl.textContent = String(e); }
+};

@@ -1,4 +1,5 @@
 pub mod parser;
+pub mod update;
 
 use std::env;
 use std::fs::{self, File};
@@ -202,6 +203,35 @@ impl ProfileStore {
         self.subscriptions.retain(|s| s.id != id);
         self.subscriptions.len() != before
     }
+
+    pub fn export_json_pretty(&self) -> io::Result<String> {
+        serde_json::to_string_pretty(self).map_err(io::Error::other)
+    }
+
+    pub fn import_json_backup(&mut self, json_text: &str) -> io::Result<usize> {
+        let incoming: ProfileStore = serde_json::from_str(json_text)
+            .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+        let mut added = 0;
+        for node in incoming.nodes {
+            if let Some(existing) = self.nodes.iter_mut().find(|n| n.id == node.id) {
+                *existing = node;
+            } else {
+                self.nodes.push(node);
+                added += 1;
+            }
+        }
+        for sub in incoming.subscriptions {
+            if !self.subscriptions.iter().any(|s| s.url == sub.url) {
+                self.subscriptions.push(sub);
+            }
+        }
+        self.routing = incoming.routing;
+        if self.active_id.is_none() {
+            self.active_id = incoming.active_id.or_else(|| self.nodes.first().map(|n| n.id.clone()));
+        }
+        Ok(added)
+    }
+
 }
 
 /// Measures TCP handshake latency in milliseconds to a node's host:port.

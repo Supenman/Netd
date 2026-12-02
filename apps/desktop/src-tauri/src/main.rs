@@ -267,6 +267,38 @@ struct EnvironmentStatus {
     config_ready: bool,
 }
 
+
+#[tauri::command]
+fn check_for_updates() -> Result<netd_profiles::update::UpdateInfo, String> {
+    netd_profiles::update::check_latest_release(env!("CARGO_PKG_VERSION"))
+        .map_err(|e| format!("check updates: {e}"))
+}
+
+#[tauri::command]
+fn profiles_export_backup() -> Result<String, String> {
+    let path = default_store_path().map_err(|e| format!("resolve profiles path: {e}"))?;
+    let store = ProfileStore::load(&path).map_err(|e| format!("load profiles: {e}"))?;
+    let json = store.export_json_pretty().map_err(|e| format!("serialize backup: {e}"))?;
+    let out = path
+        .parent()
+        .ok_or_else(|| "missing parent dir".to_owned())?
+        .join("netd-profiles-backup.json");
+    fs::write(&out, json).map_err(|e| format!("write backup: {e}"))?;
+    Ok(out.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn profiles_import_backup(file_path: String) -> Result<ProfileStore, String> {
+    let text = fs::read_to_string(file_path.trim()).map_err(|e| format!("read backup file: {e}"))?;
+    let path = default_store_path().map_err(|e| format!("resolve profiles path: {e}"))?;
+    let mut store = ProfileStore::load(&path).map_err(|e| format!("load profiles: {e}"))?;
+    store
+        .import_json_backup(&text)
+        .map_err(|e| format!("import backup: {e}"))?;
+    store.save(&path).map_err(|e| format!("save profiles: {e}"))?;
+    Ok(store)
+}
+
 #[tauri::command]
 fn environment_status() -> EnvironmentStatus {
     let data = PathBuf::from(r"C:\ProgramData\Netd");
@@ -620,6 +652,9 @@ fn main() {
             profiles_import_url,
             subscriptions_refresh_all,
             export_support_bundle,
+            check_for_updates,
+            profiles_export_backup,
+            profiles_import_backup,
             autostart_status,
             autostart_set,
             profile_ping,
