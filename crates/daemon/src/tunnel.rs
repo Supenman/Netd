@@ -31,6 +31,8 @@ pub struct Config {
     dns_bypass_apps: Vec<String>,
     #[serde(default)]
     bypass_cidrs: Vec<String>,
+    #[serde(default)]
+    auto_bypass_lan: bool,
     pub sidecar: Option<SidecarConfig>,
 }
 
@@ -112,7 +114,7 @@ impl Config {
         }
     }
 
-    pub async fn bypass_targets(&self) -> io::Result<Vec<(IpAddr, u8)>> {
+    pub async fn bypass_targets(&self) -> io::Result<Vec<BypassTarget>> {
         let auth = self
             .username
             .as_deref()
@@ -126,7 +128,7 @@ impl Config {
             io::Error::new(ErrorKind::TimedOut, "SOCKS5 UDP ASSOCIATE probe timed out")
         })??;
         validate_relay(relay, self.dns_server)?;
-        let mut targets: Vec<(IpAddr, u8)> = Vec::new();
+        let mut targets: Vec<BypassTarget> = Vec::new();
         for ip in [self.upstream.ip(), relay.ip()]
             .into_iter()
             .chain(
@@ -137,15 +139,31 @@ impl Config {
         {
             if !ip.is_loopback() {
                 let prefix = if ip.is_ipv4() { 32 } else { 128 };
-                if !targets.contains(&(ip, prefix)) {
-                    targets.push((ip, prefix));
+                let target = BypassTarget { ip, prefix, required: true };
+                if !targets.iter().any(|t| t.ip == ip && t.prefix == prefix) {
+                    targets.push(target);
                 }
             }
         }
-        for cidr in &self.bypass_cidrs {
-            let entry = parse_bypass_cidr(cidr)?;
-            if !targets.contains(&entry) {
-                targets.push(entry);
+        let lan_defaults: &[&str] = if self.auto_bypass_lan {
+            &[
+                "10.0.0.0/8",
+                "100.64.0.0/10",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "fc00::/7",
+            ]
+        } else {
+            &[]
+        };
+        for (cidr, required) in lan_defaults
+            .iter()
+            .map(|c| (*c, false))
+            .chain(self.bypass_cidrs.iter().map(|c| (c.as_str(), false)))
+        {
+            let (ip, prefix) = parse_bypass_cidr(cidr)?;
+            if !targets.iter().any(|t| t.ip == ip && t.prefix == prefix) {
+                targets.push(BypassTarget { ip, prefix, required });
             }
         }
         Ok(targets)
@@ -219,9 +237,16 @@ fn validate_relay(relay: SocketAddr, dns: IpAddr) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BypassTarget {
+    pub ip: IpAddr,
+    pub prefix: u8,
+    pub required: bool,
+}
+
 pub struct Tunnel {
     interface: String,
-    targets: Vec<(IpAddr, u8)>,
+    targets: Vec<BypassTarget>,
     bypasses: Vec<Bypass>,
     monitor: RouteMonitor,
     dns_guard: Option<WfpDnsGuard>,
@@ -246,7 +271,7 @@ impl Tunnel {
         device: (PacketDevice, u16, oneshot::Receiver<()>),
         config: &Config,
         interface: String,
-        targets: Vec<(IpAddr, u8)>,
+        targets: Vec<BypassTarget>,
     ) -> io::Result<Self> {
         let (device, mtu, device_released) = device;
         let monitor = RouteMonitor::new()?;
@@ -314,11 +339,15 @@ impl Tunnel {
             .filter(|row| row.owned)
             .map(|row| row.key.clone())
             .collect();
-        let desired: Vec<_> = self
-            .targets
-            .iter()
-            .map(|&(ip, prefix)| network.bypass_cidr(ip, prefix, Some(&self.interface), &excluded))
-            .collect::<io::Result<_>>()?;
+        let mut desired = Vec::new();
+        for target in &self.targets {
+            match network.bypass_cidr(target.ip, target.prefix, Some(&self.interface), &excluded) {
+                Ok(route) => desired.push(route),
+                Err(error)
+                    if !target.required && error.kind() == ErrorKind::NetworkUnreachable => {}
+                Err(error) => return Err(error),
+            }
+        }
         let mut new = Vec::new();
         for key in desired {
             let metric = network.route_metric(&key)?;
@@ -439,11 +468,12 @@ mod tests {
             strict_dns: false,
             dns_bypass_apps: Vec::new(),
             bypass_cidrs: Vec::new(),
+            auto_bypass_lan: false,
             sidecar: None,
         };
         assert_eq!(
             config.bypass_targets().await.unwrap(),
-            [("192.0.2.11".parse::<IpAddr>().unwrap(), 32)]
+            [BypassTarget { ip: "192.0.2.11".parse::<IpAddr>().unwrap(), prefix: 32, required: true }]
         );
         server.await.unwrap();
     }
@@ -486,11 +516,12 @@ mod tests {
             strict_dns: false,
             dns_bypass_apps: Vec::new(),
             bypass_cidrs: Vec::new(),
+            auto_bypass_lan: false,
             sidecar: None,
         };
         assert_eq!(
             config.bypass_targets().await.unwrap(),
-            [("2001:db8::9".parse::<IpAddr>().unwrap(), 128)]
+            [BypassTarget { ip: "2001:db8::9".parse::<IpAddr>().unwrap(), prefix: 128, required: true }]
         );
         server.await.unwrap();
     }
@@ -519,6 +550,7 @@ mod tests {
             strict_dns: false,
             dns_bypass_apps: Vec::new(),
             bypass_cidrs: Vec::new(),
+            auto_bypass_lan: false,
             sidecar: None,
         };
         let error = config.bypass_targets().await.unwrap_err();

@@ -179,7 +179,7 @@ fn save_config_draft(draft: ConfigDraft) -> Result<String, String> {
         draft.strict_dns
     );
     if draft.bypass_lan {
-        toml.push_str("bypass_cidrs = [\"10.0.0.0/8\", \"172.16.0.0/12\", \"192.168.0.0/16\"]\n");
+        toml.push_str("auto_bypass_lan = true\n");
     }
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)

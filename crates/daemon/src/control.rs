@@ -5,7 +5,7 @@ use netd_netctl::{Journal, RouteKey, WindowsNetwork};
 use netd_protocol::{Command, Diagnostics, Phase, Request, Response};
 
 use crate::core_driver::{CoreDriver, ExternalSocks5Driver, ManagedSidecarDriver};
-use crate::tunnel::{Config, Tunnel, wait_for_addresses};
+use crate::tunnel::{BypassTarget, Config, Tunnel, wait_for_addresses};
 
 pub struct Control {
     journal: Journal,
@@ -134,7 +134,7 @@ impl Control {
         &mut self,
         config: &Config,
         has_sidecar: bool,
-    ) -> io::Result<Vec<(std::net::IpAddr, u8)>> {
+    ) -> io::Result<Vec<BypassTarget>> {
         if !has_sidecar {
             return config.bypass_targets().await;
         }
@@ -155,7 +155,7 @@ impl Control {
         }
     }
 
-    async fn prepare(&mut self, config: &Config, bypass: Vec<(std::net::IpAddr, u8)>) -> io::Result<()> {
+    async fn prepare(&mut self, config: &Config, bypass: Vec<BypassTarget>) -> io::Result<()> {
         let interface = self.network.create_adapter(&mut self.journal)?;
         self.network
             .configure_addresses(&mut self.journal, &interface)?;
