@@ -22,12 +22,49 @@ pub struct SubscriptionSource {
     pub last_updated_secs: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RoutingPreferences {
+    #[serde(default = "default_true")]
+    pub strict_dns: bool,
+    #[serde(default)]
+    pub exit_lock: bool,
+    #[serde(default = "default_true")]
+    pub auto_bypass_lan: bool,
+    #[serde(default = "default_true")]
+    pub bypass_cn: bool,
+    #[serde(default)]
+    pub direct_domains: Vec<String>,
+    pub proxy_domains: Vec<String>,
+    #[serde(default)]
+    pub proxy_domains: Vec<String>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+impl Default for RoutingPreferences {
+    fn default() -> Self {
+        Self {
+            strict_dns: true,
+            exit_lock: false,
+            auto_bypass_lan: true,
+            bypass_cn: true,
+            direct_domains: Vec::new(),
+            proxy_domains: Vec::new(),
+            proxy_domains: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ProfileStore {
     pub active_id: Option<String>,
     pub nodes: Vec<NodeProfile>,
     #[serde(default)]
     pub subscriptions: Vec<SubscriptionSource>,
+    #[serde(default)]
+    pub routing: RoutingPreferences,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
@@ -176,6 +213,35 @@ pub async fn tcp_ping_ms(host: &str, port: u16, timeout: Duration) -> io::Result
     Ok(start.elapsed().as_millis() as u64)
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct PingResult {
+    pub id: String,
+    pub latency_ms: Option<u64>,
+}
+
+/// Concurrently measures TCP handshake latency for all nodes and returns
+/// results sorted fastest-first (timed-out/unreachable nodes last).
+pub async fn ping_all_nodes(nodes: &[NodeProfile], timeout: Duration) -> Vec<PingResult> {
+    let mut set = tokio::task::JoinSet::new();
+    for node in nodes {
+        let id = node.id.clone();
+        let host = node.host.clone();
+        let port = node.port;
+        set.spawn(async move {
+            let latency_ms = tcp_ping_ms(&host, port, timeout).await.ok();
+            PingResult { id, latency_ms }
+        });
+    }
+    let mut results = Vec::with_capacity(nodes.len());
+    while let Some(res) = set.join_next().await {
+        if let Ok(item) = res {
+            results.push(item);
+        }
+    }
+    results.sort_by_key(|r| r.latency_ms.unwrap_or(u64::MAX));
+    results
+}
+
 /// Renders `netd.local.toml` (and `xray.local.json` when the node requires an
 /// external sidecar core such as VLESS/Trojan/Shadowsocks).
 pub fn render_node_configs(node: &NodeProfile, opts: &RenderOptions) -> io::Result<GeneratedConfigs> {
@@ -270,6 +336,13 @@ fn build_xray_config(node: &NodeProfile, opts: &RenderOptions) -> serde_json::Va
         "ip": ["geoip:private"],
         "outboundTag": "direct"
     })];
+    if !opts.proxy_domains.is_empty() {
+        rules.push(json!({
+            "type": "field",
+            "domain": opts.proxy_domains,
+            "outboundTag": "proxy"
+        }));
+    }
     if !opts.direct_domains.is_empty() {
         rules.push(json!({
             "type": "field",
