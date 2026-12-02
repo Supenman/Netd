@@ -38,6 +38,7 @@ Source: "{#DesktopReleaseDir}\netd-desktop.exe"; DestDir: "{app}"; Flags: ignore
 Source: "..\service\install-service.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "..\service\uninstall-service.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "..\service\apply-config.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
+Source: "..\service\setup-wintun.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 

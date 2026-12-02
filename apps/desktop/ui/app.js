@@ -12,36 +12,33 @@ const txTotalEl = document.getElementById("tx-total");
 const rxTotalEl = document.getElementById("rx-total");
 const sysproxyDetailEl = document.getElementById("sysproxy-detail");
 const sysproxyInput = document.getElementById("sysproxy-input");
-const messageEl = document.getElementById("message");
-const btnStart = document.getElementById("btn-start");
-const btnStop = document.getElementById("btn-stop");
-const btnRecover = document.getElementById("btn-recover");
-const btnSpEnable = document.getElementById("btn-sp-enable");
-const btnSpDisable = document.getElementById("btn-sp-disable");
 const uwpDetailEl = document.getElementById("uwp-detail");
-const btnUwpExempt = document.getElementById("btn-uwp-exempt");
-const btnUwpRestore = document.getElementById("btn-uwp-restore");
-const cfgUpstream = document.getElementById("cfg-upstream");
-const cfgDns = document.getElementById("cfg-dns");
+const messageEl = document.getElementById("message");
+const nodeListEl = document.getElementById("node-list");
+const connListEl = document.getElementById("conn-list");
+const subInput = document.getElementById("sub-input");
 const cfgStrictDns = document.getElementById("cfg-strict-dns");
+const cfgExitLock = document.getElementById("cfg-exit-lock");
 const cfgBypassLan = document.getElementById("cfg-bypass-lan");
-const btnSaveDraft = document.getElementById("btn-save-draft");
+
+let activeTab = "overview";
+
+document.querySelectorAll(".tab").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    activeTab = btn.dataset.tab;
+    document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b === btn));
+    document.querySelectorAll(".tab-pane").forEach((p) => p.classList.toggle("active", p.id === `tab-${activeTab}`));
+    if (activeTab === "profiles") loadProfiles();
+    if (activeTab === "connections") refreshConnections();
+  });
+});
 
 function formatBytes(n) {
   const units = ["B", "KB", "MB", "GB"];
   let val = Number(n || 0);
   let idx = 0;
-  while (val >= 1024 && idx < units.length - 1) {
-    val /= 1024;
-    idx += 1;
-  }
+  while (val >= 1024 && idx < units.length - 1) { val /= 1024; idx += 1; }
   return `${val >= 10 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
-}
-
-function setBusy(busy) {
-  btnStart.disabled = busy;
-  btnStop.disabled = busy;
-  btnRecover.disabled = busy;
 }
 
 function renderPhase(phase) {
@@ -49,32 +46,23 @@ function renderPhase(phase) {
   phaseBadge.className = "badge " + (
     phase === "active" ? "badge-active" :
     phase === "idle" ? "badge-idle" :
-    phase === "offline" ? "badge-offline" :
-    "badge-busy"
+    phase === "offline" ? "badge-offline" : "badge-busy"
   );
+}
+
+function renderSysProxy(sp) {
+  sysproxyStateEl.textContent = sp.enabled ? "开" : "关";
+  sysproxyDetailEl.textContent = sp.journal_active
+    ? `已由 Netd 接管：${sp.server ?? "-"}`
+    : sp.enabled ? `外部代理生效中：${sp.server ?? "-"}` : "未接管当前用户系统代理";
 }
 
 function renderUwp(u) {
   uwpDetailEl.textContent = `UWP 回环豁免：${u.currently_exempt}/${u.total_containers}（Netd 新增 ${u.added_by_netd}）`;
 }
 
-function renderSysProxy(sp) {
-  sysproxyStateEl.textContent = sp.enabled ? "开" : "关";
-  if (sp.journal_active) {
-    sysproxyDetailEl.textContent = `已由 Netd 接管：${sp.server ?? "-"}`;
-  } else if (sp.enabled) {
-    sysproxyDetailEl.textContent = `外部代理生效中：${sp.server ?? "-"}`;
-  } else {
-    sysproxyDetailEl.textContent = "未接管当前用户系统代理";
-  }
-}
-
 async function refresh() {
-  if (!invoke) {
-    renderPhase("offline");
-    messageEl.textContent = "Tauri runtime unavailable.";
-    return;
-  }
+  if (!invoke) { renderPhase("offline"); return; }
   try {
     const diag = await invoke("netd_diagnostics");
     renderPhase(diag.phase);
@@ -91,96 +79,110 @@ async function refresh() {
     renderPhase("offline");
     messageEl.textContent = String(error);
   }
+  try { renderSysProxy(await invoke("sysproxy_status")); } catch {}
+  if (activeTab === "connections") refreshConnections();
+}
+
+async function refreshConnections() {
+  if (!invoke) return;
   try {
-    const sp = await invoke("sysproxy_status");
-    renderSysProxy(sp);
+    const conns = await invoke("netd_connections");
+    if (!conns.length) {
+      connListEl.innerHTML = '<div class="subtext">暂无连接记录</div>';
+      return;
+    }
+    connListEl.innerHTML = "";
+    for (const c of conns.slice().reverse()) {
+      const div = document.createElement("div");
+      div.className = "conn-item";
+      div.textContent = `[${c.protocol.toUpperCase()}] ${c.destination}  ${c.active ? "●" : "○"}  ↑${formatBytes(c.tx_bytes)} ↓${formatBytes(c.rx_bytes)}`;
+      connListEl.appendChild(div);
+    }
   } catch (error) {
-    sysproxyDetailEl.textContent = String(error);
+    connListEl.textContent = String(error);
   }
 }
 
-async function runAction(command) {
+async function loadProfiles() {
   if (!invoke) return;
-  setBusy(true);
   try {
-    const phase = await invoke(command);
-    renderPhase(phase);
-    await refresh();
+    const store = await invoke("profiles_list");
+    renderProfiles(store);
   } catch (error) {
     messageEl.textContent = String(error);
-  } finally {
-    setBusy(false);
   }
 }
 
-btnStart.addEventListener("click", () => runAction("netd_start"));
-btnStop.addEventListener("click", () => runAction("netd_stop"));
-btnRecover.addEventListener("click", () => runAction("netd_recover"));
-
-btnSpEnable.addEventListener("click", async () => {
-  if (!invoke) return;
-  try {
-    const sp = await invoke("sysproxy_enable", { server: sysproxyInput.value, bypass: null });
-    renderSysProxy(sp);
-  } catch (error) {
-    messageEl.textContent = String(error);
+function renderProfiles(store) {
+  if (!store.nodes || !store.nodes.length) {
+    nodeListEl.innerHTML = '<div class="subtext">暂无节点，请在上方粘贴链接导入。</div>';
+    return;
   }
-});
+  nodeListEl.innerHTML = "";
+  for (const node of store.nodes) {
+    const row = document.createElement("div");
+    row.className = "node-item" + (store.active_id === node.id ? " active" : "");
+    const info = document.createElement("div");
+    info.textContent = `${node.name} (${node.protocol} · ${node.host}:${node.port})`;
+    const btns = document.createElement("div");
+    btns.className = "row";
 
-btnSpDisable.addEventListener("click", async () => {
-  if (!invoke) return;
-  try {
-    const sp = await invoke("sysproxy_disable");
-    renderSysProxy(sp);
-  } catch (error) {
-    messageEl.textContent = String(error);
-  }
-});
+    const pingBtn = document.createElement("button");
+    pingBtn.className = "btn btn-sm";
+    pingBtn.textContent = "测速";
+    pingBtn.onclick = async () => {
+      pingBtn.textContent = "...";
+      try {
+        const ms = await invoke("profile_ping", { host: node.host, port: node.port });
+        pingBtn.textContent = `${ms}ms`;
+      } catch {
+        pingBtn.textContent = "超时";
+      }
+    };
 
-btnSaveDraft.addEventListener("click", async () => {
-  if (!invoke) return;
-  try {
-    const saved = await invoke("save_config_draft", {
-      draft: {
-        upstream: cfgUpstream.value,
-        dns_server: cfgDns.value,
-        strict_dns: cfgStrictDns.checked,
-        bypass_lan: cfgBypassLan.checked,
-      },
-    });
-    messageEl.textContent = `配置草稿已保存至 ${saved}（可用 apply-config.ps1 校验并安装）`;
-  } catch (error) {
-    messageEl.textContent = String(error);
-  }
-});
+    const useBtn = document.createElement("button");
+    useBtn.className = "btn btn-sm btn-primary";
+    useBtn.textContent = "选用";
+    useBtn.onclick = async () => {
+      try {
+        const saved = await invoke("profile_select_and_export", {
+          id: node.id,
+          strictDns: cfgStrictDns.checked,
+          exitLock: cfgExitLock.checked,
+          autoBypassLan: cfgBypassLan.checked,
+        });
+        messageEl.textContent = `已生成配置草稿 ${saved}（管理员运行 apply-config.ps1 即可生效）`;
+        loadProfiles();
+      } catch (error) {
+        messageEl.textContent = String(error);
+      }
+    };
 
-async function refreshUwp() {
-  if (!invoke) return;
-  try {
-    renderUwp(await invoke("uwp_status"));
-  } catch (error) {
-    uwpDetailEl.textContent = `UWP 状态不可用：${error}`;
+    btns.append(pingBtn, useBtn);
+    row.append(info, btns);
+    nodeListEl.appendChild(row);
   }
 }
 
-btnUwpExempt.addEventListener("click", async () => {
+document.getElementById("btn-start").onclick = () => invoke?.("netd_start").then(refresh).catch((e) => (messageEl.textContent = String(e)));
+document.getElementById("btn-stop").onclick = () => invoke?.("netd_stop").then(refresh).catch((e) => (messageEl.textContent = String(e)));
+document.getElementById("btn-recover").onclick = () => invoke?.("netd_recover").then(refresh).catch((e) => (messageEl.textContent = String(e)));
+document.getElementById("btn-sp-enable").onclick = () => invoke?.("sysproxy_enable", { server: sysproxyInput.value, bypass: null }).then(renderSysProxy).catch((e) => (messageEl.textContent = String(e)));
+document.getElementById("btn-sp-disable").onclick = () => invoke?.("sysproxy_disable").then(renderSysProxy).catch((e) => (messageEl.textContent = String(e)));
+document.getElementById("btn-uwp-exempt").onclick = () => invoke?.("uwp_exempt").then(renderUwp).catch((e) => (messageEl.textContent = String(e)));
+document.getElementById("btn-uwp-restore").onclick = () => invoke?.("uwp_restore").then(renderUwp).catch((e) => (messageEl.textContent = String(e)));
+document.getElementById("btn-import-sub").onclick = async () => {
   if (!invoke) return;
   try {
-    renderUwp(await invoke("uwp_exempt"));
+    const store = await invoke("profiles_import", { text: subInput.value });
+    subInput.value = "";
+    renderProfiles(store);
+    messageEl.textContent = `导入成功，当前共 ${store.nodes.length} 个节点`;
   } catch (error) {
     messageEl.textContent = String(error);
   }
-});
-
-btnUwpRestore.addEventListener("click", async () => {
-  if (!invoke) return;
-  try {
-    renderUwp(await invoke("uwp_restore"));
-  } catch (error) {
-    messageEl.textContent = String(error);
-  }
-});
+};
 
 refresh();
-refreshUwp();
+invoke?.("uwp_status").then(renderUwp).catch(() => {});
 setInterval(refresh, 1500);

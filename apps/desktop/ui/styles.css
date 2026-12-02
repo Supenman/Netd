@@ -122,3 +122,13 @@ pre {
 }
 
 .checks { align-items: center; justify-content: space-between; font-size: 12px; color: #cbd5e1; }
+
+.tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.tab { padding: 8px; border-radius: 8px; border: 1px solid #334155; background: #1e293b; color: #94a3b8; cursor: pointer; font-size: 13px; }
+.tab.active { background: #2563eb; border-color: #2563eb; color: #ffffff; font-weight: 600; }
+.tab-pane { display: none; flex-direction: column; gap: 12px; }
+.tab-pane.active { display: flex; }
+.textarea { resize: vertical; font-family: inherit; }
+.node-list, .conn-list { display: flex; flex-direction: column; gap: 8px; max-height: 220px; overflow-y: auto; }
+.node-item, .conn-item { background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 8px 10px; display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12px; }
+.node-item.active { border-color: #2563eb; }

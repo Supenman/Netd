@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use netd_protocol::{Command, Diagnostics, PIPE_PATH, Request, Response, request};
+use std::time::Duration;
+use netd_profiles::{ProfileStore, RenderOptions, default_store_path, render_node_configs, tcp_ping_ms};
+use netd_protocol::{Command, ConnectionEntry, Diagnostics, PIPE_PATH, Request, Response, request};
 use netd_sysproxy::{
     DEFAULT_BYPASS, ProxyState, SysProxyBackend, SysProxyJournal, WindowsSysProxy,
     default_journal_path,
@@ -219,6 +221,72 @@ fn save_config_draft(draft: ConfigDraft) -> Result<String, String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
+
+#[tauri::command]
+async fn netd_connections() -> Result<Vec<ConnectionEntry>, String> {
+    match send_command(Command::Connections).await? {
+        Response::Connections { connections } => Ok(connections),
+        Response::Error { message } => Err(message),
+        _ => Ok(Vec::new()),
+    }
+}
+
+#[tauri::command]
+fn profiles_list() -> Result<ProfileStore, String> {
+    let path = default_store_path().map_err(|e| format!("resolve profiles path: {e}"))?;
+    ProfileStore::load(&path).map_err(|e| format!("load profiles: {e}"))
+}
+
+#[tauri::command]
+fn profiles_import(text: String) -> Result<ProfileStore, String> {
+    let path = default_store_path().map_err(|e| format!("resolve profiles path: {e}"))?;
+    let mut store = ProfileStore::load(&path).map_err(|e| format!("load profiles: {e}"))?;
+    store
+        .import_text(&text)
+        .map_err(|e| format!("import nodes: {e}"))?;
+    store.save(&path).map_err(|e| format!("save profiles: {e}"))?;
+    Ok(store)
+}
+
+#[tauri::command]
+async fn profile_ping(host: String, port: u16) -> Result<u64, String> {
+    tcp_ping_ms(&host, port, Duration::from_secs(3))
+        .await
+        .map_err(|e| format!("ping failed: {e}"))
+}
+
+#[tauri::command]
+fn profile_select_and_export(id: String, strict_dns: bool, exit_lock: bool, auto_bypass_lan: bool) -> Result<String, String> {
+    let path = default_store_path().map_err(|e| format!("resolve profiles path: {e}"))?;
+    let mut store = ProfileStore::load(&path).map_err(|e| format!("load profiles: {e}"))?;
+    let node = store
+        .nodes
+        .iter()
+        .find(|n| n.id == id)
+        .cloned()
+        .ok_or_else(|| "node not found".to_owned())?;
+    store.active_id = Some(id);
+    store.save(&path).map_err(|e| format!("save profiles: {e}"))?;
+
+    let opts = RenderOptions {
+        strict_dns,
+        exit_lock,
+        auto_bypass_lan,
+        ..RenderOptions::default()
+    };
+    let rendered = render_node_configs(&node, &opts).map_err(|e| format!("render config: {e}"))?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| "profiles path has no parent".to_owned())?;
+    let toml_path = dir.join("netd.draft.toml");
+    fs::write(&toml_path, &rendered.netd_toml).map_err(|e| format!("write netd.draft.toml: {e}"))?;
+    if let Some(xray_json) = rendered.xray_json {
+        fs::write(dir.join("xray.draft.json"), xray_json)
+            .map_err(|e| format!("write xray.draft.json: {e}"))?;
+    }
+    Ok(toml_path.to_string_lossy().into_owned())
+}
+
 fn show_or_create_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
@@ -275,6 +343,11 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             netd_status,
             netd_diagnostics,
+            netd_connections,
+            profiles_list,
+            profiles_import,
+            profile_ping,
+            profile_select_and_export,
             netd_start,
             netd_stop,
             netd_recover,

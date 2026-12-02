@@ -13,80 +13,73 @@
       <span id="phase-badge" class="badge badge-idle">offline</span>
     </header>
 
-    <section class="metrics">
-      <div class="metric">
-        <span class="label">运行时间</span>
-        <strong id="uptime">0s</strong>
-      </div>
-      <div class="metric">
-        <span class="label">旁路路由</span>
-        <strong id="bypasses">0</strong>
-      </div>
-      <div class="metric">
-        <span class="label">待清理日志</span>
-        <strong id="journal">0</strong>
-      </div>
-      <div class="metric">
-        <span class="label">严格 DNS</span>
-        <strong id="strict-dns">关</strong>
-      </div>
-      <div class="metric">
-        <span class="label">内核重启</span>
-        <strong id="restarts">0</strong>
-      </div>
-      <div class="metric">
-        <span class="label">系统代理</span>
-        <strong id="sysproxy-state">关</strong>
-      </div>
-      <div class="metric">
-        <span class="label">引擎 / 会话</span>
-        <strong id="engine-sessions">-</strong>
-      </div>
-      <div class="metric">
-        <span class="label">上行总计</span>
-        <strong id="tx-total">0 B</strong>
-      </div>
-      <div class="metric">
-        <span class="label">下行总计</span>
-        <strong id="rx-total">0 B</strong>
-      </div>
-    </section>
+    <nav class="tabs">
+      <button class="tab active" data-tab="overview">总览</button>
+      <button class="tab" data-tab="profiles">节点与订阅</button>
+      <button class="tab" data-tab="connections">实时连接</button>
+    </nav>
 
-    <section class="actions">
-      <button id="btn-start" class="btn btn-primary">启动隧道</button>
-      <button id="btn-stop" class="btn">停止隧道</button>
-      <button id="btn-recover" class="btn btn-warn">手动恢复</button>
-    </section>
+    <div id="tab-overview" class="tab-pane active">
+      <section class="metrics">
+        <div class="metric"><span class="label">运行时间</span><strong id="uptime">0s</strong></div>
+        <div class="metric"><span class="label">旁路路由</span><strong id="bypasses">0</strong></div>
+        <div class="metric"><span class="label">待清理日志</span><strong id="journal">0</strong></div>
+        <div class="metric"><span class="label">严格 DNS</span><strong id="strict-dns">关</strong></div>
+        <div class="metric"><span class="label">内核重启</span><strong id="restarts">0</strong></div>
+        <div class="metric"><span class="label">系统代理</span><strong id="sysproxy-state">关</strong></div>
+        <div class="metric"><span class="label">引擎 / 会话</span><strong id="engine-sessions">-</strong></div>
+        <div class="metric"><span class="label">上行总计</span><strong id="tx-total">0 B</strong></div>
+        <div class="metric"><span class="label">下行总计</span><strong id="rx-total">0 B</strong></div>
+      </section>
 
-    <section class="card">
-      <div class="label">用户会话系统代理（WinINet 独立隔离）</div>
-      <div class="row">
-        <input id="sysproxy-input" class="input" type="text" placeholder="127.0.0.1:10808" value="127.0.0.1:10808" />
-        <button id="btn-sp-enable" class="btn btn-sm">启用</button>
-        <button id="btn-sp-disable" class="btn btn-sm">还原</button>
-      </div>
-      <div id="sysproxy-detail" class="subtext">未接管当前用户系统代理</div>
-      <div class="row checks">
-        <span id="uwp-detail" class="subtext">UWP 回环豁免：未检测</span>
+      <section class="actions">
+        <button id="btn-start" class="btn btn-primary">启动隧道</button>
+        <button id="btn-stop" class="btn">停止隧道</button>
+        <button id="btn-recover" class="btn btn-warn">手动恢复</button>
+      </section>
+
+      <section class="card">
+        <div class="label">用户会话系统代理（WinINet 独立隔离）</div>
         <div class="row">
-          <button id="btn-uwp-exempt" class="btn btn-sm">豁免 UWP</button>
-          <button id="btn-uwp-restore" class="btn btn-sm">撤销</button>
+          <input id="sysproxy-input" class="input" type="text" placeholder="127.0.0.1:10808" value="127.0.0.1:10808" />
+          <button id="btn-sp-enable" class="btn btn-sm">启用</button>
+          <button id="btn-sp-disable" class="btn btn-sm">还原</button>
         </div>
-      </div>
-    </section>
+        <div id="sysproxy-detail" class="subtext">未接管当前用户系统代理</div>
+        <div class="row checks">
+          <span id="uwp-detail" class="subtext">UWP 回环豁免：未检测</span>
+          <div class="row">
+            <button id="btn-uwp-exempt" class="btn btn-sm">豁免 UWP</button>
+            <button id="btn-uwp-restore" class="btn btn-sm">撤销</button>
+          </div>
+        </div>
+      </section>
+    </div>
 
-    <section class="card">
-      <div class="label">配置草稿生成（保存后用管理员运行 apply-config.ps1 生效）</div>
-      <div class="row">
-        <input id="cfg-upstream" class="input" type="text" placeholder="SOCKS5 IP:Port (如 192.168.1.2:1080)" />
-        <input id="cfg-dns" class="input" type="text" value="1.1.1.1" placeholder="DNS IP" />
-      </div>
-      <div class="row checks">
-        <label><input id="cfg-strict-dns" type="checkbox" checked /> 严格防 DNS 泄漏</label>
-        <label><input id="cfg-bypass-lan" type="checkbox" checked /> 局域网直连旁路</label>
-        <button id="btn-save-draft" class="btn btn-sm">导出草稿</button>
-      </div>
-    </section>
+    <div id="tab-profiles" class="tab-pane">
+      <section class="card">
+        <div class="label">导入节点链接或 Base64 订阅（支持 socks5 / vless / trojan / ss）</div>
+        <textarea id="sub-input" class="input textarea" rows="3" placeholder="粘贴单条节点 URI、多行 URI 或 Base64 订阅文本..."></textarea>
+        <div class="row checks">
+          <label><input id="cfg-strict-dns" type="checkbox" checked /> 严格 DNS</label>
+          <label><input id="cfg-exit-lock" type="checkbox" /> 出口锁定</label>
+          <label><input id="cfg-bypass-lan" type="checkbox" checked /> 内网直连</label>
+          <button id="btn-import-sub" class="btn btn-sm btn-primary">导入</button>
+        </div>
+      </section>
+      <section id="node-list" class="node-list">
+        <div class="subtext">暂无节点，请在上方粘贴链接导入。</div>
+      </section>
+    </div>
+
+    <div id="tab-connections" class="tab-pane">
+      <section class="card">
+        <div class="label">最近 64 条转发连接</div>
+        <div id="conn-list" class="conn-list">
+          <div class="subtext">暂无连接记录</div>
+        </div>
+      </section>
+    </div>
 
     <section class="status-box">
       <div class="label">最近状态 / 错误</div>
