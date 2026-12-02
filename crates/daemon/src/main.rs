@@ -1,4 +1,5 @@
 mod control;
+mod core_driver;
 mod events;
 mod forwarder;
 mod ipc;

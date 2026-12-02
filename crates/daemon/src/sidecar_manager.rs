@@ -59,6 +59,7 @@ impl SidecarConfig {
 pub struct SidecarSupervisor {
     protected_dir: PathBuf,
     config: SidecarConfig,
+    manifest_name: String,
     process: SidecarProcess,
     restart_times: VecDeque<Instant>,
     total_restarts: u32,
@@ -67,10 +68,11 @@ pub struct SidecarSupervisor {
 impl SidecarSupervisor {
     pub fn start(protected_dir: PathBuf, config: SidecarConfig) -> io::Result<Self> {
         config.validate()?;
-        let process = spawn_verified(&protected_dir, &config)?;
+        let (manifest_name, process) = spawn_verified(&protected_dir, &config)?;
         Ok(Self {
             protected_dir,
             config,
+            manifest_name,
             process,
             restart_times: VecDeque::new(),
             total_restarts: 0,
@@ -102,10 +104,16 @@ impl SidecarSupervisor {
             "sidecar process {} exited unexpectedly; restarting in place",
             self.process.pid()
         );
-        self.process = spawn_verified(&self.protected_dir, &self.config)?;
+        let (manifest_name, process) = spawn_verified(&self.protected_dir, &self.config)?;
+        self.manifest_name = manifest_name;
+        self.process = process;
         self.restart_times.push_back(now);
         self.total_restarts = self.total_restarts.saturating_add(1);
         Ok(())
+    }
+
+    pub fn manifest_name(&self) -> &str {
+        &self.manifest_name
     }
 
     pub fn restarts(&self) -> u32 {
@@ -117,7 +125,10 @@ impl SidecarSupervisor {
     }
 }
 
-fn spawn_verified(protected_dir: &Path, config: &SidecarConfig) -> io::Result<SidecarProcess> {
+fn spawn_verified(
+    protected_dir: &Path,
+    config: &SidecarConfig,
+) -> io::Result<(String, SidecarProcess)> {
     let manifest_path = protected_dir.join(&config.manifest);
     let manifest = SidecarManifest::read(&manifest_path)?;
     let verified = verify_binary(protected_dir, &manifest)?;
@@ -126,13 +137,14 @@ fn spawn_verified(protected_dir: &Path, config: &SidecarConfig) -> io::Result<Si
         .parent()
         .unwrap_or(protected_dir)
         .to_path_buf();
-    SidecarProcess::spawn_restricted(
+    let process = SidecarProcess::spawn_restricted(
         &verified,
         &SpawnConfig {
             args: config.args.clone(),
             working_dir,
         },
-    )
+    )?;
+    Ok((manifest.name, process))
 }
 
 #[cfg(test)]

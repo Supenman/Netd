@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use netd_netctl::{Journal, RouteKey, WindowsNetwork};
 use netd_protocol::{Command, Diagnostics, Phase, Request, Response};
 
-use crate::sidecar_manager::SidecarSupervisor;
+use crate::core_driver::{CoreDriver, ExternalSocks5Driver, ManagedSidecarDriver};
 use crate::tunnel::{Config, Tunnel, wait_for_addresses};
 
 pub struct Control {
@@ -12,7 +12,7 @@ pub struct Control {
     network: WindowsNetwork,
     config: PathBuf,
     tunnel: Option<Tunnel>,
-    sidecar: Option<SidecarSupervisor>,
+    driver: Option<Box<dyn CoreDriver>>,
     last_error: Option<String>,
 }
 
@@ -23,7 +23,7 @@ impl Control {
             network: WindowsNetwork::new(path.with_file_name("wintun.dll")),
             config: path.with_file_name("netd.local.toml"),
             tunnel: None,
-            sidecar: None,
+            driver: None,
             last_error: None,
         };
         control.recover().await?;
@@ -77,7 +77,8 @@ impl Control {
             pending_journal_changes: self.journal.pending_changes(),
             last_error: self.last_error.clone(),
             strict_dns,
-            sidecar_restarts: self.sidecar.as_ref().map_or(0, SidecarSupervisor::restarts),
+            sidecar_restarts: self.driver.as_ref().map_or(0, |d| d.restarts()),
+            engine: self.driver.as_ref().map(|d| d.engine_name().to_owned()),
         }
     }
 
@@ -91,19 +92,23 @@ impl Control {
             ));
         }
         let config = Config::read(&self.config)?;
-        if let Some(sidecar_cfg) = config.sidecar.clone() {
+        let driver: Box<dyn CoreDriver> = if let Some(sidecar_cfg) = config.sidecar.clone() {
             let protected_dir = self
                 .config
                 .parent()
                 .ok_or_else(|| io::Error::other("Netd configuration has no parent directory"))?
                 .to_path_buf();
-            self.sidecar = Some(SidecarSupervisor::start(protected_dir, sidecar_cfg)?);
-        }
-        let bypass = match self.probe_upstream_with_retry(&config).await {
+            Box::new(ManagedSidecarDriver::start(protected_dir, sidecar_cfg)?)
+        } else {
+            Box::new(ExternalSocks5Driver)
+        };
+        let has_sidecar = config.sidecar.is_some();
+        self.driver = Some(driver);
+        let bypass = match self.probe_upstream_with_retry(&config, has_sidecar).await {
             Ok(bypass) => bypass,
             Err(error) => {
-                if let Some(sidecar) = self.sidecar.take() {
-                    sidecar.stop();
+                if let Some(driver) = self.driver.take() {
+                    driver.stop();
                 }
                 return Err(error);
             }
@@ -121,8 +126,12 @@ impl Control {
         Ok(())
     }
 
-    async fn probe_upstream_with_retry(&mut self, config: &Config) -> io::Result<Vec<std::net::IpAddr>> {
-        if self.sidecar.is_none() {
+    async fn probe_upstream_with_retry(
+        &mut self,
+        config: &Config,
+        has_sidecar: bool,
+    ) -> io::Result<Vec<std::net::IpAddr>> {
+        if !has_sidecar {
             return config.bypass_addresses().await;
         }
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
@@ -130,8 +139,8 @@ impl Control {
             match config.bypass_addresses().await {
                 Ok(bypass) => return Ok(bypass),
                 Err(error) => {
-                    if let Some(sidecar) = &mut self.sidecar {
-                        sidecar.maintain()?;
+                    if let Some(driver) = &mut self.driver {
+                        driver.maintain()?;
                     }
                     if tokio::time::Instant::now() >= deadline {
                         return Err(error);
@@ -181,11 +190,11 @@ impl Control {
         let Some(tunnel) = &mut self.tunnel else {
             return;
         };
-        let sidecar_result = match &mut self.sidecar {
-            Some(sidecar) => sidecar.maintain(),
+        let driver_result = match &mut self.driver {
+            Some(driver) => driver.maintain(),
             None => Ok(()),
         };
-        let result = if let Err(error) = sidecar_result {
+        let result = if let Err(error) = driver_result {
             Err(error)
         } else if tunnel.failed() {
             Err(io::Error::other("TUN forwarder exited"))
@@ -207,8 +216,8 @@ impl Control {
         if let Some(tunnel) = self.tunnel.take() {
             tunnel.stop().await;
         }
-        if let Some(sidecar) = self.sidecar.take() {
-            sidecar.stop();
+        if let Some(driver) = self.driver.take() {
+            driver.stop();
         }
         let report = self.journal.restore(&mut self.network)?;
         if report.remaining != 0 {
