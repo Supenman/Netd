@@ -237,3 +237,46 @@ chkAutostart.onchange = async () => {
   }
 };
 invoke?.("autostart_status").then((v) => (chkAutostart.checked = Boolean(v))).catch(() => {});
+
+async function refreshEnv() {
+  if (!invoke) return;
+  try {
+    const env = await invoke("environment_status");
+    const bar = document.getElementById("onboarding-bar");
+    const btnW = document.getElementById("btn-setup-wintun");
+    const btnX = document.getElementById("btn-setup-xray");
+    btnW.style.display = env.wintun_ready ? "none" : "";
+    btnX.style.display = env.xray_ready ? "none" : "";
+    bar.style.display = (!env.wintun_ready || !env.xray_ready) ? "flex" : "none";
+  } catch {}
+}
+
+document.getElementById("btn-setup-wintun").onclick = async () => {
+  messageEl.textContent = "正在提权安装官方 Wintun 0.14.1...";
+  try { messageEl.textContent = await invoke("setup_component_elevated", { component: "wintun" }); refreshEnv(); }
+  catch (e) { messageEl.textContent = String(e); }
+};
+
+document.getElementById("btn-setup-xray").onclick = async () => {
+  messageEl.textContent = "正在提权安装官方 Xray-core (MPL-2.0)...";
+  try { messageEl.textContent = await invoke("setup_component_elevated", { component: "xray" }); refreshEnv(); }
+  catch (e) { messageEl.textContent = String(e); }
+};
+
+document.getElementById("btn-refresh-subs").onclick = async () => {
+  messageEl.textContent = "正在刷新已保存的订阅...";
+  try {
+    const store = await invoke("subscriptions_refresh_all");
+    renderProfiles(store);
+    messageEl.textContent = `订阅已刷新，共 ${store.nodes.length} 个节点`;
+  } catch (e) { messageEl.textContent = String(e); }
+};
+
+document.getElementById("btn-export-bundle").onclick = async () => {
+  try {
+    const out = await invoke("export_support_bundle");
+    messageEl.textContent = `脱敏排障报告已导出至 ${out}`;
+  } catch (e) { messageEl.textContent = String(e); }
+};
+
+refreshEnv();

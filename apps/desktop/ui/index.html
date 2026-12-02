@@ -16,6 +16,14 @@
       </div>
     </header>
 
+    <section id="onboarding-bar" class="card" style="display:none">
+      <div class="label">首次环境向导（缺失组件一键补齐）</div>
+      <div class="row">
+        <button id="btn-setup-wintun" class="btn btn-sm">安装 Wintun</button>
+        <button id="btn-setup-xray" class="btn btn-sm">安装 Xray-core</button>
+      </div>
+    </section>
+
     <nav class="tabs">
       <button class="tab active" data-tab="overview">总览</button>
       <button class="tab" data-tab="profiles">节点与订阅</button>
@@ -74,6 +82,7 @@
       <div class="row">
         <input id="sub-url-input" class="input" type="text" placeholder="或输入订阅链接 https://..." />
         <button id="btn-fetch-sub" class="btn btn-sm">拉取</button>
+        <button id="btn-refresh-subs" class="btn btn-sm">刷新订阅</button>
       </div>
       <div class="row">
         <button id="btn-ping-all" class="btn btn-sm">全部测速</button>
@@ -94,7 +103,10 @@
     </div>
 
     <section class="status-box">
-      <div class="label">最近状态 / 错误</div>
+      <div class="row checks">
+        <span class="label">最近状态 / 错误</span>
+        <button id="btn-export-bundle" class="btn btn-sm">导出排障报告</button>
+      </div>
       <pre id="message">等待连接 NetdService...</pre>
     </section>
   </main>

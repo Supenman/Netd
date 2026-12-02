@@ -233,6 +233,111 @@ async fn netd_connections() -> Result<Vec<ConnectionEntry>, String> {
 }
 
 
+
+#[derive(Debug, Serialize)]
+struct EnvironmentStatus {
+    wintun_ready: bool,
+    xray_ready: bool,
+    config_ready: bool,
+}
+
+#[tauri::command]
+fn environment_status() -> EnvironmentStatus {
+    let data = PathBuf::from(r"C:\ProgramData\Netd");
+    EnvironmentStatus {
+        wintun_ready: data.join("wintun.dll").is_file(),
+        xray_ready: data.join("sidecars").join("xray.exe").is_file()
+            && data.join("sidecars").join("xray.manifest.json").is_file(),
+        config_ready: data.join("netd.local.toml").is_file(),
+    }
+}
+
+#[tauri::command]
+fn setup_component_elevated(component: String) -> Result<String, String> {
+    let script_name = match component.as_str() {
+        "wintun" => "setup-wintun.ps1",
+        "xray" => "setup-xray.ps1",
+        _ => return Err("unknown component; expected wintun or xray".to_owned()),
+    };
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Netd"));
+    let script = exe_dir.join("scripts").join(script_name);
+    if !script.exists() {
+        return Err(format!("未找到安装脚本：{}", script.display()));
+    }
+    let ps_args = format!(
+        "-NoProfile -ExecutionPolicy Bypass -File \"{}\"",
+        script.display()
+    );
+    let escaped = ps_args.replace('\'', "''");
+    let cmd = format!(
+        "$p = Start-Process powershell.exe -Verb RunAs -PassThru -Wait -ArgumentList '{escaped}'; exit $p.ExitCode"
+    );
+    let status = StdCommand::new("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &cmd])
+        .status()
+        .map_err(|e| format!("launch setup helper failed: {e}"))?;
+    if status.success() {
+        Ok(format!("{component} 安装并校验完成"))
+    } else {
+        Err(format!("{component} 安装取消或失败"))
+    }
+}
+
+#[tauri::command]
+fn subscriptions_refresh_all() -> Result<ProfileStore, String> {
+    let path = default_store_path().map_err(|e| format!("resolve profiles path: {e}"))?;
+    let mut store = ProfileStore::load(&path).map_err(|e| format!("load profiles: {e}"))?;
+    let urls: Vec<(String, String)> = store
+        .subscriptions
+        .iter()
+        .map(|s| (s.name.clone(), s.url.clone()))
+        .collect();
+    if urls.is_empty() {
+        return Err("尚未保存任何订阅链接".to_owned());
+    }
+    for (name, url) in urls {
+        let body = fetch_subscription_url(&url).map_err(|e| format!("拉取 {name} 失败: {e}"))?;
+        store
+            .import_text(&body)
+            .map_err(|e| format!("解析 {name} 失败: {e}"))?;
+        let _ = store.upsert_subscription(&name, &url);
+    }
+    store.save(&path).map_err(|e| format!("save profiles: {e}"))?;
+    Ok(store)
+}
+
+#[tauri::command]
+async fn export_support_bundle() -> Result<String, String> {
+    let env_status = environment_status();
+    let diag = netd_diagnostics().await.ok();
+    let conns = netd_connections().await.unwrap_or_default();
+    let sp = read_sysproxy_status().ok();
+    let uwp = netd_sysproxy::uwp::default_uwp_journal_path()
+        .ok()
+        .and_then(|p| netd_sysproxy::uwp::status(&p).ok());
+
+    let bundle = serde_json::json!({
+        "app_version": env!("CARGO_PKG_VERSION"),
+        "environment": env_status,
+        "diagnostics": diag,
+        "connections_count": conns.len(),
+        "sysproxy": sp,
+        "uwp_loopback": uwp,
+    });
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .ok_or_else(|| "LOCALAPPDATA is not set".to_owned())?;
+    let dir = base.join("Netd");
+    fs::create_dir_all(&dir).map_err(|e| format!("create dir: {e}"))?;
+    let out = dir.join("netd-support-bundle.json");
+    let text = serde_json::to_string_pretty(&bundle).map_err(|e| format!("serialize: {e}"))?;
+    fs::write(&out, text).map_err(|e| format!("write support bundle: {e}"))?;
+    Ok(out.to_string_lossy().into_owned())
+}
+
 #[tauri::command]
 fn profiles_import_url(url: String) -> Result<ProfileStore, String> {
     let body = fetch_subscription_url(&url).map_err(|e| format!("fetch subscription: {e}"))?;
@@ -241,6 +346,7 @@ fn profiles_import_url(url: String) -> Result<ProfileStore, String> {
     store
         .import_text(&body)
         .map_err(|e| format!("parse subscription: {e}"))?;
+    let _ = store.upsert_subscription("", &url);
     store.save(&path).map_err(|e| format!("save profiles: {e}"))?;
     Ok(store)
 }
@@ -471,7 +577,11 @@ fn main() {
             netd_connections,
             profiles_list,
             profiles_import,
+            environment_status,
+            setup_component_elevated,
             profiles_import_url,
+            subscriptions_refresh_all,
+            export_support_bundle,
             autostart_status,
             autostart_set,
             profile_ping,
