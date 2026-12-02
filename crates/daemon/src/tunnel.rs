@@ -27,6 +27,8 @@ pub struct Config {
     password: Option<String>,
     #[serde(default)]
     strict_dns: bool,
+    #[serde(default)]
+    dns_bypass_apps: Vec<String>,
     pub sidecar: Option<SidecarConfig>,
 }
 
@@ -68,6 +70,14 @@ impl Config {
         }
         if let Some(sidecar) = &self.sidecar {
             sidecar.validate()?;
+        }
+        for app in &self.dns_bypass_apps {
+            if !Path::new(app).is_absolute() {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "dns_bypass_apps entries must be absolute executable paths",
+                ));
+            }
         }
         if self.upstream.port() == 0
             || self.upstream.ip().is_unspecified()
@@ -126,6 +136,10 @@ impl Config {
 
     pub fn strict_dns(&self) -> bool {
         self.strict_dns
+    }
+
+    pub fn dns_bypass_apps(&self) -> &[String] {
+        &self.dns_bypass_apps
     }
 
 }
@@ -209,9 +223,9 @@ impl Tunnel {
         self.forwarder.traffic()
     }
 
-    pub fn enable_strict_dns(&mut self) -> io::Result<()> {
+    pub fn enable_strict_dns(&mut self, bypass_apps: &[String]) -> io::Result<()> {
         if self.dns_guard.is_none() {
-            self.dns_guard = Some(WfpDnsGuard::enable(&self.interface)?);
+            self.dns_guard = Some(WfpDnsGuard::enable(&self.interface, bypass_apps)?);
         }
         Ok(())
     }
@@ -362,6 +376,7 @@ mod tests {
             username: None,
             password: None,
             strict_dns: false,
+            dns_bypass_apps: Vec::new(),
             sidecar: None,
         };
         assert_eq!(
@@ -407,6 +422,7 @@ mod tests {
             username: Some("bob".to_owned()),
             password: Some("pwd".to_owned()),
             strict_dns: false,
+            dns_bypass_apps: Vec::new(),
             sidecar: None,
         };
         assert_eq!(
@@ -438,6 +454,7 @@ mod tests {
             username: None,
             password: None,
             strict_dns: false,
+            dns_bypass_apps: Vec::new(),
             sidecar: None,
         };
         let error = config.bypass_addresses().await.unwrap_err();

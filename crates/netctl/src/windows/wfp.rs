@@ -1,17 +1,20 @@
+use std::ffi::c_void;
 use std::io;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::{
     Foundation::HANDLE,
     NetworkManagement::WindowsFilteringPlatform::{
-        FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_CONDITION_VALUE0,
-        FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET, FWP_UINT8, FWP_UINT16,
-        FWP_UINT32, FWP_UINT64, FWP_VALUE0, FWP_VALUE0_0, FWPM_ACTION0, FWPM_CONDITION_FLAGS,
+        FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE,
+        FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0,
+        FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET, FWP_UINT8, FWP_UINT16, FWP_UINT32, FWP_UINT64,
+        FWP_VALUE0, FWP_VALUE0_0, FWPM_ACTION0, FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_FLAGS,
         FWPM_CONDITION_IP_LOCAL_INTERFACE, FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0,
         FWPM_FILTER0, FWPM_FILTER_CONDITION0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
         FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0,
-        FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmSubLayerAdd0,
-        FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
+        FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFreeMemory0,
+        FwpmGetAppIdFromFileName0, FwpmSubLayerAdd0, FwpmTransactionAbort0,
+        FwpmTransactionBegin0, FwpmTransactionCommit0,
     },
     System::{Com::CoCreateGuid, Rpc::RPC_C_AUTHN_DEFAULT},
 };
@@ -38,7 +41,7 @@ pub struct WfpDnsGuard {
 unsafe impl Send for WfpDnsGuard {}
 
 impl WfpDnsGuard {
-    pub fn enable(interface_guid: &str) -> io::Result<Self> {
+    pub fn enable(interface_guid: &str, bypass_apps: &[String]) -> io::Result<Self> {
         let luid = ip::luid(interface_guid)?;
         // SAFETY: Value is the u64 representation of NET_LUID_LH.
         let mut tun_luid: u64 = unsafe { luid.Value };
@@ -119,7 +122,25 @@ impl WfpDnsGuard {
                     &mut permit_loopback,
                 )?;
 
-                // 3. Block all other outbound port-53 DNS traffic (SMHNR leak guard).
+                // 3. Permit explicitly configured per-app DNS bypass executables.
+                for app_path in bypass_apps {
+                    let app_id = AppIdBlob::from_path(app_path)?;
+                    let mut permit_app = [
+                        cond_remote_port(DNS_PORT),
+                        cond_app_id(app_id.as_ptr()),
+                    ];
+                    add_filter(
+                        guard.engine,
+                        layer,
+                        sublayer_key,
+                        "Netd Permit App DNS Bypass",
+                        FWP_ACTION_PERMIT,
+                        WEIGHT_PERMIT,
+                        &mut permit_app,
+                    )?;
+                }
+
+                // 4. Block all other outbound port-53 DNS traffic (SMHNR leak guard).
                 let mut block_other = [cond_remote_port(DNS_PORT)];
                 add_filter(
                     guard.engine,
@@ -253,4 +274,45 @@ fn check_wfp(status: u32) -> io::Result<()> {
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain([0]).collect()
+}
+
+struct AppIdBlob(*mut FWP_BYTE_BLOB);
+
+impl AppIdBlob {
+    fn from_path(path: &str) -> io::Result<Self> {
+        let wide_path = wide(path);
+        let mut blob: *mut FWP_BYTE_BLOB = null_mut();
+        // SAFETY: wide_path is NUL-terminated and blob receives WFP-allocated memory.
+        check_wfp(unsafe { FwpmGetAppIdFromFileName0(wide_path.as_ptr(), &mut blob) })?;
+        if blob.is_null() {
+            return Err(io::Error::other("FwpmGetAppIdFromFileName0 returned null"));
+        }
+        Ok(Self(blob))
+    }
+
+    fn as_ptr(&self) -> *mut FWP_BYTE_BLOB {
+        self.0
+    }
+}
+
+impl Drop for AppIdBlob {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            let mut ptr: *mut c_void = self.0.cast();
+            // SAFETY: pointer was allocated by FwpmGetAppIdFromFileName0.
+            unsafe { FwpmFreeMemory0(&mut ptr) };
+            self.0 = null_mut();
+        }
+    }
+}
+
+fn cond_app_id(blob: *mut FWP_BYTE_BLOB) -> FWPM_FILTER_CONDITION0 {
+    FWPM_FILTER_CONDITION0 {
+        fieldKey: FWPM_CONDITION_ALE_APP_ID,
+        matchType: FWP_MATCH_EQUAL,
+        conditionValue: FWP_CONDITION_VALUE0 {
+            r#type: FWP_BYTE_BLOB_TYPE,
+            Anonymous: FWP_CONDITION_VALUE0_0 { byteBlob: blob },
+        },
+    }
 }

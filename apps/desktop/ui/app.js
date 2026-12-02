@@ -7,6 +7,9 @@ const journalEl = document.getElementById("journal");
 const strictDnsEl = document.getElementById("strict-dns");
 const restartsEl = document.getElementById("restarts");
 const sysproxyStateEl = document.getElementById("sysproxy-state");
+const engineSessionsEl = document.getElementById("engine-sessions");
+const txTotalEl = document.getElementById("tx-total");
+const rxTotalEl = document.getElementById("rx-total");
 const sysproxyDetailEl = document.getElementById("sysproxy-detail");
 const sysproxyInput = document.getElementById("sysproxy-input");
 const messageEl = document.getElementById("message");
@@ -15,6 +18,17 @@ const btnStop = document.getElementById("btn-stop");
 const btnRecover = document.getElementById("btn-recover");
 const btnSpEnable = document.getElementById("btn-sp-enable");
 const btnSpDisable = document.getElementById("btn-sp-disable");
+
+function formatBytes(n) {
+  const units = ["B", "KB", "MB", "GB"];
+  let val = Number(n || 0);
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  return `${val >= 10 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
+}
 
 function setBusy(busy) {
   btnStart.disabled = busy;
@@ -57,6 +71,9 @@ async function refresh() {
     journalEl.textContent = String(diag.pending_journal_changes);
     strictDnsEl.textContent = diag.strict_dns ? "开" : "关";
     restartsEl.textContent = String(diag.sidecar_restarts ?? 0);
+    engineSessionsEl.textContent = `${diag.engine || "-"} (${diag.active_sessions ?? 0})`;
+    txTotalEl.textContent = formatBytes(diag.tx_bytes);
+    rxTotalEl.textContent = formatBytes(diag.rx_bytes);
     messageEl.textContent = diag.last_error || "NetdService 正常在线";
   } catch (error) {
     renderPhase("offline");
