@@ -1,0 +1,61 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  workspace:
+    name: Build, Test & License Gate (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: License gate (forbid GPL/AGPL crates)
+        shell: pwsh
+        run: |
+          $meta = cargo metadata --format-version 1 --locked | ConvertFrom-Json
+          $forbidden = @()
+          foreach ($pkg in $meta.packages) {
+            $lic = [string]$pkg.license
+            if ($lic -match '\bA?GPL\b') {
+              $forbidden += "$($pkg.name) $($pkg.version) ($lic)"
+            }
+          }
+          if ($forbidden.Count -gt 0) {
+            Write-Error ("Forbidden copyleft dependencies detected:`n" + ($forbidden -join "`n"))
+            exit 1
+          }
+          Write-Host "License gate passed: $($meta.packages.Count) packages verified, 0 GPL/AGPL crates."
+
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace --target x86_64-pc-windows-msvc --locked
+
+      - name: Build release binaries
+        run: cargo build --workspace --release --target x86_64-pc-windows-msvc --locked
+
+      - name: Verify Phase 2 desktop shell compiles
+        run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
+
+      - name: Upload release binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: netd-windows-x64
+          path: |
+            target/x86_64-pc-windows-msvc/release/netd.exe
+            target/x86_64-pc-windows-msvc/release/netd-cli.exe
+            target/x86_64-pc-windows-msvc/release/netd-sysproxy.exe
+            LICENSE
+            THIRD_PARTY_NOTICES.md
