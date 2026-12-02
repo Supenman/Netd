@@ -395,6 +395,14 @@ impl Tunnel {
         Ok(())
     }
 
+    pub fn trigger_route_refresh(&mut self) {
+        let now = Instant::now();
+        self.refresh = Some(Refresh {
+            since: now,
+            due: now + ROUTE_DEBOUNCE,
+        });
+    }
+
     pub fn refresh_routes(
         &mut self,
         network: &mut WindowsNetwork,

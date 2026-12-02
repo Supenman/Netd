@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use netd_protocol::{PIPE_CLIENT_ACCESS, Request, Response, read_frame, write_frame};
 use tokio::io::AsyncReadExt;
+use tokio::sync::watch;
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use windows_sys::Win32::Foundation::ERROR_PIPE_NOT_CONNECTED;
 
@@ -29,6 +30,7 @@ pub async fn serve(
     path: &str,
     control: &mut Control,
     login: Login,
+    mut power_resume: Option<watch::Receiver<()>>,
     ready: impl FnOnce() -> io::Result<()>,
     shutdown: impl Future<Output = io::Result<()>>,
 ) -> io::Result<()> {
@@ -53,6 +55,12 @@ pub async fn serve(
                     sid = updated;
                 }
             }
+            Ok(()) = async {
+                match &mut power_resume {
+                    Some(rx) => rx.changed().await.map_err(|_| ()),
+                    None => std::future::pending().await,
+                }
+            } => control.notify_power_resume(),
             _ = network.tick(), if control.needs_maintenance() => control.maintain().await,
             result = pipe.connect() => {
                 result?;
@@ -148,6 +156,7 @@ mod tests {
                 &server_path,
                 &mut control,
                 Login::Process,
+                None,
                 || {
                     ready
                         .send(())

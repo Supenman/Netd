@@ -196,6 +196,13 @@ impl Control {
         self.journal.activate()
     }
 
+    pub fn notify_power_resume(&mut self) {
+        if let Some(tunnel) = &mut self.tunnel {
+            log::warn!("system resumed from sleep; scheduling underlay bypass route refresh");
+            tunnel.trigger_route_refresh();
+        }
+    }
+
     pub fn needs_maintenance(&self) -> bool {
         self.tunnel.is_some()
     }

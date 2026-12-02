@@ -72,6 +72,7 @@ fn run_console() -> io::Result<()> {
             let mut ctrl_c = tokio::signal::windows::ctrl_c()?;
             run(
                 Login::Process,
+                None,
                 || {
                     println!("Netd listening on {PIPE_PATH}");
                     Ok(())
@@ -87,6 +88,7 @@ fn run_console() -> io::Result<()> {
 
 async fn run(
     login: Login,
+    power_resume: Option<tokio::sync::watch::Receiver<()>>,
     ready: impl FnOnce() -> io::Result<()>,
     shutdown: impl Future<Output = io::Result<()>>,
 ) -> io::Result<()> {
@@ -100,7 +102,7 @@ async fn run(
         },
     )?;
     let mut control = Control::open(journal).await?;
-    let result = ipc::serve(PIPE_PATH, &mut control, login, ready, shutdown).await;
+    let result = ipc::serve(PIPE_PATH, &mut control, login, power_resume, ready, shutdown).await;
     let recovery = control.recover().await;
     result.and(recovery)
 }

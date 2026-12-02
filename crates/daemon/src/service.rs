@@ -6,8 +6,8 @@ use tokio::sync::watch;
 use windows_service::{
     define_windows_service,
     service::{
-        ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus,
-        ServiceType,
+        PowerEventParam, ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState,
+        ServiceStatus, ServiceType,
     },
     service_control_handler::{self, ServiceControlHandlerResult, ServiceStatusHandle},
     service_dispatcher,
@@ -32,12 +32,23 @@ fn service_main(_: Vec<OsString>) {
 
 fn run_service() -> io::Result<()> {
     let (stop, mut stopped) = watch::channel(());
+    let (resume_tx, resume_rx) = watch::channel(());
     let status = service_control_handler::register(SERVICE_NAME, move |control| match control {
         ServiceControl::Stop | ServiceControl::Shutdown | ServiceControl::Preshutdown => {
             stop.send_replace(());
             ServiceControlHandlerResult::NoError
         }
-        ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+        ServiceControl::PowerEvent(
+            PowerEventParam::ResumeAutomatic
+            | PowerEventParam::ResumeSuspend
+            | PowerEventParam::ResumeCritical,
+        ) => {
+            resume_tx.send_replace(());
+            ServiceControlHandlerResult::NoError
+        }
+        ServiceControl::PowerEvent(_) | ServiceControl::Interrogate => {
+            ServiceControlHandlerResult::NoError
+        }
         _ => ServiceControlHandlerResult::NotImplemented,
     })
     .map_err(service_error)?;
@@ -50,6 +61,7 @@ fn run_service() -> io::Result<()> {
             .build()?
             .block_on(run(
                 Login::ActiveConsole,
+                Some(resume_rx),
                 || set_status(&status, ServiceState::Running, 0),
                 async {
                     stopped.changed().await.map_err(io::Error::other)?;
@@ -71,6 +83,7 @@ fn set_status(handle: &ServiceStatusHandle, state: ServiceState, exit_code: u32)
         ServiceControlAccept::STOP
             | ServiceControlAccept::SHUTDOWN
             | ServiceControlAccept::PRESHUTDOWN
+            | ServiceControlAccept::POWER_EVENT
     } else {
         ServiceControlAccept::empty()
     };
