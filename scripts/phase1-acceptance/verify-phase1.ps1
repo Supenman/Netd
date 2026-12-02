@@ -85,8 +85,8 @@ function Stop-NetdGraceful($Proc) {
     Start-Sleep -Milliseconds 300
 }
 
-function Get-NetdAdapters {
-    @(Get-NetAdapter -Name "Netd-*" -ErrorAction SilentlyContinue)
+function Get-NetdAdapterCount {
+    return [int](Get-NetAdapter -Name "Netd-*" -ErrorAction SilentlyContinue | Measure-Object).Count
 }
 
 function Get-ProcessMetrics([int]$ProcessId) {
@@ -97,7 +97,7 @@ function Get-ProcessMetrics([int]$ProcessId) {
         PrivateMb    = [math]::Round($p.PrivateMemorySize64 / 1MB, 2)
         Handles      = $p.HandleCount
         Threads      = $p.Threads.Count
-        Adapters     = (Get-NetdAdapters).Count
+        Adapters     = (Get-NetdAdapterCount)
     }
 }
 
@@ -127,7 +127,7 @@ function Test-ForceKillRecovery {
         if ($startRes.ExitCode -ne 0 -or $startRes.Output -ne "active") {
             throw "Failed to start tunnel: $($startRes.Output)"
         }
-        $activeAdapters = (Get-NetdAdapters).Count
+        $activeAdapters = (Get-NetdAdapterCount)
         if ($activeAdapters -lt 1) {
             throw "Expected active Netd-* Wintun adapter after start."
         }
@@ -135,7 +135,7 @@ function Test-ForceKillRecovery {
         & taskkill.exe /F /PID $inst.Process.Id | Out-Null
         Start-Sleep -Seconds 2
 
-        $leftoverAdapters = (Get-NetdAdapters).Count
+        $leftoverAdapters = (Get-NetdAdapterCount)
         $probeAfterKill = Test-TcpProbe -HostAddr $ProbeHost -Port $ProbePort -TimeoutMs 3000
 
         # Restart netd to verify journal self-healing back to idle.
@@ -231,8 +231,23 @@ function Test-CyclesAndBaseline {
     $samples = New-Object System.Collections.Generic.List[object]
     try {
         Start-Sleep -Seconds 2
-        $idle = Get-ProcessMetrics -ProcessId $inst.Process.Id
-        $samples.Add([pscustomobject]@{ Stage = "idle-before"; Metrics = $idle })
+        $coldIdle = Get-ProcessMetrics -ProcessId $inst.Process.Id
+        $samples.Add([pscustomobject]@{ Stage = "cold-idle"; Metrics = $coldIdle })
+
+        # One warmup cycle initializes Wintun DLL, WinSock, and OS thread pools
+        # so leak deltas measure steady-state cycles rather than one-time init.
+        $ws = Invoke-Cli "start"
+        if ($ws.ExitCode -ne 0 -or $ws.Output -ne "active") {
+            throw "Warmup start failed: $($ws.Output)"
+        }
+        $wt = Invoke-Cli "stop"
+        if ($wt.ExitCode -ne 0 -or $wt.Output -ne "idle") {
+            throw "Warmup stop failed: $($wt.Output)"
+        }
+        Start-Sleep -Seconds 1
+        $warmIdle = Get-ProcessMetrics -ProcessId $inst.Process.Id
+        $samples.Add([pscustomobject]@{ Stage = "warm-idle"; Metrics = $warmIdle })
+        Write-Host ("  Warmup done: ColdWS={0} MB (Handles={1}) -> WarmWS={2} MB (Handles={3})" -f $coldIdle.WorkingSetMb, $coldIdle.Handles, $warmIdle.WorkingSetMb, $warmIdle.Handles)
 
         for ($i = 1; $i -le $Cycles; $i++) {
             $s = Invoke-Cli "start"
@@ -252,20 +267,24 @@ function Test-CyclesAndBaseline {
 
         Start-Sleep -Seconds 2
         $after = Get-ProcessMetrics -ProcessId $inst.Process.Id
-        $rssDelta = [math]::Round($after.WorkingSetMb - $idle.WorkingSetMb, 2)
-        $handleDelta = $after.Handles - $idle.Handles
-        $passed = ($idle.WorkingSetMb -lt $MaxIdleRssMb) -and ($after.Adapters -eq 0) -and ($handleDelta -le 20)
+        $samples.Add([pscustomobject]@{ Stage = "end-idle"; Metrics = $after })
+        $rssDelta = [math]::Round($after.WorkingSetMb - $warmIdle.WorkingSetMb, 2)
+        $handleDelta = $after.Handles - $warmIdle.Handles
+        $passed = ($coldIdle.WorkingSetMb -lt $MaxIdleRssMb) -and ($after.WorkingSetMb -lt $MaxIdleRssMb) -and ($after.Adapters -eq 0) -and ($handleDelta -le 20)
         return [pscustomobject]@{
-            Test             = "CyclesAndBaseline"
-            Passed           = $passed
-            Cycles           = $Cycles
-            IdleWorkingSetMb = $idle.WorkingSetMb
-            EndWorkingSetMb  = $after.WorkingSetMb
-            WorkingSetDeltaMb = $rssDelta
-            IdleHandles      = $idle.Handles
-            EndHandles       = $after.Handles
-            HandleDelta      = $handleDelta
-            LeftoverAdapters = $after.Adapters
+            Test                 = "CyclesAndBaseline"
+            Passed               = $passed
+            Cycles               = $Cycles
+            ColdIdleWorkingSetMb = $coldIdle.WorkingSetMb
+            WarmIdleWorkingSetMb = $warmIdle.WorkingSetMb
+            EndWorkingSetMb      = $after.WorkingSetMb
+            WarmToEndWsDeltaMb   = $rssDelta
+            ColdIdleHandles      = $coldIdle.Handles
+            WarmIdleHandles      = $warmIdle.Handles
+            EndHandles           = $after.Handles
+            WarmToEndHandleDelta = $handleDelta
+            LeftoverAdapters     = $after.Adapters
+            Samples              = $samples
         }
     } finally {
         Stop-NetdGraceful $inst.Process
