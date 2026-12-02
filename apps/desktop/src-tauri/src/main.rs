@@ -355,7 +355,7 @@ fn apply_draft_elevated() -> Result<String, String> {
     }
     let cmd = format!(
         "$p = Start-Process powershell.exe -Verb RunAs -PassThru -Wait -ArgumentList '{}'; exit $p.ExitCode",
-        ps_args.replace(''', "''")
+        ps_args.replace('\'', "''")
     );
     let status = StdCommand::new("powershell.exe")
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &cmd])
