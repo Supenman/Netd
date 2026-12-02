@@ -6,10 +6,15 @@ const bypassesEl = document.getElementById("bypasses");
 const journalEl = document.getElementById("journal");
 const strictDnsEl = document.getElementById("strict-dns");
 const restartsEl = document.getElementById("restarts");
+const sysproxyStateEl = document.getElementById("sysproxy-state");
+const sysproxyDetailEl = document.getElementById("sysproxy-detail");
+const sysproxyInput = document.getElementById("sysproxy-input");
 const messageEl = document.getElementById("message");
 const btnStart = document.getElementById("btn-start");
 const btnStop = document.getElementById("btn-stop");
 const btnRecover = document.getElementById("btn-recover");
+const btnSpEnable = document.getElementById("btn-sp-enable");
+const btnSpDisable = document.getElementById("btn-sp-disable");
 
 function setBusy(busy) {
   btnStart.disabled = busy;
@@ -25,6 +30,17 @@ function renderPhase(phase) {
     phase === "offline" ? "badge-offline" :
     "badge-busy"
   );
+}
+
+function renderSysProxy(sp) {
+  sysproxyStateEl.textContent = sp.enabled ? "开" : "关";
+  if (sp.journal_active) {
+    sysproxyDetailEl.textContent = `已由 Netd 接管：${sp.server ?? "-"}`;
+  } else if (sp.enabled) {
+    sysproxyDetailEl.textContent = `外部代理生效中：${sp.server ?? "-"}`;
+  } else {
+    sysproxyDetailEl.textContent = "未接管当前用户系统代理";
+  }
 }
 
 async function refresh() {
@@ -46,6 +62,12 @@ async function refresh() {
     renderPhase("offline");
     messageEl.textContent = String(error);
   }
+  try {
+    const sp = await invoke("sysproxy_status");
+    renderSysProxy(sp);
+  } catch (error) {
+    sysproxyDetailEl.textContent = String(error);
+  }
 }
 
 async function runAction(command) {
@@ -65,6 +87,26 @@ async function runAction(command) {
 btnStart.addEventListener("click", () => runAction("netd_start"));
 btnStop.addEventListener("click", () => runAction("netd_stop"));
 btnRecover.addEventListener("click", () => runAction("netd_recover"));
+
+btnSpEnable.addEventListener("click", async () => {
+  if (!invoke) return;
+  try {
+    const sp = await invoke("sysproxy_enable", { server: sysproxyInput.value, bypass: null });
+    renderSysProxy(sp);
+  } catch (error) {
+    messageEl.textContent = String(error);
+  }
+});
+
+btnSpDisable.addEventListener("click", async () => {
+  if (!invoke) return;
+  try {
+    const sp = await invoke("sysproxy_disable");
+    renderSysProxy(sp);
+  } catch (error) {
+    messageEl.textContent = String(error);
+  }
+});
 
 refresh();
 setInterval(refresh, 1500);

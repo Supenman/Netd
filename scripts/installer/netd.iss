@@ -1,0 +1,52 @@
+; Netd Phase 2 Windows 11 x64 Installer (Inno Setup 6)
+; One-time UAC elevation registers NetdService under LocalSystem in Program Files.
+; Daily start/stop via netd-cli or netd-desktop requires zero UAC prompts.
+
+#define MyAppName "Netd"
+#define MyAppVersion "0.2.0"
+#define MyAppPublisher "Netd Contributors"
+#define MyAppURL "https://github.com/Supenman/Netd"
+#define ReleaseDir "..\..\target\x86_64-pc-windows-msvc\release"
+#define DesktopReleaseDir "..\..\apps\desktop\src-tauri\target\release"
+
+[Setup]
+AppId={{8F3B845B-2C1B-4C7A-9F22-7B5A7E9D1C02}
+AppName={#MyAppName}
+AppVersion={#MyAppVersion}
+AppPublisher={#MyAppPublisher}
+AppPublisherURL={#MyAppURL}
+DefaultDirName={autopf}\Netd
+DefaultGroupName=Netd
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+PrivilegesRequired=admin
+OutputDir=..\..\target\installer
+OutputBaseFilename=Netd-Setup-{#MyAppVersion}-x64
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+UninstallDisplayIcon={app}\netd-desktop.exe
+
+[Tasks]
+Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
+
+[Files]
+Source: "{#ReleaseDir}\netd.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#ReleaseDir}\netd-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#ReleaseDir}\netd-sysproxy.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#DesktopReleaseDir}\netd-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "..\service\install-service.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
+Source: "..\service\uninstall-service.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
+Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{group}\Netd"; Filename: "{app}\netd-desktop.exe"
+Name: "{autodesktop}\Netd"; Filename: "{app}\netd-desktop.exe"; Tasks: desktopicon
+
+[Run]
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\install-service.ps1"" -SourceDir ""{app}"" -InstallDir ""{app}"" -StartNow"; Flags: runhidden waituntilterminated; StatusMsg: "Registering NetdService..."
+Filename: "{app}\netd-desktop.exe"; Description: "Launch Netd UI"; Flags: nowait postinstall skipifsilent skipifdoesntexist
+
+[UninstallRun]
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\uninstall-service.ps1"" -InstallDir ""{app}"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveNetdService"

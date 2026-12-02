@@ -34,12 +34,26 @@
         <span class="label">内核重启</span>
         <strong id="restarts">0</strong>
       </div>
+      <div class="metric">
+        <span class="label">系统代理</span>
+        <strong id="sysproxy-state">关</strong>
+      </div>
     </section>
 
     <section class="actions">
       <button id="btn-start" class="btn btn-primary">启动隧道</button>
       <button id="btn-stop" class="btn">停止隧道</button>
       <button id="btn-recover" class="btn btn-warn">手动恢复</button>
+    </section>
+
+    <section class="card">
+      <div class="label">用户会话系统代理（WinINet 独立隔离）</div>
+      <div class="row">
+        <input id="sysproxy-input" class="input" type="text" placeholder="127.0.0.1:10808" value="127.0.0.1:10808" />
+        <button id="btn-sp-enable" class="btn btn-sm">启用</button>
+        <button id="btn-sp-disable" class="btn btn-sm">还原</button>
+      </div>
+      <div id="sysproxy-detail" class="subtext">未接管当前用户系统代理</div>
     </section>
 
     <section class="status-box">

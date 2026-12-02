@@ -1,16 +1,57 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use netd_protocol::{Command, Diagnostics, PIPE_PATH, Request, Response, request};
+use netd_sysproxy::{
+    DEFAULT_BYPASS, ProxyState, SysProxyBackend, SysProxyJournal, WindowsSysProxy,
+    default_journal_path,
+};
+use serde::Serialize;
 use tauri::{
     Manager, WindowEvent,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 
+#[derive(Debug, Serialize)]
+struct SysProxyStatus {
+    journal_active: bool,
+    enabled: bool,
+    server: Option<String>,
+    bypass: Option<String>,
+}
+
 async fn send_command(command: Command) -> Result<Response, String> {
     request(PIPE_PATH, &Request { command })
         .await
         .map_err(|error| format!("IPC request failed: {error}"))
+}
+
+fn read_sysproxy_status() -> Result<SysProxyStatus, String> {
+    let mut backend = WindowsSysProxy::new();
+    let journal = SysProxyJournal::open(
+        default_journal_path().map_err(|e| format!("resolve sysproxy journal: {e}"))?,
+    )
+    .map_err(|e| format!("open sysproxy journal: {e}"))?;
+    let state = backend
+        .read()
+        .map_err(|e| format!("read WinINet proxy: {e}"))?;
+    Ok(SysProxyStatus {
+        journal_active: journal.is_active(),
+        enabled: state.enabled,
+        server: state.server,
+        bypass: state.bypass,
+    })
+}
+
+fn restore_sysproxy_if_active() {
+    if let Ok(path) = default_journal_path() {
+        if let Ok(mut journal) = SysProxyJournal::open(path) {
+            if journal.is_active() {
+                let mut backend = WindowsSysProxy::new();
+                let _ = journal.restore(&mut backend);
+            }
+        }
+    }
 }
 
 #[tauri::command]
@@ -66,7 +107,52 @@ async fn netd_recover() -> Result<String, String> {
     }
 }
 
+#[tauri::command]
+fn sysproxy_status() -> Result<SysProxyStatus, String> {
+    read_sysproxy_status()
+}
+
+#[tauri::command]
+fn sysproxy_enable(server: String, bypass: Option<String>) -> Result<SysProxyStatus, String> {
+    let trimmed = server.trim();
+    if trimmed.is_empty() {
+        return Err("proxy server address cannot be empty".to_owned());
+    }
+    let mut backend = WindowsSysProxy::new();
+    let mut journal = SysProxyJournal::open(
+        default_journal_path().map_err(|e| format!("resolve sysproxy journal: {e}"))?,
+    )
+    .map_err(|e| format!("open sysproxy journal: {e}"))?;
+    journal
+        .apply(
+            &mut backend,
+            ProxyState {
+                enabled: true,
+                server: Some(trimmed.to_owned()),
+                bypass: Some(bypass.unwrap_or_else(|| DEFAULT_BYPASS.to_owned())),
+            },
+        )
+        .map_err(|e| format!("enable system proxy failed: {e}"))?;
+    read_sysproxy_status()
+}
+
+#[tauri::command]
+fn sysproxy_disable() -> Result<SysProxyStatus, String> {
+    let mut backend = WindowsSysProxy::new();
+    let mut journal = SysProxyJournal::open(
+        default_journal_path().map_err(|e| format!("resolve sysproxy journal: {e}"))?,
+    )
+    .map_err(|e| format!("open sysproxy journal: {e}"))?;
+    journal
+        .restore(&mut backend)
+        .map_err(|e| format!("restore system proxy failed: {e}"))?;
+    read_sysproxy_status()
+}
+
 fn main() {
+    // Self-heal any leftover user-session system proxy state on UI startup.
+    restore_sysproxy_if_active();
+
     tauri::Builder::default()
         .setup(|app| {
             let show = MenuItem::with_id(app, "show", "Open Netd", true, None::<&str>)?;
@@ -82,7 +168,10 @@ fn main() {
                             let _ = window.set_focus();
                         }
                     }
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        restore_sysproxy_if_active();
+                        app.exit(0);
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -114,6 +203,9 @@ fn main() {
             netd_start,
             netd_stop,
             netd_recover,
+            sysproxy_status,
+            sysproxy_enable,
+            sysproxy_disable,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Netd desktop UI");
