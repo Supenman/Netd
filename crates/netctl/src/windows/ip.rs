@@ -285,6 +285,24 @@ pub fn bypass_route(
     Ok(key)
 }
 
+pub fn bypass_cidr(
+    network: IpAddr,
+    prefix: u8,
+    tunnel: Option<&str>,
+    exclude: &[RouteKey],
+) -> io::Result<RouteKey> {
+    if prefix > host_prefix(network) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "CIDR prefix length exceeds address width",
+        ));
+    }
+    let mut key = bypass_route(network, tunnel, exclude)?;
+    key.destination = network;
+    key.prefix = prefix;
+    Ok(key)
+}
+
 pub fn luid(interface: &str) -> io::Result<NET_LUID_LH> {
     let mut luid = NET_LUID_LH::default();
     // SAFETY: the input GUID and writable LUID live through the call.

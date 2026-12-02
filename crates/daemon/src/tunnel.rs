@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::io::{self, ErrorKind, Read};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::time::Duration;
 
@@ -29,6 +29,8 @@ pub struct Config {
     strict_dns: bool,
     #[serde(default)]
     dns_bypass_apps: Vec<String>,
+    #[serde(default)]
+    bypass_cidrs: Vec<String>,
     pub sidecar: Option<SidecarConfig>,
 }
 
@@ -79,6 +81,9 @@ impl Config {
                 ));
             }
         }
+        for cidr in &self.bypass_cidrs {
+            let _ = parse_bypass_cidr(cidr)?;
+        }
         if self.upstream.port() == 0
             || self.upstream.ip().is_unspecified()
             || self.upstream.ip().is_multicast()
@@ -107,7 +112,7 @@ impl Config {
         }
     }
 
-    pub async fn bypass_addresses(&self) -> io::Result<Vec<IpAddr>> {
+    pub async fn bypass_targets(&self) -> io::Result<Vec<(IpAddr, u8)>> {
         let auth = self
             .username
             .as_deref()
@@ -121,13 +126,29 @@ impl Config {
             io::Error::new(ErrorKind::TimedOut, "SOCKS5 UDP ASSOCIATE probe timed out")
         })??;
         validate_relay(relay, self.dns_server)?;
-        let mut bypass = vec![self.upstream.ip(), relay.ip()];
-        if let Some(sidecar) = &self.sidecar {
-            bypass.extend(sidecar.extra_bypass_ips.iter().copied());
+        let mut targets: Vec<(IpAddr, u8)> = Vec::new();
+        for ip in [self.upstream.ip(), relay.ip()]
+            .into_iter()
+            .chain(
+                self.sidecar
+                    .iter()
+                    .flat_map(|s| s.extra_bypass_ips.iter().copied()),
+            )
+        {
+            if !ip.is_loopback() {
+                let prefix = if ip.is_ipv4() { 32 } else { 128 };
+                if !targets.contains(&(ip, prefix)) {
+                    targets.push((ip, prefix));
+                }
+            }
         }
-        bypass.retain(|ip| !ip.is_loopback());
-        bypass.dedup();
-        Ok(bypass)
+        for cidr in &self.bypass_cidrs {
+            let entry = parse_bypass_cidr(cidr)?;
+            if !targets.contains(&entry) {
+                targets.push(entry);
+            }
+        }
+        Ok(targets)
     }
 
     pub fn dns_server(&self) -> IpAddr {
@@ -142,6 +163,46 @@ impl Config {
         &self.dns_bypass_apps
     }
 
+}
+
+fn parse_bypass_cidr(value: &str) -> io::Result<(IpAddr, u8)> {
+    let (ip_str, prefix_str) = value.split_once('/').ok_or_else(|| {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            "bypass_cidrs entries must use CIDR notation (e.g. 192.168.0.0/16)",
+        )
+    })?;
+    let ip: IpAddr = ip_str
+        .parse()
+        .map_err(|_| io::Error::new(ErrorKind::InvalidData, "invalid IP in bypass_cidrs"))?;
+    let prefix: u8 = prefix_str
+        .parse()
+        .map_err(|_| io::Error::new(ErrorKind::InvalidData, "invalid prefix in bypass_cidrs"))?;
+    let max_prefix = if ip.is_ipv4() { 32 } else { 128 };
+    // Must be more specific than Netd's /1 TUN routes.
+    if prefix < 2 || prefix > max_prefix {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "bypass_cidrs prefix must be between 2 and address width",
+        ));
+    }
+    let masked = match ip {
+        IpAddr::V4(v4) => {
+            let mask = u32::MAX.checked_shl(u32::from(32 - prefix)).unwrap_or(0);
+            IpAddr::V4(Ipv4Addr::from(u32::from(v4) & mask))
+        }
+        IpAddr::V6(v6) => {
+            let mask = u128::MAX.checked_shl(u32::from(128 - prefix)).unwrap_or(0);
+            IpAddr::V6(Ipv6Addr::from(u128::from(v6) & mask))
+        }
+    };
+    if masked.is_loopback() || masked.is_multicast() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "bypass_cidrs cannot target loopback or multicast ranges",
+        ));
+    }
+    Ok((masked, prefix))
 }
 
 fn validate_relay(relay: SocketAddr, dns: IpAddr) -> io::Result<()> {
@@ -160,7 +221,7 @@ fn validate_relay(relay: SocketAddr, dns: IpAddr) -> io::Result<()> {
 
 pub struct Tunnel {
     interface: String,
-    addresses: Vec<IpAddr>,
+    targets: Vec<(IpAddr, u8)>,
     bypasses: Vec<Bypass>,
     monitor: RouteMonitor,
     dns_guard: Option<WfpDnsGuard>,
@@ -185,14 +246,14 @@ impl Tunnel {
         device: (PacketDevice, u16, oneshot::Receiver<()>),
         config: &Config,
         interface: String,
-        addresses: Vec<IpAddr>,
+        targets: Vec<(IpAddr, u8)>,
     ) -> io::Result<Self> {
         let (device, mtu, device_released) = device;
         let monitor = RouteMonitor::new()?;
         let forwarder = start_forwarder(device, mtu, &config.forwarder_config())?;
         Ok(Self {
             interface,
-            addresses,
+            targets,
             bypasses: Vec::new(),
             monitor,
             dns_guard: None,
@@ -254,9 +315,9 @@ impl Tunnel {
             .map(|row| row.key.clone())
             .collect();
         let desired: Vec<_> = self
-            .addresses
+            .targets
             .iter()
-            .map(|&ip| network.bypass_route(ip, Some(&self.interface), &excluded))
+            .map(|&(ip, prefix)| network.bypass_cidr(ip, prefix, Some(&self.interface), &excluded))
             .collect::<io::Result<_>>()?;
         let mut new = Vec::new();
         for key in desired {
@@ -377,11 +438,12 @@ mod tests {
             password: None,
             strict_dns: false,
             dns_bypass_apps: Vec::new(),
+            bypass_cidrs: Vec::new(),
             sidecar: None,
         };
         assert_eq!(
-            config.bypass_addresses().await.unwrap(),
-            ["192.0.2.11".parse::<IpAddr>().unwrap()]
+            config.bypass_targets().await.unwrap(),
+            [("192.0.2.11".parse::<IpAddr>().unwrap(), 32)]
         );
         server.await.unwrap();
     }
@@ -423,11 +485,12 @@ mod tests {
             password: Some("pwd".to_owned()),
             strict_dns: false,
             dns_bypass_apps: Vec::new(),
+            bypass_cidrs: Vec::new(),
             sidecar: None,
         };
         assert_eq!(
-            config.bypass_addresses().await.unwrap(),
-            ["2001:db8::9".parse::<IpAddr>().unwrap()]
+            config.bypass_targets().await.unwrap(),
+            [("2001:db8::9".parse::<IpAddr>().unwrap(), 128)]
         );
         server.await.unwrap();
     }
@@ -455,10 +518,26 @@ mod tests {
             password: None,
             strict_dns: false,
             dns_bypass_apps: Vec::new(),
+            bypass_cidrs: Vec::new(),
             sidecar: None,
         };
-        let error = config.bypass_addresses().await.unwrap_err();
+        let error = config.bypass_targets().await.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidData);
         server.await.unwrap();
+    }
+
+    #[test]
+    fn parses_and_masks_bypass_cidrs_and_rejects_broad_or_invalid_entries() {
+        assert_eq!(
+            parse_bypass_cidr("192.168.1.42/16").unwrap(),
+            ("192.168.0.0".parse::<IpAddr>().unwrap(), 16)
+        );
+        assert_eq!(
+            parse_bypass_cidr("fc00:1234::1/7").unwrap(),
+            ("fc00::".parse::<IpAddr>().unwrap(), 7)
+        );
+        for bad in ["0.0.0.0/0", "0.0.0.0/1", "127.0.0.0/8", "192.168.1.1", "10.0.0.0/33"] {
+            assert!(parse_bypass_cidr(bad).is_err(), "expected error for {bad}");
+        }
     }
 }

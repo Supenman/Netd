@@ -150,6 +150,16 @@ impl WindowsNetwork {
         ip::bypass_route(ip, interface, exclude)
     }
 
+    pub fn bypass_cidr(
+        &self,
+        network: IpAddr,
+        prefix: u8,
+        interface: Option<&str>,
+        exclude: &[RouteKey],
+    ) -> io::Result<RouteKey> {
+        ip::bypass_cidr(network, prefix, interface, exclude)
+    }
+
     pub fn route_metric(&self, route: &RouteKey) -> io::Result<Option<u32>> {
         ip::read_route(route)
     }

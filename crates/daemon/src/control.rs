@@ -134,13 +134,13 @@ impl Control {
         &mut self,
         config: &Config,
         has_sidecar: bool,
-    ) -> io::Result<Vec<std::net::IpAddr>> {
+    ) -> io::Result<Vec<(std::net::IpAddr, u8)>> {
         if !has_sidecar {
-            return config.bypass_addresses().await;
+            return config.bypass_targets().await;
         }
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
         loop {
-            match config.bypass_addresses().await {
+            match config.bypass_targets().await {
                 Ok(bypass) => return Ok(bypass),
                 Err(error) => {
                     if let Some(driver) = &mut self.driver {
@@ -155,7 +155,7 @@ impl Control {
         }
     }
 
-    async fn prepare(&mut self, config: &Config, bypass: Vec<std::net::IpAddr>) -> io::Result<()> {
+    async fn prepare(&mut self, config: &Config, bypass: Vec<(std::net::IpAddr, u8)>) -> io::Result<()> {
         let interface = self.network.create_adapter(&mut self.journal)?;
         self.network
             .configure_addresses(&mut self.journal, &interface)?;
