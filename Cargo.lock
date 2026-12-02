@@ -404,6 +404,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "netd-profiles"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "netd-protocol"
 version = "0.1.0"
 dependencies = [

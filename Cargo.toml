@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/protocol", "crates/netctl", "crates/daemon", "crates/cli", "crates/sysproxy", "crates/sidecar"]
+members = ["crates/protocol", "crates/netctl", "crates/daemon", "crates/cli", "crates/sysproxy", "crates/sidecar", "crates/profiles"]
 resolver = "3"
 
 [workspace.package]

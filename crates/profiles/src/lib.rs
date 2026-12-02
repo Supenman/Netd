@@ -1,0 +1,258 @@
+pub mod parser;
+
+use std::env;
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Write};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::net::TcpStream;
+
+pub use parser::{NodeKind, NodeProfile, parse_node_uri, parse_subscription_text};
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ProfileStore {
+    pub active_id: Option<String>,
+    pub nodes: Vec<NodeProfile>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RenderOptions {
+    pub dns_server: String,
+    pub strict_dns: bool,
+    pub exit_lock: bool,
+    pub auto_bypass_lan: bool,
+    pub sidecar_socks_port: u16,
+    pub sidecar_manifest: String,
+    pub xray_config_path: String,
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self {
+            dns_server: "1.1.1.1".to_owned(),
+            strict_dns: true,
+            exit_lock: false,
+            auto_bypass_lan: true,
+            sidecar_socks_port: 10808,
+            sidecar_manifest: "sidecars/xray.manifest.json".to_owned(),
+            xray_config_path: r"C:\ProgramData\Netd\sidecars\xray.local.json".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GeneratedConfigs {
+    pub netd_toml: String,
+    pub xray_json: Option<String>,
+}
+
+pub fn default_store_path() -> io::Result<PathBuf> {
+    let base = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "LOCALAPPDATA is not set"))?;
+    Ok(base.join("Netd").join("profiles.json"))
+}
+
+impl ProfileStore {
+    pub fn load(path: &Path) -> io::Result<Self> {
+        match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|error| io::Error::new(ErrorKind::InvalidData, error)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        let mut file = File::create(&tmp)?;
+        serde_json::to_writer_pretty(&mut file, self).map_err(io::Error::other)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(tmp, path)
+    }
+
+    pub fn import_text(&mut self, input: &str) -> io::Result<usize> {
+        let imported = parse_subscription_text(input)?;
+        let mut added = 0;
+        for node in imported {
+            if let Some(existing) = self.nodes.iter_mut().find(|n| n.id == node.id) {
+                *existing = node;
+            } else {
+                self.nodes.push(node);
+                added += 1;
+            }
+        }
+        if self.active_id.is_none() {
+            self.active_id = self.nodes.first().map(|n| n.id.clone());
+        }
+        Ok(added)
+    }
+}
+
+/// Measures TCP handshake latency in milliseconds to a node's host:port.
+pub async fn tcp_ping_ms(host: &str, port: u16, timeout: Duration) -> io::Result<u64> {
+    let start = Instant::now();
+    let _stream = tokio::time::timeout(timeout, TcpStream::connect((host, port)))
+        .await
+        .map_err(|_| io::Error::new(ErrorKind::TimedOut, "TCP ping timed out"))??;
+    Ok(start.elapsed().as_millis() as u64)
+}
+
+/// Renders `netd.local.toml` (and `xray.local.json` when the node requires an
+/// external sidecar core such as VLESS/Trojan/Shadowsocks).
+pub fn render_node_configs(node: &NodeProfile, opts: &RenderOptions) -> io::Result<GeneratedConfigs> {
+    match &node.kind {
+        NodeKind::Socks5 { username, password } => {
+            let upstream = format_host_port(&node.host, node.port);
+            let mut toml = format!(
+                "upstream = \"{upstream}\"\ndns_server = \"{}\"\nstrict_dns = {}\nexit_lock = {}\nauto_bypass_lan = {}\n",
+                opts.dns_server, opts.strict_dns, opts.exit_lock, opts.auto_bypass_lan
+            );
+            if let (Some(u), Some(p)) = (username, password) {
+                toml.push_str(&format!("username = \"{}\"\npassword = \"{}\"\n", escape_toml(u), escape_toml(p)));
+            }
+            Ok(GeneratedConfigs {
+                netd_toml: toml,
+                xray_json: None,
+            })
+        }
+        NodeKind::Vless { .. } | NodeKind::Trojan { .. } | NodeKind::Shadowsocks { .. } => {
+            let xray_json = serde_json::to_string_pretty(&build_xray_config(node, opts.sidecar_socks_port))
+                .map_err(io::Error::other)?;
+            let mut toml = format!(
+                "upstream = \"127.0.0.1:{}\"\ndns_server = \"{}\"\nstrict_dns = {}\nexit_lock = {}\nauto_bypass_lan = {}\n\n[sidecar]\nmanifest = \"{}\"\nargs = [\"run\", \"-c\", \"{}\"]\n",
+                opts.sidecar_socks_port,
+                opts.dns_server,
+                opts.strict_dns,
+                opts.exit_lock,
+                opts.auto_bypass_lan,
+                escape_toml(&opts.sidecar_manifest),
+                escape_toml(&opts.xray_config_path),
+            );
+            if node.host.parse::<IpAddr>().is_ok() {
+                toml.push_str(&format!("extra_bypass_ips = [\"{}\"]\n", node.host));
+            }
+            Ok(GeneratedConfigs {
+                netd_toml: toml,
+                xray_json: Some(xray_json),
+            })
+        }
+    }
+}
+
+fn build_xray_config(node: &NodeProfile, socks_port: u16) -> serde_json::Value {
+    let outbound = match &node.kind {
+        NodeKind::Vless {
+            uuid,
+            flow,
+            security,
+            sni,
+            network,
+        } => {
+            let mut user = json!({ "id": uuid, "encryption": "none" });
+            if let Some(f) = flow {
+                user["flow"] = json!(f);
+            }
+            let mut stream = json!({ "network": network.as_deref().unwrap_or("tcp") });
+            if let Some(sec) = security {
+                stream["security"] = json!(sec);
+                if sec == "tls" {
+                    stream["tlsSettings"] = json!({ "serverName": sni.as_deref().unwrap_or(&node.host) });
+                }
+            }
+            json!({
+                "tag": "proxy",
+                "protocol": "vless",
+                "settings": { "vnext": [{ "address": node.host, "port": node.port, "users": [user] }] },
+                "streamSettings": stream
+            })
+        }
+        NodeKind::Trojan { password, sni } => json!({
+            "tag": "proxy",
+            "protocol": "trojan",
+            "settings": { "servers": [{ "address": node.host, "port": node.port, "password": password }] },
+            "streamSettings": {
+                "network": "tcp",
+                "security": "tls",
+                "tlsSettings": { "serverName": sni.as_deref().unwrap_or(&node.host) }
+            }
+        }),
+        NodeKind::Shadowsocks { method, password } => json!({
+            "tag": "proxy",
+            "protocol": "shadowsocks",
+            "settings": {
+                "servers": [{ "address": node.host, "port": node.port, "method": method, "password": password }]
+            }
+        }),
+        NodeKind::Socks5 { .. } => unreachable!(),
+    };
+
+    json!({
+        "log": { "loglevel": "warning" },
+        "inbounds": [{
+            "listen": "127.0.0.1",
+            "port": socks_port,
+            "protocol": "socks",
+            "settings": { "auth": "noauth", "udp": true, "ip": "127.0.0.1" }
+        }],
+        "outbounds": [
+            outbound,
+            { "tag": "direct", "protocol": "freedom" }
+        ]
+    })
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn escape_toml(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn generates_sidecar_netd_toml_and_xray_json_with_bypass_ip() {
+        let node = parse_node_uri(
+            "vless://11111111-2222-3333-4444-555555555555@203.0.113.10:443?security=tls&sni=edge.example.com#JP",
+        )
+        .unwrap();
+        let rendered = render_node_configs(&node, &RenderOptions::default()).unwrap();
+        assert!(rendered.netd_toml.contains("upstream = \"127.0.0.1:10808\""));
+        assert!(rendered.netd_toml.contains("extra_bypass_ips = [\"203.0.113.10\"]"));
+        let xray: serde_json::Value = serde_json::from_str(rendered.xray_json.as_deref().unwrap()).unwrap();
+        assert_eq!(xray["outbounds"][0]["protocol"], "vless");
+        assert_eq!(xray["inbounds"][0]["settings"]["udp"], true);
+    }
+
+    #[test]
+    fn profile_store_persists_and_deduplicates_nodes() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        let mut store = ProfileStore::load(&path).unwrap();
+        assert_eq!(store.import_text("socks5://198.51.100.1:1080#One").unwrap(), 1);
+        assert_eq!(store.import_text("socks5://198.51.100.1:1080#OneUpdated").unwrap(), 0);
+        store.save(&path).unwrap();
+
+        let reloaded = ProfileStore::load(&path).unwrap();
+        assert_eq!(reloaded.nodes.len(), 1);
+        assert_eq!(reloaded.nodes[0].name, "OneUpdated");
+    }
+}
