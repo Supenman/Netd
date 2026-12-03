@@ -496,8 +496,13 @@ pub fn setup_all_elevated() -> Result<String, String> {
         .and_then(|p| p.parent().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Netd"));
 
-    // Use pure-ASCII public/temp staging dir to avoid any non-ASCII username encoding issues
-    let stage = std::env::temp_dir().join("netd-stage");
+    // Pure-ASCII staging dir avoids non-ASCII Windows username OEM codepage issues in cmd.exe
+    let public_stage = PathBuf::from(r"C:\Users\Public\netd-stage");
+    let stage = if fs::create_dir_all(&public_stage).is_ok() {
+        public_stage
+    } else {
+        std::env::temp_dir().join("netd-stage")
+    };
     let _ = fs::remove_dir_all(&stage);
     let stage_sidecars = stage.join("sidecars");
     fs::create_dir_all(&stage_sidecars).map_err(|e| format!("创建临时目录失败: {e}"))?;
@@ -512,75 +517,94 @@ pub fn setup_all_elevated() -> Result<String, String> {
         }
     });
 
-    // Step 1: Download & extract Wintun 0.14.1 in pure Rust (inherits user proxy!)
+    // Step 1: Prefer offline bundled Wintun 0.14.1 next to exe; fallback to curl download
     if !env.wintun_ready {
-        let zip = stage.join("wintun.zip");
-        let extract_dir = stage.join("wintun_ext");
-        let _ = fs::create_dir_all(&extract_dir);
-        curl_download_file(
-            "https://www.wintun.net/builds/wintun-0.14.1.zip",
-            &zip,
-            active_proxy.as_deref(),
-        )?;
-        let st = hidden_command("tar.exe")
-            .args(["-xf", &zip.to_string_lossy(), "-C", &extract_dir.to_string_lossy()])
-            .status()
-            .map_err(|e| format!("解压 Wintun 失败: {e}"))?;
-        if !st.success() {
-            return Err("解压 wintun-0.14.1.zip 失败".to_owned());
+        let bundled_dll = exe_dir.join("wintun.dll");
+        if bundled_dll.is_file() {
+            fs::copy(&bundled_dll, stage.join("wintun.dll"))
+                .map_err(|e| format!("复制内置 wintun.dll 失败: {e}"))?;
+        } else {
+            let zip = stage.join("wintun.zip");
+            let extract_dir = stage.join("wintun_ext");
+            let _ = fs::create_dir_all(&extract_dir);
+            curl_download_file(
+                "https://www.wintun.net/builds/wintun-0.14.1.zip",
+                &zip,
+                active_proxy.as_deref(),
+            )?;
+            let st = hidden_command("tar.exe")
+                .args(["-xf", &zip.to_string_lossy(), "-C", &extract_dir.to_string_lossy()])
+                .status()
+                .map_err(|e| format!("解压 Wintun 失败: {e}"))?;
+            if !st.success() {
+                return Err("解压 wintun-0.14.1.zip 失败".to_owned());
+            }
+            let dll = extract_dir.join("wintun").join("bin").join("amd64").join("wintun.dll");
+            if !dll.is_file() {
+                return Err("压缩包中缺少 amd64/wintun.dll".to_owned());
+            }
+            let hash = sha256_file_certutil(&dll)?;
+            if hash != "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce" {
+                return Err(format!("Wintun SHA-256 校验失败: {hash}"));
+            }
+            fs::copy(&dll, stage.join("wintun.dll")).map_err(|e| format!("暂存 wintun.dll 失败: {e}"))?;
         }
-        let dll = extract_dir.join("wintun").join("bin").join("amd64").join("wintun.dll");
-        if !dll.is_file() {
-            return Err("压缩包中缺少 amd64/wintun.dll".to_owned());
-        }
-        let hash = sha256_file_certutil(&dll)?;
-        if hash != "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce" {
-            return Err(format!("Wintun SHA-256 校验失败: {hash}"));
-        }
-        fs::copy(&dll, stage.join("wintun.dll")).map_err(|e| format!("暂存 wintun.dll 失败: {e}"))?;
     }
 
-    // Step 2: Download & extract Xray-core v25.3.6 in pure Rust
+    // Step 2: Prefer offline bundled Xray-core v25.3.6 next to exe; fallback to curl download
     if !env.xray_ready {
-        let zip = stage.join("xray.zip");
-        let extract_dir = stage.join("xray_ext");
-        let _ = fs::create_dir_all(&extract_dir);
-        curl_download_file(
-            "https://github.com/XTLS/Xray-core/releases/download/v25.3.6/Xray-windows-64.zip",
-            &zip,
-            active_proxy.as_deref(),
-        )?;
-        let st = hidden_command("tar.exe")
-            .args(["-xf", &zip.to_string_lossy(), "-C", &extract_dir.to_string_lossy()])
-            .status()
-            .map_err(|e| format!("解压 Xray 失败: {e}"))?;
-        if !st.success() {
-            return Err("解压 Xray-windows-64.zip 失败".to_owned());
-        }
-        for name in ["xray.exe", "geoip.dat", "geosite.dat"] {
-            let src = extract_dir.join(name);
-            if src.is_file() {
-                fs::copy(&src, stage_sidecars.join(name))
-                    .map_err(|e| format!("暂存 {name} 失败: {e}"))?;
+        let bundled_sidecars = exe_dir.join("sidecars");
+        if bundled_sidecars.join("xray.exe").is_file() {
+            for name in ["xray.exe", "geoip.dat", "geosite.dat", "xray.manifest.json"] {
+                let src = bundled_sidecars.join(name);
+                if src.is_file() {
+                    fs::copy(&src, stage_sidecars.join(name))
+                        .map_err(|e| format!("复制内置 {name} 失败: {e}"))?;
+                }
+            }
+        } else {
+            let zip = stage.join("xray.zip");
+            let extract_dir = stage.join("xray_ext");
+            let _ = fs::create_dir_all(&extract_dir);
+            curl_download_file(
+                "https://github.com/XTLS/Xray-core/releases/download/v25.3.6/Xray-windows-64.zip",
+                &zip,
+                active_proxy.as_deref(),
+            )?;
+            let st = hidden_command("tar.exe")
+                .args(["-xf", &zip.to_string_lossy(), "-C", &extract_dir.to_string_lossy()])
+                .status()
+                .map_err(|e| format!("解压 Xray 失败: {e}"))?;
+            if !st.success() {
+                return Err("解压 Xray-windows-64.zip 失败".to_owned());
+            }
+            for name in ["xray.exe", "geoip.dat", "geosite.dat"] {
+                let src = extract_dir.join(name);
+                if src.is_file() {
+                    fs::copy(&src, stage_sidecars.join(name))
+                        .map_err(|e| format!("暂存 {name} 失败: {e}"))?;
+                }
             }
         }
         let xray_exe = stage_sidecars.join("xray.exe");
         if !xray_exe.is_file() {
-            return Err("压缩包中缺少 xray.exe".to_owned());
+            return Err("缺少 xray.exe".to_owned());
         }
-        let sha256 = sha256_file_certutil(&xray_exe)?;
-        let manifest = serde_json::json!({
-            "name": "xray-core",
-            "version": "25.3.6",
-            "license": "MPL-2.0",
-            "executable_rel_path": "sidecars/xray.exe",
-            "sha256": sha256,
-        });
-        fs::write(
-            stage_sidecars.join("xray.manifest.json"),
-            serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| format!("写入 xray.manifest.json 失败: {e}"))?;
+        if !stage_sidecars.join("xray.manifest.json").is_file() {
+            let sha256 = sha256_file_certutil(&xray_exe)?;
+            let manifest = serde_json::json!({
+                "name": "xray-core",
+                "version": "25.3.6",
+                "license": "MPL-2.0",
+                "executable_rel_path": "sidecars/xray.exe",
+                "sha256": sha256,
+            });
+            fs::write(
+                stage_sidecars.join("xray.manifest.json"),
+                serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| format!("写入 xray.manifest.json 失败: {e}"))?;
+        }
     }
 
     // Step 3: Tiny 1-second elevated batch script to copy verified files into C:\ProgramData\Netd

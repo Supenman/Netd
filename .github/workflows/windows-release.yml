@@ -49,6 +49,45 @@ jobs:
       - name: Build pure-Rust native desktop UI (Iced, zero WebView2)
         run: cargo build --manifest-path apps/desktop/Cargo.toml --release --target x86_64-pc-windows-msvc --locked
 
+      - name: Bundle official Wintun 0.14.1 & Xray-core v25.3.6 (SHA-256 verified)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $deps = "target\release-deps"
+          $sidecars = "$deps\sidecars"
+          New-Item -ItemType Directory -Path $sidecars -Force | Out-Null
+
+          # 1. Wintun 0.14.1 amd64 (pinned SHA-256)
+          $wintunZip = "$deps\wintun-0.14.1.zip"
+          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $wintunZip
+          Expand-Archive -Path $wintunZip -DestinationPath "$deps\wintun-ext" -Force
+          $dll = "$deps\wintun-ext\wintun\bin\amd64\wintun.dll"
+          $hash = (Get-FileHash $dll -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce") {
+            throw "Wintun SHA-256 mismatch: $hash"
+          }
+          Copy-Item $dll "$deps\wintun.dll" -Force
+
+          # 2. Xray-core v25.3.6 (MPL-2.0) + geoip.dat + geosite.dat
+          $xrayZip = "$deps\Xray-windows-64.zip"
+          Invoke-WebRequest -Uri "https://github.com/XTLS/Xray-core/releases/download/v25.3.6/Xray-windows-64.zip" -OutFile $xrayZip
+          Expand-Archive -Path $xrayZip -DestinationPath "$deps\xray-ext" -Force
+          foreach ($f in @("xray.exe", "geoip.dat", "geosite.dat")) {
+            if (Test-Path "$deps\xray-ext\$f") {
+              Copy-Item "$deps\xray-ext\$f" "$sidecars\$f" -Force
+            }
+          }
+          $xraySha = (Get-FileHash "$sidecars\xray.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          @{
+            name = "xray-core"
+            version = "25.3.6"
+            license = "MPL-2.0"
+            executable_rel_path = "sidecars/xray.exe"
+            sha256 = $xraySha
+          } | ConvertTo-Json | Set-Content -Path "$sidecars\xray.manifest.json" -Encoding UTF8
+
+          Remove-Item $wintunZip, $xrayZip, "$deps\wintun-ext", "$deps\xray-ext" -Recurse -Force
+
       - name: Copy desktop binary for Inno Setup
         shell: pwsh
         run: |
@@ -67,11 +106,13 @@ jobs:
         run: |
           $stage = "target\release-bundle"
           $portable = "$stage\portable"
-          New-Item -ItemType Directory -Path $portable -Force | Out-Null
+          New-Item -ItemType Directory -Path "$portable\sidecars" -Force | Out-Null
           Copy-Item target\x86_64-pc-windows-msvc\release\netd.exe $portable\
           Copy-Item target\x86_64-pc-windows-msvc\release\netd-cli.exe $portable\
           Copy-Item target\x86_64-pc-windows-msvc\release\netd-sysproxy.exe $portable\
           Copy-Item apps\desktop\target\release\netd-desktop.exe $portable\
+          Copy-Item target\release-deps\wintun.dll $portable\
+          Copy-Item target\release-deps\sidecars\* "$portable\sidecars\" -Force
           Copy-Item LICENSE, THIRD_PARTY_NOTICES.md $portable\
           Compress-Archive -Path "$portable\*" -DestinationPath "$stage\Netd-Portable-x64.zip" -Force
           Copy-Item target\installer\Netd-Setup-*.exe $stage\
