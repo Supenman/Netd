@@ -580,6 +580,121 @@ fn profile_select_and_export(
     Ok(toml_path.to_string_lossy().into_owned())
 }
 
+#[tauri::command]
+async fn profile_switch_now(
+    id: String,
+    strict_dns: bool,
+    exit_lock: bool,
+    auto_bypass_lan: bool,
+    bypass_cn: bool,
+) -> Result<String, String> {
+    let path = default_store_path().map_err(|e| format!("resolve profiles path: {e}"))?;
+    let mut store = ProfileStore::load(&path).map_err(|e| format!("load profiles: {e}"))?;
+    let node = store
+        .nodes
+        .iter()
+        .find(|n| n.id == id)
+        .cloned()
+        .ok_or_else(|| "node not found".to_owned())?;
+    store.active_id = Some(id);
+    store.routing.strict_dns = strict_dns;
+    store.routing.exit_lock = exit_lock;
+    store.routing.auto_bypass_lan = auto_bypass_lan;
+    store.routing.bypass_cn = bypass_cn;
+    store.save(&path).map_err(|e| format!("save profiles: {e}"))?;
+
+    let opts = RenderOptions {
+        strict_dns,
+        exit_lock,
+        auto_bypass_lan,
+        route_mode: if bypass_cn { RouteMode::BypassCn } else { RouteMode::Global },
+        direct_domains: store.routing.direct_domains.clone(),
+        proxy_domains: store.routing.proxy_domains.clone(),
+        ..RenderOptions::default()
+    };
+    let rendered = render_node_configs(&node, &opts).map_err(|e| format!("render config: {e}"))?;
+
+    if let Some(dir) = path.parent() {
+        let _ = fs::write(dir.join("netd.draft.toml"), &rendered.netd_toml);
+        if let Some(ref xray_json) = rendered.xray_json {
+            let _ = fs::write(dir.join("xray.draft.json"), xray_json);
+        }
+    }
+
+    match send_command(Command::ApplyConfig {
+        netd_toml: rendered.netd_toml,
+        xray_json: rendered.xray_json,
+        restart_if_active: true,
+    })
+    .await?
+    {
+        Response::Ok { phase } => Ok(phase.to_string()),
+        Response::Diagnostics { diagnostics } => Ok(diagnostics.phase.to_string()),
+        Response::Error { message } => Err(message),
+        _ => Err("unexpected response variant".to_owned()),
+    }
+}
+
+#[tauri::command]
+async fn routing_apply_now(
+    strict_dns: bool,
+    exit_lock: bool,
+    auto_bypass_lan: bool,
+    bypass_cn: bool,
+) -> Result<String, String> {
+    let path = default_store_path().map_err(|e| format!("resolve profiles path: {e}"))?;
+    let mut store = ProfileStore::load(&path).map_err(|e| format!("load profiles: {e}"))?;
+    store.routing.strict_dns = strict_dns;
+    store.routing.exit_lock = exit_lock;
+    store.routing.auto_bypass_lan = auto_bypass_lan;
+    store.routing.bypass_cn = bypass_cn;
+    store.save(&path).map_err(|e| format!("save profiles: {e}"))?;
+
+    let Some(active_id) = store.active_id.clone() else {
+        return Ok("saved".to_owned());
+    };
+    let Some(node) = store.nodes.iter().find(|n| n.id == active_id).cloned() else {
+        return Ok("saved".to_owned());
+    };
+    let opts = RenderOptions {
+        strict_dns,
+        exit_lock,
+        auto_bypass_lan,
+        route_mode: if bypass_cn { RouteMode::BypassCn } else { RouteMode::Global },
+        direct_domains: store.routing.direct_domains.clone(),
+        proxy_domains: store.routing.proxy_domains.clone(),
+        ..RenderOptions::default()
+    };
+    let rendered = render_node_configs(&node, &opts).map_err(|e| format!("render config: {e}"))?;
+    if let Some(dir) = path.parent() {
+        let _ = fs::write(dir.join("netd.draft.toml"), &rendered.netd_toml);
+        if let Some(ref xray_json) = rendered.xray_json {
+            let _ = fs::write(dir.join("xray.draft.json"), xray_json);
+        }
+    }
+    match send_command(Command::ApplyConfig {
+        netd_toml: rendered.netd_toml,
+        xray_json: rendered.xray_json,
+        restart_if_active: true,
+    })
+    .await?
+    {
+        Response::Ok { phase } => Ok(phase.to_string()),
+        Response::Diagnostics { diagnostics } => Ok(diagnostics.phase.to_string()),
+        Response::Error { message } => Err(message),
+        _ => Err("unexpected response variant".to_owned()),
+    }
+}
+
+#[tauri::command]
+fn subscription_remove(id: String) -> Result<ProfileStore, String> {
+    let path = default_store_path().map_err(|e| format!("resolve profiles path: {e}"))?;
+    let mut store = ProfileStore::load(&path).map_err(|e| format!("load profiles: {e}"))?;
+    store.subscriptions.retain(|s| s.id != id);
+    store.save(&path).map_err(|e| format!("save profiles: {e}"))?;
+    Ok(store)
+}
+
 fn show_or_create_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
@@ -588,8 +703,9 @@ fn show_or_create_main_window(app: &AppHandle) {
     }
     if let Ok(window) = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("Netd")
-        .inner_size(420.0, 620.0)
-        .resizable(false)
+        .inner_size(940.0, 640.0)
+        .min_inner_size(780.0, 540.0)
+        .resizable(true)
         .center()
         .build()
     {
@@ -660,6 +776,9 @@ fn main() {
             profile_ping,
             profile_remove,
             profile_select_and_export,
+            profile_switch_now,
+            routing_apply_now,
+            subscription_remove,
             apply_draft_elevated,
             netd_start,
             netd_stop,
