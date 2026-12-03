@@ -19,7 +19,7 @@
           </div>
           <div class="brand-text">
             <span class="brand-name">Netd</span>
-            <span class="brand-ver">TUN Control</span>
+            <span class="brand-ver">v0.4.0 · TUN</span>
           </div>
         </div>
 
@@ -191,7 +191,7 @@
           <div class="page-head">
             <div>
               <h1 class="page-title">节点与订阅</h1>
-              <p class="page-sub">点击任意节点卡片即可免 UAC 实时切换生效</p>
+              <p id="nodes-summary-sub" class="page-sub">点击任意节点卡片即可免 UAC 实时切换生效</p>
             </div>
             <div class="head-actions">
               <button id="btn-toggle-import" class="btn btn-secondary">+ 导入</button>
@@ -229,6 +229,10 @@
               <button class="filter-pill" data-proto="trojan">Trojan</button>
               <button class="filter-pill" data-proto="shadowsocks">SS</button>
               <button class="filter-pill" data-proto="socks5">SOCKS5</button>
+            </div>
+            <div class="filter-pills">
+              <button id="btn-sort-latency" class="filter-pill" title="按测速延迟从低到高排序">按延迟排序</button>
+              <button id="btn-hide-timeout" class="filter-pill" title="隐藏测速超时的节点">隐藏超时</button>
             </div>
           </div>
 
@@ -303,6 +307,16 @@
               </div>
               <div class="setting-row">
                 <div>
+                  <div class="setting-name">启动时自动重连上次节点</div>
+                  <div class="setting-desc">搭配开机自启使用，登录系统后无缝恢复 TUN 保护</div>
+                </div>
+                <label class="switch">
+                  <input id="chk-auto-connect" type="checkbox" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+              <div class="setting-row">
+                <div>
                   <div class="setting-name">局域网与 Tailscale 自动直连</div>
                   <div class="setting-desc">自动绕过 RFC1918 内网段与 100.64.0.0/10 虚拟组网</div>
                 </div>
@@ -363,6 +377,10 @@
                 <span id="env-wintun" class="env-pill">Wintun: 检查中</span>
                 <span id="env-xray" class="env-pill">Xray: 检查中</span>
                 <span id="env-config" class="env-pill">配置: 检查中</span>
+              </div>
+              <div id="update-banner" class="update-banner hidden">
+                <span id="update-banner-text">发现新版本</span>
+                <button id="btn-open-release" class="btn btn-sm btn-primary">前往下载更新 →</button>
               </div>
               <div class="action-grid">
                 <button id="btn-setup-wintun" class="btn btn-sm btn-secondary">安装 / 修复 Wintun</button>

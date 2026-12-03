@@ -4,9 +4,12 @@ const state = {
   page: "home",
   activityTab: "conns",
   phase: "offline",
-  store: { active_id: null, nodes: [], subscriptions: [], routing: { strict_dns: true, exit_lock: false, auto_bypass_lan: true, bypass_cn: true, direct_domains: [], proxy_domains: [] } },
+  store: { active_id: null, nodes: [], subscriptions: [], routing: { strict_dns: true, exit_lock: false, auto_bypass_lan: true, bypass_cn: true, direct_domains: [], proxy_domains: [], auto_connect: false } },
   latencies: new Map(), // id -> number | "timeout"
   protoFilter: "all",
+  sortByLatency: false,
+  hideTimeout: false,
+  latestReleaseUrl: null,
   nodeSearch: "",
   actSearch: "",
   conns: [],
@@ -188,6 +191,7 @@ function renderRoutingControls() {
   $("pill-exit-lock").classList.toggle("active", Boolean(r.exit_lock));
   $("pill-exit-lock").setAttribute("aria-pressed", String(Boolean(r.exit_lock)));
   $("chk-bypass-lan").checked = Boolean(r.auto_bypass_lan);
+  $("chk-auto-connect").checked = Boolean(r.auto_connect);
   $("direct-domains").value = (r.direct_domains || []).join(", ");
   $("proxy-domains").value = (r.proxy_domains || []).join(", ");
 }
@@ -274,6 +278,18 @@ $("proto-filters").addEventListener("click", (e) => {
   renderNodeGrid();
 });
 
+$("btn-sort-latency").addEventListener("click", () => {
+  state.sortByLatency = !state.sortByLatency;
+  $("btn-sort-latency").classList.toggle("active", state.sortByLatency);
+  renderNodeGrid();
+});
+
+$("btn-hide-timeout").addEventListener("click", () => {
+  state.hideTimeout = !state.hideTimeout;
+  $("btn-hide-timeout").classList.toggle("active", state.hideTimeout);
+  renderNodeGrid();
+});
+
 function renderSubscriptions() {
   const subs = state.store.subscriptions || [];
   const strip = $("subs-strip");
@@ -322,14 +338,34 @@ function renderNodeGrid() {
     return;
   }
 
+  let reachable = 0;
+  for (const n of nodes) {
+    const l = state.latencies.get(n.id);
+    if (typeof l === "number") reachable += 1;
+  }
+  $("nodes-summary-sub").textContent = reachable > 0
+    ? `共 ${nodes.length} 个节点 · 已测可用 ${reachable} 个（点击任意卡片免 UAC 即时切换）`
+    : `共 ${nodes.length} 个节点（点击任意卡片即可免 UAC 实时切换生效）`;
+
   const filtered = nodes.filter((n) => {
     if (state.protoFilter !== "all" && n.protocol !== state.protoFilter) return false;
+    if (state.hideTimeout && state.latencies.get(n.id) === "timeout") return false;
     if (state.nodeSearch) {
       const hay = `${n.name} ${n.host} ${n.port} ${n.protocol}`.toLowerCase();
       if (!hay.includes(state.nodeSearch)) return false;
     }
     return true;
   });
+
+  if (state.sortByLatency) {
+    const score = (id) => {
+      const v = state.latencies.get(id);
+      if (typeof v === "number") return v;
+      if (v === "timeout") return 999999;
+      return 500000;
+    };
+    filtered.sort((a, b) => score(a.id) - score(b.id));
+  }
 
   if (!filtered.length) {
     grid.innerHTML = `
@@ -706,6 +742,16 @@ $("chk-autostart").addEventListener("change", async () => {
   }
 });
 
+$("chk-auto-connect").addEventListener("change", async () => {
+  try {
+    const on = await invoke("auto_connect_set", { enabled: $("chk-auto-connect").checked });
+    state.store.routing.auto_connect = on;
+    showToast(on ? "已开启启动时自动重连" : "已关闭自动重连", "info");
+  } catch (err) {
+    showToast(String(err), "error");
+  }
+});
+
 $("btn-sp-enable").addEventListener("click", async () => {
   try {
     renderSysProxy(await invoke("sysproxy_enable", { server: $("sysproxy-input").value, bypass: null }));
@@ -744,6 +790,7 @@ $("btn-save-routing").addEventListener("click", async () => {
     bypass_cn: Boolean(state.store.routing.bypass_cn),
     direct_domains: parseList($("direct-domains").value),
     proxy_domains: parseList($("proxy-domains").value),
+    auto_connect: Boolean(state.store.routing.auto_connect),
   };
   try {
     await invoke("routing_save", { prefs });
@@ -786,13 +833,25 @@ $("btn-backup").addEventListener("click", async () => {
 $("btn-update").addEventListener("click", async () => {
   try {
     const info = await invoke("check_for_updates");
-    showToast(
-      info.update_available
-        ? `发现新版本 v${info.latest_version}（当前 v${info.current_version}）`
-        : `当前已是最新版本 v${info.current_version}`,
-      info.update_available ? "warn" : "success"
-    );
+    if (info.update_available) {
+      state.latestReleaseUrl = info.release_url;
+      $("update-banner-text").textContent = `发现新版本 v${info.latest_version}（当前 v${info.current_version}）`;
+      $("update-banner").classList.remove("hidden");
+      showToast(`发现新版本 v${info.latest_version}`, "warn");
+    } else {
+      $("update-banner").classList.add("hidden");
+      showToast(`当前已是最新版本 v${info.current_version}`, "success");
+    }
   } catch (err) { showToast(String(err), "error"); }
+});
+
+$("btn-open-release").addEventListener("click", async () => {
+  if (!state.latestReleaseUrl) return;
+  try {
+    await invoke("open_external_url", { url: state.latestReleaseUrl });
+  } catch (err) {
+    showToast(String(err), "error");
+  }
 });
 
 $("btn-support-bundle").addEventListener("click", async () => {
