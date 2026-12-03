@@ -3,7 +3,7 @@
 ; Daily start/stop via netd-cli or netd-desktop requires zero UAC prompts.
 
 #define MyAppName "Netd"
-#define MyAppVersion "0.9.0"
+#define MyAppVersion "0.10.0"
 #define MyAppPublisher "Netd Contributors"
 #define MyAppURL "https://github.com/Supenman/Netd"
 #define ReleaseDir "..\..\target\x86_64-pc-windows-msvc\release"

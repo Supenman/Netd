@@ -21,7 +21,7 @@ use crate::backend::{
     EnvironmentStatus, SettingsSnapshot, SysProxyStatus, TrayAction, detect_region, format_bytes, format_uptime,
     proto_key, proto_label,
 };
-use crate::hero_canvas::RouteTopologyCanvas;
+use crate::hero_canvas::{LatencyBars, RouteMapCanvas};
 use crate::sparkline::TrafficSparkline;
 use crate::theme::*;
 
@@ -1340,30 +1340,39 @@ impl NetdApp {
     fn view(&self) -> Element<'_, Message> {
         let p = self.theme.palette();
         let masthead = self.view_masthead(p);
-        let content: Element<'_, Message> = match self.page {
-            Page::Home => self.view_home(p),
-            Page::Nodes => self.view_nodes(p),
-            Page::Activity => self.view_activity(p),
-            Page::Settings => self.view_settings(p),
+        let body: Element<'_, Message> = match self.page {
+            Page::Home => container(self.view_home(p))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            Page::Nodes => scrollable(container(self.view_nodes(p)).padding([20, 24]).width(Length::Fill))
+                .height(Length::Fill)
+                .into(),
+            Page::Activity => scrollable(container(self.view_activity(p)).padding([20, 24]).width(Length::Fill))
+                .height(Length::Fill)
+                .into(),
+            Page::Settings => scrollable(container(self.view_settings(p)).padding([20, 24]).width(Length::Fill))
+                .height(Length::Fill)
+                .into(),
         };
 
         let mut shell = column![
             masthead,
             container(Space::with_height(1)).width(Length::Fill).style(divider_style(p)),
-            scrollable(container(content).padding([20, 26]).width(Length::Fill)).height(Length::Fill),
+            body,
         ];
 
         if let Some((ref msg, _)) = self.toast {
             shell = shell.push(
                 container(
                     row![
-                        text("●").size(10).color(p.accent),
+                        text("●").size(10).color(p.lime),
                         text(msg.as_str()).size(12.5).color(p.text),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
                 )
-                .padding([9, 18])
+                .padding([8, 18])
                 .width(Length::Fill)
                 .style(sidebar_style(p)),
             );
@@ -1378,10 +1387,9 @@ impl NetdApp {
 
     fn view_masthead(&self, p: Palette) -> Element<'_, Message> {
         let bold = bold_font();
-        let serif = serif_font();
         let phase = self.diag.as_ref().map(|d| d.phase);
         let (dot_color, status_short) = match phase {
-            Some(Phase::Active) => (p.green, "已连接"),
+            Some(Phase::Active) => (p.green, "正常"),
             Some(Phase::Idle) => (p.text_muted, "待机"),
             Some(Phase::Preparing) => (p.amber, "启动中"),
             Some(Phase::Restoring) => (p.amber, "断开中"),
@@ -1389,53 +1397,57 @@ impl NetdApp {
         };
 
         let nav_tab = |label: String, page: Page| {
-            button(text(label).size(13).font(if self.page == page { bold } else { Font::with_name("Microsoft YaHei UI") }))
-                .padding([6, 14])
-                .style(nav_button_style(p, self.page == page))
-                .on_press(Message::SwitchPage(page))
+            let active = self.page == page;
+            button(
+                text(label)
+                    .size(13)
+                    .font(if active { bold } else { Font::with_name("Microsoft YaHei UI") }),
+            )
+            .padding([6, 15])
+            .style(nav_button_style(p, active))
+            .on_press(Message::SwitchPage(page))
         };
 
         let sessions = self.diag.as_ref().map_or(0, |d| d.active_sessions);
         let act_lbl = if sessions > 0 { format!("连接 ({sessions})") } else { "连接".to_owned() };
-
-        let drag_brand = mouse_area(
-            row![
-                container(icons::shield_logo(15.0, iced::Color::WHITE))
-                    .padding(5)
-                    .style(logo_badge_style(p)),
-                text("NETD").size(16).font(serif).color(p.text),
-                text(format!("v{}", env!("CARGO_PKG_VERSION"))).size(11).color(p.text_muted),
-                Space::with_width(8),
-                text("●").size(10).color(dot_color),
-                text(status_short).size(11.5).color(p.text_secondary),
-            ]
-            .spacing(7)
-            .align_y(Alignment::Center),
-        )
-        .on_press(Message::WindowDrag);
-
-        let drag_spacer = mouse_area(Space::with_width(Length::Fill).height(34))
-            .on_press(Message::WindowDrag);
-
+        let drag_spacer = mouse_area(Space::with_width(Length::Fill).height(34)).on_press(Message::WindowDrag);
         let theme_lbl = if self.theme == AppTheme::Dark { "浅色" } else { "深色" };
 
         container(
             row![
-                drag_brand,
-                Space::with_width(18),
                 nav_tab("总览".to_owned(), Page::Home),
                 nav_tab(format!("节点 ({})", self.store.nodes.len()), Page::Nodes),
                 nav_tab(act_lbl, Page::Activity),
-                nav_tab("设置".to_owned(), Page::Settings),
                 drag_spacer,
-                button(text(theme_lbl).size(11.5))
-                    .padding([4, 10])
+                container(
+                    row![
+                        text("●").size(10).color(dot_color),
+                        text(status_short).size(12).color(p.text),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 12])
+                .style(recessed_style(p)),
+                button(text(theme_lbl).size(12))
+                    .padding([5, 11])
                     .style(secondary_btn_style(p))
                     .on_press(Message::SetTheme(if self.theme == AppTheme::Dark {
                         AppTheme::Light
                     } else {
                         AppTheme::Dark
                     })),
+                button(
+                    row![
+                        icons::settings(13.5, if self.page == Page::Settings { p.lime_ink } else { p.text_secondary }),
+                        text("设置").size(12.5),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 12])
+                .style(nav_button_style(p, self.page == Page::Settings))
+                .on_press(Message::SwitchPage(Page::Settings)),
                 button(text("─").size(12)).padding([4, 10]).style(win_ctrl_btn_style(p, false)).on_press(Message::WindowMinimize),
                 button(text("□").size(12)).padding([4, 10]).style(win_ctrl_btn_style(p, false)).on_press(Message::WindowToggleMaximize),
                 button(text("×").size(14)).padding([3, 11]).style(win_ctrl_btn_style(p, true)).on_press(Message::WindowCloseRequested(window::Id::unique())),
@@ -1451,275 +1463,376 @@ impl NetdApp {
 
     fn view_home(&self, p: Palette) -> Element<'_, Message> {
         let bold = bold_font();
-        let serif = serif_font();
-        let mut col = column![].spacing(14).max_width(960);
-
         let phase = self.diag.as_ref().map(|d| d.phase);
         let is_active = phase == Some(Phase::Active);
         let is_busy = self.busy_power || matches!(phase, Some(Phase::Preparing | Phase::Restoring));
         let needs_setup = !self.env_status.wintun_ready || !self.env_status.xray_ready || phase.is_none();
 
-        let (headline, sub, uptime_txt) = match phase {
-            Some(Phase::Active) => (
-                "TUNNEL ACTIVE · 系统级保护中",
-                "全部系统流量正通过 Wintun 驱动安全转发",
-                format!("已运行 {}", format_uptime(self.diag.as_ref().map_or(0, |d| d.uptime_secs))),
-            ),
-            Some(Phase::Preparing) => ("CONNECTING · 正在建立隧道", "正在配置虚拟网卡与系统路由…", "启动中".to_owned()),
-            Some(Phase::Restoring) => ("DISCONNECTING · 正在还原", "正在清理路由表并恢复直连…", "断开中".to_owned()),
-            Some(Phase::Idle) => ("READY · 系统就绪待机", "点击右侧朱砂印章按钮一键开启全局 TUN 隧道", "待机".to_owned()),
-            None => ("OFFLINE · 等待初始化", "点击右侧按钮一键安装驱动并拉起守护服务", "未启动".to_owned()),
-        };
-
-        // 1. Editorial Masthead Hero Cell
-        let seal_label = if is_busy {
-            "处理中…"
-        } else if is_active {
-            "断开连接"
-        } else {
-            "开启隧道"
-        };
-
-        let mut right_actions = row![
-            container(
-                row![
-                    button(text("规则分流").size(12)).padding([6, 13]).style(seg_btn_style(p, self.store.routing.bypass_cn)).on_press(Message::SetBypassCn(true)),
-                    button(text("全局代理").size(12)).padding([6, 13]).style(seg_btn_style(p, !self.store.routing.bypass_cn)).on_press(Message::SetBypassCn(false)),
-                ]
-                .spacing(2),
-            )
-            .padding(3)
-            .style(segmented_wrap_style(p)),
-            button(
-                row![
-                    icons::power(15.0, iced::Color::WHITE),
-                    text(seal_label).size(13).font(bold),
-                ]
-                .spacing(7)
-                .align_y(Alignment::Center),
-            )
-            .padding([10, 20])
-            .style(power_seal_style(p, is_active, is_busy))
-            .on_press(Message::TogglePower),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center);
-
-        if needs_setup {
-            right_actions = row![
-                button(text(if self.busy_setup { "正在安装…" } else { "一键安装组件" }).size(12.5).font(bold))
-                    .padding([10, 16])
-                    .style(primary_btn_style(p))
-                    .on_press_maybe((!self.busy_setup).then_some(Message::SetupAll)),
-                right_actions,
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center);
-        }
-
-        let mut masthead_left = column![
-            row![
-                text("STATUS / ").size(11).font(Font::MONOSPACE).color(p.text_muted),
-                text(uptime_txt).size(11).font(Font::MONOSPACE).color(if is_active { p.green } else { p.accent }),
-            ],
-            text(headline).size(22).font(serif).color(p.text),
-            text(sub).size(12).color(p.text_secondary),
-        ]
-        .spacing(4)
-        .width(Length::Fill);
-
-        if let Some(ref err) = self.setup_error {
-            masthead_left = masthead_left.push(text(err).size(11.5).color(p.red));
-        }
-
-        col = col.push(
-            container(
-                row![masthead_left, right_actions]
-                    .spacing(16)
-                    .align_y(Alignment::Center),
-            )
-            .padding([18, 22])
-            .width(Length::Fill)
-            .style(hero_card_style(p, is_active)),
-        );
-
-        // 2. Centerpiece: Bowel-style Live Topological Route Map + Quick Actions
         let active_node = self
             .store
             .nodes
             .iter()
             .find(|n| self.store.active_id.as_deref() == Some(n.id.as_str()));
 
-        let node_lbl = active_node.map_or_else(|| "未选节点".to_owned(), |n| n.name.clone());
-        let proto_lbl = active_node.map_or_else(|| "NODE".to_owned(), |n| proto_label(&n.kind).to_owned());
-        let exit_lbl = match &self.exit_probe {
-            Some(r) if r.reachable => format!(
-                "{} ({})",
-                r.exit_ip.as_deref().unwrap_or("-"),
-                r.country.as_deref().unwrap_or("-")
-            ),
-            Some(_) => "不可达".to_owned(),
-            None => "待检测出口".to_owned(),
-        };
+        let active_title = active_node.map_or_else(
+            || "尚未选择节点".to_owned(),
+            |n| format!("[{}] {}", detect_region(&n.name), n.name),
+        );
+        let active_region = active_node.map_or_else(|| "香港".to_owned(), |n| detect_region(&n.name).to_owned());
 
-        let topo_canvas = canvas(RouteTopologyCanvas {
-            active: is_active,
-            busy: is_busy,
-            node_label: node_lbl,
-            proto_label: proto_lbl,
-            exit_label: exit_lbl,
-            route_mode: if self.store.routing.bypass_cn { "绕过大陆".to_owned() } else { "全局隧道".to_owned() },
-            pulse: self.pulse,
-            palette: p,
-        })
-        .width(Length::Fill)
-        .height(118);
+        // LEFT COLUMN (~58%): Active Node Header + Scrollable 10-Bar Latency Node List
+        let power_lbl = if is_busy { "处理中…" } else if is_active { "断开" } else { "开启隧道" };
 
-        let mut quick_nodes = row![].spacing(6);
-        let mut preview: Vec<&NodeProfile> = self.store.nodes.iter().collect();
-        preview.sort_by_key(|n| {
-            let a = if self.store.active_id.as_deref() == Some(n.id.as_str()) { 0u8 } else { 1u8 };
-            let pin = if self.store.pinned_ids.iter().any(|pid| pid == &n.id) { 0u8 } else { 1u8 };
-            (a, pin)
-        });
-        for n in preview.into_iter().take(5) {
-            let sel = self.store.active_id.as_deref() == Some(n.id.as_str());
-            quick_nodes = quick_nodes.push(
-                button(text(format!("{} · {}", detect_region(&n.name), n.name)).size(11.5))
-                    .padding([5, 11])
-                    .style(pill_btn_style(p, sel))
-                    .on_press(Message::SwitchNode(n.id.clone())),
-            );
-        }
-
-        let speed_txt = self
-            .speed_result
-            .as_ref()
-            .filter(|s| s.ok)
-            .map(|s| format!("{:.1} MB/s", s.mbps));
-
-        let mut topo_col = column![
-            row![
-                text("ROUTE TOPOLOGY / 链路拓扑").size(11).font(Font::MONOSPACE).color(p.text_muted),
-                Space::with_width(Length::Fill),
-                button(text("管理全部节点 →").size(11.5).color(p.accent))
-                    .padding([2, 6])
-                    .style(nav_button_style(p, false))
-                    .on_press(Message::SwitchPage(Page::Nodes)),
-            ]
-            .align_y(Alignment::Center),
-            container(topo_canvas).padding(2).width(Length::Fill).style(recessed_style(p)),
-        ]
-        .spacing(10);
-
-        if !self.store.nodes.is_empty() {
-            topo_col = topo_col.push(quick_nodes.wrap());
-        }
-
-        let mut action_strip = row![
-            button(
+        let mut header_actions = row![
+            container(
                 row![
-                    icons::shield(13.0, if self.store.routing.strict_dns { p.green } else { p.text_muted }),
-                    text("防 DNS 泄漏").size(12),
+                    button(text("规则分流").size(11.5)).padding([5, 11]).style(seg_btn_style(p, self.store.routing.bypass_cn)).on_press(Message::SetBypassCn(true)),
+                    button(text("全局").size(11.5)).padding([5, 11]).style(seg_btn_style(p, !self.store.routing.bypass_cn)).on_press(Message::SetBypassCn(false)),
                 ]
-                .spacing(5)
-                .align_y(Alignment::Center),
+                .spacing(2),
             )
-            .padding([6, 12])
-            .style(toggle_pill_style(p, self.store.routing.strict_dns))
-            .on_press(Message::ToggleStrictDns),
-            button(
-                row![
-                    icons::lock(13.0, if self.store.routing.exit_lock { p.green } else { p.text_muted }),
-                    text("出口锁定").size(12),
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center),
-            )
-            .padding([6, 12])
-            .style(toggle_pill_style(p, self.store.routing.exit_lock))
-            .on_press(Message::ToggleExitLock),
-            Space::with_width(Length::Fill),
+            .padding(3)
+            .style(segmented_wrap_style(p)),
+            button(text(power_lbl).size(12).font(bold))
+                .padding([7, 15])
+                .style(power_seal_style(p, is_active, is_busy))
+                .on_press(Message::TogglePower),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
 
-        if let Some(st) = speed_txt {
-            action_strip = action_strip.push(
-                container(text(st).size(11.5).font(Font::MONOSPACE).color(p.green))
-                    .padding([4, 10])
-                    .style(badge_style(p.green_container, p.green)),
-            );
+        if needs_setup {
+            header_actions = row![
+                button(text(if self.busy_setup { "安装中…" } else { "初始化组件" }).size(11.5).font(bold))
+                    .padding([7, 12])
+                    .style(secondary_btn_style(p))
+                    .on_press_maybe((!self.busy_setup).then_some(Message::SetupAll)),
+                header_actions,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
         }
 
-        action_strip = action_strip
-            .push(
-                button(text(if self.busy_probe { "检测中…" } else { "检测出口" }).size(12))
-                    .padding([6, 12])
-                    .style(secondary_btn_style(p))
-                    .on_press_maybe((!self.busy_probe).then_some(Message::ProbeExit)),
-            )
-            .push(
-                button(text(if self.busy_speed { "测速中…" } else { "10MB 测速" }).size(12))
-                    .padding([6, 12])
-                    .style(secondary_btn_style(p))
-                    .on_press_maybe((!self.busy_speed).then_some(Message::RunSpeedTest)),
-            );
+        let mut left_head = column![
+            row![
+                column![
+                    text(if is_active { "当前主出口 · 已保护" } else if phase.is_none() { "等待初始化服务" } else { "当前选中出口 · 待机" })
+                        .size(11.5)
+                        .color(p.text_muted),
+                    text(active_title).size(18).font(bold).color(p.text),
+                ]
+                .spacing(3)
+                .width(Length::Fill),
+                header_actions,
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(6);
 
-        topo_col = topo_col.push(action_strip);
+        if let Some(ref err) = self.setup_error {
+            left_head = left_head.push(text(err).size(11.5).color(p.red));
+        }
 
-        col = col.push(
-            container(topo_col)
-                .padding([16, 20])
+        // Dense Scannable Node Latency List (Bowel style!)
+        let mut node_rows = column![].spacing(4);
+        let mut sorted_nodes: Vec<&NodeProfile> = self.store.nodes.iter().collect();
+        sorted_nodes.sort_by_key(|n| {
+            let is_act = if self.store.active_id.as_deref() == Some(n.id.as_str()) { 0u8 } else { 1u8 };
+            let is_pin = if self.store.pinned_ids.iter().any(|pid| pid == &n.id) { 0u8 } else { 1u8 };
+            let lat = match self.latencies.get(&n.id) {
+                Some(LatencyState::Ms(ms)) => *ms,
+                None => 500_000,
+                Some(LatencyState::Timeout) => 999_999,
+            };
+            (is_act, is_pin, lat)
+        });
+
+        if sorted_nodes.is_empty() {
+            node_rows = node_rows.push(
+                container(
+                    column![
+                        text("尚未导入节点").size(14).font(bold).color(p.text),
+                        text("点击下方按钮一键读取剪贴板订阅或管理全部节点").size(12).color(p.text_muted),
+                        row![
+                            button(text("剪贴板导入").size(12)).padding([7, 14]).style(primary_btn_style(p)).on_press(Message::PasteImport),
+                            button(text("前往节点页 →").size(12)).padding([7, 14]).style(secondary_btn_style(p)).on_press(Message::SwitchPage(Page::Nodes)),
+                        ]
+                        .spacing(8),
+                    ]
+                    .spacing(10)
+                    .align_x(Alignment::Center),
+                )
+                .padding(36)
                 .width(Length::Fill)
-                .style(card_style(p)),
-        );
+                .center_x(Length::Fill),
+            );
+        } else {
+            for node in sorted_nodes {
+                let is_sel = self.store.active_id.as_deref() == Some(node.id.as_str());
+                let reg = detect_region(&node.name);
+                let lat_ms = match self.latencies.get(&node.id) {
+                    Some(LatencyState::Ms(ms)) => Some(*ms),
+                    _ => None,
+                };
+                let (ms_txt, ms_col) = match self.latencies.get(&node.id) {
+                    Some(LatencyState::Ms(ms)) if *ms < 130 => (format!("{ms} ms"), p.green),
+                    Some(LatencyState::Ms(ms)) if *ms < 260 => (format!("{ms} ms"), p.amber),
+                    Some(LatencyState::Ms(ms)) => (format!("{ms} ms"), p.red),
+                    Some(LatencyState::Timeout) => ("超时".to_owned(), p.red),
+                    None => ("—".to_owned(), p.text_muted),
+                };
 
-        // 3. Bottom Editorial Telemetry Strip + Auto-Expanding Sparkline
+                let bars = canvas(LatencyBars {
+                    latency_ms: lat_ms,
+                    palette: p,
+                })
+                .width(58)
+                .height(14);
+
+                let row_el = row![
+                    container(text(reg).size(10.5).color(if is_sel { p.lime } else { p.text_secondary }))
+                        .padding([2, 7])
+                        .style(badge_style(
+                            if is_sel { iced::Color::from_rgba(p.lime.r, p.lime.g, p.lime.b, 0.14) } else { p.surface_high },
+                            if is_sel { p.lime } else { p.text_secondary },
+                        )),
+                    column![
+                        text(&node.name).size(13).font(if is_sel { bold } else { Font::with_name("Microsoft YaHei UI") }).color(p.text),
+                        text(format!("{} · {}:{}", proto_label(&node.kind), node.host, node.port))
+                            .size(11)
+                            .color(p.text_muted),
+                    ]
+                    .spacing(1)
+                    .width(Length::Fill),
+                    bars,
+                    text(ms_txt).size(12).font(Font::MONOSPACE).color(ms_col).width(58),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center);
+
+                node_rows = node_rows.push(
+                    button(row_el)
+                        .padding([8, 12])
+                        .width(Length::Fill)
+                        .style(node_row_btn_style(p, is_sel))
+                        .on_press(Message::SwitchNode(node.id.clone())),
+                );
+            }
+        }
+
+        let left_pane = container(
+            column![
+                container(left_head).padding([14, 18]).width(Length::Fill),
+                container(Space::with_height(1)).width(Length::Fill).style(divider_style(p)),
+                scrollable(container(node_rows).padding([8, 10]).width(Length::Fill)).height(Length::Fill),
+            ],
+        )
+        .width(Length::FillPortion(58))
+        .height(Length::Fill)
+        .style(bento_cell_style(p));
+
+        // RIGHT COLUMN (~42%): Dotted World Map + Glowing Flight Arcs
+        let mut regions: Vec<String> = self.store.nodes.iter().map(|n| detect_region(&n.name).to_owned()).collect();
+        regions.sort();
+        regions.dedup();
+
+        let map_canvas = canvas(RouteMapCanvas {
+            active: is_active,
+            active_region,
+            available_regions: regions,
+            pulse: self.pulse,
+            palette: p,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        let right_pane = container(
+            column![
+                row![
+                    text(if is_active {
+                        "实时路由航线 · 脉冲为活跃流量"
+                    } else {
+                        "全球节点航线图 · 开启后激活"
+                    })
+                    .size(11.5)
+                    .color(p.text_muted),
+                    Space::with_width(Length::Fill),
+                    button(text(if self.busy_ping_all { "测速中" } else { "测速" }).size(11))
+                        .padding([3, 9])
+                        .style(secondary_btn_style(p))
+                        .on_press_maybe((!self.busy_ping_all).then_some(Message::PingAll(false))),
+                ]
+                .align_y(Alignment::Center),
+                map_canvas,
+            ]
+            .spacing(6),
+        )
+        .padding([12, 14])
+        .width(Length::FillPortion(42))
+        .height(Length::Fill)
+        .style(recessed_style(p));
+
+        // BOTTOM 2x3 HAIRLINE TELEMETRY BENTO GRID (exact Bowel bottom layout!)
         let rx_total = self.diag.as_ref().map_or(0, |d| d.rx_bytes);
         let tx_total = self.diag.as_ref().map_or(0, |d| d.tx_bytes);
         let sessions = self.diag.as_ref().map_or(0, |d| d.active_sessions);
-        let has_traffic = is_active || rx_total > 0 || tx_total > 0;
 
-        let kpi = |kicker: &'static str, val: String, color: iced::Color| {
-            column![
-                text(kicker).size(10.5).font(Font::MONOSPACE).color(p.text_muted),
-                text(val).size(17).font(Font::MONOSPACE).color(color),
-            ]
-            .spacing(3)
-            .width(Length::Fill)
+        let exit_val = match (&self.exit_probe, &self.speed_result) {
+            (Some(r), Some(s)) if r.reachable && s.ok => format!(
+                "{} ({}) · {:.1} MB/s",
+                r.exit_ip.as_deref().unwrap_or("-"),
+                r.country.as_deref().unwrap_or("-"),
+                s.mbps
+            ),
+            (Some(r), _) if r.reachable => format!(
+                "{} ({}) · {} ms",
+                r.exit_ip.as_deref().unwrap_or("-"),
+                r.country.as_deref().unwrap_or("-"),
+                r.latency_ms.unwrap_or(0)
+            ),
+            (_, Some(s)) if s.ok => format!("{:.1} MB/s", s.mbps),
+            _ => "点击右侧检测".to_owned(),
         };
 
-        let mut tel_col = column![
+        let bottom_grid = column![
+            // Row 1: 模式 | 接管 | 分流
             row![
-                kpi("DOWNLINK / 下载", format!("↓ {}/s", format_bytes(self.rx_speed as u64)), p.green),
-                kpi("UPLINK / 上传", format!("↑ {}/s", format_bytes(self.tx_speed as u64)), p.accent),
-                kpi("TOTAL / 累计", format!("{} / {}", format_bytes(rx_total), format_bytes(tx_total)), p.text),
-                kpi("SESSIONS / 会话", sessions.to_string(), p.text),
+                container(
+                    column![
+                        text("模式").size(11.5).color(p.text_muted),
+                        row![
+                            text(if self.store.routing.bypass_cn { "规则" } else { "全局" }).size(17).font(bold).color(p.text),
+                            text(if self.store.routing.bypass_cn { "绕过大陆 · 自动内网" } else { "全部流量走隧道" }).size(11.5).color(p.text_muted),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(4),
+                )
+                .padding([12, 18])
+                .width(Length::FillPortion(4))
+                .style(bento_cell_style(p)),
+                container(Space::with_width(1)).height(Length::Fill).style(divider_style(p)),
+                container(
+                    column![
+                        text("接管与防护").size(11.5).color(p.text_muted),
+                        row![
+                            text("Wintun TUN").size(15).font(bold).color(p.text),
+                            button(text("防DNS").size(11)).padding([2, 8]).style(toggle_pill_style(p, self.store.routing.strict_dns)).on_press(Message::ToggleStrictDns),
+                            button(text("出口锁").size(11)).padding([2, 8]).style(toggle_pill_style(p, self.store.routing.exit_lock)).on_press(Message::ToggleExitLock),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(4),
+                )
+                .padding([12, 18])
+                .width(Length::FillPortion(3))
+                .style(bento_cell_style(p)),
+                container(Space::with_width(1)).height(Length::Fill).style(divider_style(p)),
+                container(
+                    column![
+                        text("分流规则").size(11.5).color(p.text_muted),
+                        row![
+                            text("●").size(11).color(p.route_ai),
+                            text("●").size(11).color(p.route_media),
+                            text("●").size(11).color(p.route_dev),
+                            text("●").size(11).color(p.route_other),
+                            text(format!("{} 条自定义", self.store.routing.proxy_domains.len() + self.store.routing.direct_domains.len()))
+                                .size(13)
+                                .font(bold)
+                                .color(p.text),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(4),
+                )
+                .padding([12, 18])
+                .width(Length::FillPortion(3))
+                .style(bento_cell_style(p)),
             ]
-            .spacing(12),
+            .height(64),
+            container(Space::with_height(1)).width(Length::Fill).style(divider_style(p)),
+            // Row 2: 此刻速度 | 出口验证 | 刚刚
+            row![
+                container(
+                    column![
+                        text("此刻速度").size(11.5).color(p.text_muted),
+                        row![
+                            text(format!("↓ {}/s", format_bytes(self.rx_speed as u64))).size(16).font(bold).color(p.text),
+                            text(format!("↑ {}/s · 累计 {}", format_bytes(self.tx_speed as u64), format_bytes(rx_total + tx_total)))
+                                .size(11.5)
+                                .color(p.text_muted),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(4),
+                )
+                .padding([12, 18])
+                .width(Length::FillPortion(4))
+                .style(bento_cell_style(p)),
+                container(Space::with_width(1)).height(Length::Fill).style(divider_style(p)),
+                container(
+                    column![
+                        text("真实出口").size(11.5).color(p.text_muted),
+                        row![
+                            text(exit_val).size(13).font(bold).color(p.text).width(Length::Fill),
+                            button(text(if self.busy_probe { "…" } else { "出口" }).size(11)).padding([3, 8]).style(secondary_btn_style(p)).on_press_maybe((!self.busy_probe).then_some(Message::ProbeExit)),
+                            button(text(if self.busy_speed { "…" } else { "测速" }).size(11)).padding([3, 8]).style(secondary_btn_style(p)).on_press_maybe((!self.busy_speed).then_some(Message::RunSpeedTest)),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(4),
+                )
+                .padding([12, 18])
+                .width(Length::FillPortion(3))
+                .style(bento_cell_style(p)),
+                container(Space::with_width(1)).height(Length::Fill).style(divider_style(p)),
+                container(
+                    column![
+                        text("状态").size(11.5).color(p.text_muted),
+                        row![
+                            text(if is_active { "● 实时" } else { "○ 待机" })
+                                .size(15)
+                                .font(bold)
+                                .color(if is_active { p.green } else { p.text_secondary }),
+                            text(if is_active {
+                                format!("{} · {sessions} 会话", format_uptime(self.diag.as_ref().map_or(0, |d| d.uptime_secs)))
+                            } else {
+                                "等待连接".to_owned()
+                            })
+                            .size(11.5)
+                            .color(p.text_muted),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(4),
+                )
+                .padding([12, 18])
+                .width(Length::FillPortion(3))
+                .style(bento_cell_style(p)),
+            ]
+            .height(64),
+        ];
+
+        column![
+            row![
+                left_pane,
+                container(Space::with_width(1)).height(Length::Fill).style(divider_style(p)),
+                right_pane,
+            ]
+            .height(Length::Fill),
+            container(Space::with_height(1)).width(Length::Fill).style(divider_style(p)),
+            bottom_grid,
         ]
-        .spacing(12);
-
-        if has_traffic {
-            let chart = canvas(TrafficSparkline {
-                rx: self.rx_history.clone(),
-                tx: self.tx_history.clone(),
-                palette: p,
-            })
-            .width(Length::Fill)
-            .height(104);
-            tel_col = tel_col.push(container(chart).padding(4).width(Length::Fill).style(recessed_style(p)));
-        }
-
-        col = col.push(
-            container(tel_col)
-                .padding([16, 20])
-                .width(Length::Fill)
-                .style(card_style(p)),
-        );
-
-        col.into()
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
     }
 
     fn view_nodes(&self, p: Palette) -> Element<'_, Message> {

@@ -4,20 +4,36 @@ use iced::{Color, Font, Point, Rectangle, Renderer, Theme};
 
 use crate::theme::Palette;
 
-/// Bowel-inspired Live Topological Route Map drawn directly on GPU Canvas:
-/// LOCAL (本机) ──▶ WINTUN (内核) ──▶ OUTBOUND (节点) ──▶ EXIT (真实出口)
-pub struct RouteTopologyCanvas {
+const LAND_COLS: usize = 120;
+const LAND_ROWS: usize = 54;
+const LAND_MASK: &[u8] = &[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0xff, 0xff, 0xff, 0x3f, 0x80, 0x1f, 0x00, 0x00, 0x78, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0xff, 0xf3, 0xff, 0x3f, 0x00, 0x02, 0x80, 0x07, 0xfe, 0x03, 0x2c, 0x00, 0x00, 0x00, 0xfc, 0xfd, 0x07, 0xfe, 0x1f, 0x00, 0x00, 0x60, 0xc8, 0xff, 0x7f, 0x3c, 0x00, 0xe0, 0xbf, 0xff, 0xfb, 0x3f, 0xfe, 0x1f, 0x00, 0xfc, 0x60, 0xff, 0xff, 0xff, 0xff, 0xef, 0xf7, 0xff, 0xff, 0xff, 0x7d, 0xfc, 0x71, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xff, 0xff, 0xff, 0x7f, 0x7c, 0x70, 0xc0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xf0, 0xff, 0xff, 0x1f, 0x5e, 0x38, 0x00, 0xe0, 0xfb, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f, 0xc0, 0xe1, 0xff, 0x3f, 0xfe, 0x00, 0x00, 0xe4, 0xfb, 0xff, 0xff, 0xff, 0xff, 0x47, 0x07, 0x60, 0x00, 0xff, 0xff, 0xff, 0x01, 0x00, 0xce, 0xff, 0xff, 0xff, 0xff, 0xff, 0x8f, 0x03, 0x00, 0x80, 0xfe, 0xff, 0xff, 0x03, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x0f, 0x01, 0x00, 0x00, 0xfe, 0xff, 0xff, 0x03, 0x00, 0xfc, 0xff, 0xff, 0xff, 0xff, 0xff, 0x0f, 0x00, 0x00, 0x00, 0xfc, 0xff, 0xff, 0x02, 0x00, 0xf8, 0xff, 0xff, 0xff, 0xff, 0xff, 0x0b, 0x00, 0x00, 0x00, 0xfc, 0xff, 0x1f, 0x00, 0x00, 0xfe, 0x3f, 0xee, 0xff, 0xff, 0xff, 0x1d, 0x00, 0x00, 0x00, 0xfc, 0xff, 0x0f, 0x00, 0x00, 0x4e, 0xff, 0xff, 0xff, 0xff, 0x7f, 0x04, 0x00, 0x00, 0x00, 0xf8, 0xff, 0x07, 0x00, 0x00, 0xfe, 0xf9, 0xff, 0xff, 0xff, 0x7f, 0x06, 0x00, 0x00, 0x00, 0xf8, 0xff, 0x07, 0x00, 0x00, 0xfe, 0xc0, 0xff, 0xff, 0xff, 0xcf, 0x07, 0x00, 0x00, 0x00, 0xe0, 0xff, 0x01, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0x9f, 0x00, 0x00, 0x00, 0x00, 0xe0, 0x0f, 0x01, 0x00, 0x80, 0xff, 0xff, 0xff, 0xff, 0xff, 0x1f, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x0f, 0x03, 0x00, 0x80, 0xff, 0xff, 0xff, 0xff, 0xff, 0x1f, 0x00, 0x00, 0xc0, 0x00, 0x00, 0xcf, 0x07, 0x00, 0xc0, 0xff, 0xff, 0xfe, 0xf8, 0xff, 0x17, 0x00, 0x00, 0x00, 0x01, 0x00, 0x7f, 0x3c, 0x00, 0xc0, 0xff, 0xff, 0x7f, 0xf0, 0xf9, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfc, 0x00, 0x00, 0xc0, 0xff, 0xff, 0x3f, 0xf0, 0xf8, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe0, 0x00, 0x00, 0xc0, 0xff, 0xff, 0x0f, 0x70, 0xf0, 0x31, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xff, 0x00, 0x80, 0xff, 0xff, 0x1f, 0x60, 0xd0, 0x38, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x01, 0x80, 0xff, 0xff, 0x1f, 0x40, 0x20, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfc, 0x07, 0x00, 0xea, 0xff, 0x0f, 0x00, 0x78, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfe, 0x07, 0x00, 0x80, 0xff, 0x07, 0x00, 0x70, 0x7f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfe, 0x3f, 0x00, 0xc0, 0xff, 0x03, 0x00, 0x60, 0x9f, 0x47, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x80, 0xff, 0x01, 0x00, 0x40, 0x18, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfe, 0xff, 0x01, 0x00, 0xff, 0x01, 0x00, 0x80, 0x5f, 0x3c, 0x03, 0x00, 0x00, 0x00, 0x00, 0xfe, 0xff, 0x00, 0x00, 0xff, 0x03, 0x00, 0x00, 0x20, 0x29, 0x02, 0x00, 0x00, 0x00, 0x00, 0xfc, 0x7f, 0x00, 0x00, 0xff, 0x13, 0x00, 0x00, 0xc0, 0x1b, 0x08, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x7f, 0x00, 0x80, 0xff, 0x1d, 0x00, 0x00, 0xf0, 0x1f, 0x88, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x7f, 0x00, 0x00, 0xff, 0x0c, 0x00, 0x00, 0xf8, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x3f, 0x00, 0x00, 0xff, 0x0c, 0x00, 0x00, 0xfe, 0x7f, 0x08, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x0f, 0x00, 0x00, 0x7f, 0x0c, 0x00, 0x00, 0xfe, 0x7f, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x0f, 0x00, 0x00, 0x7e, 0x00, 0x00, 0x00, 0xfc, 0x7f, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x07, 0x00, 0x00, 0x3c, 0x00, 0x00, 0x00, 0xfc, 0x7f, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x03, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x0c, 0x3e, 0x20, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3c, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x78, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x30, 0x60, 0x00, 0x00, 0x00, 0x00, 0x78, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x30, 0x00, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x60, 0x00, 0x00, 0x00, 0x80, 0xfc, 0xc7, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x04, 0xf8, 0x00, 0x00, 0xff, 0xff, 0xff, 0xf7, 0xff, 0xff, 0xff, 0x1f];
+
+fn is_land(col: usize, row: usize) -> bool {
+    if col >= LAND_COLS || row >= LAND_ROWS {
+        return false;
+    }
+    let idx = row * LAND_COLS + col;
+    (LAND_MASK[idx >> 3] >> (idx & 7)) & 1 == 1
+}
+
+/// Maps (lon in degrees [-180..180], lat in degrees [-66..87]) onto a Pacific-centered
+/// East-Asia -> North-America viewport (lon 65E .. 255E / -105W, lat 62N .. -18S).
+fn project(lon_deg: f32, lat_deg: f32, w: f32, h: f32) -> Point {
+    let lon_e = if lon_deg < 0.0 { lon_deg + 360.0 } else { lon_deg };
+    let x = ((lon_e - 65.0) / 195.0) * w;
+    let y = ((62.0 - lat_deg) / 82.0) * h;
+    Point::new(x, y)
+}
+
+pub struct RouteMapCanvas {
     pub active: bool,
-    pub busy: bool,
-    pub node_label: String,
-    pub proto_label: String,
-    pub exit_label: String,
-    pub route_mode: String,
+    pub active_region: String,
+    pub available_regions: Vec<String>,
     pub pulse: f32,
     pub palette: Palette,
 }
 
-impl<Message> canvas::Program<Message> for RouteTopologyCanvas {
+impl<Message> canvas::Program<Message> for RouteMapCanvas {
     type State = ();
 
     fn draw(
@@ -31,126 +47,196 @@ impl<Message> canvas::Program<Message> for RouteTopologyCanvas {
         let mut frame = Frame::new(renderer, bounds.size());
         let w = bounds.width;
         let h = bounds.height;
-        if w < 120.0 || h < 60.0 {
+        if w < 80.0 || h < 80.0 {
             return vec![frame.into_geometry()];
         }
 
-        // Subtle editorial dot-matrix background
-        let dot_color = Color::from_rgba(self.palette.text.r, self.palette.text.g, self.palette.text.b, 0.045);
-        let step = 20.0f32;
-        let mut gx = step * 0.5;
-        while gx < w {
-            let mut gy = step * 0.5;
-            while gy < h {
-                frame.fill(&Path::circle(Point::new(gx, gy), 1.0), dot_color);
-                gy += step;
+        // 1. Render Natural Earth 1:110m dotted continent grid across the Pacific-centered viewport
+        let land_color = Color::from_rgba(self.palette.text.r, self.palette.text.g, self.palette.text.b, 0.14);
+        for row in 0..LAND_ROWS {
+            let lat = 88.5 - (row as f32 * 3.0);
+            if !(-18.0..=62.0).contains(&lat) {
+                continue;
             }
-            gx += step;
-        }
-
-        let y_mid = h * 0.46;
-        let xs = [w * 0.11, w * 0.37, w * 0.63, w * 0.89];
-        let line_color = if self.active {
-            self.palette.green
-        } else if self.busy {
-            self.palette.amber
-        } else {
-            self.palette.border
-        };
-
-        // Draw connecting bezier route lines between stations
-        for i in 0..3 {
-            let p0 = Point::new(xs[i] + 16.0, y_mid);
-            let p1 = Point::new(xs[i + 1] - 16.0, y_mid);
-            let bend = if i % 2 == 0 { -16.0 } else { 16.0 };
-            let mid_x = (p0.x + p1.x) * 0.5;
-            let curve = Path::new(|b| {
-                b.move_to(p0);
-                b.bezier_curve_to(
-                    Point::new(mid_x, y_mid + bend),
-                    Point::new(mid_x, y_mid - bend),
-                    p1,
-                );
-            });
-            frame.stroke(
-                &curve,
-                Stroke::default()
-                    .with_color(Color::from_rgba(line_color.r, line_color.g, line_color.b, if self.active { 0.85 } else { 0.7 }))
-                    .with_width(if self.active { 2.0 } else { 1.3 }),
-            );
-
-            // Animated traveling signal dot when active
-            if self.active {
-                let t = (self.pulse + i as f32 * 0.33).fract();
-                let u = 1.0 - t;
-                let c1 = Point::new(mid_x, y_mid + bend);
-                let c2 = Point::new(mid_x, y_mid - bend);
-                let px = u * u * u * p0.x + 3.0 * u * u * t * c1.x + 3.0 * u * t * t * c2.x + t * t * t * p1.x;
-                let py = u * u * u * p0.y + 3.0 * u * u * t * c1.y + 3.0 * u * t * t * c2.y + t * t * t * p1.y;
-                frame.fill(&Path::circle(Point::new(px, py), 3.6), self.palette.accent);
+            for col in 0..LAND_COLS {
+                if !is_land(col, row) {
+                    continue;
+                }
+                let lon = -178.5 + (col as f32 * 3.0);
+                let lon_e = if lon < 0.0 { lon + 360.0 } else { lon };
+                if (65.0..=260.0).contains(&lon_e) {
+                    let pt = project(lon, lat, w, h);
+                    frame.fill(&Path::circle(pt, 1.35), land_color);
+                }
             }
         }
 
-        let stations = [
-            ("LOCAL", "本机终端", true),
-            ("CORE", &self.route_mode, self.active),
-            (&self.proto_label, &self.node_label, self.active),
-            ("EXIT", &self.exit_label, self.active),
+        // 2. Origin: "你" (East Asia)
+        let origin = project(116.4, 31.2, w, h);
+
+        // City destinations matching detected node regions
+        let hubs: [(&str, &str, f32, f32, Color); 5] = [
+            ("香港", "香港", 114.1, 22.3, self.palette.route_media),
+            ("台湾", "台北", 121.5, 25.0, self.palette.route_other),
+            ("日本", "东京", 139.7, 35.7, self.palette.route_dev),
+            ("新加坡", "新加坡", 103.8, 1.3, self.palette.route_other),
+            ("美国", "洛杉矶", -118.2, 34.0, self.palette.route_ai),
         ];
 
-        let mono = Font::MONOSPACE;
         let sans = Font::with_name("Microsoft YaHei UI");
 
-        for (idx, (kicker, title, lit)) in stations.iter().enumerate() {
-            let cx = xs[idx];
-            let center = Point::new(cx, y_mid);
-
-            // Station halo & node ring
-            if *lit && self.active {
-                frame.fill(
-                    &Path::circle(center, 15.0),
-                    Color::from_rgba(self.palette.green.r, self.palette.green.g, self.palette.green.b, 0.16),
-                );
+        // Draw flight arcs to each hub (bright & thicker for active region, animated packets when connected)
+        for (idx, (region, city, lon, lat, color)) in hubs.iter().enumerate() {
+            let is_target = self.active_region == *region;
+            let has_region = self.available_regions.iter().any(|r| r == *region);
+            if !is_target && !has_region && idx > 2 {
+                continue;
             }
-            frame.fill(&Path::circle(center, 9.0), self.palette.surface);
-            frame.stroke(
-                &Path::circle(center, 9.0),
-                Stroke::default()
-                    .with_color(if *lit && self.active { self.palette.green } else if idx == 0 { self.palette.accent } else { self.palette.text_muted })
-                    .with_width(2.0),
-            );
-            frame.fill(
-                &Path::circle(center, 3.5),
-                if *lit && self.active { self.palette.green } else if idx == 0 { self.palette.accent } else { self.palette.text_muted },
-            );
+            let dst = project(*lon, *lat, w, h);
+            let ctrl_x = (origin.x + dst.x) * 0.5;
+            let lift = ((dst.x - origin.x).abs() * 0.24).max(22.0);
+            let ctrl_y = origin.y.min(dst.y) - lift;
+            let ctrl = Point::new(ctrl_x, ctrl_y);
 
-            // Top Kicker (Monospace uppercase)
-            frame.fill_text(Text {
-                content: (*kicker).to_owned(),
-                position: Point::new(cx - 26.0, y_mid - 30.0),
-                color: self.palette.text_muted,
-                size: 10.5.into(),
-                font: mono,
-                ..Text::default()
+            let arc = Path::new(|b| {
+                b.move_to(origin);
+                b.quadratic_curve_to(ctrl, dst);
             });
-
-            // Bottom Station Label
-            let clipped = if title.chars().count() > 14 {
-                let s: String = title.chars().take(13).collect();
-                format!("{s}…")
+            let alpha = if is_target && self.active {
+                0.92
+            } else if is_target {
+                0.65
+            } else if self.active {
+                0.42
             } else {
-                (*title).to_owned()
+                0.22
             };
+            frame.stroke(
+                &arc,
+                Stroke::default()
+                    .with_color(Color::from_rgba(color.r, color.g, color.b, alpha))
+                    .with_width(if is_target { 2.4 } else { 1.4 }),
+            );
+
+            // Animated glowing light packet traveling along quadratic bezier when connected
+            if self.active && (is_target || has_region) {
+                let t = (self.pulse + idx as f32 * 0.21).fract();
+                let u = 1.0 - t;
+                let px = u * u * origin.x + 2.0 * u * t * ctrl.x + t * t * dst.x;
+                let py = u * u * origin.y + 2.0 * u * t * ctrl.y + t * t * dst.y;
+                frame.fill(
+                    &Path::circle(Point::new(px, py), 5.5),
+                    Color::from_rgba(color.r, color.g, color.b, 0.28),
+                );
+                frame.fill(&Path::circle(Point::new(px, py), 2.8), Color::WHITE);
+            }
+
+            // Hub circle + city label
+            frame.fill(&Path::circle(dst, 4.0), self.palette.bg);
+            frame.stroke(
+                &Path::circle(dst, 4.0),
+                Stroke::default()
+                    .with_color(if is_target { Color::WHITE } else { *color })
+                    .with_width(if is_target { 2.0 } else { 1.5 }),
+            );
             frame.fill_text(Text {
-                content: clipped,
-                position: Point::new(cx - 42.0, y_mid + 18.0),
-                color: self.palette.text,
-                size: 12.0.into(),
+                content: (*city).to_owned(),
+                position: Point::new(dst.x + 7.0, dst.y - 7.0),
+                color: if is_target { self.palette.text } else { self.palette.text_secondary },
+                size: 11.5.into(),
                 font: sans,
                 ..Text::default()
             });
         }
 
+        // Origin "你" concentric ring
+        frame.fill(
+            &Path::circle(origin, 11.0),
+            Color::from_rgba(self.palette.text.r, self.palette.text.g, self.palette.text.b, 0.12),
+        );
+        frame.fill(&Path::circle(origin, 4.2), Color::WHITE);
+        frame.fill_text(Text {
+            content: "你".to_owned(),
+            position: Point::new(origin.x + 12.0, origin.y - 6.0),
+            color: self.palette.text,
+            size: 12.0.into(),
+            font: sans,
+            ..Text::default()
+        });
+
+        // Bottom-right Route Legend (AI 服务 / 流媒体 / 开发 / 其他流量)
+        let legend = [
+            ("AI 服务", self.palette.route_ai),
+            ("流媒体", self.palette.route_media),
+            ("开发", self.palette.route_dev),
+            ("其他流量", self.palette.route_other),
+        ];
+        for (i, (label, col)) in legend.iter().enumerate() {
+            let y = h - 72.0 + i as f32 * 16.0;
+            let x_text = w - 68.0;
+            frame.fill_text(Text {
+                content: (*label).to_owned(),
+                position: Point::new(x_text, y),
+                color: self.palette.text_muted,
+                size: 10.5.into(),
+                font: sans,
+                ..Text::default()
+            });
+            let line = Path::line(Point::new(w - 22.0, y + 7.0), Point::new(w - 10.0, y + 7.0));
+            frame.stroke(&line, Stroke::default().with_color(*col).with_width(2.0));
+        }
+
+        vec![frame.into_geometry()]
+    }
+}
+
+/// 10-bar latency signal indicator inspired by Bowel's node rows.
+pub struct LatencyBars {
+    pub latency_ms: Option<u64>,
+    pub palette: Palette,
+}
+
+impl<Message> canvas::Program<Message> for LatencyBars {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let bar_count = 10usize;
+        let bar_w = 2.5f32;
+        let gap = 3.0f32;
+        let h = bounds.height;
+
+        let (lit_bars, tint) = match self.latency_ms {
+            Some(ms) if ms < 100 => (9, self.palette.green),
+            Some(ms) if ms < 200 => (6, self.palette.amber),
+            Some(_) => (3, self.palette.red),
+            None => (0, self.palette.text_muted),
+        };
+        let dim = Color::from_rgba(self.palette.text.r, self.palette.text.g, self.palette.text.b, 0.16);
+
+        for i in 0..bar_count {
+            let x = i as f32 * (bar_w + gap);
+            let active = i < lit_bars;
+            let bh = if active {
+                let wave = [0.45f32, 0.72, 0.58, 0.92, 0.65, 0.85, 0.52, 0.78, 0.62, 0.48][i];
+                (h * wave).max(4.0)
+            } else {
+                3.0
+            };
+            let y = h - bh;
+            frame.fill_rectangle(
+                Point::new(x, y),
+                iced::Size::new(bar_w, bh),
+                if active { tint } else { dim },
+            );
+        }
         vec![frame.into_geometry()]
     }
 }
