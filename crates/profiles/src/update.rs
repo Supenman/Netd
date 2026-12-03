@@ -10,21 +10,35 @@ pub struct UpdateInfo {
     pub latest_version: String,
     pub update_available: bool,
     pub release_url: String,
+    pub installer_url: Option<String>,
+    pub installer_name: Option<String>,
+    pub installer_size: Option<u64>,
+    pub sha256sums_url: Option<String>,
 }
 
 pub fn check_latest_release(current_version: &str) -> io::Result<UpdateInfo> {
-    let output = crate::hidden_command("curl.exe")
-        .args([
-            "-fsSL",
-            "--max-time",
-            "10",
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
-            "User-Agent: Netd-Desktop",
-            RELEASES_API,
-        ])
-        .output()?;
+    check_latest_release_with_proxy(current_version, None)
+}
+
+pub fn check_latest_release_with_proxy(
+    current_version: &str,
+    proxy: Option<&str>,
+) -> io::Result<UpdateInfo> {
+    let mut cmd = crate::hidden_command("curl.exe");
+    cmd.args([
+        "-fsSL",
+        "--max-time",
+        "12",
+        "-H",
+        "Accept: application/vnd.github+json",
+        "-H",
+        "User-Agent: Netd-Desktop",
+    ]);
+    if let Some(p) = proxy {
+        cmd.args(["-x", p]);
+    }
+    cmd.arg(RELEASES_API);
+    let output = cmd.output()?;
     if !output.status.success() {
         return Err(io::Error::other("failed to query GitHub releases"));
     }
@@ -39,6 +53,28 @@ pub fn check_latest_release(current_version: &str) -> io::Result<UpdateInfo> {
         .and_then(serde_json::Value::as_str)
         .unwrap_or("https://github.com/Supenman/Netd/releases")
         .to_owned();
+
+    let mut installer_url = None;
+    let mut installer_name = None;
+    let mut installer_size = None;
+    let mut sha256sums_url = None;
+    if let Some(assets) = body.get("assets").and_then(serde_json::Value::as_array) {
+        for a in assets {
+            let name = a.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
+            let dl = a
+                .get("browser_download_url")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            if name.starts_with("Netd-Setup-") && name.ends_with(".exe") {
+                installer_url = dl;
+                installer_name = Some(name.to_owned());
+                installer_size = a.get("size").and_then(serde_json::Value::as_u64);
+            } else if name == "SHA256SUMS.txt" {
+                sha256sums_url = dl;
+            }
+        }
+    }
+
     let latest = tag.trim_start_matches('v').to_owned();
     let current = current_version.trim_start_matches('v').to_owned();
     let update_available = is_newer_semver(&latest, &current);
@@ -47,6 +83,10 @@ pub fn check_latest_release(current_version: &str) -> io::Result<UpdateInfo> {
         latest_version: latest,
         update_available,
         release_url: url,
+        installer_url,
+        installer_name,
+        installer_size,
+        sha256sums_url,
     })
 }
 

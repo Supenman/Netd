@@ -46,6 +46,9 @@ jobs:
       - name: Build release binaries
         run: cargo build --workspace --release --target x86_64-pc-windows-msvc --locked
 
+      - name: Verify frontend JS syntax
+        run: node --check apps/desktop/ui/app.js
+
       - name: Verify Tauri v2 desktop shell compiles
         run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
 

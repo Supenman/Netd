@@ -748,9 +748,82 @@ pub fn open_release_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn active_http_proxy() -> Option<String> {
+    sysproxy_status().ok().and_then(|sp| {
+        if sp.enabled {
+            sp.server
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| if s.contains("://") { s } else { format!("http://{s}") })
+        } else {
+            None
+        }
+    })
+}
+
 pub fn check_updates_sync() -> Result<netd_profiles::update::UpdateInfo, String> {
-    netd_profiles::update::check_latest_release(env!("CARGO_PKG_VERSION"))
+    let proxy = active_http_proxy();
+    netd_profiles::update::check_latest_release_with_proxy(env!("CARGO_PKG_VERSION"), proxy.as_deref())
         .map_err(|e| format!("检查更新失败: {e}"))
+}
+
+pub fn download_and_install_update_sync(
+    installer_url: String,
+    sha256sums_url: Option<String>,
+    filename: String,
+) -> Result<String, String> {
+    let safe_name = filename
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+        .collect::<String>();
+    if !safe_name.starts_with("Netd-Setup-") || !safe_name.ends_with(".exe") {
+        return Err("无效的安装包文件名".to_owned());
+    }
+    let dir = PathBuf::from(r"C:\Users\Public\netd-update");
+    fs::create_dir_all(&dir).map_err(|e| format!("创建更新目录失败: {e}"))?;
+    let exe_path = dir.join(&safe_name);
+    let proxy = active_http_proxy();
+    curl_download_file(&installer_url, &exe_path, proxy.as_deref())?;
+
+    if let Some(sums_url) = sha256sums_url {
+        let sums_path = dir.join("SHA256SUMS.txt");
+        if curl_download_file(&sums_url, &sums_path, proxy.as_deref()).is_ok() {
+            if let Ok(text) = fs::read_to_string(&sums_path) {
+                if let Some(expected) = text.lines().find_map(|line| {
+                    let mut parts = line.split_whitespace();
+                    let hash = parts.next()?;
+                    let name = parts.next()?;
+                    (name == safe_name && hash.len() == 64).then(|| hash.to_ascii_lowercase())
+                }) {
+                    let actual = sha256_file_certutil(&exe_path)?;
+                    if actual != expected {
+                        let _ = fs::remove_file(&exe_path);
+                        return Err("安装包 SHA-256 校验不匹配，已中止更新".to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    let exe_esc = exe_path.display().to_string().replace('\'', "''");
+    let launch_cmd = format!(
+        "Start-Process -FilePath '{exe_esc}' -Verb RunAs -ArgumentList '/SILENT','/CLOSEAPPLICATIONS','/RESTARTAPPLICATIONS'"
+    );
+    let st = hidden_command("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &launch_cmd])
+        .status()
+        .map_err(|e| format!("启动安装程序失败: {e}"))?;
+    if !st.success() {
+        return Err("未完成更新授权（请在 UAC 弹窗点击“是”）".to_owned());
+    }
+    Ok("安装包已校验并启动覆盖升级，稍后将自动重启 Netd".to_owned())
+}
+
+pub fn read_clipboard_sync() -> Result<String, String> {
+    let out = hidden_command("powershell.exe")
+        .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
+        .output()
+        .map_err(|e| format!("读取剪贴板失败: {e}"))?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 pub async fn export_support_bundle() -> Result<String, String> {

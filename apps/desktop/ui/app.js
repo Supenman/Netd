@@ -37,6 +37,8 @@
     busyProbe: false,
     busySpeed: false,
     busySetup: false,
+    busyUpdate: false,
+    updateInfo: null,
     lastSidecarRestarts: 0,
     toastTimer: null,
   };
@@ -206,16 +208,16 @@
 
     const activeNode = (state.store.nodes || []).find((n) => n.id === state.store.active_id);
     const reg = activeNode ? detectRegion(activeNode.name) : "日本";
-    const mapCoords = {
-      "香港": { lbl: "香港", x: 224, y: 126, cx: 230, cy: 105 },
-      "台湾": { lbl: "台北", x: 256, y: 112, cx: 264, cy: 96 },
-      "日本": { lbl: "东京", x: 338, y: 72, cx: 294, cy: 48 },
-      "新加坡": { lbl: "新加坡", x: 236, y: 148, cx: 262, cy: 118 },
-      "韩国": { lbl: "首尔", x: 292, y: 66, cx: 270, cy: 56 },
-      "美国": { lbl: "洛杉矶", x: 422, y: 58, cx: 340, cy: 26 },
-      "欧洲": { lbl: "法兰克福", x: 108, y: 46, cx: 178, cy: 28 },
-    };
-    const tgt = mapCoordsreg || mapCoords"日本";
+    const mapCoords = new Map([
+      ["香港", { lbl: "香港", x: 224, y: 126, cx: 230, cy: 105 }],
+      ["台湾", { lbl: "台北", x: 256, y: 112, cx: 264, cy: 96 }],
+      ["日本", { lbl: "东京", x: 338, y: 72, cx: 294, cy: 48 }],
+      ["新加坡", { lbl: "新加坡", x: 236, y: 148, cx: 262, cy: 118 }],
+      ["韩国", { lbl: "首尔", x: 292, y: 66, cx: 270, cy: 56 }],
+      ["美国", { lbl: "洛杉矶", x: 422, y: 58, cx: 340, cy: 26 }],
+      ["欧洲", { lbl: "法兰克福", x: 108, y: 46, cx: 178, cy: 28 }],
+    ]);
+    const tgt = mapCoords.get(reg) || mapCoords.get("日本");
     const arcPath = `M 248 84 Q ${tgt.cx} ${tgt.cy} ${tgt.x} ${tgt.y}`;
     $("map-arc-main").setAttribute("d", arcPath);
     const animEl = $("map-pulse").querySelector("animateMotion");
@@ -275,6 +277,12 @@
     }
     $("btn-home-fastest").disabled = state.busyPing || !state.store.nodes.length;
     $("btn-home-ping").disabled = state.busyPing || !state.store.nodes.length;
+    $("btn-home-fastest").textContent = state.busyPing ? "测速中…" : "自动选最快";
+    $("btn-home-ping").textContent = state.busyPing ? "测速中…" : "全部测速";
+    $("btn-nodes-fastest").disabled = state.busyPing || !state.store.nodes.length;
+    $("btn-nodes-ping").disabled = state.busyPing || !state.store.nodes.length;
+    $("btn-nodes-fastest").textContent = state.busyPing ? "测速中…" : "自动选最快";
+    $("btn-nodes-ping").textContent = state.busyPing ? "测速中…" : "全部测速";
   }
 
   function renderNodes() {
@@ -544,7 +552,12 @@
 
   async function doPasteImport() {
     try {
-      const txt = (await navigator.clipboard.readText()).trim();
+      let raw = "";
+      try { raw = await navigator.clipboard.readText(); } catch {}
+      if (!raw && invoke) {
+        try { raw = await invoke("read_clipboard"); } catch {}
+      }
+      const txt = (raw || "").trim();
       if (!txt) { toast("剪贴板为空", true); return; }
       if (/^https?:\/\//i.test(txt) && !txt.includes("\n")) {
         toast("正在拉取剪贴板订阅链接…");
@@ -883,14 +896,69 @@
   $("btn-backup").addEventListener("click", async () => { try { toast(`已备份至 ${await invoke("backup_profiles")}`); } catch (e) { toast(String(e)); } });
   $("btn-restore").addEventListener("click", async () => { try { state.store = await invoke("restore_backup"); toast("已从备份恢复"); renderAll(); } catch (e) { toast(String(e)); } });
   $("btn-open-dir").addEventListener("click", () => invoke?.("open_data_dir").catch((e) => toast(String(e))));
-  $("btn-check-upd").addEventListener("click", async () => {
-    toast("正在检查 GitHub 新版本…");
+  function renderUpdateUI() {
+    const info = state.updateInfo;
+    const avail = !!(info && info.update_available);
+    $("btn-top-update").classList.toggle("hidden", !avail);
+    $("upd-banner").classList.toggle("hidden", !avail);
+    if (avail) {
+      $("btn-top-update").textContent = `更新 v${info.latest_version}`;
+      const sizeTxt = info.installer_size ? `（${(info.installer_size / 1048576).toFixed(1)} MB）` : "";
+      $("upd-title").textContent = `发现新版本 v${info.latest_version}${sizeTxt}`;
+      $("upd-desc").textContent = `当前版本 v${info.current_version} · 点击右侧按钮在应用内下载、校验 SHA-256 并自动覆盖升级`;
+    }
+  }
+
+  async function doCheckUpdates(silent = false) {
+    if (!invoke) return;
+    if (!silent) toast("正在检查最新版本…");
     try {
       const info = await invoke("check_updates");
-      if (info.update_available) { toast(`发现新版本 v${info.latest_version}`); invoke("open_release_url", { url: info.release_url }); }
-      else toast(`当前已是最新版本 v${info.current_version}`);
-    } catch (e) { toast(String(e)); }
+      state.updateInfo = info;
+      renderUpdateUI();
+      if (!silent) {
+        if (info.update_available) toast(`发现新版本 v${info.latest_version}，可点击「立即下载并更新」`);
+        else toast(`当前已是最新版本 v${info.current_version}`);
+      }
+    } catch (e) {
+      if (!silent) toast(String(e), true);
+    }
+  }
+
+  async function doInstallUpdate() {
+    const info = state.updateInfo;
+    if (!info || !info.update_available || state.busyUpdate) return;
+    if (!info.installer_url || !info.installer_name) {
+      invoke("open_release_url", { url: info.release_url });
+      return;
+    }
+    state.busyUpdate = true;
+    $("btn-install-upd").disabled = true;
+    $("btn-install-upd").textContent = "正在下载并校验…";
+    toast(`正在应用内下载 v${info.latest_version} 安装包…`);
+    try {
+      const msg = await invoke("download_and_install_update", {
+        installerUrl: info.installer_url,
+        sha256sumsUrl: info.sha256sums_url || null,
+        filename: info.installer_name,
+      });
+      toast(msg);
+    } catch (e) {
+      toast(String(e), true);
+    } finally {
+      state.busyUpdate = false;
+      $("btn-install-upd").disabled = false;
+      $("btn-install-upd").textContent = "立即下载并更新";
+    }
+  }
+
+  $("btn-top-update").addEventListener("click", () => {
+    switchPage("settings");
+    switchSettingsTab("maint");
   });
+  $("btn-check-upd").addEventListener("click", () => doCheckUpdates(false));
+  $("btn-install-upd").addEventListener("click", doInstallUpdate);
+  setTimeout(() => doCheckUpdates(true), 5000);
   $("btn-support").addEventListener("click", async () => { try { toast(`诊断包已导出：${await invoke("export_support_bundle")}`); } catch (e) { toast(String(e)); } });
   $("btn-recover").addEventListener("click", async () => { try { await invoke("recover_network"); toast("已完成网络状态恢复"); } catch (e) { toast(String(e)); } });
 
@@ -898,7 +966,7 @@
   document.addEventListener("dragover", (e) => { e.preventDefault(); });
   document.addEventListener("drop", async (e) => {
     e.preventDefault();
-    const file = e.dataTransfer?.files?.0;
+    const file = e.dataTransfer?.files?.item(0);
     if (!file || !invoke) return;
     try {
       const content = await file.text();

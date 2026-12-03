@@ -10,7 +10,7 @@
   <div class="app-shell">
     <!-- Top Brushed-Titanium Windows 11 Chrome Bar -->
     <div class="chrome-bar" id="chrome-bar">
-      <div class="chrome-drag" id="chrome-drag"></div>
+      <div class="chrome-drag" id="chrome-drag" data-tauri-drag-region></div>
       <div class="win-ctrls">
         <button class="win-btn" id="btn-min" title="最小化" aria-label="最小化">
           <svg width="11" height="11" viewBox="0 0 12 12"><line x1="2" y1="6" x2="10" y2="6" stroke="currentColor" stroke-width="1.2"/></svg>
@@ -27,7 +27,7 @@
     <!-- Swiss Navigation Header -->
     <header class="top-nav">
       <div class="nav-left">
-        <span class="brand-wordmark" id="brand-drag">Netd</span>
+        <div class="brand-wrap" id="brand-drag" data-tauri-drag-region><img src="logo.png" class="brand-logo" alt="Netd" /><span class="brand-wordmark">Netd</span></div>
         <nav class="nav-tabs" id="nav-tabs">
           <button class="nav-tab active" data-page="home"><span>总览</span><i class="tab-dot"></i></button>
           <button class="nav-tab" data-page="nodes"><span>节点</span><i class="tab-dot"></i></button>
@@ -35,7 +35,8 @@
           <button class="nav-tab" data-page="settings"><span>设置</span><i class="tab-dot"></i></button>
         </nav>
       </div>
-      <div class="nav-drag-spacer" id="nav-drag"></div>
+      <div class="nav-drag-spacer" id="nav-drag" data-tauri-drag-region></div>
+      <button class="upd-badge hidden" id="btn-top-update" title="发现新版本，点击前往应用内更新">新版本</button>
       <button class="search-pill" id="btn-cmd-open" title="全局快捷指令 (Ctrl+K)">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7.5"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
         <span>搜索节点 / Ctrl K</span>
@@ -453,6 +454,13 @@
               <button class="btn-soft sm" id="btn-check-upd">检查更新</button>
               <button class="btn-soft sm" id="btn-support">导出诊断包</button>
               <button class="btn-danger sm" id="btn-recover">重置并恢复网络</button>
+            </div>
+            <div class="upd-banner hidden" id="upd-banner">
+              <div class="flex-1">
+                <strong id="upd-title">发现新版本</strong>
+                <div class="hw-desc" id="upd-desc">点击右侧按钮自动下载、校验 SHA-256 并覆盖升级</div>
+              </div>
+              <button class="btn-jade sm" id="btn-install-upd">立即下载并更新</button>
             </div>
             <div id="health-results" class="health-list"></div>
           </div>

@@ -30,24 +30,33 @@ struct AppBootstrap {
     version: String,
 }
 
+fn make_window_icon() -> Image<'static> {
+    const RAW48: &[u8] = include_bytes!("../icons/icon48.rgba");
+    Image::new_owned(RAW48.to_vec(), 48, 48)
+}
+
 fn make_tray_rgba(state: &str) -> Image<'static> {
-    let (outer, inner) = match state {
-        "active" => ([16u8, 185, 129], [167u8, 243, 208]), // Signal Jade
-        "offline" => ([255u8, 79, 23], [254u8, 215, 170]), // International Orange
-        _ => ([100u8, 116, 139], [203u8, 213, 225]),       // Titanium Slate
+    const RAW32: &[u8] = include_bytes!("../icons/icon32.rgba");
+    let mut rgba = RAW32.to_vec();
+    // Overlay a crisp bottom-right live status badge dot on top of the brand icon
+    let dot_col = match state {
+        "active" => [16u8, 185, 129],  // Signal Jade
+        "offline" => [255u8, 79, 23],  // International Orange
+        _ => [130u8, 136, 148],        // Calm Slate
     };
-    let mut rgba = vec![0u8; 32 * 32 * 4];
-    for y in 0..32usize {
-        for x in 0..32usize {
-            let dx = x as f32 - 15.5;
-            let dy = y as f32 - 15.5;
+    let cx = 25.5f32;
+    let cy = 25.5f32;
+    for y in 18..32usize {
+        for x in 18..32usize {
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
             let dist = (dx * dx + dy * dy).sqrt();
             let idx = (y * 32 + x) * 4;
-            if dist <= 13.5 {
-                let col = if dist <= 7.2 { inner } else { outer };
-                rgba[idx] = col[0];
-                rgba[idx + 1] = col[1];
-                rgba[idx + 2] = col[2];
+            if dist <= 5.8 {
+                let is_ring = dist > 4.2;
+                rgba[idx] = if is_ring { 251 } else { dot_col[0] };
+                rgba[idx + 1] = if is_ring { 250 } else { dot_col[1] };
+                rgba[idx + 2] = if is_ring { 247 } else { dot_col[2] };
                 rgba[idx + 3] = 255;
             }
         }
@@ -331,6 +340,26 @@ fn open_release_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn download_and_install_update(
+    installer_url: String,
+    sha256sums_url: Option<String>,
+    filename: String,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        backend::download_and_install_update_sync(installer_url, sha256sums_url, filename)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn read_clipboard() -> Result<String, String> {
+    tokio::task::spawn_blocking(backend::read_clipboard_sync)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn export_support_bundle() -> Result<String, String> {
     backend::export_support_bundle().await
 }
@@ -361,8 +390,9 @@ fn main() {
     tauri::Builder::default()
         .setup(move |app| {
             let handle = app.handle().clone();
-            if minimized {
-                if let Some(w) = app.get_webview_window("main") {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.set_icon(make_window_icon());
+                if minimized {
                     let _ = w.hide();
                 }
             }
@@ -493,6 +523,8 @@ fn main() {
             open_data_dir,
             check_updates,
             open_release_url,
+            download_and_install_update,
+            read_clipboard,
             export_support_bundle,
             recover_network,
         ])
