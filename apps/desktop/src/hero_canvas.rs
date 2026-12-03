@@ -25,20 +25,126 @@ fn project(lon_deg: f32, lat_deg: f32, w: f32, h: f32) -> Point {
     Point::new(x, y)
 }
 
-pub struct RouteMapCanvas {
-    pub active: bool,
-    pub active_region: String,
-    pub available_regions: Vec<String>,
-    pub pulse: f32,
-    pub palette: Palette,
+struct HubSpec {
+    region: &'static str,
+    city: &'static str,
+    lon: f32,
+    lat: f32,
+    color_idx: u8,
 }
 
-impl<Message> canvas::Program<Message> for RouteMapCanvas {
-    type State = ();
+const HUBS: [HubSpec; 5] = [
+    HubSpec { region: "香港", city: "香港", lon: 114.1, lat: 22.3, color_idx: 1 },
+    HubSpec { region: "台湾", city: "台北", lon: 121.5, lat: 25.0, color_idx: 3 },
+    HubSpec { region: "日本", city: "东京", lon: 139.7, lat: 35.7, color_idx: 2 },
+    HubSpec { region: "新加坡", city: "新加坡", lon: 103.8, lat: 1.3, color_idx: 3 },
+    HubSpec { region: "美国", city: "洛杉矶", lon: -118.2, lat: 34.0, color_idx: 0 },
+];
+
+fn hub_color(p: &Palette, idx: u8) -> Color {
+    match idx {
+        0 => p.route_ai,
+        1 => p.route_media,
+        2 => p.route_dev,
+        _ => p.route_other,
+    }
+}
+
+pub struct RouteMapCanvas<Message> {
+    pub active: bool,
+    pub active_region: String,
+    pub filtered_region: Option<String>,
+    pub available_regions: Vec<String>,
+    pub throughput_bps: f32,
+    pub pulse: f32,
+    pub palette: Palette,
+    pub on_region_click: fn(String) -> Message,
+}
+
+impl<Message> RouteMapCanvas<Message> {
+    fn hit_test(&self, pos: Point, bounds: Rectangle) -> Option<String> {
+        let w = bounds.width;
+        let h = bounds.height;
+        if w < 80.0 || h < 80.0 {
+            return None;
+        }
+        for (idx, hub) in HUBS.iter().enumerate() {
+            let is_target = self.active_region == hub.region;
+            let has_region = self.available_regions.iter().any(|r| r == hub.region);
+            if !is_target && !has_region && idx > 2 {
+                continue;
+            }
+            let pt = project(hub.lon, hub.lat, w, h);
+            let dx = pos.x - pt.x;
+            let dy = pos.y - pt.y;
+            if dx * dx + dy * dy <= 24.0 * 24.0 {
+                return Some(hub.region.to_owned());
+            }
+        }
+        let origin = project(116.4, 31.2, w, h);
+        let dx = pos.x - origin.x;
+        let dy = pos.y - origin.y;
+        if dx * dx + dy * dy <= 20.0 * 20.0 {
+            return Some(String::new()); // "" clears region filter
+        }
+        None
+    }
+}
+
+impl<Message> canvas::Program<Message> for RouteMapCanvas<Message> {
+    type State = Option<String>;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: canvas::Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> (canvas::event::Status, Option<Message>) {
+        let Some(pos) = cursor.position_in(bounds) else {
+            if state.is_some() {
+                *state = None;
+            }
+            return (canvas::event::Status::Ignored, None);
+        };
+
+        match event {
+            canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                let hit = self.hit_test(pos, bounds);
+                if *state != hit {
+                    *state = hit;
+                }
+                (canvas::event::Status::Ignored, None)
+            }
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if let Some(region) = self.hit_test(pos, bounds) {
+                    return (
+                        canvas::event::Status::Captured,
+                        Some((self.on_region_click)(region)),
+                    );
+                }
+                (canvas::event::Status::Ignored, None)
+            }
+            _ => (canvas::event::Status::Ignored, None),
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &Self::State,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        if cursor.is_over(bounds) && state.is_some() {
+            mouse::Interaction::Pointer
+        } else {
+            mouse::Interaction::default()
+        }
+    }
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
@@ -51,7 +157,7 @@ impl<Message> canvas::Program<Message> for RouteMapCanvas {
             return vec![frame.into_geometry()];
         }
 
-        // 1. Render Natural Earth 1:110m dotted continent grid across the Pacific-centered viewport
+        // 1. Natural Earth 1:110m dotted continent grid
         let land_color = Color::from_rgba(self.palette.text.r, self.palette.text.g, self.palette.text.b, 0.14);
         for row in 0..LAND_ROWS {
             let lat = 88.5 - (row as f32 * 3.0);
@@ -73,26 +179,21 @@ impl<Message> canvas::Program<Message> for RouteMapCanvas {
 
         // 2. Origin: "你" (East Asia)
         let origin = project(116.4, 31.2, w, h);
-
-        // City destinations matching detected node regions
-        let hubs: [(&str, &str, f32, f32, Color); 5] = [
-            ("香港", "香港", 114.1, 22.3, self.palette.route_media),
-            ("台湾", "台北", 121.5, 25.0, self.palette.route_other),
-            ("日本", "东京", 139.7, 35.7, self.palette.route_dev),
-            ("新加坡", "新加坡", 103.8, 1.3, self.palette.route_other),
-            ("美国", "洛杉矶", -118.2, 34.0, self.palette.route_ai),
-        ];
-
         let sans = Font::with_name("Microsoft YaHei UI");
+        let load_factor = (self.throughput_bps / 524_288.0).clamp(0.0, 1.0); // saturates around 512 KB/s
 
-        // Draw flight arcs to each hub (bright & thicker for active region, animated packets when connected)
-        for (idx, (region, city, lon, lat, color)) in hubs.iter().enumerate() {
-            let is_target = self.active_region == *region;
-            let has_region = self.available_regions.iter().any(|r| r == *region);
+        // 3. Interactive flight arcs & hubs
+        for (idx, hub) in HUBS.iter().enumerate() {
+            let is_target = self.active_region == hub.region;
+            let is_filtered = self.filtered_region.as_deref() == Some(hub.region);
+            let is_hovered = state.as_deref() == Some(hub.region);
+            let has_region = self.available_regions.iter().any(|r| r == hub.region);
             if !is_target && !has_region && idx > 2 {
                 continue;
             }
-            let dst = project(*lon, *lat, w, h);
+
+            let color = hub_color(&self.palette, hub.color_idx);
+            let dst = project(hub.lon, hub.lat, w, h);
             let ctrl_x = (origin.x + dst.x) * 0.5;
             let lift = ((dst.x - origin.x).abs() * 0.24).max(22.0);
             let ctrl_y = origin.y.min(dst.y) - lift;
@@ -102,61 +203,116 @@ impl<Message> canvas::Program<Message> for RouteMapCanvas {
                 b.move_to(origin);
                 b.quadratic_curve_to(ctrl, dst);
             });
-            let alpha = if is_target && self.active {
-                0.92
+
+            let alpha = if is_hovered || is_filtered {
+                0.96
+            } else if is_target && self.active {
+                0.90
             } else if is_target {
-                0.65
+                0.62
             } else if self.active {
                 0.42
             } else {
                 0.22
             };
+
+            let width = if is_target && self.active {
+                2.0 + load_factor * 2.2
+            } else if is_hovered || is_filtered {
+                2.6
+            } else if is_target {
+                2.0
+            } else {
+                1.35
+            };
+
             frame.stroke(
                 &arc,
                 Stroke::default()
                     .with_color(Color::from_rgba(color.r, color.g, color.b, alpha))
-                    .with_width(if is_target { 2.4 } else { 1.4 }),
+                    .with_width(width),
             );
 
-            // Animated glowing light packet traveling along quadratic bezier when connected
+            // Animated glowing packet(s) traveling along bezier when connected
             if self.active && (is_target || has_region) {
-                let t = (self.pulse + idx as f32 * 0.21).fract();
+                let speed_mult = if is_target { 1.0 + load_factor * 0.9 } else { 1.0 };
+                let t = (self.pulse * speed_mult + idx as f32 * 0.21).fract();
                 let u = 1.0 - t;
                 let px = u * u * origin.x + 2.0 * u * t * ctrl.x + t * t * dst.x;
                 let py = u * u * origin.y + 2.0 * u * t * ctrl.y + t * t * dst.y;
                 frame.fill(
-                    &Path::circle(Point::new(px, py), 5.5),
-                    Color::from_rgba(color.r, color.g, color.b, 0.28),
+                    &Path::circle(Point::new(px, py), 5.8 + load_factor * 2.0),
+                    Color::from_rgba(color.r, color.g, color.b, 0.30),
                 );
                 frame.fill(&Path::circle(Point::new(px, py), 2.8), Color::WHITE);
             }
 
+            // Hover / Filter luminous ring around hub
+            if is_hovered || is_filtered {
+                frame.fill(
+                    &Path::circle(dst, 12.5),
+                    Color::from_rgba(self.palette.lime.r, self.palette.lime.g, self.palette.lime.b, 0.18),
+                );
+            }
+
             // Hub circle + city label
-            frame.fill(&Path::circle(dst, 4.0), self.palette.bg);
+            let hub_r = if is_hovered || is_filtered { 5.0 } else { 4.0 };
+            frame.fill(&Path::circle(dst, hub_r), self.palette.bg);
             frame.stroke(
-                &Path::circle(dst, 4.0),
+                &Path::circle(dst, hub_r),
                 Stroke::default()
-                    .with_color(if is_target { Color::WHITE } else { *color })
-                    .with_width(if is_target { 2.0 } else { 1.5 }),
+                    .with_color(if is_filtered {
+                        self.palette.lime
+                    } else if is_target || is_hovered {
+                        Color::WHITE
+                    } else {
+                        color
+                    })
+                    .with_width(if is_target || is_hovered || is_filtered { 2.2 } else { 1.5 }),
             );
             frame.fill_text(Text {
-                content: (*city).to_owned(),
-                position: Point::new(dst.x + 7.0, dst.y - 7.0),
-                color: if is_target { self.palette.text } else { self.palette.text_secondary },
-                size: 11.5.into(),
+                content: if is_hovered {
+                    format!("{} · 点击筛选", hub.city)
+                } else {
+                    hub.city.to_owned()
+                },
+                position: Point::new(dst.x + 8.0, dst.y - 7.0),
+                color: if is_filtered {
+                    self.palette.lime
+                } else if is_target || is_hovered {
+                    self.palette.text
+                } else {
+                    self.palette.text_secondary
+                },
+                size: if is_hovered || is_filtered { 12.0 } else { 11.5 }.into(),
                 font: sans,
                 ..Text::default()
             });
         }
 
-        // Origin "你" concentric ring
+        // Origin "你" breathing sonar ring when connected
+        if self.active {
+            let ring_r = 8.0 + self.pulse * 14.0;
+            let ring_a = (1.0 - self.pulse) * 0.32;
+            frame.stroke(
+                &Path::circle(origin, ring_r),
+                Stroke::default()
+                    .with_color(Color::from_rgba(self.palette.lime.r, self.palette.lime.g, self.palette.lime.b, ring_a))
+                    .with_width(1.4),
+            );
+        }
+        let origin_hovered = state.as_deref() == Some("");
         frame.fill(
-            &Path::circle(origin, 11.0),
-            Color::from_rgba(self.palette.text.r, self.palette.text.g, self.palette.text.b, 0.12),
+            &Path::circle(origin, if origin_hovered { 13.0 } else { 10.5 }),
+            Color::from_rgba(self.palette.text.r, self.palette.text.g, self.palette.text.b, 0.14),
         );
         frame.fill(&Path::circle(origin, 4.2), Color::WHITE);
         frame.fill_text(Text {
-            content: "你".to_owned(),
+            content: if origin_hovered && self.filtered_region.is_some() {
+                "你 · 清除筛选".to_owned()
+            } else {
+                "你".to_owned()
+            },
             position: Point::new(origin.x + 12.0, origin.y - 6.0),
             color: self.palette.text,
             size: 12.0.into(),
@@ -164,7 +320,7 @@ impl<Message> canvas::Program<Message> for RouteMapCanvas {
             ..Text::default()
         });
 
-        // Bottom-right Route Legend (AI 服务 / 流媒体 / 开发 / 其他流量)
+        // Bottom-right Route Legend
         let legend = [
             ("AI 服务", self.palette.route_ai),
             ("流媒体", self.palette.route_media),
@@ -190,9 +346,10 @@ impl<Message> canvas::Program<Message> for RouteMapCanvas {
     }
 }
 
-/// 10-bar latency signal indicator inspired by Bowel's node rows.
+/// Real 10-probe rolling latency history bars (zero fake waves).
+/// Each bar reflects an actual measured latency sample or timeout.
 pub struct LatencyBars {
-    pub latency_ms: Option<u64>,
+    pub history: Vec<Option<u64>>,
     pub palette: Palette,
 }
 
@@ -209,33 +366,42 @@ impl<Message> canvas::Program<Message> for LatencyBars {
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
         let bar_count = 10usize;
-        let bar_w = 2.5f32;
+        let bar_w = 2.6f32;
         let gap = 3.0f32;
         let h = bounds.height;
-
-        let (lit_bars, tint) = match self.latency_ms {
-            Some(ms) if ms < 100 => (9, self.palette.green),
-            Some(ms) if ms < 200 => (6, self.palette.amber),
-            Some(_) => (3, self.palette.red),
-            None => (0, self.palette.text_muted),
-        };
         let dim = Color::from_rgba(self.palette.text.r, self.palette.text.g, self.palette.text.b, 0.16);
 
+        let offset = bar_count.saturating_sub(self.history.len());
         for i in 0..bar_count {
             let x = i as f32 * (bar_w + gap);
-            let active = i < lit_bars;
-            let bh = if active {
-                let wave = [0.45f32, 0.72, 0.58, 0.92, 0.65, 0.85, 0.52, 0.78, 0.62, 0.48][i];
-                (h * wave).max(4.0)
-            } else {
-                3.0
-            };
-            let y = h - bh;
-            frame.fill_rectangle(
-                Point::new(x, y),
-                iced::Size::new(bar_w, bh),
-                if active { tint } else { dim },
-            );
+            if i < offset {
+                // Unmeasured slot: subtle baseline dot
+                frame.fill_rectangle(Point::new(x, h - 2.5), iced::Size::new(bar_w, 2.5), dim);
+                continue;
+            }
+            let sample = self.history[i - offset];
+            match sample {
+                Some(ms) => {
+                    let ratio = (ms as f32 / 320.0).clamp(0.24, 1.0);
+                    let bh = (h * ratio).max(3.5);
+                    let col = if ms < 130 {
+                        self.palette.green
+                    } else if ms < 260 {
+                        self.palette.amber
+                    } else {
+                        self.palette.red
+                    };
+                    frame.fill_rectangle(Point::new(x, h - bh), iced::Size::new(bar_w, bh), col);
+                }
+                None => {
+                    // Timeout probe: crisp red warning notch
+                    frame.fill_rectangle(
+                        Point::new(x, h - 4.0),
+                        iced::Size::new(bar_w, 4.0),
+                        Color::from_rgba(self.palette.red.r, self.palette.red.g, self.palette.red.b, 0.85),
+                    );
+                }
+            }
         }
         vec![frame.into_geometry()]
     }

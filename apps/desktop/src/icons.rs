@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use iced::widget::svg::{self, Handle, Svg};
 use iced::{Color, Length, Theme};
 

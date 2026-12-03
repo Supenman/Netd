@@ -139,6 +139,45 @@ pub fn bento_cell_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+pub fn drawer_panel_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(p.sidebar)),
+        border: Border {
+            color: Color::from_rgba(p.lime.r, p.lime.g, p.lime.b, 0.24),
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn bento_btn_style(p: Palette, expanded: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let bg = if expanded {
+            Color::from_rgba(p.lime.r, p.lime.g, p.lime.b, 0.09)
+        } else if hovered {
+            p.surface_high
+        } else {
+            p.surface
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: p.text,
+            border: Border {
+                color: if expanded {
+                    Color::from_rgba(p.lime.r, p.lime.g, p.lime.b, 0.45)
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: if expanded { 1.0 } else { 0.0 },
+                radius: 0.0.into(),
+            },
+            ..Default::default()
+        }
+    }
+}
+
 pub fn recessed_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(Background::Color(p.recessed)),
@@ -187,7 +226,7 @@ pub fn switch_knob_style() -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-/// Top Masthead Tab Pill: Electric Lime when active (matching Bowel screenshot)!
+/// Top Masthead Tab Pill: Electric Lime when active.
 pub fn nav_button_style(p: Palette, active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
