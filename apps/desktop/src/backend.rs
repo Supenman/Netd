@@ -54,6 +54,9 @@ pub fn load_cjk_fonts() -> Vec<Vec<u8>> {
         r"C:\Windows\Fonts\msyh.ttf",
         r"C:\Windows\Fonts\segoeui.ttf",
         r"C:\Windows\Fonts\segoeuib.ttf",
+        r"C:\Windows\Fonts\georgia.ttf",
+        r"C:\Windows\Fonts\georgiab.ttf",
+        r"C:\Windows\Fonts\consola.ttf",
     ] {
         if let Ok(bytes) = fs::read(p) {
             loaded.push(bytes);
