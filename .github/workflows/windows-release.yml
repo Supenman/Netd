@@ -46,8 +46,8 @@ jobs:
       - name: Build headless release binaries
         run: cargo build --workspace --release --target x86_64-pc-windows-msvc --locked
 
-      - name: Build pure-Rust native desktop UI (Iced, zero WebView2)
-        run: cargo build --manifest-path apps/desktop/Cargo.toml --release --target x86_64-pc-windows-msvc --locked
+      - name: Build Tauri v2 Swiss Precision desktop UI
+        run: cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml --release --target x86_64-pc-windows-msvc
 
       - name: Bundle official Wintun 0.14.1 & Xray-core v25.3.6 (SHA-256 verified)
         shell: pwsh
@@ -92,7 +92,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path apps\desktop\target\release -Force | Out-Null
-          Copy-Item apps\desktop\target\x86_64-pc-windows-msvc\release\netd-desktop.exe apps\desktop\target\release\netd-desktop.exe -Force
+          Copy-Item apps\desktop\src-tauri\target\x86_64-pc-windows-msvc\release\netd-desktop.exe apps\desktop\target\release\netd-desktop.exe -Force
 
       - name: Build Inno Setup installer
         shell: pwsh

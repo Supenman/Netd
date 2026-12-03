@@ -1,0 +1,21 @@
+[package]
+name = "netd-desktop"
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.91"
+
+# Standalone Tauri v2 shell; headless core workspace stays 100% WebView-free.
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+netd-profiles = { path = "../../../crates/profiles" }
+netd-protocol = { path = "../../../crates/protocol" }
+netd-sysproxy = { path = "../../../crates/sysproxy" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tauri = { version = "2", features = ["tray-icon"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }

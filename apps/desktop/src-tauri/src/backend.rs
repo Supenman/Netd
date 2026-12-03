@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -22,50 +23,18 @@ use netd_sysproxy::{
 
 pub const SINGLE_INSTANCE_ADDR: &str = "127.0.0.1:47891";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct SysProxyStatus {
     pub journal_active: bool,
     pub enabled: bool,
     pub server: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct EnvironmentStatus {
     pub wintun_ready: bool,
     pub xray_ready: bool,
     pub config_ready: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrayVisualState {
-    Active,
-    Idle,
-    Offline,
-}
-
-pub fn build_tray_icon(state: TrayVisualState) -> Option<tray_icon::Icon> {
-    let (outer, inner) = match state {
-        TrayVisualState::Active => ([45u8, 212, 168], [186u8, 247, 229]),   // Mint Emerald
-        TrayVisualState::Idle => ([100u8, 116, 139], [203u8, 213, 225]),    // Calm Slate
-        TrayVisualState::Offline => ([244u8, 108, 118], [254u8, 202, 202]), // Soft Coral
-    };
-    let mut rgba = vec![0u8; 32 * 32 * 4];
-    for y in 0..32usize {
-        for x in 0..32usize {
-            let dx = x as f32 - 15.5;
-            let dy = y as f32 - 15.5;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let idx = (y * 32 + x) * 4;
-            if dist <= 13.5 {
-                let col = if dist <= 7.5 { inner } else { outer };
-                rgba[idx] = col[0];
-                rgba[idx + 1] = col[1];
-                rgba[idx + 2] = col[2];
-                rgba[idx + 3] = 255;
-            }
-        }
-    }
-    tray_icon::Icon::from_rgba(rgba, 32, 32).ok()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,25 +45,6 @@ pub enum TrayAction {
     ModeGlobal,
     SwitchFastest,
     Quit,
-}
-
-pub fn load_cjk_fonts() -> Vec<Vec<u8>> {
-    let mut loaded = Vec::new();
-    for p in [
-        r"C:\Windows\Fonts\msyh.ttc",
-        r"C:\Windows\Fonts\msyhbd.ttc",
-        r"C:\Windows\Fonts\msyh.ttf",
-        r"C:\Windows\Fonts\segoeui.ttf",
-        r"C:\Windows\Fonts\segoeuib.ttf",
-        r"C:\Windows\Fonts\georgia.ttf",
-        r"C:\Windows\Fonts\georgiab.ttf",
-        r"C:\Windows\Fonts\consola.ttf",
-    ] {
-        if let Ok(bytes) = fs::read(p) {
-            loaded.push(bytes);
-        }
-    }
-    loaded
 }
 
 pub fn try_acquire_single_instance() -> Option<TcpListener> {
@@ -122,65 +72,7 @@ pub fn spawn_single_instance_listener(listener: TcpListener, tx: mpsc::Sender<Tr
     });
 }
 
-pub fn init_system_tray(tx: mpsc::Sender<TrayAction>) -> Option<tray_icon::TrayIcon> {
-    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-    use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-    let show = MenuItem::with_id("show", "打开 Netd 主界面", true, None);
-    let sep1 = PredefinedMenuItem::separator();
-    let toggle = MenuItem::with_id("toggle", "开启 / 断开 TUN 隧道", true, None);
-    let mode_cn = MenuItem::with_id("mode_cn", "切换模式：规则分流（绕过大陆）", true, None);
-    let mode_global = MenuItem::with_id("mode_global", "切换模式：全局代理", true, None);
-    let fastest = MenuItem::with_id("fastest", "自动切换最快节点", true, None);
-    let sep2 = PredefinedMenuItem::separator();
-    let quit = MenuItem::with_id("quit", "退出 Netd 托盘", true, None);
-
-    let menu = Menu::new();
-    let _ = menu.append_items(&[&show, &sep1, &toggle, &mode_cn, &mode_global, &fastest, &sep2, &quit]);
-
-    let icon = build_tray_icon(TrayVisualState::Idle)?;
-    let tray = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        .with_tooltip("Netd — 纯 Rust 系统级 TUN 代理")
-        .with_icon(icon)
-        .build()
-        .ok()?;
-
-    let tx_menu = tx.clone();
-    std::thread::spawn(move || {
-        let rx = MenuEvent::receiver();
-        while let Ok(ev) = rx.recv() {
-            let action = match ev.id.0.as_str() {
-                "show" => Some(TrayAction::ShowWindow),
-                "toggle" => Some(TrayAction::ToggleTunnel),
-                "mode_cn" => Some(TrayAction::ModeBypassCn),
-                "mode_global" => Some(TrayAction::ModeGlobal),
-                "fastest" => Some(TrayAction::SwitchFastest),
-                "quit" => Some(TrayAction::Quit),
-                _ => None,
-            };
-            if let Some(a) = action {
-                let _ = tx_menu.send(a);
-            }
-        }
-    });
-
-    std::thread::spawn(move || {
-        let rx = TrayIconEvent::receiver();
-        while let Ok(ev) = rx.recv() {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = ev
-            {
-                let _ = tx.send(TrayAction::ShowWindow);
-            }
-        }
-    });
-
-    Some(tray)
-}
 
 pub fn spawn_background_subscription_updater() {
     std::thread::spawn(|| loop {
@@ -969,26 +861,6 @@ pub fn detect_lan_ipv4() -> Option<String> {
     }
 }
 
-pub fn build_window_icon() -> Option<iced::window::Icon> {
-    let mut rgba = vec![0u8; 32 * 32 * 4];
-    for y in 0..32usize {
-        for x in 0..32usize {
-            let dx = x as f32 - 15.5;
-            let dy = y as f32 - 15.5;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let idx = (y * 32 + x) * 4;
-            if dist <= 14.0 {
-                let inner = dist <= 8.2;
-                rgba[idx] = if inner { 16 } else { 59 };
-                rgba[idx + 1] = if inner { 185 } else { 130 };
-                rgba[idx + 2] = if inner { 129 } else { 246 };
-                rgba[idx + 3] = 255;
-            }
-        }
-    }
-    iced::window::icon::from_rgba(rgba, 32, 32).ok()
-}
-
 pub fn toggle_pin_node(id: String) -> Result<ProfileStore, String> {
     let path = default_store_path().map_err(|e| format!("解析路径失败: {e}"))?;
     let mut store = ProfileStore::load(&path).map_err(|e| format!("加载配置失败: {e}"))?;
@@ -1107,7 +979,7 @@ pub fn webdav_sync_download(cfg: WebDavConfig) -> Result<ProfileStore, String> {
     Ok(store)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct SettingsSnapshot {
     pub env_status: EnvironmentStatus,
     pub sysproxy: Option<SysProxyStatus>,

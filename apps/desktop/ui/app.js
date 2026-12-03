@@ -1,0 +1,813 @@
+(() => {
+  const invoke = window.__TAURI__?.core?.invoke;
+  const $ = (id) => document.getElementById(id);
+
+  const state = {
+    page: "home",
+    actTab: "conns",
+    sTab: "general",
+    diag: null,
+    env: { wintun_ready: true, xray_ready: true, config_ready: true },
+    store: { nodes: [], subscriptions: [], pinned_ids: [], active_id: null, routing: { bypass_cn: true, strict_dns: false, exit_lock: false, auto_bypass_lan: true, allow_lan: false, auto_connect: false, auto_failover: false, sub_auto_update_hours: 0, dns_server: "1.1.1.1", direct_domains: [], proxy_domains: [], theme: "light" } },
+    autostart: false,
+    sysproxy: null,
+    uwpText: "",
+    gitProxy: null,
+    webdav: { url: "", username: "", password: "" },
+    lanIp: null,
+    latencies: {},      // id -> number | "timeout"
+    latHistory: {},     // id -> Array<number|null> (max 10)
+    conns: [],
+    logs: [],
+    prevTraffic: null,
+    rxSpeed: 0,
+    txSpeed: 0,
+    rxHist: new Array(40).fill(0),
+    exitProbe: null,
+    speedTest: null,
+    regionFilter: "all",
+    protoFilter: "all",
+    onlyPinned: false,
+    sortLatency: false,
+    onlyActiveConns: false,
+    sortConnsTraffic: false,
+    confirmClear: false,
+    busyPower: false,
+    busyPing: false,
+    toastTimer: null,
+  };
+
+  function toast(msg) {
+    $("toast-msg").textContent = msg;
+    $("toast").classList.remove("hidden");
+    clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => $("toast").classList.add("hidden"), 3400);
+  }
+
+  function fmtBytesParts(n) {
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let v = Math.max(0, Number(n) || 0), i = 0;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    return { val: (v >= 10 || i === 0) ? v.toFixed(0) : v.toFixed(1), unit: units[i] };
+  }
+
+  function fmtBytes(n) {
+    const p = fmtBytesParts(n);
+    return `${p.val} ${p.unit}`;
+  }
+
+  function fmtUptime(s) {
+    const sec = Math.max(0, Math.floor(s || 0));
+    const h = String(Math.floor(sec / 3600)).padStart(2, "0");
+    const m = String(Math.floor((sec % 3600) / 60)).padStart(2, "0");
+    const r = String(sec % 60).padStart(2, "0");
+    return `${h}:${m}:${r}`;
+  }
+
+  function detectRegion(name = "") {
+    const u = name.toUpperCase();
+    if (name.includes("香港") || u.includes("HK") || u.includes("HONG")) return "香港";
+    if (name.includes("日本") || name.includes("东京") || name.includes("大阪") || u.includes("JP")) return "日本";
+    if (name.includes("新加坡") || name.includes("狮城") || u.includes("SG")) return "新加坡";
+    if (name.includes("台湾") || name.includes("台灣") || name.includes("台北") || u.includes("TW")) return "台湾";
+    if (name.includes("美国") || name.includes("美國") || name.includes("洛杉矶") || u.includes("US")) return "美国";
+    if (name.includes("韩国") || name.includes("首尔") || u.includes("KR")) return "韩国";
+    if (name.includes("英国") || name.includes("德国") || name.includes("欧洲") || u.includes("UK") || u.includes("DE")) return "欧洲";
+    return "其他";
+  }
+
+  function protoInfo(kind) {
+    if (!kind) return { key: "other", label: "NODE" };
+    const k = typeof kind === "string" ? kind : Object.keys(kind)[0];
+    const map = {
+      Vless: { key: "vless", label: "VLESS" },
+      Vmess: { key: "vmess", label: "VMess" },
+      Trojan: { key: "trojan", label: "Trojan" },
+      Shadowsocks: { key: "shadowsocks", label: "SS" },
+      Socks5: { key: "socks5", label: "SOCKS5" },
+    };
+    return map[k] || { key: k.toLowerCase(), label: k.toUpperCase() };
+  }
+
+  function setSwitch(el, on) {
+    if (el) el.setAttribute("aria-checked", on ? "true" : "false");
+  }
+
+  function buildSigBarsHTML(nodeId) {
+    const hist = state.latHistory[nodeId] || [];
+    const offset = Math.max(0, 10 - hist.length);
+    let html = '<span class="sig-bars">';
+    for (let i = 0; i < 10; i++) {
+      if (i < offset) {
+        html += '<i class="sig-bar"></i>';
+      } else {
+        const ms = hist[i - offset];
+        if (ms == null) html += '<i class="sig-bar filled orange"></i>';
+        else if (ms < 130) html += `<i class="sig-bar filled${i === 9 ? " jade" : ""}"></i>`;
+        else if (ms < 260) html += '<i class="sig-bar filled amber"></i>';
+        else html += '<i class="sig-bar filled orange"></i>';
+      }
+    }
+    return html + "</span>";
+  }
+
+  function recordLatency(id, ms) {
+    state.latencies[id] = ms == null ? "timeout" : ms;
+    const arr = state.latHistory[id] || [];
+    arr.push(ms == null ? null : ms);
+    if (arr.length > 10) arr.shift();
+    state.latHistory[id] = arr;
+  }
+
+  // Generate crisp Swiss dot-matrix Asia-Pacific map silhouette once
+  function renderStaticMapDots() {
+    const g = $("map-dots");
+    if (!g) return;
+    // Compact artistic Asia-Pacific continent bands (x: 16..444, y: 10..154)
+    const bands = [
+      [18, 22, 60, 290], [28, 32, 48, 315], [38, 42, 42, 330], [48, 52, 40, 325],
+      [58, 62, 55, 310], [68, 72, 70, 295], [78, 82, 95, 285], [88, 92, 118, 275],
+      [98, 102, 138, 265], [108, 112, 165, 255], [118, 122, 185, 245], [128, 132, 200, 238],
+      // Japan arc
+      [52, 56, 335, 355], [62, 66, 328, 350], [72, 76, 320, 344], [82, 86, 314, 334],
+      // SE Asia islands
+      [138, 142, 210, 275], [148, 152, 230, 290],
+    ];
+    let circles = "";
+    for (let y = 14; y <= 152; y += 7) {
+      for (let x = 22; x <= 438; x += 7) {
+        const hit = bands.some(([y0, y1, x0, x1]) => y >= y0 - 4 && y <= y1 + 4 && x >= x0 && x <= x1);
+        if (hit) {
+          circles += `<circle cx="${x}" cy="${y}" r="1.25" fill="var(--text)" opacity="0.16"/>`;
+        }
+      }
+    }
+    g.innerHTML = circles;
+  }
+
+  function renderSparkline() {
+    const data = state.rxHist;
+    const peak = Math.max(...data, 0);
+    const w = 300, h = 78;
+    if (peak < 1) {
+      $("spark-area").setAttribute("d", "");
+      $("spark-line").setAttribute("d", `M 0 ${h - 4} L ${w} ${h - 4}`);
+      return;
+    }
+    const maxV = Math.max(peak, 1024);
+    const step = w / (data.length - 1);
+    const pts = data.map((v, i) => [i * step, h - 5 - (v / maxV) * (h - 14)]);
+    let d = `M ${pts[0][0].toFixed(1)} ${pts[0][1].toFixed(1)}`;
+    for (let i = 1; i < pts.length; i++) {
+      const mx = ((pts[i - 1][0] + pts[i][0]) * 0.5).toFixed(1);
+      d += ` C ${mx} ${pts[i - 1][1].toFixed(1)}, ${mx} ${pts[i][1].toFixed(1)}, ${pts[i][0].toFixed(1)} ${pts[i][1].toFixed(1)}`;
+    }
+    $("spark-line").setAttribute("d", d);
+    $("spark-area").setAttribute("d", `${d} L ${w} ${h} L 0 ${h} Z`);
+  }
+
+  function sortedNodes() {
+    const activeId = state.store.active_id;
+    const pins = new Set(state.store.pinned_ids || []);
+    return [...(state.store.nodes || [])].sort((a, b) => {
+      const aa = a.id === activeId ? 0 : 1, ba = b.id === activeId ? 0 : 1;
+      if (aa !== ba) return aa - ba;
+      const ap = pins.has(a.id) ? 0 : 1, bp = pins.has(b.id) ? 0 : 1;
+      if (ap !== bp) return ap - bp;
+      const al = typeof state.latencies[a.id] === "number" ? state.latencies[a.id] : 999999;
+      const bl = typeof state.latencies[b.id] === "number" ? state.latencies[b.id] : 999999;
+      return al - bl;
+    });
+  }
+
+  function renderHome() {
+    const phase = state.diag?.phase || null;
+    const active = phase === "Active";
+    const needsSetup = !state.env.wintun_ready || !state.env.xray_ready || !phase;
+    $("setup-banner").classList.toggle("hidden", !needsSetup);
+    $("pill-miss-wintun").classList.toggle("hidden", state.env.wintun_ready);
+    $("pill-miss-xray").classList.toggle("hidden", state.env.xray_ready);
+    $("pill-miss-svc").classList.toggle("hidden", !!phase);
+
+    setSwitch($("hero-power-switch"), active);
+    $("hero-title").textContent = state.busyPower ? "正在切换隧道" : active ? "隧道已连接" : phase ? "隧道未连接" : "服务未运行";
+    $("hero-sub").textContent = active ? "Wintun TUN · 已保护" : phase ? "点击左侧开关开启保护" : "请先初始化运行组件";
+    $("hero-timer").textContent = active ? fmtUptime(state.diag.uptime_secs) : "00:00:00";
+
+    const mapCard = document.querySelector(".hero-map-card");
+    mapCard.classList.toggle("connected", active);
+    $("map-pulse").classList.toggle("hidden", !active);
+
+    const activeNode = (state.store.nodes || []).find((n) => n.id === state.store.active_id);
+    const reg = activeNode ? detectRegion(activeNode.name) : "日本";
+    $("map-dst-lbl").textContent = reg === "日本" ? "东京" : reg;
+
+    const rxP = fmtBytesParts(state.rxSpeed);
+    const txP = fmtBytesParts(state.txSpeed);
+    $("rx-val").textContent = rxP.val;
+    $("rx-unit").textContent = `${rxP.unit}/s`;
+    $("tx-val").textContent = txP.val;
+    $("tx-unit").textContent = `${txP.unit}/s`;
+    renderSparkline();
+
+    if (state.exitProbe?.reachable && state.speedTest?.ok) {
+      $("home-exit-text").textContent = `${state.exitProbe.exit_ip} (${state.exitProbe.country}) · ${state.speedTest.mbps.toFixed(1)} MB/s`;
+    } else if (state.exitProbe?.reachable) {
+      $("home-exit-text").textContent = `${state.exitProbe.exit_ip} (${state.exitProbe.country}) · ${state.exitProbe.latency_ms || 0}ms`;
+    } else if (state.speedTest?.ok) {
+      $("home-exit-text").textContent = `10MB 实测 ${state.speedTest.mbps.toFixed(1)} MB/s`;
+    } else {
+      $("home-exit-text").textContent = "未验证真实出口";
+    }
+
+    const r = state.store.routing || {};
+    setSwitch($("sw-home-dns"), !!r.strict_dns);
+    setSwitch($("sw-home-lock"), !!r.exit_lock);
+    setSwitch($("sw-home-rules"), !!r.bypass_cn);
+    $("home-mode-hint").textContent = r.bypass_cn ? "绕过大陆 · 自动内网" : "全局代理模式";
+
+    // Top 3 quick nodes
+    const list = $("home-node-list");
+    const top3 = sortedNodes().slice(0, 3);
+    if (!top3.length) {
+      list.innerHTML = `<div class="empty-box" style="padding:26px 8px"><div>尚未导入节点</div><button class="btn-jade sm" style="margin-top:10px" id="btn-empty-paste">从剪贴板导入</button></div>`;
+      $("btn-empty-paste")?.addEventListener("click", doPasteImport);
+    } else {
+      list.innerHTML = top3.map((n) => {
+        const isSel = n.id === state.store.active_id;
+        const lv = state.latencies[n.id];
+        const msTxt = typeof lv === "number" ? `${lv}ms` : lv === "timeout" ? "超时" : "--";
+        return `<div class="qnode-row ${isSel ? "active" : ""}" data-id="${n.id}">
+          <span class="qnode-name">${escapeHtml(n.name)}</span>
+          <span class="qnode-ms mono">${msTxt}</span>
+          ${buildSigBarsHTML(n.id)}
+          <span class="active-dot ${isSel ? "on" : ""}"></span>
+        </div>`;
+      }).join("");
+      list.querySelectorAll(".qnode-row").forEach((el) => {
+        el.addEventListener("click", () => doSwitchNode(el.dataset.id));
+      });
+    }
+    $("btn-home-fastest").disabled = state.busyPing || !state.store.nodes.length;
+    $("btn-home-ping").disabled = state.busyPing || !state.store.nodes.length;
+  }
+
+  function renderNodes() {
+    const nodes = state.store.nodes || [];
+    const regionCounts = {};
+    nodes.forEach((n) => { const rg = detectRegion(n.name); regionCounts[rg] = (regionCounts[rg] || 0) + 1; });
+    const order = ["香港", "日本", "新加坡", "台湾", "美国", "韩国", "欧洲", "其他"].filter((r) => regionCounts[r]);
+
+    const rp = $("region-pills");
+    rp.innerHTML = `<button class="pill-chip ${state.regionFilter === "all" ? "active" : ""}" data-reg="all">全部</button>` +
+      order.slice(0, 5).map((r) => `<button class="pill-chip ${state.regionFilter === r ? "active" : ""}" data-reg="${r}">${r}</button>`).join("");
+    rp.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { state.regionFilter = b.dataset.reg; renderNodes(); }));
+
+    const sub = (state.store.subscriptions || [])[0];
+    if (sub) {
+      $("sub-strip").classList.remove("hidden");
+      const used = sub.traffic ? (sub.traffic.upload + sub.traffic.download) : 0;
+      const total = sub.traffic ? sub.traffic.total : 0;
+      $("sub-strip-label").textContent = total > 0 ? `${sub.name} · 已用 ${fmtBytes(used)} / ${fmtBytes(total)}` : `${sub.name} · 共 ${nodes.length} 个节点`;
+      $("sub-progress-fill").style.width = total > 0 ? `${Math.max(4, Math.min(100, (used / total) * 100))}%` : "28%";
+    } else {
+      $("sub-strip").classList.add("hidden");
+    }
+
+    const pp = $("proto-pills");
+    const protos = [["all", "全部协议"], ["vless", "VLESS"], ["vmess", "VMess"], ["trojan", "Trojan"], ["shadowsocks", "SS"]];
+    pp.innerHTML = protos.map(([k, l]) => `<button class="pill-chip ${state.protoFilter === k ? "active" : ""}" data-proto="${k}">${l}</button>`).join("") +
+      `<button class="pill-chip ${state.sortLatency ? "active" : ""}" id="chip-sort-lat">按延迟排序</button>` +
+      `<button class="pill-chip ${state.onlyPinned ? "active" : ""}" id="chip-only-pin">★ 仅收藏</button>`;
+    pp.querySelectorAll("[data-proto]").forEach((b) => b.addEventListener("click", () => { state.protoFilter = b.dataset.proto; renderNodes(); }));
+    $("chip-sort-lat").addEventListener("click", () => { state.sortLatency = !state.sortLatency; renderNodes(); });
+    $("chip-only-pin").addEventListener("click", () => { state.onlyPinned = !state.onlyPinned; renderNodes(); });
+
+    const q = ($("node-search").value || "").trim().toLowerCase();
+    const pins = new Set(state.store.pinned_ids || []);
+    let list = nodes.filter((n) => {
+      if (state.regionFilter !== "all" && detectRegion(n.name) !== state.regionFilter) return false;
+      if (state.protoFilter !== "all" && protoInfo(n.kind).key !== state.protoFilter) return false;
+      if (state.onlyPinned && !pins.has(n.id)) return false;
+      if (q && !`${n.name} ${n.host} ${n.port}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+    list.sort((a, b) => {
+      const ap = pins.has(a.id) ? 0 : 1, bp = pins.has(b.id) ? 0 : 1;
+      if (ap !== bp) return ap - bp;
+      if (!state.sortLatency) return 0;
+      const al = typeof state.latencies[a.id] === "number" ? state.latencies[a.id] : 999999;
+      const bl = typeof state.latencies[b.id] === "number" ? state.latencies[b.id] : 999999;
+      return al - bl;
+    });
+
+    const grid = $("nodes-grid");
+    if (!list.length) {
+      grid.innerHTML = `<div class="card empty-box" style="grid-column:1/-1">暂无匹配的节点 · 点击「导入订阅」或直接粘贴订阅链接</div>`;
+      return;
+    }
+    grid.innerHTML = list.map((n) => {
+      const isSel = n.id === state.store.active_id;
+      const isPin = pins.has(n.id);
+      const pi = protoInfo(n.kind);
+      const lv = state.latencies[n.id];
+      const msTxt = typeof lv === "number" ? `${lv}ms` : lv === "timeout" ? "超时" : "测速";
+      return `<div class="card node-card ${isSel ? "active" : ""}" data-id="${n.id}">
+        <div class="node-card-top">
+          <span class="node-card-name">${escapeHtml(n.name)}</span>
+          <button class="star-btn ${isPin ? "pinned" : ""}" data-pin="${n.id}" title="置顶收藏">${isPin ? "★" : "☆"}</button>
+        </div>
+        <div class="node-card-mid">
+          <span class="proto-pill">${pi.label}</span>
+          <button class="del-btn" data-del="${n.id}" title="删除节点">×</button>
+        </div>
+        <div class="node-card-bot">
+          <button class="node-lat-btn mono" data-ping="${n.id}" data-host="${escapeHtml(n.host)}" data-port="${n.port}">${msTxt}</button>
+          ${buildSigBarsHTML(n.id)}
+          <span class="active-dot ${isSel ? "on" : ""}"></span>
+        </div>
+      </div>`;
+    }).join("");
+
+    grid.querySelectorAll(".node-card").forEach((c) => c.addEventListener("click", () => doSwitchNode(c.dataset.id)));
+    grid.querySelectorAll("[data-pin]").forEach((b) => b.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      try { state.store = await invoke("toggle_pin", { id: b.dataset.pin }); renderAll(); } catch (err) { toast(String(err)); }
+    }));
+    grid.querySelectorAll("[data-del]").forEach((b) => b.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      try { state.store = await invoke("remove_node", { id: b.dataset.del }); renderAll(); } catch (err) { toast(String(err)); }
+    }));
+    grid.querySelectorAll("[data-ping]").forEach((b) => b.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const ms = await invoke("ping_node", { host: b.dataset.host, port: Number(b.dataset.port) });
+      recordLatency(b.dataset.ping, ms);
+      renderAll();
+    }));
+  }
+
+  function renderActivity() {
+    const activeCnt = state.conns.filter((c) => c.active).length;
+    const closedCnt = state.conns.length - activeCnt;
+    const total = state.diag ? (state.diag.rx_bytes + state.diag.tx_bytes) : 0;
+    $("stat-active").textContent = activeCnt;
+    $("stat-ratio").textContent = `${activeCnt} / ${closedCnt}`;
+    $("stat-total").textContent = fmtBytes(total);
+    $("dot-only-active").classList.toggle("on", state.onlyActiveConns);
+
+    const q = ($("act-search").value || "").trim().toLowerCase();
+    const box = $("activity-list");
+    if (state.actTab === "conns") {
+      let rows = [...state.conns].reverse().filter((c) => {
+        if (state.onlyActiveConns && !c.active) return false;
+        if (q && !`${c.protocol} ${c.destination}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      if (state.sortConnsTraffic) rows.sort((a, b) => (b.rx_bytes + b.tx_bytes) - (a.rx_bytes + a.tx_bytes));
+      if (!rows.length) {
+        box.innerHTML = '<div class="empty-box">暂无匹配的连接记录</div>';
+        return;
+      }
+      box.innerHTML = rows.slice(0, 80).map((c) => `<div class="conn-row">
+        <span class="conn-dest mono">${escapeHtml(c.destination)}</span>
+        <span class="${c.active ? "tag-proxy" : "tag-direct"}">${c.active ? "活跃" : "已关闭"}</span>
+        <span class="conn-proto">${escapeHtml(c.protocol.toUpperCase())}</span>
+        <span class="conn-bytes mono">${fmtBytes(c.rx_bytes + c.tx_bytes)}</span>
+      </div>`).join("");
+    } else {
+      const rows = [...state.logs].reverse().filter((l) => !q || `${l.level} ${l.message}`.toLowerCase().includes(q));
+      if (!rows.length) {
+        box.innerHTML = '<div class="empty-box">暂无运行日志</div>';
+        return;
+      }
+      box.innerHTML = rows.slice(0, 120).map((l) => `<div class="log-row">
+        <span class="conn-proto mono" style="font-weight:700">${escapeHtml(l.level.toUpperCase())}</span>
+        <span class="conn-dest">${escapeHtml(l.message)}</span>
+      </div>`).join("");
+    }
+  }
+
+  function renderSettings() {
+    const r = state.store.routing || {};
+    setSwitch($("sw-autostart"), !!state.autostart);
+    setSwitch($("sw-autoconnect"), !!r.auto_connect);
+    setSwitch($("sw-failover"), !!r.auto_failover);
+    setSwitch($("sw-set-dns"), !!r.strict_dns);
+    setSwitch($("sw-set-lock"), !!r.exit_lock);
+    setSwitch($("sw-set-lan"), !!r.auto_bypass_lan);
+    setSwitch($("sw-allow-lan"), !!r.allow_lan);
+
+    const isDark = (r.theme || "light") === "dark";
+    document.documentElement.setAttribute("data-theme", isDark ? "dark" : "light");
+    $("btn-theme-light").classList.toggle("active", !isDark);
+    $("btn-theme-dark").classList.toggle("active", isDark);
+
+    const dns = r.dns_server || "1.1.1.1";
+    $("dns-seg").querySelectorAll("[data-dns]").forEach((b) => b.classList.toggle("active", b.dataset.dns === dns));
+    $("sub-refresh-seg").querySelectorAll("[data-hours]").forEach((b) => b.classList.toggle("active", Number(b.dataset.hours) === Number(r.sub_auto_update_hours || 0)));
+
+    $("lan-share-desc").textContent = r.allow_lan ? `已开放局域网代理：${state.lanIp || "0.0.0.0"}:10808` : "允许同局域网设备连接本机代理端口";
+    const sp = state.sysproxy;
+    const spTxt = sp?.journal_active ? `已由 Netd 接管：${sp.server || "-"}` : sp?.enabled ? `外部代理生效中：${sp.server || "-"}` : "未接管当前用户系统代理";
+    $("sysproxy-desc").textContent = `${spTxt} · ${state.uwpText}`;
+    $("git-proxy-desc").textContent = state.gitProxy ? `当前 Git 全局代理：${state.gitProxy}` : "未配置 Git 全局代理";
+
+    const proxyDom = r.proxy_domains || [];
+    $("preset-ai").classList.toggle("active", proxyDom.includes("domain:openai.com"));
+    $("preset-dev").classList.toggle("active", proxyDom.includes("domain:github.com"));
+    $("preset-media").classList.toggle("active", proxyDom.includes("domain:youtube.com"));
+
+    $("env-badges").innerHTML = [
+      ["Wintun", state.env.wintun_ready],
+      ["Xray", state.env.xray_ready],
+      ["配置", state.env.config_ready],
+    ].map(([k, ok]) => `<span class="${ok ? "tag-proxy" : "chip-warn"}">${k}：${ok ? "就绪" : "缺失"}</span>`).join("");
+  }
+
+  function renderAll() {
+    renderHome();
+    renderNodes();
+    renderActivity();
+    renderSettings();
+  }
+
+  function escapeHtml(s = "") {
+    return String(s).replace(/[&<>"']/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
+  }
+
+  // Actions
+  async function doTogglePower() {
+    if (state.busyPower) return;
+    if (!state.diag) { toast("守护服务离线，请先点击一键安装并启动"); return; }
+    state.busyPower = true;
+    renderHome();
+    try {
+      const wasActive = state.diag.phase === "Active";
+      await invoke("toggle_power", { active: wasActive });
+      toast(wasActive ? "隧道已断开，系统路由已还原" : "系统级 TUN 隧道已启动");
+      await pollDiag();
+    } catch (e) { toast(String(e)); }
+    state.busyPower = false;
+    renderHome();
+  }
+
+  async function doApplyRouting(patch) {
+    state.store.routing = { ...(state.store.routing || {}), ...patch };
+    renderAll();
+    try {
+      state.store = await invoke("apply_routing", { routing: state.store.routing });
+      toast("策略已实时生效（免 UAC）");
+      renderAll();
+    } catch (e) { toast(`应用失败：${e}`); }
+  }
+
+  async function doSaveRouting(patch, msg) {
+    state.store.routing = { ...(state.store.routing || {}), ...patch };
+    renderAll();
+    try {
+      state.store = await invoke("save_routing", { routing: state.store.routing });
+      if (msg) toast(msg);
+      renderAll();
+    } catch (e) { toast(String(e)); }
+  }
+
+  async function doSwitchNode(id) {
+    closeCmd();
+    try {
+      state.store = await invoke("switch_node", { id, routing: state.store.routing });
+      const n = (state.store.nodes || []).find((x) => x.id === id);
+      toast(`已切换到 ${n ? n.name : "新节点"}（免 UAC 生效）`);
+      renderAll();
+    } catch (e) { toast(`切换失败：${e}`); }
+  }
+
+  async function doPingAll(autoSelect) {
+    if (state.busyPing || !state.store.nodes.length) return;
+    state.busyPing = true;
+    renderAll();
+    try {
+      const res = await invoke("ping_all_nodes");
+      res.forEach((r) => recordLatency(r.id, r.latency_ms));
+      if (autoSelect) {
+        const best = res.find((r) => r.latency_ms != null);
+        if (best) await doSwitchNode(best.id);
+        else toast("全部节点测速超时");
+      } else {
+        toast("全部节点测速完成");
+      }
+    } catch (e) { toast(String(e)); }
+    state.busyPing = false;
+    renderAll();
+  }
+
+  async function doPasteImport() {
+    try {
+      const txt = (await navigator.clipboard.readText()).trim();
+      if (!txt) { toast("剪贴板为空"); return; }
+      if (/^https?:\/\//i.test(txt) && !txt.includes("\n")) {
+        toast("正在拉取剪贴板订阅链接…");
+        state.store = await invoke("import_url", { url: txt });
+      } else {
+        state.store = await invoke("import_text", { text: txt });
+      }
+      toast(`导入成功，共 ${state.store.nodes.length} 个节点`);
+      $("import-drawer").classList.add("hidden");
+      renderAll();
+    } catch (e) { toast(String(e)); }
+  }
+
+  async function doProbeExit() {
+    toast("正在探测真实出口 IP…");
+    try {
+      const r = await invoke("probe_exit");
+      state.exitProbe = r;
+      toast(r.reachable ? `真实出口：${r.exit_ip} (${r.country} · ${r.latency_ms}ms)` : (r.error || "出口探测失败"));
+      renderHome();
+    } catch (e) { toast(String(e)); }
+  }
+
+  async function doSpeedTest() {
+    toast("正在执行 10MB 真实下行测速…");
+    try {
+      const r = await invoke("run_speed_test");
+      state.speedTest = r;
+      toast(r.ok ? `10MB 实测下行：${r.mbps.toFixed(1)} MB/s` : (r.error || "测速失败"));
+      renderHome();
+    } catch (e) { toast(String(e)); }
+  }
+
+  async function doHealthCheck() {
+    toast("正在执行四项网络体检…");
+    try {
+      const items = await invoke("run_health_check");
+      const ok = items.filter((x) => x.ok).length;
+      toast(`网络体检完成：${ok}/${items.length} 项正常`);
+      $("health-results").innerHTML = items.map((x) => `<div class="health-item"><strong style="color:${x.ok ? "var(--jade)" : "var(--red)"}">${x.ok ? "✓" : "✗"}</strong><strong>${escapeHtml(x.name)}</strong><span class="flex-1" style="color:var(--text-sec)">${escapeHtml(x.detail)}</span></div>`).join("");
+      switchPage("settings");
+      switchSettingsTab("maint");
+    } catch (e) { toast(String(e)); }
+  }
+
+  async function doSetupAll() {
+    toast("正在部署内置运行组件并启动服务…");
+    try {
+      const msg = await invoke("setup_all");
+      toast(msg);
+      await bootstrap();
+      await pollDiag();
+    } catch (e) {
+      $("setup-banner-sub").textContent = String(e);
+      toast(String(e));
+    }
+  }
+
+  function switchPage(page) {
+    state.page = page;
+    document.querySelectorAll(".nav-tab").forEach((t) => t.classList.toggle("active", t.dataset.page === page));
+    document.querySelectorAll(".page").forEach((p) => p.classList.toggle("active", p.id === `page-${page}`));
+    if (page === "activity") pollActivity();
+    renderAll();
+  }
+
+  function switchSettingsTab(stab) {
+    state.sTab = stab;
+    $("settings-tabs").querySelectorAll("[data-stab]").forEach((b) => b.classList.toggle("active", b.dataset.stab === stab));
+    document.querySelectorAll(".stab-panel").forEach((p) => p.classList.toggle("active", p.id === `stab-${stab}`));
+  }
+
+  // Command Palette
+  function openCmd() {
+    $("cmd-backdrop").classList.remove("hidden");
+    $("cmd-input").value = "";
+    renderCmdList("");
+    setTimeout(() => $("cmd-input").focus(), 20);
+  }
+  function closeCmd() { $("cmd-backdrop").classList.add("hidden"); }
+
+  function cmdEntries() {
+    const active = state.diag?.phase === "Active";
+    const actions = [
+      { title: active ? "断开系统级 TUN 隧道" : "开启系统级 TUN 隧道", tag: "电源", run: doTogglePower },
+      { title: "切换为：规则分流（绕过大陆）", tag: "模式", run: () => doApplyRouting({ bypass_cn: true }) },
+      { title: "切换为：全局代理", tag: "模式", run: () => doApplyRouting({ bypass_cn: false }) },
+      { title: "自动测速并切换到最快节点", tag: "测速", run: () => doPingAll(true) },
+      { title: "检测真实出口 IP 与延迟", tag: "出口", run: doProbeExit },
+      { title: "执行 10MB 真实下行测速", tag: "测速", run: doSpeedTest },
+      { title: "执行四项网络健康体检", tag: "诊断", run: doHealthCheck },
+      { title: "切换外观主题（浅色仪表 / 深色暗夜）", tag: "外观", run: () => doSaveRouting({ theme: state.store.routing.theme === "dark" ? "light" : "dark" }) },
+    ];
+    const nodeItems = (state.store.nodes || []).map((n) => ({
+      title: `${n.name} (${detectRegion(n.name)})`,
+      tag: typeof state.latencies[n.id] === "number" ? `${state.latencies[n.id]}ms` : protoInfo(n.kind).label,
+      run: () => doSwitchNode(n.id),
+    }));
+    return [...actions, ...nodeItems];
+  }
+
+  let cmdMatches = [];
+  function renderCmdList(q) {
+    const k = q.trim().toLowerCase();
+    cmdMatches = cmdEntries().filter((it) => !k || it.title.toLowerCase().includes(k) || it.tag.toLowerCase().includes(k)).slice(0, 10);
+    $("cmd-list").innerHTML = cmdMatches.length
+      ? cmdMatches.map((it, idx) => `<button class="cmd-item" data-idx="${idx}"><span>${escapeHtml(it.title)}</span><span class="cmd-tag">${escapeHtml(it.tag)}</span></button>`).join("")
+      : '<div class="empty-box">没有匹配的指令或节点</div>';
+    $("cmd-list").querySelectorAll(".cmd-item").forEach((b) => b.addEventListener("click", () => {
+      const fn = cmdMatches[Number(b.dataset.idx)]?.run;
+      closeCmd();
+      if (fn) fn();
+    }));
+  }
+
+  async function pollDiag() {
+    if (!invoke) return;
+    try {
+      const d = await invoke("get_diagnostics");
+      const now = performance.now();
+      if (state.prevTraffic) {
+        const dt = (now - state.prevTraffic.t) / 1000;
+        if (dt > 0.1 && d.rx_bytes >= state.prevTraffic.rx && d.tx_bytes >= state.prevTraffic.tx) {
+          state.rxSpeed = (d.rx_bytes - state.prevTraffic.rx) / dt;
+          state.txSpeed = (d.tx_bytes - state.prevTraffic.tx) / dt;
+        }
+      }
+      state.prevTraffic = { t: now, rx: d.rx_bytes, tx: d.tx_bytes };
+      state.rxHist.push(state.rxSpeed);
+      if (state.rxHist.length > 40) state.rxHist.shift();
+      state.diag = d;
+    } catch {
+      state.diag = null;
+      state.rxSpeed = 0;
+      state.txSpeed = 0;
+    }
+    renderHome();
+    if (state.page === "activity") pollActivity();
+  }
+
+  async function pollActivity() {
+    if (!invoke) return;
+    try {
+      if (state.actTab === "conns") state.conns = await invoke("get_connections");
+      else state.logs = await invoke("get_logs");
+      renderActivity();
+    } catch {}
+  }
+
+  async function bootstrap() {
+    if (!invoke) { renderAll(); return; }
+    try {
+      const b = await invoke("get_bootstrap");
+      state.env = b.env;
+      state.store = b.store;
+      state.autostart = b.settings.autostart;
+      state.sysproxy = b.settings.sysproxy;
+      state.gitProxy = b.settings.git_proxy;
+      state.uwpText = b.uwp_text;
+      state.webdav = b.webdav;
+      state.lanIp = b.lan_ip;
+      $("input-direct-domains").value = (state.store.routing.direct_domains || []).join(", ");
+      $("input-proxy-domains").value = (state.store.routing.proxy_domains || []).join(", ");
+      $("wd-url").value = state.webdav.url || "";
+      $("wd-user").value = state.webdav.username || "";
+      $("wd-pass").value = state.webdav.password || "";
+      renderAll();
+    } catch (e) { toast(String(e)); }
+  }
+
+  function togglePreset(key) {
+    const sets = {
+      ai: ["domain:openai.com", "domain:chatgpt.com", "domain:anthropic.com", "domain:claude.ai", "domain:gemini.google.com"],
+      dev: ["domain:github.com", "domain:githubusercontent.com", "domain:npmjs.org", "domain:crates.io", "domain:huggingface.co"],
+      media: ["domain:youtube.com", "domain:googlevideo.com", "domain:netflix.com", "domain:spotify.com"],
+    };
+    const list = sets[key] || [];
+    const cur = [...(state.store.routing.proxy_domains || [])];
+    const hasAll = list.every((d) => cur.includes(d));
+    const next = hasAll ? cur.filter((x) => !list.includes(x)) : Array.from(new Set([...cur, ...list]));
+    $("input-proxy-domains").value = next.join(", ");
+    doApplyRouting({ proxy_domains: next });
+  }
+
+  // Event wiring
+  renderStaticMapDots();
+  ["chrome-drag", "brand-drag", "nav-drag"].forEach((id) => {
+    $(id).addEventListener("mousedown", (e) => { if (e.buttons === 1 && invoke) invoke("win_drag"); });
+  });
+  $("btn-min").addEventListener("click", () => invoke?.("win_minimize"));
+  $("btn-max").addEventListener("click", () => invoke?.("win_toggle_maximize"));
+  $("btn-close").addEventListener("click", () => invoke?.("win_hide"));
+
+  $("nav-tabs").querySelectorAll(".nav-tab").forEach((t) => t.addEventListener("click", () => switchPage(t.dataset.page)));
+  $("btn-cmd-open").addEventListener("click", openCmd);
+  $("cmd-backdrop").addEventListener("click", (e) => { if (e.target === $("cmd-backdrop")) closeCmd(); });
+  $("cmd-input").addEventListener("input", (e) => renderCmdList(e.target.value));
+  $("cmd-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && cmdMatches[0]) { const fn = cmdMatches[0].run; closeCmd(); fn(); }
+    if (e.key === "Escape") closeCmd();
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (e.ctrlKey && e.key.toLowerCase() === "k") { e.preventDefault(); openCmd(); }
+    else if (e.ctrlKey && e.key.toLowerCase() === "f") { e.preventDefault(); switchPage("nodes"); $("node-search").focus(); }
+    else if (e.key === "Escape") closeCmd();
+  });
+
+  $("hero-power-switch").addEventListener("click", doTogglePower);
+  $("btn-setup-all").addEventListener("click", doSetupAll);
+  $("btn-probe-exit").addEventListener("click", doProbeExit);
+  $("btn-speed-test").addEventListener("click", doSpeedTest);
+  $("btn-goto-nodes").addEventListener("click", () => switchPage("nodes"));
+  $("btn-home-fastest").addEventListener("click", () => doPingAll(true));
+  $("btn-home-ping").addEventListener("click", () => doPingAll(false));
+  $("sw-home-dns").addEventListener("click", () => doApplyRouting({ strict_dns: !state.store.routing.strict_dns }));
+  $("sw-home-lock").addEventListener("click", () => doApplyRouting({ exit_lock: !state.store.routing.exit_lock }));
+  $("sw-home-rules").addEventListener("click", () => doApplyRouting({ bypass_cn: !state.store.routing.bypass_cn }));
+
+  $("node-search").addEventListener("input", renderNodes);
+  $("btn-nodes-fastest").addEventListener("click", () => doPingAll(true));
+  $("btn-nodes-ping").addEventListener("click", () => doPingAll(false));
+  $("btn-toggle-import").addEventListener("click", () => $("import-drawer").classList.toggle("hidden"));
+  $("btn-paste-import").addEventListener("click", doPasteImport);
+  $("btn-fetch-url").addEventListener("click", async () => {
+    const url = $("input-sub-url").value.trim();
+    if (!url) return;
+    toast("正在拉取订阅…");
+    try { state.store = await invoke("import_url", { url }); $("input-sub-url").value = ""; $("import-drawer").classList.add("hidden"); toast(`导入成功，共 ${state.store.nodes.length} 个节点`); renderAll(); } catch (e) { toast(String(e)); }
+  });
+  $("btn-import-text").addEventListener("click", async () => {
+    const text = $("input-sub-text").value.trim();
+    if (!text) return;
+    try { state.store = await invoke("import_text", { text }); $("input-sub-text").value = ""; $("import-drawer").classList.add("hidden"); toast(`导入成功，共 ${state.store.nodes.length} 个节点`); renderAll(); } catch (e) { toast(String(e)); }
+  });
+  $("btn-clear-nodes").addEventListener("click", async () => {
+    if (!state.confirmClear) { state.confirmClear = true; $("btn-clear-nodes").textContent = "确认清空?"; setTimeout(() => { state.confirmClear = false; $("btn-clear-nodes").textContent = "清空节点"; }, 4000); return; }
+    state.confirmClear = false; $("btn-clear-nodes").textContent = "清空节点";
+    try { state.store = await invoke("clear_nodes"); toast("已清空全部节点"); renderAll(); } catch (e) { toast(String(e)); }
+  });
+  $("btn-refresh-subs").addEventListener("click", async () => {
+    toast("正在刷新订阅…");
+    try { state.store = await invoke("refresh_subs"); toast("订阅刷新完成"); renderAll(); } catch (e) { toast(String(e)); }
+  });
+
+  $("tab-conns").addEventListener("click", () => { state.actTab = "conns"; $("tab-conns").classList.add("active"); $("tab-logs").classList.remove("active"); pollActivity(); });
+  $("tab-logs").addEventListener("click", () => { state.actTab = "logs"; $("tab-logs").classList.add("active"); $("tab-conns").classList.remove("active"); pollActivity(); });
+  $("act-search").addEventListener("input", renderActivity);
+  $("btn-only-active").addEventListener("click", () => { state.onlyActiveConns = !state.onlyActiveConns; renderActivity(); });
+  $("btn-sort-traffic").addEventListener("click", () => { state.sortConnsTraffic = !state.sortConnsTraffic; renderActivity(); });
+
+  $("settings-tabs").querySelectorAll("[data-stab]").forEach((b) => b.addEventListener("click", () => switchSettingsTab(b.dataset.stab)));
+  $("sw-autostart").addEventListener("click", async () => {
+    try { state.autostart = await invoke("set_autostart", { on: !state.autostart }); toast(state.autostart ? "已开启开机静默自启" : "已关闭开机自启"); renderSettings(); } catch (e) { toast(String(e)); }
+  });
+  $("sw-autoconnect").addEventListener("click", () => doSaveRouting({ auto_connect: !state.store.routing.auto_connect }, "已更新启动自动连接"));
+  $("sw-failover").addEventListener("click", () => doSaveRouting({ auto_failover: !state.store.routing.auto_failover }, "已更新故障自动切换"));
+  $("btn-theme-light").addEventListener("click", () => doSaveRouting({ theme: "light" }));
+  $("btn-theme-dark").addEventListener("click", () => doSaveRouting({ theme: "dark" }));
+  $("sw-set-dns").addEventListener("click", () => doApplyRouting({ strict_dns: !state.store.routing.strict_dns }));
+  $("sw-set-lock").addEventListener("click", () => doApplyRouting({ exit_lock: !state.store.routing.exit_lock }));
+  $("sw-set-lan").addEventListener("click", () => doApplyRouting({ auto_bypass_lan: !state.store.routing.auto_bypass_lan }));
+  $("sw-allow-lan").addEventListener("click", () => doApplyRouting({ allow_lan: !state.store.routing.allow_lan }));
+  $("dns-seg").querySelectorAll("[data-dns]").forEach((b) => b.addEventListener("click", () => doApplyRouting({ dns_server: b.dataset.dns })));
+  $("sub-refresh-seg").querySelectorAll("[data-hours]").forEach((b) => b.addEventListener("click", () => doSaveRouting({ sub_auto_update_hours: Number(b.dataset.hours) }, "已更新订阅自动刷新周期")));
+  $("btn-gen-health").addEventListener("click", doHealthCheck);
+  $("btn-maint-health").addEventListener("click", doHealthCheck);
+  $("btn-maint-setup").addEventListener("click", doSetupAll);
+
+  $("btn-sp-on").addEventListener("click", async () => { try { state.sysproxy = await invoke("set_sysproxy", { enable: true, addr: $("input-sysproxy").value.trim() }); toast("已接管系统代理"); renderSettings(); } catch (e) { toast(String(e)); } });
+  $("btn-sp-off").addEventListener("click", async () => { try { state.sysproxy = await invoke("set_sysproxy", { enable: false, addr: "" }); toast("已还原系统代理"); renderSettings(); } catch (e) { toast(String(e)); } });
+  $("btn-uwp").addEventListener("click", async () => { try { state.uwpText = await invoke("exempt_uwp"); toast("UWP 回环豁免已更新"); renderSettings(); } catch (e) { toast(String(e)); } });
+  $("preset-ai").addEventListener("click", () => togglePreset("ai"));
+  $("preset-dev").addEventListener("click", () => togglePreset("dev"));
+  $("preset-media").addEventListener("click", () => togglePreset("media"));
+  $("btn-save-domains").addEventListener("click", () => {
+    const parse = (s) => s.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
+    doApplyRouting({ direct_domains: parse($("input-direct-domains").value), proxy_domains: parse($("input-proxy-domains").value) });
+  });
+
+  const copyShell = async (label, txt) => { await navigator.clipboard.writeText(txt); toast(`已复制 ${label} 代理命令`); };
+  $("btn-copy-ps").addEventListener("click", () => { const a = $("input-sysproxy").value.trim(); copyShell("PowerShell", `$env:HTTP_PROXY="http://${a}"; $env:HTTPS_PROXY="http://${a}"; $env:ALL_PROXY="socks5h://${a}"`); });
+  $("btn-copy-cmd").addEventListener("click", () => { const a = $("input-sysproxy").value.trim(); copyShell("CMD", `set HTTP_PROXY=http://${a} && set HTTPS_PROXY=http://${a} && set ALL_PROXY=socks5h://${a}`); });
+  $("btn-copy-bash").addEventListener("click", () => { const a = $("input-sysproxy").value.trim(); copyShell("Bash", `export HTTP_PROXY="http://${a}" HTTPS_PROXY="http://${a}" ALL_PROXY="socks5h://${a}"`); });
+  $("btn-git-on").addEventListener("click", async () => { try { state.gitProxy = await invoke("set_git_proxy", { url: `socks5h://${$("input-sysproxy").value.trim()}` }); toast("已启用 Git 全局代理"); renderSettings(); } catch (e) { toast(String(e)); } });
+  $("btn-git-off").addEventListener("click", async () => { try { state.gitProxy = await invoke("set_git_proxy", { url: null }); toast("已清除 Git 全局代理"); renderSettings(); } catch (e) { toast(String(e)); } });
+
+  const getWd = () => ({ url: $("wd-url").value.trim(), username: $("wd-user").value.trim(), password: $("wd-pass").value });
+  $("btn-wd-up").addEventListener("click", async () => { toast("正在上传到 WebDAV…"); try { const u = await invoke("webdav_upload", { cfg: getWd() }); toast(`同步成功：${u}`); } catch (e) { toast(String(e)); } });
+  $("btn-wd-down").addEventListener("click", async () => { toast("正在从 WebDAV 恢复…"); try { state.store = await invoke("webdav_download", { cfg: getWd() }); toast("已从云端恢复配置"); renderAll(); } catch (e) { toast(String(e)); } });
+
+  $("btn-backup").addEventListener("click", async () => { try { toast(`已备份至 ${await invoke("backup_profiles")}`); } catch (e) { toast(String(e)); } });
+  $("btn-restore").addEventListener("click", async () => { try { state.store = await invoke("restore_backup"); toast("已从备份恢复"); renderAll(); } catch (e) { toast(String(e)); } });
+  $("btn-open-dir").addEventListener("click", () => invoke?.("open_data_dir").catch((e) => toast(String(e))));
+  $("btn-check-upd").addEventListener("click", async () => {
+    toast("正在检查 GitHub 新版本…");
+    try {
+      const info = await invoke("check_updates");
+      if (info.update_available) { toast(`发现新版本 v${info.latest_version}`); invoke("open_release_url", { url: info.release_url }); }
+      else toast(`当前已是最新版本 v${info.current_version}`);
+    } catch (e) { toast(String(e)); }
+  });
+  $("btn-support").addEventListener("click", async () => { try { toast(`诊断包已导出：${await invoke("export_support_bundle")}`); } catch (e) { toast(String(e)); } });
+  $("btn-recover").addEventListener("click", async () => { try { await invoke("recover_network"); toast("已完成网络状态恢复"); } catch (e) { toast(String(e)); } });
+
+  bootstrap().then(pollDiag);
+  setInterval(pollDiag, 2000);
+})();

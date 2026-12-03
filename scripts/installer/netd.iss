@@ -3,7 +3,7 @@
 ; Supports seamless in-place upgrade without file-in-use restart prompts.
 
 #define MyAppName "Netd"
-#define MyAppVersion "0.12.0"
+#define MyAppVersion "1.0.0"
 #define MyAppPublisher "Netd Contributors"
 #define MyAppURL "https://github.com/Supenman/Netd"
 #define ReleaseDir "..\..\target\x86_64-pc-windows-msvc\release"
@@ -71,7 +71,6 @@ var
   CliPath: String;
 begin
   Result := '';
-  { Gracefully stop any running desktop UI, tunnel, and Windows service before overwriting binaries }
   Exec('taskkill.exe', '/F /IM netd-desktop.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   CliPath := ExpandConstant('{app}\netd-cli.exe');
   if FileExists(CliPath) then
