@@ -56,6 +56,8 @@ pub struct RoutingPreferences {
     pub allow_lan: bool,
     #[serde(default)]
     pub theme: Option<String>,
+    #[serde(default)]
+    pub dns_server: Option<String>,
 }
 
 const fn default_true() -> bool {
@@ -75,6 +77,7 @@ impl Default for RoutingPreferences {
             sub_auto_update_hours: 0,
             allow_lan: false,
             theme: None,
+            dns_server: None,
         }
     }
 }
@@ -87,6 +90,8 @@ pub struct ProfileStore {
     pub subscriptions: Vec<SubscriptionSource>,
     #[serde(default)]
     pub routing: RoutingPreferences,
+    #[serde(default)]
+    pub pinned_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
@@ -197,10 +202,21 @@ impl ProfileStore {
     pub fn remove_node(&mut self, id: &str) -> bool {
         let before = self.nodes.len();
         self.nodes.retain(|n| n.id != id);
+        self.pinned_ids.retain(|p| p != id);
         if self.active_id.as_deref() == Some(id) {
             self.active_id = self.nodes.first().map(|n| n.id.clone());
         }
         self.nodes.len() != before
+    }
+
+    pub fn toggle_pin(&mut self, id: &str) -> bool {
+        if let Some(pos) = self.pinned_ids.iter().position(|p| p == id) {
+            self.pinned_ids.remove(pos);
+            false
+        } else {
+            self.pinned_ids.push(id.to_owned());
+            true
+        }
     }
 
     pub fn upsert_subscription(&mut self, name: &str, url: &str) -> io::Result<SubscriptionSource> {
@@ -394,6 +410,12 @@ fn build_stream_settings(
             ws["headers"] = json!({ "Host": h });
         }
         stream["wsSettings"] = ws;
+    } else if net == "httpupgrade" {
+        let mut hu = json!({ "path": ws_path.unwrap_or("/") });
+        if let Some(h) = ws_host {
+            hu["host"] = json!(h);
+        }
+        stream["httpupgradeSettings"] = hu;
     } else if net == "grpc" {
         stream["grpcSettings"] = json!({ "serviceName": grpc_service_name.unwrap_or("") });
     }
@@ -978,5 +1000,20 @@ mod tests {
         let (bytes, secs) = parse_curl_speed_output("10485760 0.800000").unwrap();
         assert_eq!(bytes, 10_485_760);
         assert!((secs - 0.8).abs() < 1e-6);
+
+        let mut store = ProfileStore::default();
+        assert!(store.toggle_pin("node-1"));
+        assert_eq!(store.pinned_ids, vec!["node-1"]);
+        assert!(!store.toggle_pin("node-1"));
+        assert!(store.pinned_ids.is_empty());
+
+        let hu = parse_node_uri(
+            "vless://11111111-2222-3333-4444-555555555555@203.0.113.45:443?type=httpupgrade&security=tls&path=%2Fhu&host=edge.example.com#HU",
+        )
+        .unwrap();
+        let rendered = render_node_configs(&hu, &RenderOptions::default()).unwrap();
+        let xray = rendered.xray_json.unwrap();
+        assert!(xray.contains("\"httpupgradeSettings\""));
+        assert!(xray.contains("\"/hu\""));
     }
 }

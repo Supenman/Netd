@@ -78,6 +78,11 @@ enum Message {
     PingAll(bool),
     PingAllDone(Vec<PingResult>, bool),
     RemoveNode(String),
+    TogglePinNode(String),
+    ToggleOnlyPinned,
+    SetDnsServer(String),
+    RunHealthCheck,
+    HealthCheckDone(Vec<(String, bool, String)>),
     RemoveSubscription(String),
     ToggleImportPanel,
     SubUrlChanged(String),
@@ -167,6 +172,9 @@ struct NetdApp {
     sort_by_latency: bool,
     hide_timeout: bool,
     only_active_conns: bool,
+    only_pinned: bool,
+    busy_health: bool,
+    health_items: Vec<(String, bool, String)>,
     lan_ip: Option<String>,
     node_search_id: text_input::Id,
     exit_probe: Option<ExitProbeResult>,
@@ -238,6 +246,9 @@ impl NetdApp {
             sort_by_latency: false,
             hide_timeout: false,
             only_active_conns: false,
+            only_pinned: false,
+            busy_health: false,
+            health_items: Vec::new(),
             lan_ip,
             node_search_id: text_input::Id::unique(),
             exit_probe: None,
@@ -728,6 +739,37 @@ impl NetdApp {
                     Ok(s) => self.store = s,
                     Err(e) => self.set_toast(e),
                 }
+                Task::none()
+            }
+            Message::TogglePinNode(id) => {
+                match backend::toggle_pin_node(id) {
+                    Ok(s) => self.store = s,
+                    Err(e) => self.set_toast(e),
+                }
+                Task::none()
+            }
+            Message::ToggleOnlyPinned => {
+                self.only_pinned = !self.only_pinned;
+                Task::none()
+            }
+            Message::SetDnsServer(dns) => {
+                self.store.routing.dns_server = Some(dns);
+                let r = self.store.routing.clone();
+                Task::perform(backend::apply_routing_now(r), Message::RoutingApplied)
+            }
+            Message::RunHealthCheck => {
+                if self.busy_health {
+                    return Task::none();
+                }
+                self.busy_health = true;
+                self.set_toast("正在执行四项网络体检…");
+                Task::perform(backend::run_network_health_check(), Message::HealthCheckDone)
+            }
+            Message::HealthCheckDone(items) => {
+                self.busy_health = false;
+                let ok_count = items.iter().filter(|(_, ok, _)| *ok).count();
+                self.set_toast(format!("网络体检完成：{ok_count}/{} 项正常", items.len()));
+                self.health_items = items;
                 Task::none()
             }
             Message::RemoveSubscription(id) => {
@@ -1641,6 +1683,12 @@ impl NetdApp {
                 .on_press(Message::ToggleSortLatency),
         );
         proto_row = proto_row.push(
+            button(text("★ 收藏").size(12))
+                .padding([6, 10])
+                .style(pill_btn_style(p, self.only_pinned))
+                .on_press(Message::ToggleOnlyPinned),
+        );
+        proto_row = proto_row.push(
             button(text("隐藏超时").size(12))
                 .padding([6, 10])
                 .style(pill_btn_style(p, self.hide_timeout))
@@ -1694,6 +1742,9 @@ impl NetdApp {
                 if self.sub_filter != "all" && n.source_id.as_deref() != Some(self.sub_filter.as_str()) {
                     return false;
                 }
+                if self.only_pinned && !self.store.pinned_ids.iter().any(|p| p == &n.id) {
+                    return false;
+                }
                 if self.hide_timeout && self.latencies.get(&n.id) == Some(&LatencyState::Timeout) {
                     return false;
                 }
@@ -1707,13 +1758,19 @@ impl NetdApp {
             })
             .collect();
 
-        if self.sort_by_latency {
-            filtered.sort_by_key(|n| match self.latencies.get(&n.id) {
-                Some(LatencyState::Ms(ms)) => *ms,
-                None => 500_000,
-                Some(LatencyState::Timeout) => 999_999,
-            });
-        }
+        filtered.sort_by_key(|n| {
+            let pinned_rank = if self.store.pinned_ids.iter().any(|p| p == &n.id) { 0u8 } else { 1u8 };
+            let lat_rank = if self.sort_by_latency {
+                match self.latencies.get(&n.id) {
+                    Some(LatencyState::Ms(ms)) => *ms,
+                    None => 500_000,
+                    Some(LatencyState::Timeout) => 999_999,
+                }
+            } else {
+                0
+            };
+            (pinned_rank, lat_rank)
+        });
 
         if filtered.is_empty() {
             col = col.push(
@@ -1787,6 +1844,10 @@ impl NetdApp {
                     .padding([3, 8])
                     .style(secondary_btn_style(p))
                     .on_press(Message::PingNode(node.id.clone(), node.host.clone(), node.port)),
+                button(text(if self.store.pinned_ids.iter().any(|pid| pid == &node.id) { "★" } else { "☆" }).size(12).color(if self.store.pinned_ids.iter().any(|pid| pid == &node.id) { p.amber } else { p.text_muted }))
+                    .padding([3, 7])
+                    .style(secondary_btn_style(p))
+                    .on_press(Message::TogglePinNode(node.id.clone())),
                 button(text("×").size(12).color(p.text_muted))
                     .padding([3, 7])
                     .style(secondary_btn_style(p))
@@ -2000,6 +2061,31 @@ impl NetdApp {
                         .padding([6, 12])
                         .style(seg_btn_style(p, self.theme == AppTheme::Light))
                         .on_press(Message::SetTheme(AppTheme::Light)),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+                row![
+                    column![
+                        text("隧道上游 DNS 服务器").size(14).color(p.text),
+                        text("选择或切换 TUN 虚拟网卡使用的防污染 DNS 解析地址").size(12).color(p.text_muted),
+                    ]
+                    .width(Length::Fill),
+                    button(text("1.1.1.1").size(12))
+                        .padding([5, 10])
+                        .style(pill_btn_style(p, self.store.routing.dns_server.as_deref().unwrap_or("1.1.1.1") == "1.1.1.1"))
+                        .on_press(Message::SetDnsServer("1.1.1.1".to_owned())),
+                    button(text("8.8.8.8").size(12))
+                        .padding([5, 10])
+                        .style(pill_btn_style(p, self.store.routing.dns_server.as_deref() == Some("8.8.8.8")))
+                        .on_press(Message::SetDnsServer("8.8.8.8".to_owned())),
+                    button(text("9.9.9.9").size(12))
+                        .padding([5, 10])
+                        .style(pill_btn_style(p, self.store.routing.dns_server.as_deref() == Some("9.9.9.9")))
+                        .on_press(Message::SetDnsServer("9.9.9.9".to_owned())),
+                    button(text("223.5.5.5").size(12))
+                        .padding([5, 10])
+                        .style(pill_btn_style(p, self.store.routing.dns_server.as_deref() == Some("223.5.5.5")))
+                        .on_press(Message::SetDnsServer("223.5.5.5".to_owned())),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
@@ -2222,12 +2308,34 @@ impl NetdApp {
                 button(text("从备份恢复").size(12)).padding([7, 12]).style(secondary_btn_style(p)).on_press(Message::RestoreBackup),
                 button(text("打开配置目录").size(12)).padding([7, 12]).style(secondary_btn_style(p)).on_press(Message::OpenDataDir),
                 button(text("检查更新").size(12)).padding([7, 12]).style(secondary_btn_style(p)).on_press(Message::CheckUpdates),
+                button(text(if self.busy_health { "体检中…" } else { "一键网络体检" }).size(12)).padding([7, 12]).style(primary_btn_style(p)).on_press_maybe((!self.busy_health).then_some(Message::RunHealthCheck)),
                 button(text("导出诊断包").size(12)).padding([7, 12]).style(secondary_btn_style(p)).on_press(Message::ExportSupportBundle),
                 button(text("重置并恢复网络").size(12)).padding([7, 12]).style(danger_btn_style(p)).on_press(Message::RecoverNetwork),
             ]
             .spacing(8)
             .wrap(),
         );
+
+        if !self.health_items.is_empty() {
+            let mut hcol = column![].spacing(6);
+            for (name, ok, detail) in &self.health_items {
+                hcol = hcol.push(
+                    container(
+                        row![
+                            text(if *ok { "✓" } else { "✗" }).size(13).color(if *ok { p.green } else { p.red }),
+                            text(name).size(12).color(p.text).width(150),
+                            text(detail).size(12).color(p.text_secondary).width(Length::Fill),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([7, 12])
+                    .width(Length::Fill)
+                    .style(recessed_style(p)),
+                );
+            }
+            maint_col = maint_col.push(hcol);
+        }
 
         col = col.push(container(maint_col).padding(18).width(Length::Fill).style(card_style(p)));
 

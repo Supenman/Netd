@@ -306,6 +306,7 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
     store.save(&path).map_err(|e| format!("保存配置失败: {e}"))?;
 
     let opts = RenderOptions {
+        dns_server: routing.dns_server.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "1.1.1.1".to_owned()),
         strict_dns: routing.strict_dns,
         exit_lock: routing.exit_lock,
         auto_bypass_lan: routing.auto_bypass_lan,
@@ -805,4 +806,85 @@ pub fn build_window_icon() -> Option<iced::window::Icon> {
         }
     }
     iced::window::icon::from_rgba(rgba, 32, 32).ok()
+}
+
+pub fn toggle_pin_node(id: String) -> Result<ProfileStore, String> {
+    let path = default_store_path().map_err(|e| format!("解析路径失败: {e}"))?;
+    let mut store = ProfileStore::load(&path).map_err(|e| format!("加载配置失败: {e}"))?;
+    store.toggle_pin(&id);
+    store.save(&path).map_err(|e| format!("保存配置失败: {e}"))?;
+    Ok(store)
+}
+
+pub async fn run_network_health_check() -> Vec<(String, bool, String)> {
+    let mut items = Vec::new();
+    let env = environment_status();
+    items.push((
+        "底层驱动与内核".to_owned(),
+        env.wintun_ready && env.xray_ready,
+        format!(
+            "Wintun: {} · Xray: {}",
+            if env.wintun_ready { "就绪" } else { "缺失" },
+            if env.xray_ready { "就绪" } else { "缺失" }
+        ),
+    ));
+
+    match fetch_diagnostics().await {
+        Ok(d) => items.push((
+            "NetdService 守护进程".to_owned(),
+            true,
+            format!(
+                "在线（状态: {} · 严格 DNS: {} · 活跃会话: {}）",
+                d.phase,
+                if d.strict_dns { "开" } else { "关" },
+                d.active_sessions
+            ),
+        )),
+        Err(e) => items.push(("NetdService 守护进程".to_owned(), false, format!("离线：{e}"))),
+    }
+
+    let probe = tokio::task::spawn_blocking(probe_exit_sync)
+        .await
+        .unwrap_or(ExitProbeResult {
+            reachable: false,
+            latency_ms: None,
+            exit_ip: None,
+            country: None,
+            error: Some("检测任务异常".to_owned()),
+        });
+    if probe.reachable {
+        items.push((
+            "端到端 HTTPS 出口".to_owned(),
+            true,
+            format!(
+                "连通 · {} ({}) · {} ms",
+                probe.exit_ip.as_deref().unwrap_or("-"),
+                probe.country.as_deref().unwrap_or("-"),
+                probe.latency_ms.unwrap_or(0)
+            ),
+        ));
+    } else {
+        items.push((
+            "端到端 HTTPS 出口".to_owned(),
+            false,
+            probe.error.unwrap_or_else(|| "不可达".to_owned()),
+        ));
+    }
+
+    match sysproxy_status() {
+        Ok(sp) => items.push((
+            "WinINet 系统代理".to_owned(),
+            true,
+            if sp.journal_active {
+                format!("由 Netd 接管：{}", sp.server.as_deref().unwrap_or("-"))
+            } else if sp.enabled {
+                format!("外部代理：{}", sp.server.as_deref().unwrap_or("-"))
+            } else {
+                "直连（纯 TUN 模式正常）".to_owned()
+            },
+        )),
+        Err(e) => items.push(("WinINet 系统代理".to_owned(), false, e)),
+    }
+
+    items
 }
