@@ -1,11 +1,4 @@
 #Requires -Version 5.1
-<#
-.SYNOPSIS
-    Installs an official MPL-2.0 Xray-core Windows x64 binary into
-    C:\ProgramData\Netd\sidecars\ and writes its SHA-256 verified xray.manifest.json.
-.EXAMPLE
-    .\scripts\service\setup-xray.ps1 -Version "25.3.6"
-#>
 [CmdletBinding()]
 param(
     [string]$Version = "25.3.6",
@@ -26,8 +19,16 @@ New-Item -ItemType Directory -Path $tmp -Force | Out-Null
 
 try {
     $zip = Join-Path $tmp "Xray-windows-64.zip"
-    Write-Host "Downloading Xray-core v$Version (MPL-2.0) from $url..." -ForegroundColor Cyan
-    Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+    Write-Host "Downloading Xray-core v$Version (MPL-2.0) from $url..."
+    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+    if ($curl) {
+        & curl.exe -fsSL --retry 2 --connect-timeout 15 --max-time 120 -o $zip $url
+        if ($LASTEXITCODE -ne 0) {
+            Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+        }
+    } else {
+        Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+    }
     Expand-Archive -Path $zip -DestinationPath $tmp -Force
 
     foreach ($file in @("xray.exe", "geoip.dat", "geosite.dat")) {
@@ -51,7 +52,7 @@ try {
 
     $manifestPath = Join-Path $sidecarDir "xray.manifest.json"
     Set-Content -Path $manifestPath -Value $manifest -Encoding UTF8
-    Write-Host "Installed Xray-core v$Version (SHA-256: $sha256) and wrote $manifestPath" -ForegroundColor Green
+    Write-Host "Installed Xray-core v$Version (SHA-256: $sha256) and wrote $manifestPath"
 } finally {
     Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }

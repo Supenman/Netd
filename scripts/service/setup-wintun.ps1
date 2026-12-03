@@ -1,11 +1,4 @@
 #Requires -Version 5.1
-<#
-.SYNOPSIS
-    Downloads official Wintun 0.14.1 amd64 from wintun.net, verifies the pinned
-    SHA-256 checksum, and installs wintun.dll into C:\ProgramData\Netd.
-.EXAMPLE
-    .\scripts\service\setup-wintun.ps1
-#>
 [CmdletBinding()]
 param(
     [string]$DataDir = "C:\ProgramData\Netd"
@@ -23,7 +16,7 @@ $TargetDll = Join-Path $DataDir "wintun.dll"
 if (Test-Path $TargetDll) {
     $existing = (Get-FileHash $TargetDll -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($existing -eq $ExpectedSha256) {
-        Write-Host "Official Wintun 0.14.1 amd64 is already installed and verified at $TargetDll." -ForegroundColor Green
+        Write-Host "Official Wintun 0.14.1 amd64 is already installed and verified at $TargetDll."
         return
     }
 }
@@ -32,8 +25,16 @@ $tmpRoot = Join-Path $env:TEMP ("netd-wintun-" + [Guid]::NewGuid().ToString("N")
 New-Item -ItemType Directory -Path $tmpRoot -Force | Out-Null
 try {
     $zipPath = Join-Path $tmpRoot "wintun-0.14.1.zip"
-    Write-Host "Downloading official Wintun 0.14.1 from $DownloadUrl..." -ForegroundColor Cyan
-    Invoke-WebRequest -Uri $DownloadUrl -OutFile $zipPath -UseBasicParsing
+    Write-Host "Downloading official Wintun 0.14.1 from $DownloadUrl..."
+    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+    if ($curl) {
+        & curl.exe -fsSL --retry 2 --connect-timeout 15 --max-time 60 -o $zipPath $DownloadUrl
+        if ($LASTEXITCODE -ne 0) {
+            Invoke-WebRequest -Uri $DownloadUrl -OutFile $zipPath -UseBasicParsing
+        }
+    } else {
+        Invoke-WebRequest -Uri $DownloadUrl -OutFile $zipPath -UseBasicParsing
+    }
     Expand-Archive -Path $zipPath -DestinationPath $tmpRoot -Force
 
     $dllSrc = Join-Path $tmpRoot "wintun\bin\amd64\wintun.dll"
@@ -46,7 +47,7 @@ try {
 
     New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
     Copy-Item -Path $dllSrc -Destination $TargetDll -Force
-    Write-Host "Verified and installed Wintun 0.14.1 amd64 to $TargetDll" -ForegroundColor Green
+    Write-Host "Verified and installed Wintun 0.14.1 amd64 to $TargetDll"
 } finally {
     Remove-Item -Path $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
 }

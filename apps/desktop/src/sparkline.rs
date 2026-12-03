@@ -28,12 +28,12 @@ impl<Message> canvas::Program<Message> for TrafficSparkline {
             return vec![frame.into_geometry()];
         }
 
-        // Subtle horizontal gridlines
+        // Refined subtle horizontal gridlines
         let grid_color = Color::from_rgba(
             self.palette.text.r,
             self.palette.text.g,
             self.palette.text.b,
-            0.06,
+            0.055,
         );
         for frac in [0.25f32, 0.5, 0.75] {
             let y = h * frac;
@@ -47,17 +47,18 @@ impl<Message> canvas::Program<Message> for TrafficSparkline {
             .chain(self.tx.iter())
             .copied()
             .fold(0.0f32, f32::max);
+
         if peak > 0.5 {
             let max_val = peak.max(1024.0);
-            draw_series(&mut frame, &self.tx, max_val, w, h, self.palette.accent, 0.14);
-            draw_series(&mut frame, &self.rx, max_val, w, h, self.palette.green, 0.20);
+            draw_smooth_series(&mut frame, &self.tx, max_val, w, h, self.palette.accent, 0.14);
+            draw_smooth_series(&mut frame, &self.rx, max_val, w, h, self.palette.green, 0.22);
         }
 
         vec![frame.into_geometry()]
     }
 }
 
-fn draw_series(
+fn draw_smooth_series(
     frame: &mut Frame,
     data: &[f32],
     max_val: f32,
@@ -70,21 +71,31 @@ fn draw_series(
         return;
     }
     let step = w / (data.len() - 1) as f32;
-    let pad_top = 10.0;
-    let pad_bot = 4.0;
+    let pad_top = 14.0;
+    let pad_bot = 6.0;
     let usable_h = (h - pad_top - pad_bot).max(1.0);
 
-    let to_pt = |i: usize, v: f32| -> Point {
-        let x = i as f32 * step;
-        let ratio = (v / max_val).clamp(0.0, 1.0);
-        let y = h - pad_bot - ratio * usable_h;
-        Point::new(x, y)
-    };
+    let pts: Vec<Point> = data
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            let x = i as f32 * step;
+            let ratio = (v / max_val).clamp(0.0, 1.0);
+            let y = h - pad_bot - ratio * usable_h;
+            Point::new(x, y)
+        })
+        .collect();
 
     let area = Path::new(|b| {
         b.move_to(Point::new(0.0, h));
-        for (i, &v) in data.iter().enumerate() {
-            b.line_to(to_pt(i, v));
+        b.line_to(pts[0]);
+        for pair in pts.windows(2) {
+            let mid_x = (pair[0].x + pair[1].x) * 0.5;
+            b.bezier_curve_to(
+                Point::new(mid_x, pair[0].y),
+                Point::new(mid_x, pair[1].y),
+                pair[1],
+            );
         }
         b.line_to(Point::new(w, h));
         b.close();
@@ -92,10 +103,15 @@ fn draw_series(
     frame.fill(&area, Color::from_rgba(color.r, color.g, color.b, fill_alpha));
 
     let stroke_path = Path::new(|b| {
-        b.move_to(to_pt(0, data[0]));
-        for (i, &v) in data.iter().enumerate().skip(1) {
-            b.line_to(to_pt(i, v));
+        b.move_to(pts[0]);
+        for pair in pts.windows(2) {
+            let mid_x = (pair[0].x + pair[1].x) * 0.5;
+            b.bezier_curve_to(
+                Point::new(mid_x, pair[0].y),
+                Point::new(mid_x, pair[1].y),
+                pair[1],
+            );
         }
     });
-    frame.stroke(&stroke_path, Stroke::default().with_color(color).with_width(2.0));
+    frame.stroke(&stroke_path, Stroke::default().with_color(color).with_width(2.2));
 }

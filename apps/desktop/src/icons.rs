@@ -14,7 +14,7 @@ pub fn shield_logo<'a>(size: f32, color: Color) -> Svg<'a, Theme> {
 }
 
 pub fn home<'a>(size: f32, color: Color) -> Svg<'a, Theme> {
-    const DATA: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>"#;
+    const DATA: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="14" y="12" width="7" height="9" rx="2"/><rect x="3" y="16" width="7" height="5" rx="2"/></svg>"#;
     icon(DATA, size, color)
 }
 
@@ -34,7 +34,7 @@ pub fn settings<'a>(size: f32, color: Color) -> Svg<'a, Theme> {
 }
 
 pub fn power<'a>(size: f32, color: Color) -> Svg<'a, Theme> {
-    const DATA: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v9"/><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/></svg>"#;
+    const DATA: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.5v9"/><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/></svg>"#;
     icon(DATA, size, color)
 }
 
@@ -55,5 +55,25 @@ pub fn alert<'a>(size: f32, color: Color) -> Svg<'a, Theme> {
 
 pub fn zap<'a>(size: f32, color: Color) -> Svg<'a, Theme> {
     const DATA: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>"#;
+    icon(DATA, size, color)
+}
+
+pub fn sun<'a>(size: f32, color: Color) -> Svg<'a, Theme> {
+    const DATA: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>"#;
+    icon(DATA, size, color)
+}
+
+pub fn moon<'a>(size: f32, color: Color) -> Svg<'a, Theme> {
+    const DATA: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>"#;
+    icon(DATA, size, color)
+}
+
+pub fn clipboard<'a>(size: f32, color: Color) -> Svg<'a, Theme> {
+    const DATA: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></svg>"#;
+    icon(DATA, size, color)
+}
+
+pub fn refresh<'a>(size: f32, color: Color) -> Svg<'a, Theme> {
+    const DATA: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>"#;
     icon(DATA, size, color)
 }
