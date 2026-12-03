@@ -7,7 +7,10 @@ const state = {
   store: { active_id: null, nodes: [], subscriptions: [], routing: { strict_dns: true, exit_lock: false, auto_bypass_lan: true, bypass_cn: true, direct_domains: [], proxy_domains: [], auto_connect: false } },
   latencies: new Map(), // id -> number | "timeout"
   protoFilter: "all",
+  regionFilter: "all",
+  subFilter: "all",
   sortByLatency: false,
+  lastTrayTooltip: "",
   hideTimeout: false,
   latestReleaseUrl: null,
   nodeSearch: "",
@@ -59,6 +62,43 @@ function formatUptime(secs) {
 function protoLabel(proto) {
   const map = { vless: "VLESS", vmess: "VMess", trojan: "Trojan", shadowsocks: "SS", socks5: "SOCKS5" };
   return map[proto] || String(proto || "-").toUpperCase();
+}
+
+function detectRegion(name) {
+  const s = String(name || "").toUpperCase();
+  if (/香港|🇭🇰|HK|HONG\s?KONG/.test(s)) return "香港";
+  if (/台湾|台灣|🇹🇼|TW|TAIWAN/.test(s)) return "台湾";
+  if (/日本|东京|大阪|🇯🇵|JP|JAPAN|TOKYO|OSAKA/.test(s)) return "日本";
+  if (/新加坡|狮城|🇸🇬|SG|SINGAPORE/.test(s)) return "新加坡";
+  if (/美国|美國|洛杉矶|硅谷|西雅图|纽约|🇺🇸|US|USA|UNITED\s?STATES/.test(s)) return "美国";
+  if (/韩国|韓國|首尔|🇰🇷|KR|KOREA|SEOUL/.test(s)) return "韩国";
+  if (/英国|德国|法国|荷兰|欧洲|🇬🇧|🇩🇪|🇫🇷|🇳🇱|UK|DE|FR|NL|LONDON|FRANKFURT/.test(s)) return "欧洲";
+  return "其他";
+}
+
+function formatDateYmd(unixSecs) {
+  if (!unixSecs) return "长期有效";
+  const d = new Date(Number(unixSecs) * 1000);
+  if (Number.isNaN(d.getTime())) return "-";
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function syncTrayTooltip() {
+  if (!invoke) return;
+  const active = state.store.nodes.find((n) => n.id === state.store.active_id);
+  const mode = state.store.routing?.bypass_cn ? "规则分流" : "全局代理";
+  const text = state.phase === "active"
+    ? `Netd · 已连接 · ${active ? active.name : "TUN"}（${mode}）`
+    : state.phase === "idle"
+      ? `Netd · 未连接${active ? " · " + active.name : ""}`
+      : "Netd · 服务离线";
+  if (text !== state.lastTrayTooltip) {
+    state.lastTrayTooltip = text;
+    invoke("tray_sync_tooltip", { text }).catch(() => {});
+  }
 }
 
 function switchPage(page) {
@@ -149,6 +189,7 @@ function renderPhase(diag) {
     $("chip-uptime").textContent = "离线";
     $("chip-engine").textContent = "-";
   }
+  syncTrayTooltip();
 }
 
 function renderActiveNodeSummary() {
@@ -211,6 +252,7 @@ $("power-btn").addEventListener("click", async () => {
     } else {
       await invoke("netd_start");
       showToast("系统级 TUN 隧道已启动", "success");
+      setTimeout(() => runExitProbe(true), 1200);
     }
     await refreshDiagnostics();
   } catch (err) {
@@ -290,36 +332,140 @@ $("btn-hide-timeout").addEventListener("click", () => {
   renderNodeGrid();
 });
 
+async function runExitProbe(silent = false) {
+  if (!invoke) return;
+  const btn = $("btn-probe-exit");
+  btn.disabled = true;
+  btn.textContent = "检测中…";
+  try {
+    const res = await invoke("probe_exit");
+    const locEl = $("exit-probe-loc");
+    const msEl = $("exit-probe-ms");
+    if (res.reachable) {
+      $("exit-probe-ip").textContent = res.exit_ip || "已连通";
+      if (res.country) {
+        locEl.textContent = res.country;
+        locEl.classList.remove("hidden");
+      } else {
+        locEl.classList.add("hidden");
+      }
+      if (res.latency_ms !== null && res.latency_ms !== undefined) {
+        msEl.textContent = `${res.latency_ms} ms`;
+        msEl.className = "latency-badge " + (res.latency_ms < 220 ? "latency-good" : res.latency_ms < 480 ? "latency-warn" : "latency-bad");
+      }
+      if (!silent) showToast(`真实出口连通：${res.exit_ip} (${res.country || "-"})`, "success");
+    } else {
+      $("exit-probe-ip").textContent = "出口不可达";
+      locEl.classList.add("hidden");
+      msEl.textContent = "失败";
+      msEl.className = "latency-badge latency-bad";
+      if (!silent) showToast(res.error || "出口连通性检测失败", "error");
+    }
+  } catch (err) {
+    if (!silent) showToast(String(err), "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "检测真实出口";
+  }
+}
+
+$("btn-probe-exit").addEventListener("click", () => runExitProbe(false));
+
 function renderSubscriptions() {
   const subs = state.store.subscriptions || [];
   const strip = $("subs-strip");
   const chips = $("subs-chips");
   if (!subs.length) {
     strip.classList.add("hidden");
+    state.subFilter = "all";
     return;
   }
   strip.classList.remove("hidden");
   chips.innerHTML = "";
   for (const s of subs) {
-    const chip = document.createElement("span");
-    chip.className = "sub-chip";
+    const card = document.createElement("div");
+    card.className = "sub-card" + (state.subFilter === s.id ? " active" : "");
+    card.onclick = () => {
+      state.subFilter = state.subFilter === s.id ? "all" : s.id;
+      renderSubscriptions();
+      renderNodeGrid();
+    };
+
+    const head = document.createElement("div");
+    head.className = "sub-card-head";
     const label = document.createElement("span");
     label.textContent = s.name || s.url;
     const del = document.createElement("button");
     del.className = "sub-chip-del";
     del.title = "移除此订阅";
     del.textContent = "×";
-    del.onclick = async () => {
+    del.onclick = async (ev) => {
+      ev.stopPropagation();
       try {
         state.store = await invoke("subscription_remove", { id: s.id });
+        if (state.subFilter === s.id) state.subFilter = "all";
         renderSubscriptions();
+        renderNodeGrid();
         showToast("已移除订阅源", "info");
       } catch (err) {
         showToast(String(err), "error");
       }
     };
-    chip.append(label, del);
-    chips.appendChild(chip);
+    head.append(label, del);
+    card.appendChild(head);
+
+    if (s.traffic && s.traffic.total > 0) {
+      const used = Number(s.traffic.upload || 0) + Number(s.traffic.download || 0);
+      const total = Number(s.traffic.total);
+      const pct = Math.min(100, Math.round((used / total) * 100));
+      const meta = document.createElement("div");
+      meta.className = "sub-card-meta mono";
+      meta.textContent = `${formatBytes(used)} / ${formatBytes(total)} · ${formatDateYmd(s.traffic.expire)}`;
+      const bar = document.createElement("div");
+      bar.className = "sub-progress";
+      const fill = document.createElement("div");
+      fill.className = "sub-progress-fill" + (pct >= 90 ? " danger" : pct >= 70 ? " warn" : "");
+      fill.style.width = `${pct}%`;
+      bar.appendChild(fill);
+      card.append(meta, bar);
+    }
+    chips.appendChild(card);
+  }
+}
+
+function renderRegionFilters(nodes) {
+  const bar = $("region-filters");
+  if (!nodes.length) {
+    bar.classList.add("hidden");
+    return;
+  }
+  const counts = new Map();
+  for (const n of nodes) {
+    const r = detectRegion(n.name);
+    counts.set(r, (counts.get(r) || 0) + 1);
+  }
+  const order = ["香港", "台湾", "日本", "新加坡", "美国", "韩国", "欧洲", "其他"];
+  const regions = order.filter((r) => counts.has(r));
+  if (regions.length <= 1) {
+    bar.classList.add("hidden");
+    state.regionFilter = "all";
+    return;
+  }
+  bar.classList.remove("hidden");
+  bar.innerHTML = "";
+  const addPill = (key, label) => {
+    const b = document.createElement("button");
+    b.className = "filter-pill" + (state.regionFilter === key ? " active" : "");
+    b.textContent = label;
+    b.onclick = () => {
+      state.regionFilter = key;
+      renderNodeGrid();
+    };
+    bar.appendChild(b);
+  };
+  addPill("all", `全部地区 (${nodes.length})`);
+  for (const r of regions) {
+    addPill(r, `${r} (${counts.get(r)})`);
   }
 }
 
@@ -347,8 +493,12 @@ function renderNodeGrid() {
     ? `共 ${nodes.length} 个节点 · 已测可用 ${reachable} 个（点击任意卡片免 UAC 即时切换）`
     : `共 ${nodes.length} 个节点（点击任意卡片即可免 UAC 实时切换生效）`;
 
+  renderRegionFilters(nodes);
+
   const filtered = nodes.filter((n) => {
     if (state.protoFilter !== "all" && n.protocol !== state.protoFilter) return false;
+    if (state.regionFilter !== "all" && detectRegion(n.name) !== state.regionFilter) return false;
+    if (state.subFilter !== "all" && n.source_id !== state.subFilter) return false;
     if (state.hideTimeout && state.latencies.get(n.id) === "timeout") return false;
     if (state.nodeSearch) {
       const hay = `${n.name} ${n.host} ${n.port} ${n.protocol}`.toLowerCase();
@@ -736,8 +886,8 @@ async function refreshEnvironment() {
     const needXray = !env.xray_ready;
     if (needWintun || needXray) {
       banner.classList.remove("hidden");
-      $("banner-install-wintun").classList.toggle("hidden", !needWintun);
-      $("banner-install-xray").classList.toggle("hidden", !needXray);
+      const missing = [needWintun ? "Wintun 驱动" : null, needXray ? "Xray 内核" : null].filter(Boolean).join(" 与 ");
+      $("setup-banner-desc").textContent = `缺少 ${missing}，点击右侧按钮单次授权即可自动下载并校验安装。`;
     } else {
       banner.classList.add("hidden");
     }
@@ -837,8 +987,23 @@ async function runSetupComponent(component) {
   }
 }
 
-$("banner-install-wintun").addEventListener("click", () => runSetupComponent("wintun"));
-$("banner-install-xray").addEventListener("click", () => runSetupComponent("xray"));
+$("banner-setup-all").addEventListener("click", async () => {
+  if (!invoke) return;
+  const btn = $("banner-setup-all");
+  btn.disabled = true;
+  btn.textContent = "正在安装…";
+  try {
+    showToast("正在单次授权安装所需底层组件…", "info");
+    const msg = await invoke("setup_all_elevated");
+    showToast(msg, "success");
+    refreshEnvironment();
+  } catch (err) {
+    showToast(String(err), "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "一键安装所需组件";
+  }
+});
 $("btn-setup-wintun").addEventListener("click", () => runSetupComponent("wintun"));
 $("btn-setup-xray").addEventListener("click", () => runSetupComponent("xray"));
 

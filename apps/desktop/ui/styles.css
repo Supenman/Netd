@@ -1343,3 +1343,86 @@ html, body {
   color: #bfdbfe;
   font-size: 12.5px;
 }
+
+/* Real Exit Connectivity Bar */
+.exit-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 18px;
+}
+
+.exit-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.exit-ip {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+/* Rich Subscription Cards with Traffic Bar */
+.sub-card {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 11px;
+  border-radius: 10px;
+  background: var(--surface-recessed);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  min-width: 150px;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.sub-card:hover {
+  border-color: var(--border-strong);
+}
+
+.sub-card.active {
+  border-color: rgba(59, 130, 246, 0.55);
+  background: var(--accent-soft);
+}
+
+.sub-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.sub-card-meta {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.sub-progress {
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.sub-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--green);
+}
+
+.sub-progress-fill.warn { background: var(--amber); }
+.sub-progress-fill.danger { background: var(--red); }
+
+/* Region Filter Bar */
+.region-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}

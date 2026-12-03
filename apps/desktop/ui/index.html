@@ -78,8 +78,7 @@
               <div class="banner-desc" id="setup-banner-desc">请先完成 Wintun 驱动或 Xray 内核安装，安装后即可一键开启全局 TUN。</div>
             </div>
             <div class="banner-actions">
-              <button id="banner-install-wintun" class="btn btn-sm btn-primary hidden">安装 Wintun</button>
-              <button id="banner-install-xray" class="btn btn-sm btn-primary hidden">安装 Xray</button>
+              <button id="banner-setup-all" class="btn btn-sm btn-primary">一键安装所需组件</button>
             </div>
           </div>
 
@@ -134,6 +133,17 @@
                 <span>出口锁定</span>
               </button>
             </div>
+          </div>
+
+          <!-- Real Exit Connectivity Bar -->
+          <div class="card exit-bar">
+            <div class="exit-info">
+              <span class="label-caps">真实出口验证</span>
+              <span id="exit-probe-ip" class="exit-ip mono">尚未检测</span>
+              <span id="exit-probe-loc" class="chip hidden">--</span>
+              <span id="exit-probe-ms" class="latency-badge hidden">--</span>
+            </div>
+            <button id="btn-probe-exit" class="btn btn-sm btn-secondary">检测真实出口</button>
           </div>
 
           <!-- Live Throughput Chart Card -->
@@ -236,6 +246,9 @@
               <button id="btn-hide-timeout" class="filter-pill" title="隐藏测速超时的节点">隐藏超时</button>
             </div>
           </div>
+
+          <!-- Auto-Detected Region Filter Pills -->
+          <div id="region-filters" class="region-bar hidden"></div>
 
           <!-- 2-Column Node Card Grid -->
           <div id="node-grid" class="node-grid"></div>
