@@ -630,13 +630,36 @@ function renderConnections() {
   for (const c of list) {
     const tr = document.createElement("tr");
     const protoClass = c.protocol.toLowerCase() === "udp" ? "proto-udp" : "proto-tcp";
-    tr.innerHTML = `
-      <td><span class="proto-tag ${protoClass}">${c.protocol.toUpperCase()}</span></td>
-      <td class="mono">${escapeHtml(c.destination)}</td>
-      <td>${c.active ? '<span style="color:#34d399;">● 活跃</span>' : '<span style="color:var(--text-muted);">○ 已关闭</span>'}</td>
-      <td class="mono" style="text-align:right;color:#60a5fa;">${formatBytes(c.tx_bytes)}</td>
-      <td class="mono" style="text-align:right;color:#34d399;">${formatBytes(c.rx_bytes)}</td>
-    `;
+
+    const tdProto = document.createElement("td");
+    const badge = document.createElement("span");
+    badge.className = `proto-tag ${protoClass}`;
+    badge.textContent = c.protocol.toUpperCase();
+    tdProto.appendChild(badge);
+
+    const tdDest = document.createElement("td");
+    tdDest.className = "mono";
+    tdDest.textContent = String(c.destination || "");
+
+    const tdState = document.createElement("td");
+    const stateSpan = document.createElement("span");
+    stateSpan.style.color = c.active ? "#34d399" : "var(--text-muted)";
+    stateSpan.textContent = c.active ? "● 活跃" : "○ 已关闭";
+    tdState.appendChild(stateSpan);
+
+    const tdTx = document.createElement("td");
+    tdTx.className = "mono";
+    tdTx.style.textAlign = "right";
+    tdTx.style.color = "#60a5fa";
+    tdTx.textContent = formatBytes(c.tx_bytes);
+
+    const tdRx = document.createElement("td");
+    tdRx.className = "mono";
+    tdRx.style.textAlign = "right";
+    tdRx.style.color = "#34d399";
+    tdRx.textContent = formatBytes(c.rx_bytes);
+
+    tr.append(tdProto, tdDest, tdState, tdTx, tdRx);
     tbody.appendChild(tr);
   }
 }
@@ -665,10 +688,6 @@ function renderLogs() {
     row.append(lvlEl, msgEl);
     box.appendChild(row);
   }
-}
-
-function escapeHtml(s) {
-  return String(s).replace(/&/g, "&").replace(/</g, "<").replace(/>/g, ">").replace(/"/g, """);
 }
 
 async function refreshActivity() {
