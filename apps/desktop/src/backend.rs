@@ -471,34 +471,52 @@ pub fn setup_all_elevated() -> Result<String, String> {
         "$ProgressPreference = 'SilentlyContinue'".to_owned(),
         "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12".to_owned(),
         format!("$logFile = '{}'", log_path.display().to_string().replace('\'', "''")),
-        "try {".to_owned(),
     ];
 
+    // Forward current user's active WinINet proxy into the elevated Admin session
+    if let Ok(sp) = sysproxy_status() {
+        if sp.enabled {
+            if let Some(srv) = sp.server.filter(|s| !s.trim().is_empty()) {
+                let proxy_url = if srv.contains("://") { srv } else { format!("http://{srv}") };
+                let esc = proxy_url.replace('\'', "''");
+                lines.push(format!("$env:HTTP_PROXY = '{esc}'"));
+                lines.push(format!("$env:HTTPS_PROXY = '{esc}'"));
+            }
+        }
+    }
+
+    lines.push("try {".to_owned());
     if !env.wintun_ready {
         let s = exe_dir.join("scripts").join("setup-wintun.ps1");
         if !s.exists() {
             return Err(format!("未找到安装脚本：{}", s.display()));
         }
-        lines.push(format!("  & '{}' *>> $logFile", s.display().to_string().replace('\'', "''")));
+        lines.push(format!(
+            "  & '{}' 2>&1 | Out-File -FilePath $logFile -Append -Encoding utf8",
+            s.display().to_string().replace('\'', "''")
+        ));
     }
     if !env.xray_ready {
         let s = exe_dir.join("scripts").join("setup-xray.ps1");
         if !s.exists() {
             return Err(format!("未找到安装脚本：{}", s.display()));
         }
-        lines.push(format!("  & '{}' *>> $logFile", s.display().to_string().replace('\'', "''")));
+        lines.push(format!(
+            "  & '{}' 2>&1 | Out-File -FilePath $logFile -Append -Encoding utf8",
+            s.display().to_string().replace('\'', "''")
+        ));
     }
     lines.push("  $svc = Get-Service -Name NetdService -ErrorAction SilentlyContinue".to_owned());
     lines.push("  if ($svc -and $svc.Status -ne 'Running') { Start-Service -Name NetdService -ErrorAction SilentlyContinue }".to_owned());
     lines.push("} catch {".to_owned());
-    lines.push("  ('ERROR: ' + $_.Exception.Message) | Out-File -FilePath $logFile -Append -Encoding UTF8".to_owned());
+    lines.push("  ('ERROR: ' + $_.Exception.Message) | Out-File -FilePath $logFile -Append -Encoding utf8".to_owned());
     lines.push("  exit 1".to_owned());
     lines.push("}".to_owned());
 
     fs::write(&runner, lines.join("\r\n")).map_err(|e| format!("写入安装脚本失败: {e}"))?;
     let runner_escaped = runner.display().to_string().replace('\'', "''");
     let cmd = format!(
-        "$p = Start-Process powershell.exe -Verb RunAs -PassThru -Wait -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','{runner_escaped}'); exit $p.ExitCode"
+        "$arg = '-NoProfile -ExecutionPolicy Bypass -File \"{runner_escaped}\"'; $p = Start-Process powershell.exe -Verb RunAs -PassThru -Wait -ArgumentList $arg; exit $p.ExitCode"
     );
     let status = hidden_command("powershell.exe")
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &cmd])
@@ -512,14 +530,15 @@ pub fn setup_all_elevated() -> Result<String, String> {
     let detail = fs::read_to_string(&log_path)
         .ok()
         .and_then(|txt| {
-            txt.lines()
+            txt.trim_start_matches('\u{feff}')
+                .lines()
                 .rev()
                 .find(|l| !l.trim().is_empty())
                 .map(|l| l.trim().to_owned())
         })
         .unwrap_or_else(|| {
             if !status.success() {
-                "管理员授权被取消或 GitHub/Wintun 下载受阻".to_owned()
+                "管理员授权被取消或网络下载受阻".to_owned()
             } else {
                 r"脚本已结束但文件未落地到 C:\ProgramData\Netd".to_owned()
             }

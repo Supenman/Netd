@@ -128,7 +128,6 @@ enum Message {
     SysProxyDisable,
     SysProxyUpdated(Result<SysProxyStatus, String>),
     UwpExempt,
-    UwpRestore,
     UwpUpdated(Result<netd_sysproxy::uwp::UwpLoopbackStatus, String>),
     DirectDomainsChanged(String),
     ProxyDomainsChanged(String),
@@ -1180,10 +1179,6 @@ impl NetdApp {
                 tokio::task::spawn_blocking(backend::uwp_exempt),
                 |r| Message::UwpUpdated(r.unwrap_or_else(|e| Err(e.to_string()))),
             ),
-            Message::UwpRestore => Task::perform(
-                tokio::task::spawn_blocking(backend::uwp_restore),
-                |r| Message::UwpUpdated(r.unwrap_or_else(|e| Err(e.to_string()))),
-            ),
             Message::UwpUpdated(res) => {
                 match res {
                     Ok(u) => {
@@ -1327,7 +1322,7 @@ impl NetdApp {
             Page::Settings => self.view_settings(p),
         };
 
-        let mut main_col = column![scrollable(container(content).padding(24).width(Length::Fill)).height(Length::Fill)];
+        let mut main_col = column![scrollable(container(content).padding(28).width(Length::Fill)).height(Length::Fill)];
         if let Some((ref msg, _)) = self.toast {
             main_col = main_col.push(
                 container(
@@ -1378,30 +1373,30 @@ impl NetdApp {
                     container(text(b).size(11).color(if active { p.accent } else { p.text_muted }))
                         .padding([1, 7])
                         .style(badge_style(
-                            if active { p.accent_soft } else { p.recessed },
+                            if active { p.accent_container } else { p.recessed },
                             if active { p.accent } else { p.text_muted },
                         )),
                 );
             }
             button(r)
-                .padding([10, 12])
+                .padding([11, 14])
                 .width(Length::Fill)
                 .style(nav_button_style(p, active))
                 .on_press(Message::SwitchPage(page))
         };
 
         let sessions = self.diag.as_ref().map_or(0, |d| d.active_sessions);
-        let nav_color = |pg: Page| if self.page == pg { p.accent } else { p.text_secondary };
+        let nav_color = |pg: Page| if self.page == pg { p.accent_on_container } else { p.text_secondary };
 
         container(
             column![
                 row![
-                    container(icons::shield_logo(20.0, iced::Color::WHITE))
+                    container(icons::shield_logo(20.0, p.accent_on_container))
                         .padding(8)
                         .style(logo_badge_style(p)),
                     column![
                         text("Netd").size(17).font(bold).color(p.text),
-                        text(format!("v{} · Native GPU", env!("CARGO_PKG_VERSION")))
+                        text(format!("v{}", env!("CARGO_PKG_VERSION")))
                             .size(11)
                             .color(p.text_muted),
                     ]
@@ -1449,7 +1444,7 @@ impl NetdApp {
             .spacing(6),
         )
         .padding(16)
-        .width(204)
+        .width(216)
         .height(Length::Fill)
         .style(sidebar_style(p))
         .into()
@@ -1510,14 +1505,14 @@ impl NetdApp {
                 pills = pills.push(
                     container(text("Wintun 缺失").size(11).color(p.amber))
                         .padding([2, 8])
-                        .style(badge_style(p.amber_soft, p.amber)),
+                        .style(badge_style(p.amber_container, p.amber)),
                 );
             }
             if !self.env_status.xray_ready {
                 pills = pills.push(
                     container(text("Xray 缺失").size(11).color(p.amber))
                         .padding([2, 8])
-                        .style(badge_style(p.amber_soft, p.amber)),
+                        .style(badge_style(p.amber_container, p.amber)),
                 );
             }
             let desc_text = self
@@ -1556,7 +1551,7 @@ impl NetdApp {
         }
 
         // BENTO ROW 1: Left Power Dial Card + Right Active Node & Real Exit Card
-        let power_icon_color = if is_active || is_busy { iced::Color::WHITE } else { p.text };
+        let power_icon_color = if is_busy { iced::Color::from_rgb8(24, 18, 8) } else if is_active { iced::Color::from_rgb8(7, 39, 17) } else { p.accent_on_container };
         let power_btn = container(
             button(
                 container(icons::power(32.0, power_icon_color))
@@ -1582,7 +1577,7 @@ impl NetdApp {
                         row![
                             container(text(uptime_txt).size(11).color(if is_active { p.green } else { p.text_secondary }))
                                 .padding([3, 9])
-                                .style(badge_style(if is_active { p.green_soft } else { p.recessed }, if is_active { p.green } else { p.text_secondary })),
+                                .style(badge_style(if is_active { p.green_container } else { p.recessed }, if is_active { p.green } else { p.text_secondary })),
                             container(text(self.diag.as_ref().and_then(|d| d.engine.as_deref()).unwrap_or("Wintun")).size(11).color(p.text_secondary))
                                 .padding([3, 9])
                                 .style(recessed_style(p)),
@@ -1656,7 +1651,7 @@ impl NetdApp {
                 exit_row = exit_row.push(
                     container(text(format!("{:.1} MB/s", s.mbps)).size(11).font(bold).color(p.green))
                         .padding([2, 8])
-                        .style(badge_style(p.green_soft, p.green)),
+                        .style(badge_style(p.green_container, p.green)),
                 );
             }
         }
@@ -1726,16 +1721,12 @@ impl NetdApp {
         let sessions = self.diag.as_ref().map_or(0, |d| d.active_sessions);
 
         let kpi = |label: &'static str, val: String, color: iced::Color| {
-            container(
-                column![
-                    text(label).size(11).color(p.text_muted),
-                    text(val).size(15).font(bold).color(color),
-                ]
-                .spacing(3),
-            )
-            .padding([10, 14])
+            column![
+                text(label).size(11.5).color(p.text_muted),
+                text(val).size(18).font(bold).color(color),
+            ]
+            .spacing(4)
             .width(Length::Fill)
-            .style(recessed_style(p))
         };
 
         let chart = canvas(TrafficSparkline {
@@ -2080,13 +2071,13 @@ impl NetdApp {
             top = top.push(
                 container(text("切换中…").size(11).color(p.amber))
                     .padding([2, 8])
-                    .style(badge_style(p.amber_soft, p.amber)),
+                    .style(badge_style(p.amber_container, p.amber)),
             );
         } else if is_active {
             top = top.push(
                 container(text("当前").size(11).color(p.green))
                     .padding([2, 8])
-                    .style(badge_style(p.green_soft, p.green)),
+                    .style(badge_style(p.green_container, p.green)),
             );
         }
 
@@ -2208,7 +2199,7 @@ impl NetdApp {
                         row![
                             container(text(c.protocol.to_uppercase()).size(11).color(p.accent))
                                 .padding([2, 7])
-                                .style(badge_style(p.accent_soft, p.accent)),
+                                .style(badge_style(p.accent_container, p.accent)),
                             text(&c.destination).size(13).color(p.text).width(Length::Fill),
                             text(if c.active { "● 活跃" } else { "○ 关闭" })
                                 .size(12)
@@ -2544,7 +2535,7 @@ impl NetdApp {
             }
             SettingsTab::Maintenance => {
                 let env_badge = |label: &str, ok: bool| {
-                    let (bg, fg, st) = if ok { (p.green_soft, p.green, "就绪") } else { (p.amber_soft, p.amber, "缺失") };
+                    let (bg, fg, st) = if ok { (p.green_container, p.green, "就绪") } else { (p.amber_container, p.amber, "缺失") };
                     container(text(format!("{label}：{st}")).size(12).color(fg))
                         .padding([4, 10])
                         .style(badge_style(bg, fg))
