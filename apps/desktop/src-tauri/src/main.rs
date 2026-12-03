@@ -385,18 +385,18 @@ fn setup_all_elevated() -> Result<String, String> {
         if !s.exists() {
             return Err(format!("未找到安装脚本：{}", s.display()));
         }
-        parts.push(format!("& '{}'", s.display().to_string().replace(''', "''")));
+        parts.push(format!("& '{}'", s.display().to_string().replace('\'', "''")));
     }
     if !env.xray_ready {
         let s = exe_dir.join("scripts").join("setup-xray.ps1");
         if !s.exists() {
             return Err(format!("未找到安装脚本：{}", s.display()));
         }
-        parts.push(format!("& '{}'", s.display().to_string().replace(''', "''")));
+        parts.push(format!("& '{}'", s.display().to_string().replace('\'', "''")));
     }
     let inner = format!("$ErrorActionPreference='Stop'; {}", parts.join("; "));
-    let ps_args = format!("-NoProfile -ExecutionPolicy Bypass -Command "{}"", inner.replace('"', "`""));
-    let escaped = ps_args.replace(''', "''");
+    let ps_args = format!("-NoProfile -ExecutionPolicy Bypass -Command \"{}\"", inner.replace('"', "`"));
+    let escaped = ps_args.replace('\'', "''");
     let cmd = format!(
         "$p = Start-Process powershell.exe -Verb RunAs -PassThru -Wait -ArgumentList '{escaped}'; exit $p.ExitCode"
     );
