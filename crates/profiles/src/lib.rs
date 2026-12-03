@@ -293,7 +293,7 @@ pub fn render_node_configs(node: &NodeProfile, opts: &RenderOptions) -> io::Resu
                 xray_json: None,
             })
         }
-        NodeKind::Vless { .. } | NodeKind::Trojan { .. } | NodeKind::Shadowsocks { .. } => {
+        NodeKind::Vless { .. } | NodeKind::Vmess { .. } | NodeKind::Trojan { .. } | NodeKind::Shadowsocks { .. } => {
             let xray_json = serde_json::to_string_pretty(&build_xray_config(node, opts))
                 .map_err(io::Error::other)?;
             let mut toml = format!(
@@ -317,6 +317,57 @@ pub fn render_node_configs(node: &NodeProfile, opts: &RenderOptions) -> io::Resu
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_stream_settings(
+    default_host: &str,
+    network: Option<&str>,
+    security: Option<&str>,
+    sni: Option<&str>,
+    public_key: Option<&str>,
+    short_id: Option<&str>,
+    fingerprint: Option<&str>,
+    spider_x: Option<&str>,
+    ws_path: Option<&str>,
+    ws_host: Option<&str>,
+    grpc_service_name: Option<&str>,
+    allow_insecure: bool,
+) -> serde_json::Value {
+    let net = network.unwrap_or("tcp");
+    let mut stream = json!({ "network": net });
+    if net == "ws" {
+        let mut ws = json!({ "path": ws_path.unwrap_or("/") });
+        if let Some(h) = ws_host {
+            ws["headers"] = json!({ "Host": h });
+        }
+        stream["wsSettings"] = ws;
+    } else if net == "grpc" {
+        stream["grpcSettings"] = json!({ "serviceName": grpc_service_name.unwrap_or("") });
+    }
+    if let Some(sec) = security {
+        stream["security"] = json!(sec);
+        let server_name = sni.or(ws_host).unwrap_or(default_host);
+        if sec == "tls" {
+            let mut tls = json!({ "serverName": server_name });
+            if allow_insecure {
+                tls["allowInsecure"] = json!(true);
+            }
+            if let Some(fp) = fingerprint {
+                tls["fingerprint"] = json!(fp);
+            }
+            stream["tlsSettings"] = tls;
+        } else if sec == "reality" {
+            stream["realitySettings"] = json!({
+                "serverName": server_name,
+                "publicKey": public_key.unwrap_or(""),
+                "shortId": short_id.unwrap_or(""),
+                "fingerprint": fingerprint.unwrap_or("chrome"),
+                "spiderX": spider_x.unwrap_or(""),
+            });
+        }
+    }
+    stream
+}
+
 fn build_xray_config(node: &NodeProfile, opts: &RenderOptions) -> serde_json::Value {
     let outbound = match &node.kind {
         NodeKind::Vless {
@@ -325,18 +376,33 @@ fn build_xray_config(node: &NodeProfile, opts: &RenderOptions) -> serde_json::Va
             security,
             sni,
             network,
+            public_key,
+            short_id,
+            fingerprint,
+            spider_x,
+            ws_path,
+            ws_host,
+            grpc_service_name,
+            allow_insecure,
         } => {
             let mut user = json!({ "id": uuid, "encryption": "none" });
             if let Some(f) = flow {
                 user["flow"] = json!(f);
             }
-            let mut stream = json!({ "network": network.as_deref().unwrap_or("tcp") });
-            if let Some(sec) = security {
-                stream["security"] = json!(sec);
-                if sec == "tls" {
-                    stream["tlsSettings"] = json!({ "serverName": sni.as_deref().unwrap_or(&node.host) });
-                }
-            }
+            let stream = build_stream_settings(
+                &node.host,
+                network.as_deref(),
+                security.as_deref(),
+                sni.as_deref(),
+                public_key.as_deref(),
+                short_id.as_deref(),
+                fingerprint.as_deref(),
+                spider_x.as_deref(),
+                ws_path.as_deref(),
+                ws_host.as_deref(),
+                grpc_service_name.as_deref(),
+                *allow_insecure,
+            );
             json!({
                 "tag": "proxy",
                 "protocol": "vless",
@@ -344,16 +410,81 @@ fn build_xray_config(node: &NodeProfile, opts: &RenderOptions) -> serde_json::Va
                 "streamSettings": stream
             })
         }
-        NodeKind::Trojan { password, sni } => json!({
-            "tag": "proxy",
-            "protocol": "trojan",
-            "settings": { "servers": [{ "address": node.host, "port": node.port, "password": password }] },
-            "streamSettings": {
-                "network": "tcp",
-                "security": "tls",
-                "tlsSettings": { "serverName": sni.as_deref().unwrap_or(&node.host) }
-            }
-        }),
+        NodeKind::Vmess {
+            uuid,
+            alter_id,
+            cipher,
+            security,
+            sni,
+            network,
+            ws_path,
+            ws_host,
+            grpc_service_name,
+            fingerprint,
+            allow_insecure,
+        } => {
+            let stream = build_stream_settings(
+                &node.host,
+                network.as_deref(),
+                security.as_deref(),
+                sni.as_deref(),
+                None,
+                None,
+                fingerprint.as_deref(),
+                None,
+                ws_path.as_deref(),
+                ws_host.as_deref(),
+                grpc_service_name.as_deref(),
+                *allow_insecure,
+            );
+            json!({
+                "tag": "proxy",
+                "protocol": "vmess",
+                "settings": {
+                    "vnext": [{
+                        "address": node.host,
+                        "port": node.port,
+                        "users": [{
+                            "id": uuid,
+                            "alterId": alter_id,
+                            "security": cipher.as_deref().unwrap_or("auto")
+                        }]
+                    }]
+                },
+                "streamSettings": stream
+            })
+        }
+        NodeKind::Trojan {
+            password,
+            sni,
+            network,
+            ws_path,
+            ws_host,
+            grpc_service_name,
+            fingerprint,
+            allow_insecure,
+        } => {
+            let stream = build_stream_settings(
+                &node.host,
+                network.as_deref(),
+                Some("tls"),
+                sni.as_deref(),
+                None,
+                None,
+                fingerprint.as_deref(),
+                None,
+                ws_path.as_deref(),
+                ws_host.as_deref(),
+                grpc_service_name.as_deref(),
+                *allow_insecure,
+            );
+            json!({
+                "tag": "proxy",
+                "protocol": "trojan",
+                "settings": { "servers": [{ "address": node.host, "port": node.port, "password": password }] },
+                "streamSettings": stream
+            })
+        }
         NodeKind::Shadowsocks { method, password } => json!({
             "tag": "proxy",
             "protocol": "shadowsocks",
@@ -511,5 +642,29 @@ mod tests {
         assert_eq!(store.subscriptions[0].name, "Main Renamed");
         assert!(store.remove_subscription(&s1.id));
         assert!(store.subscriptions.is_empty());
+    }
+
+    #[test]
+    fn renders_vless_reality_and_vmess_ws_tls_xray_configs() {
+        let reality = parse_node_uri(
+            "vless://11111111-2222-3333-4444-555555555555@203.0.113.40:443?flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=TESTPBK&sid=99aa#R1",
+        )
+        .unwrap();
+        let out1 = render_node_configs(&reality, &RenderOptions::default()).unwrap();
+        let xray = out1.xray_json.unwrap();
+        assert!(xray.contains("\"realitySettings\""));
+        assert!(xray.contains("\"publicKey\": \"TESTPBK\""));
+        assert!(xray.contains("\"shortId\": \"99aa\""));
+
+        let vmess = parse_node_uri(
+            "vmess://eyJ2IjoiMiIsInBzIjoiVjEiLCJhZGQiOiIyMDMuMC4xMTMuNDEiLCJwb3J0Ijo0NDMsImlkIjoiYWFhYWFhYWEtYmJiYi1jY2NjLWRkZGQtZWVlZWVlZWVlZWVlIiwiYWlkIjowLCJzY3kiOiJhdXRvIiwibmV0Ijoid3MiLCJob3N0IjoiY2RuLmV4YW1wbGUuY29tIiwicGF0aCI6Ii93cyIsInRscyI6InRscyJ9",
+        )
+        .unwrap();
+        let out2 = render_node_configs(&vmess, &RenderOptions::default()).unwrap();
+        let xray2 = out2.xray_json.unwrap();
+        assert!(xray2.contains("\"protocol\": \"vmess\""));
+        assert!(xray2.contains("\"wsSettings\""));
+        assert!(xray2.contains("\"/ws\""));
+        assert!(xray2.contains("\"Host\": \"cdn.example.com\""));
     }
 }

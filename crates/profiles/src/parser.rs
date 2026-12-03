@@ -15,10 +15,61 @@ pub enum NodeKind {
         security: Option<String>,
         sni: Option<String>,
         network: Option<String>,
+        #[serde(default)]
+        public_key: Option<String>,
+        #[serde(default)]
+        short_id: Option<String>,
+        #[serde(default)]
+        fingerprint: Option<String>,
+        #[serde(default)]
+        spider_x: Option<String>,
+        #[serde(default)]
+        ws_path: Option<String>,
+        #[serde(default)]
+        ws_host: Option<String>,
+        #[serde(default)]
+        grpc_service_name: Option<String>,
+        #[serde(default)]
+        allow_insecure: bool,
+    },
+    Vmess {
+        uuid: String,
+        #[serde(default)]
+        alter_id: u16,
+        #[serde(default)]
+        cipher: Option<String>,
+        #[serde(default)]
+        security: Option<String>,
+        #[serde(default)]
+        sni: Option<String>,
+        #[serde(default)]
+        network: Option<String>,
+        #[serde(default)]
+        ws_path: Option<String>,
+        #[serde(default)]
+        ws_host: Option<String>,
+        #[serde(default)]
+        grpc_service_name: Option<String>,
+        #[serde(default)]
+        fingerprint: Option<String>,
+        #[serde(default)]
+        allow_insecure: bool,
     },
     Trojan {
         password: String,
         sni: Option<String>,
+        #[serde(default)]
+        network: Option<String>,
+        #[serde(default)]
+        ws_path: Option<String>,
+        #[serde(default)]
+        ws_host: Option<String>,
+        #[serde(default)]
+        grpc_service_name: Option<String>,
+        #[serde(default)]
+        fingerprint: Option<String>,
+        #[serde(default)]
+        allow_insecure: bool,
     },
     Shadowsocks {
         method: String,
@@ -77,7 +128,7 @@ pub fn parse_subscription_text(input: &str) -> io::Result<Vec<NodeProfile>> {
     if nodes.is_empty() {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
-            "no supported proxy URIs found (supports socks5://, vless://, trojan://, ss://)",
+            "no supported proxy URIs found (supports socks5://, vless://, vmess://, trojan://, ss://)",
         ));
     }
     Ok(nodes)
@@ -96,6 +147,7 @@ pub fn parse_node_uri(uri: &str) -> io::Result<NodeProfile> {
     match scheme.to_ascii_lowercase().as_str() {
         "socks" | "socks5" => parse_socks5(body, fragment),
         "vless" => parse_vless(body, fragment),
+        "vmess" => parse_vmess(body, fragment),
         "trojan" => parse_trojan(body, fragment),
         "ss" => parse_shadowsocks(body, fragment),
         _ => Err(io::Error::new(
@@ -128,6 +180,10 @@ fn parse_socks5(body: &str, fragment: String) -> io::Result<NodeProfile> {
     })
 }
 
+fn is_truthy(val: Option<&String>) -> bool {
+    val.is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
 fn parse_vless(body: &str, fragment: String) -> io::Result<NodeProfile> {
     let (main, query) = split_query(body);
     let (uuid, hostport) = main
@@ -139,6 +195,14 @@ fn parse_vless(body: &str, fragment: String) -> io::Result<NodeProfile> {
     let (host, port) = split_host_port(hostport)?;
     let params = parse_query_params(query);
     let name = fallback_name(fragment, &host, port);
+    let public_key = params.get("pbk").cloned();
+    let security = params.get("security").cloned().or_else(|| {
+        if public_key.is_some() {
+            Some("reality".to_owned())
+        } else {
+            None
+        }
+    });
     Ok(NodeProfile {
         id: make_id("vless", &host, port),
         name,
@@ -147,9 +211,75 @@ fn parse_vless(body: &str, fragment: String) -> io::Result<NodeProfile> {
         kind: NodeKind::Vless {
             uuid: uuid.to_owned(),
             flow: params.get("flow").cloned(),
-            security: params.get("security").cloned(),
+            security,
             sni: params.get("sni").cloned(),
             network: params.get("type").cloned(),
+            public_key,
+            short_id: params.get("sid").cloned(),
+            fingerprint: params.get("fp").cloned(),
+            spider_x: params.get("spx").cloned(),
+            ws_path: params.get("path").cloned(),
+            ws_host: params.get("host").cloned(),
+            grpc_service_name: params.get("servicename").cloned(),
+            allow_insecure: is_truthy(params.get("allowinsecure")),
+        },
+    })
+}
+
+fn parse_vmess(body: &str, fragment: String) -> io::Result<NodeProfile> {
+    let decoded = decode_base64_utf8(body.trim())?;
+    let val: serde_json::Value = serde_json::from_str(&decoded)
+        .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("invalid vmess json: {e}")))?;
+    let get_str = |k: &str| -> Option<String> {
+        val.get(k)
+            .and_then(|v| match v {
+                serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+                serde_json::Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+    };
+    let host = get_str("add")
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "vmess missing add"))?;
+    let port: u16 = get_str("port")
+        .and_then(|p| p.parse().ok())
+        .filter(|&p| p > 0)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "vmess invalid port"))?;
+    let uuid = get_str("id")
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "vmess missing id"))?;
+    let alter_id: u16 = get_str("aid").and_then(|a| a.parse().ok()).unwrap_or(0);
+    let network = get_str("net").map(|s| s.to_ascii_lowercase());
+    let security = get_str("tls").and_then(|s| {
+        if s.eq_ignore_ascii_case("tls") || s == "1" || s.eq_ignore_ascii_case("true") {
+            Some("tls".to_owned())
+        } else {
+            None
+        }
+    });
+    let path_val = get_str("path");
+    let grpc_service_name = if network.as_deref() == Some("grpc") {
+        get_str("serviceName").or_else(|| path_val.clone())
+    } else {
+        None
+    };
+    let ws_path = if network.as_deref() == Some("ws") { path_val } else { None };
+    let name = fallback_name(get_str("ps").unwrap_or(fragment), &host, port);
+    Ok(NodeProfile {
+        id: make_id("vmess", &host, port),
+        name,
+        host,
+        port,
+        kind: NodeKind::Vmess {
+            uuid,
+            alter_id,
+            cipher: get_str("scy"),
+            security,
+            sni: get_str("sni").or_else(|| get_str("host")),
+            network,
+            ws_path,
+            ws_host: get_str("host"),
+            grpc_service_name,
+            fingerprint: get_str("fp"),
+            allow_insecure: is_truthy(get_str("skip-cert-verify").as_ref()),
         },
     })
 }
@@ -172,7 +302,13 @@ fn parse_trojan(body: &str, fragment: String) -> io::Result<NodeProfile> {
         port,
         kind: NodeKind::Trojan {
             password: percent_decode(password),
-            sni: params.get("sni").cloned(),
+            sni: params.get("sni").or_else(|| params.get("peer")).cloned(),
+            network: params.get("type").cloned(),
+            ws_path: params.get("path").cloned(),
+            ws_host: params.get("host").cloned(),
+            grpc_service_name: params.get("servicename").cloned(),
+            fingerprint: params.get("fp").cloned(),
+            allow_insecure: is_truthy(params.get("allowinsecure")),
         },
     })
 }
@@ -254,6 +390,7 @@ fn looks_like_uri_list(text: &str) -> bool {
         l.starts_with("socks5://")
             || l.starts_with("socks://")
             || l.starts_with("vless://")
+            || l.starts_with("vmess://")
             || l.starts_with("trojan://")
             || l.starts_with("ss://")
     })
@@ -404,9 +541,7 @@ fn parse_clash_yaml_proxies(text: &str) -> Vec<NodeProfile> {
                 current = Some(map);
             }
         } else if let Some(map) = current.as_mut() {
-            if let Some((k, v)) = parse_kv(trimmed) {
-                map.insert(k, v);
-            }
+            insert_kv_or_nested(map, trimmed);
         }
     }
     flush(&mut current, &mut nodes);
@@ -437,18 +572,28 @@ fn parse_flow_map(inner: &str) -> std::collections::HashMap<String, String> {
                 part.push(ch);
             }
             ',' if in_quote.is_none() && brace_depth == 0 => {
-                if let Some((k, v)) = parse_kv(part.trim()) {
-                    map.insert(k, v);
-                }
+                insert_kv_or_nested(&mut map, part.trim());
                 part.clear();
             }
             _ => part.push(ch),
         }
     }
-    if let Some((k, v)) = parse_kv(part.trim()) {
-        map.insert(k, v);
-    }
+    insert_kv_or_nested(&mut map, part.trim());
     map
+}
+
+fn insert_kv_or_nested(map: &mut std::collections::HashMap<String, String>, entry: &str) {
+    if let Some((k, v)) = parse_kv(entry) {
+        let trimmed = v.trim();
+        if trimmed.starts_with('{') && trimmed.ends_with('}') {
+            let nested = parse_flow_map(&trimmed[1..trimmed.len() - 1]);
+            for (nk, nv) in nested {
+                map.entry(nk).or_insert(nv);
+            }
+        } else {
+            map.insert(k, v);
+        }
+    }
 }
 
 fn parse_kv(line: &str) -> Option<(String, String)> {
@@ -484,18 +629,55 @@ fn map_to_node(map: &std::collections::HashMap<String, String>) -> Option<NodePr
         },
         "trojan" => NodeKind::Trojan {
             password: map.get("password")?.clone(),
-            sni: map.get("sni").cloned(),
+            sni: map.get("sni").or_else(|| map.get("servername")).cloned(),
+            network: map.get("network").cloned(),
+            ws_path: map.get("path").cloned(),
+            ws_host: map.get("host").cloned(),
+            grpc_service_name: map.get("grpc-service-name").cloned(),
+            fingerprint: map.get("client-fingerprint").cloned(),
+            allow_insecure: is_truthy(map.get("skip-cert-verify")),
         },
-        "vless" => NodeKind::Vless {
+        "vless" => {
+            let public_key = map.get("public-key").cloned();
+            let security = if public_key.is_some() {
+                Some("reality".to_owned())
+            } else if is_truthy(map.get("tls")) {
+                Some("tls".to_owned())
+            } else {
+                None
+            };
+            NodeKind::Vless {
+                uuid: map.get("uuid")?.clone(),
+                flow: map.get("flow").cloned(),
+                security,
+                sni: map.get("servername").or_else(|| map.get("sni")).cloned(),
+                network: map.get("network").cloned(),
+                public_key,
+                short_id: map.get("short-id").cloned(),
+                fingerprint: map.get("client-fingerprint").cloned(),
+                spider_x: map.get("spider-x").cloned(),
+                ws_path: map.get("path").cloned(),
+                ws_host: map.get("host").cloned(),
+                grpc_service_name: map.get("grpc-service-name").cloned(),
+                allow_insecure: is_truthy(map.get("skip-cert-verify")),
+            }
+        }
+        "vmess" => NodeKind::Vmess {
             uuid: map.get("uuid")?.clone(),
-            flow: map.get("flow").cloned(),
-            security: if map.get("tls").is_some_and(|v| v == "true") {
+            alter_id: map.get("alterid").and_then(|v| v.parse().ok()).unwrap_or(0),
+            cipher: map.get("cipher").cloned(),
+            security: if is_truthy(map.get("tls")) {
                 Some("tls".to_owned())
             } else {
                 None
             },
             sni: map.get("servername").or_else(|| map.get("sni")).cloned(),
             network: map.get("network").cloned(),
+            ws_path: map.get("path").cloned(),
+            ws_host: map.get("host").cloned(),
+            grpc_service_name: map.get("grpc-service-name").cloned(),
+            fingerprint: map.get("client-fingerprint").cloned(),
+            allow_insecure: is_truthy(map.get("skip-cert-verify")),
         },
         _ => return None,
     };
@@ -560,5 +742,57 @@ proxy-groups:
         assert_eq!(nodes.len(), 2);
         assert_eq!(nodes[0].name, "HK 01");
         assert_eq!(nodes[1].name, "JP Trojan");
+    }
+
+    #[test]
+    fn parses_vless_reality_ws_tls_and_vmess_uri_and_clash_yaml() {
+        let vless_reality = "vless://11111111-2222-3333-4444-555555555555@203.0.113.30:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=PUBKEY123&sid=abcd1234&spx=%2F#RealityUS";
+        let node = parse_node_uri(vless_reality).unwrap();
+        assert_eq!(node.name, "RealityUS");
+        assert!(matches!(
+            &node.kind,
+            NodeKind::Vless { security: Some(sec), public_key: Some(pk), short_id: Some(sid), fingerprint: Some(fp), .. }
+            if sec == "reality" && pk == "PUBKEY123" && sid == "abcd1234" && fp == "chrome"
+        ));
+
+        // Base64 of {"v":"2","ps":"VMessWS","add":"203.0.113.31","port":443,"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","aid":0,"scy":"auto","net":"ws","host":"cdn.example.com","path":"/ws","tls":"tls","sni":"cdn.example.com"}
+        let vmess_uri = "vmess://eyJ2IjoiMiIsInBzIjoiVk1lc3NXUyIsImFkZCI6IjIwMy4wLjExMy4zMSIsInBvcnQiOjQ0MywiaWQiOiJhYWFhYWFhYS1iYmJiLWNjY2MtZGRkZC1lZWVlZWVlZWVlZWUiLCJhaWQiOjAsInNjeSI6ImF1dG8iLCJuZXQiOiJ3cyIsImhvc3QiOiJjZG4uZXhhbXBsZS5jb20iLCJwYXRoIjoiL3dzIiwidGxzIjoidGxzIiwic25pIjoiY2RuLmV4YW1wbGUuY29tIn0=";
+        let vmess = parse_node_uri(vmess_uri).unwrap();
+        assert_eq!(vmess.name, "VMessWS");
+        assert!(matches!(
+            &vmess.kind,
+            NodeKind::Vmess { network: Some(net), ws_path: Some(path), ws_host: Some(h), security: Some(sec), .. }
+            if net == "ws" && path == "/ws" && h == "cdn.example.com" && sec == "tls"
+        ));
+
+        let yaml = r#"
+proxies:
+  - { name: "RealityFlow", type: vless, server: 203.0.113.32, port: 443, uuid: "11111111-2222-3333-4444-555555555555", flow: xtls-rprx-vision, servername: www.apple.com, client-fingerprint: chrome, reality-opts: { public-key: "PK_FLOW", short-id: "1234" } }
+  - name: "VMessBlock"
+    type: vmess
+    server: 203.0.113.33
+    port: 443
+    uuid: "22222222-3333-4444-5555-666666666666"
+    alterId: 0
+    cipher: auto
+    tls: true
+    network: ws
+    ws-opts:
+      path: /clashws
+      headers:
+        Host: ws.example.com
+"#;
+        let nodes = parse_subscription_text(yaml).unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert!(matches!(
+            &nodes[0].kind,
+            NodeKind::Vless { security: Some(sec), public_key: Some(pk), short_id: Some(sid), .. }
+            if sec == "reality" && pk == "PK_FLOW" && sid == "1234"
+        ));
+        assert!(matches!(
+            &nodes[1].kind,
+            NodeKind::Vmess { network: Some(net), ws_path: Some(path), ws_host: Some(h), security: Some(sec), .. }
+            if net == "ws" && path == "/clashws" && h == "ws.example.com" && sec == "tls"
+        ));
     }
 }

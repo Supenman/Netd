@@ -207,7 +207,7 @@
               <button id="btn-fetch-sub" class="btn btn-primary">拉取订阅</button>
             </div>
             <div class="import-divider"><span>或直接粘贴文本</span></div>
-            <textarea id="sub-text-input" class="textarea" rows="3" placeholder="粘贴 Clash YAML（含 proxies:）、vless://、trojan://、ss://、socks5:// 或 Base64 订阅内容…"></textarea>
+            <textarea id="sub-text-input" class="textarea" rows="3" placeholder="粘贴 Clash YAML（含 proxies:）、vless://、vmess://、trojan://、ss://、socks5:// 或 Base64 订阅内容…"></textarea>
             <div class="import-foot">
               <span class="muted-hint">自动识别 Clash / mihomo YAML 与通用节点链接</span>
               <button id="btn-import-text" class="btn btn-secondary">解析并导入</button>
@@ -226,6 +226,7 @@
             <div class="filter-pills" id="proto-filters">
               <button class="filter-pill active" data-proto="all">全部</button>
               <button class="filter-pill" data-proto="vless">VLESS</button>
+              <button class="filter-pill" data-proto="vmess">VMess</button>
               <button class="filter-pill" data-proto="trojan">Trojan</button>
               <button class="filter-pill" data-proto="shadowsocks">SS</button>
               <button class="filter-pill" data-proto="socks5">SOCKS5</button>

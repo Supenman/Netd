@@ -57,7 +57,7 @@ function formatUptime(secs) {
 }
 
 function protoLabel(proto) {
-  const map = { vless: "VLESS", trojan: "Trojan", shadowsocks: "SS", socks5: "SOCKS5" };
+  const map = { vless: "VLESS", vmess: "VMess", trojan: "Trojan", shadowsocks: "SS", socks5: "SOCKS5" };
   return map[proto] || String(proto || "-").toUpperCase();
 }
 
