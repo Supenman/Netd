@@ -1,114 +1,104 @@
 use iced::widget::{button, container, text_input};
-use iced::{Background, Border, Color, Theme};
+use iced::{Background, Border, Color, Shadow, Theme, Vector};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppTheme {
-    Dark,
-    Light,
+    Light, // Default: Swiss Precision (Warm Alabaster + Titanium + Jade + International Orange)
+    Dark,  // Optional: Dark Matte Instrument
 }
 
-/// "Aether" Design System: Midnight Obsidian + Luminous Cobalt + Mint Emerald (Dark)
-/// and Pearl Alabaster + Sapphire + Jade (Light). Calm, tactile, zero harsh neon.
+/// Swiss Precision Design System (Braun / Teenage Engineering / Leica aesthetic).
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
-    pub bg: Color,
-    pub sidebar: Color,
-    pub surface: Color,
-    pub surface_high: Color,
-    pub surface_hover: Color,
-    pub recessed: Color,
-    pub border: Color,
-    pub border_strong: Color,
-    pub text: Color,
+    pub chrome: Color,        // Top brushed titanium window bar
+    pub bg: Color,            // Warm matte alabaster canvas (#F3F2EE)
+    pub surface: Color,       // Tactile raised white module (#FAF9F6)
+    pub surface_high: Color,  // Subtle pill / control fill (#EAE8E2)
+    pub surface_hover: Color, // Gentle hover lift
+    pub recessed: Color,      // Recessed groove / search well (#E5E3DC)
+    pub border: Color,        // Ultra-subtle edge highlight
+    pub shadow: Color,        // Soft diffused elevation shadow
+    pub text: Color,          // Matte charcoal ink (#18181B)
     pub text_secondary: Color,
     pub text_muted: Color,
-    pub accent: Color,
-    pub accent_ink: Color,
-    pub accent_on_container: Color,
-    pub accent_container: Color,
-    pub green: Color,
-    pub green_on_container: Color,
-    pub green_container: Color,
+    pub ink_pill: Color,      // Dark charcoal active pill (#1F2024)
+    pub ink_pill_text: Color, // Crisp white text on dark pill
+    pub jade: Color,          // Signal Jade Green (#10B981)
+    pub jade_soft: Color,     // Soft jade pill background
+    pub jade_ink: Color,
+    pub orange: Color,        // International Vermilion Orange (#FF4F17)
+    pub orange_soft: Color,
     pub amber: Color,
-    pub amber_container: Color,
+    pub amber_soft: Color,
     pub red: Color,
-    pub red_container: Color,
-    pub route_ai: Color,
-    pub route_media: Color,
-    pub route_dev: Color,
+    pub red_soft: Color,
 }
 
 impl AppTheme {
     pub fn iced_theme(self) -> Theme {
         match self {
-            Self::Dark => Theme::Dark,
             Self::Light => Theme::Light,
+            Self::Dark => Theme::Dark,
         }
     }
 
     pub fn palette(self) -> Palette {
         match self {
-            Self::Dark => Palette {
-                bg: Color::from_rgb8(11, 13, 18),                 // #0b0d12 midnight obsidian
-                sidebar: Color::from_rgb8(15, 18, 25),            // #0f1219 rail surface
-                surface: Color::from_rgb8(20, 24, 34),            // #141822 elevated card
-                surface_high: Color::from_rgb8(28, 33, 46),       // #1c212e control fill
-                surface_hover: Color::from_rgb8(36, 43, 60),      // #242b3c hover lift
-                recessed: Color::from_rgb8(13, 16, 23),           // #0d1017 chart well
-                border: Color::from_rgba8(255, 255, 255, 0.065),
-                border_strong: Color::from_rgba8(255, 255, 255, 0.13),
-                text: Color::from_rgb8(241, 245, 252),
-                text_secondary: Color::from_rgb8(162, 174, 194),
-                text_muted: Color::from_rgb8(102, 114, 136),
-                accent: Color::from_rgb8(99, 140, 255),           // #638cff luminous cobalt
-                accent_ink: Color::from_rgb8(255, 255, 255),
-                accent_on_container: Color::from_rgb8(199, 218, 255),
-                accent_container: Color::from_rgba8(99, 140, 255, 0.16),
-                green: Color::from_rgb8(45, 212, 168),            // #2dd4a8 mint emerald
-                green_on_container: Color::from_rgb8(186, 247, 229),
-                green_container: Color::from_rgba8(45, 212, 168, 0.15),
-                amber: Color::from_rgb8(245, 183, 66),
-                amber_container: Color::from_rgba8(245, 183, 66, 0.14),
-                red: Color::from_rgb8(244, 108, 118),
-                red_container: Color::from_rgba8(244, 108, 118, 0.16),
-                route_ai: Color::from_rgb8(167, 139, 250),
-                route_media: Color::from_rgb8(244, 114, 182),
-                route_dev: Color::from_rgb8(56, 189, 248),
-            },
             Self::Light => Palette {
-                bg: Color::from_rgb8(245, 247, 251),              // #f5f7fb pearl alabaster
-                sidebar: Color::from_rgb8(238, 242, 249),         // #eef2f9 rail
-                surface: Color::from_rgb8(255, 255, 255),         // pure elevated card
-                surface_high: Color::from_rgb8(236, 240, 248),
-                surface_hover: Color::from_rgb8(226, 232, 244),
-                recessed: Color::from_rgb8(242, 245, 251),
-                border: Color::from_rgba8(15, 23, 42, 0.08),
-                border_strong: Color::from_rgba8(15, 23, 42, 0.15),
-                text: Color::from_rgb8(17, 24, 39),
-                text_secondary: Color::from_rgb8(75, 85, 105),
-                text_muted: Color::from_rgb8(126, 138, 158),
-                accent: Color::from_rgb8(59, 108, 245),           // refined sapphire
-                accent_ink: Color::from_rgb8(255, 255, 255),
-                accent_on_container: Color::from_rgb8(30, 64, 175),
-                accent_container: Color::from_rgba8(59, 108, 245, 0.12),
-                green: Color::from_rgb8(16, 163, 127),            // crisp jade
-                green_on_container: Color::from_rgb8(6, 95, 70),
-                green_container: Color::from_rgba8(16, 163, 127, 0.12),
+                chrome: Color::from_rgb8(216, 213, 205),          // #D8D5CD brushed titanium
+                bg: Color::from_rgb8(243, 242, 238),              // #F3F2EE warm alabaster
+                surface: Color::from_rgb8(251, 250, 247),         // #FBFAF7 tactile raised white
+                surface_high: Color::from_rgb8(233, 231, 225),    // #E9E7E1
+                surface_hover: Color::from_rgb8(224, 222, 215),   // #E0DED7
+                recessed: Color::from_rgb8(229, 227, 220),        // #E5E3DC
+                border: Color::from_rgba8(24, 24, 27, 0.07),
+                shadow: Color::from_rgba8(24, 24, 27, 0.085),
+                text: Color::from_rgb8(24, 24, 27),               // #18181B matte charcoal
+                text_secondary: Color::from_rgb8(82, 82, 91),     // #52525B
+                text_muted: Color::from_rgb8(136, 136, 144),      // #888890
+                ink_pill: Color::from_rgb8(28, 29, 32),           // #1C1D20
+                ink_pill_text: Color::from_rgb8(250, 250, 249),
+                jade: Color::from_rgb8(16, 185, 129),             // #10B981
+                jade_soft: Color::from_rgba8(16, 185, 129, 0.16),
+                jade_ink: Color::from_rgb8(6, 95, 70),
+                orange: Color::from_rgb8(255, 79, 23),            // #FF4F17 International Orange
+                orange_soft: Color::from_rgba8(255, 79, 23, 0.14),
                 amber: Color::from_rgb8(217, 119, 6),
-                amber_container: Color::from_rgba8(245, 158, 11, 0.13),
+                amber_soft: Color::from_rgba8(245, 158, 11, 0.15),
                 red: Color::from_rgb8(220, 38, 38),
-                red_container: Color::from_rgba8(239, 68, 68, 0.12),
-                route_ai: Color::from_rgb8(124, 58, 237),
-                route_media: Color::from_rgb8(219, 39, 119),
-                route_dev: Color::from_rgb8(2, 132, 199),
+                red_soft: Color::from_rgba8(239, 68, 68, 0.13),
+            },
+            Self::Dark => Palette {
+                chrome: Color::from_rgb8(24, 25, 29),
+                bg: Color::from_rgb8(18, 19, 22),
+                surface: Color::from_rgb8(28, 30, 35),
+                surface_high: Color::from_rgb8(39, 41, 48),
+                surface_hover: Color::from_rgb8(48, 51, 60),
+                recessed: Color::from_rgb8(22, 23, 27),
+                border: Color::from_rgba8(255, 255, 255, 0.06),
+                shadow: Color::from_rgba8(0, 0, 0, 0.28),
+                text: Color::from_rgb8(242, 242, 244),
+                text_secondary: Color::from_rgb8(166, 168, 176),
+                text_muted: Color::from_rgb8(112, 115, 124),
+                ink_pill: Color::from_rgb8(240, 240, 242),
+                ink_pill_text: Color::from_rgb8(18, 19, 22),
+                jade: Color::from_rgb8(22, 201, 142),
+                jade_soft: Color::from_rgba8(22, 201, 142, 0.18),
+                jade_ink: Color::from_rgb8(167, 243, 208),
+                orange: Color::from_rgb8(255, 92, 38),
+                orange_soft: Color::from_rgba8(255, 92, 38, 0.18),
+                amber: Color::from_rgb8(245, 183, 66),
+                amber_soft: Color::from_rgba8(245, 183, 66, 0.16),
+                red: Color::from_rgb8(248, 113, 113),
+                red_soft: Color::from_rgba8(239, 68, 68, 0.18),
             },
         }
     }
 }
 
-pub fn sidebar_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
+pub fn chrome_bar_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
-        background: Some(Background::Color(p.sidebar)),
+        background: Some(Background::Color(p.chrome)),
         ..Default::default()
     }
 }
@@ -121,25 +111,22 @@ pub fn main_bg_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-pub fn card_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
+pub fn sidebar_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
-        background: Some(Background::Color(p.surface)),
-        border: Border { color: p.border, width: 1.0, radius: 16.0.into() },
+        background: Some(Background::Color(p.bg)),
         ..Default::default()
     }
 }
 
-pub fn hero_card_style(p: Palette, active: bool) -> impl Fn(&Theme) -> container::Style {
+/// Tactile raised Swiss module card with soft diffused drop shadow (zero harsh wireframe!).
+pub fn card_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(Background::Color(p.surface)),
-        border: Border {
-            color: if active {
-                Color::from_rgba(p.green.r, p.green.g, p.green.b, 0.34)
-            } else {
-                p.border
-            },
-            width: 1.0,
-            radius: 18.0.into(),
+        border: Border { color: p.border, width: 0.8, radius: 14.0.into() },
+        shadow: Shadow {
+            color: p.shadow,
+            offset: Vector::new(0.0, 2.5),
+            blur_radius: 10.0,
         },
         ..Default::default()
     }
@@ -147,11 +134,11 @@ pub fn hero_card_style(p: Palette, active: bool) -> impl Fn(&Theme) -> container
 
 pub fn setup_banner_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
-        background: Some(Background::Color(p.amber_container)),
+        background: Some(Background::Color(p.amber_soft)),
         border: Border {
-            color: Color::from_rgba(p.amber.r, p.amber.g, p.amber.b, 0.35),
+            color: Color::from_rgba(p.amber.r, p.amber.g, p.amber.b, 0.30),
             width: 1.0,
-            radius: 14.0.into(),
+            radius: 12.0.into(),
         },
         ..Default::default()
     }
@@ -160,7 +147,12 @@ pub fn setup_banner_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
 pub fn palette_modal_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(Background::Color(p.surface)),
-        border: Border { color: p.border_strong, width: 1.0, radius: 16.0.into() },
+        border: Border { color: p.border, width: 1.0, radius: 16.0.into() },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.22),
+            offset: Vector::new(0.0, 12.0),
+            blur_radius: 32.0,
+        },
         ..Default::default()
     }
 }
@@ -168,7 +160,7 @@ pub fn palette_modal_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
 pub fn recessed_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(Background::Color(p.recessed)),
-        border: Border { color: p.border, width: 1.0, radius: 12.0.into() },
+        border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 10.0.into() },
         ..Default::default()
     }
 }
@@ -183,7 +175,7 @@ pub fn divider_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
 pub fn segmented_wrap_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(Background::Color(p.recessed)),
-        border: Border { color: p.border, width: 1.0, radius: 999.0.into() },
+        border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 999.0.into() },
         ..Default::default()
     }
 }
@@ -197,113 +189,120 @@ pub fn badge_style(bg: Color, fg: Color) -> impl Fn(&Theme) -> container::Style 
     }
 }
 
-pub fn switch_track_style(p: Palette, on: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_, _| button::Style {
-        background: Some(Background::Color(if on { p.accent } else { p.surface_high })),
-        border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 999.0.into() },
-        ..Default::default()
-    }
-}
-
-pub fn switch_knob_style() -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style {
-        background: Some(Background::Color(Color::WHITE)),
-        border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 999.0.into() },
-        ..Default::default()
-    }
-}
-
-/// Left Navigation Rail item (Linear / macOS Sequoia inspired)
-pub fn nav_button_style(p: Palette, active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+/// Top navigation text tab (active has bold charcoal + tiny orange dot rendered below).
+pub fn top_tab_btn_style(p: Palette, active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
-            background: Some(Background::Color(if active {
-                p.accent_container
-            } else if hovered {
-                p.surface_high
-            } else {
-                Color::TRANSPARENT
-            })),
+            background: Some(Background::Color(Color::TRANSPARENT)),
             text_color: if active {
-                p.accent_on_container
+                p.text
             } else if hovered {
                 p.text
             } else {
                 p.text_secondary
             },
-            border: Border {
-                color: if active {
-                    Color::from_rgba(p.accent.r, p.accent.g, p.accent.b, 0.25)
-                } else {
-                    Color::TRANSPARENT
-                },
-                width: if active { 1.0 } else { 0.0 },
-                radius: 10.0.into(),
-            },
+            border: Border::default(),
             ..Default::default()
         }
     }
 }
 
-/// Centered Command Palette Trigger Pill in Title Bar
+/// Recessed search trigger pill in top bar
 pub fn cmd_trigger_style(p: Palette) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
-            background: Some(Background::Color(if hovered { p.surface_hover } else { p.surface })),
+            background: Some(Background::Color(if hovered { p.surface_hover } else { p.recessed })),
             text_color: if hovered { p.text } else { p.text_muted },
-            border: Border {
-                color: if hovered { p.border_strong } else { p.border },
-                width: 1.0,
-                radius: 10.0.into(),
+            border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 999.0.into() },
+            ..Default::default()
+        }
+    }
+}
+
+/// Jade Green primary CTA (matches "自动选最快" button in Nodes mockup)
+pub fn primary_btn_style(p: Palette) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let bg = match status {
+            button::Status::Hovered => Color::from_rgba(p.jade.r, p.jade.g, p.jade.b, 0.88),
+            button::Status::Disabled => Color::from_rgba(p.jade.r, p.jade.g, p.jade.b, 0.45),
+            _ => p.jade,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: Color::WHITE,
+            border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 9.0.into() },
+            shadow: Shadow {
+                color: Color::from_rgba(p.jade.r, p.jade.g, p.jade.b, 0.25),
+                offset: Vector::new(0.0, 2.0),
+                blur_radius: 6.0,
             },
             ..Default::default()
         }
     }
 }
 
-pub fn primary_btn_style(p: Palette) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_, status| {
-        let bg = match status {
-            button::Status::Hovered => Color::from_rgba(p.accent.r, p.accent.g, p.accent.b, 0.88),
-            button::Status::Disabled => Color::from_rgba(p.accent.r, p.accent.g, p.accent.b, 0.42),
-            _ => p.accent,
-        };
-        button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: p.accent_ink,
-            border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 10.0.into() },
-            ..Default::default()
-        }
-    }
-}
-
+/// Tactile raised white secondary button (matches "全部测速", "导入订阅", "仅看活跃")
 pub fn secondary_btn_style(p: Palette) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
-            background: Some(Background::Color(if hovered { p.surface_hover } else { p.surface_high })),
+            background: Some(Background::Color(if hovered { p.surface_high } else { p.surface })),
             text_color: p.text,
-            border: Border { color: p.border, width: 1.0, radius: 10.0.into() },
+            border: Border { color: p.border, width: 1.0, radius: 9.0.into() },
+            shadow: Shadow {
+                color: p.shadow,
+                offset: Vector::new(0.0, 1.5),
+                blur_radius: 4.0,
+            },
             ..Default::default()
         }
     }
 }
 
+/// Dark charcoal active segmented pill (matches "实时连接", "常规", "全部")
 pub fn seg_btn_style(p: Palette, active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
             background: Some(Background::Color(if active {
-                p.accent
+                p.ink_pill
             } else if hovered {
                 p.surface_hover
             } else {
                 Color::TRANSPARENT
             })),
-            text_color: if active { p.accent_ink } else { p.text_secondary },
+            text_color: if active { p.ink_pill_text } else { p.text_secondary },
             border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 999.0.into() },
+            ..Default::default()
+        }
+    }
+}
+
+/// Raised white active segmented pill (matches Settings "浅色仪表" / "1.1.1.1")
+pub fn seg_raised_btn_style(p: Palette, active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(Background::Color(if active {
+                p.surface
+            } else if hovered {
+                p.surface_hover
+            } else {
+                Color::TRANSPARENT
+            })),
+            text_color: if active { p.text } else { p.text_secondary },
+            border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 999.0.into() },
+            shadow: if active {
+                Shadow {
+                    color: p.shadow,
+                    offset: Vector::new(0.0, 1.5),
+                    blur_radius: 5.0,
+                }
+            } else {
+                Shadow::default()
+            },
             ..Default::default()
         }
     }
@@ -314,12 +313,12 @@ pub fn danger_btn_style(p: Palette) -> impl Fn(&Theme, button::Status) -> button
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
             background: Some(Background::Color(if hovered {
-                Color::from_rgba(p.red.r, p.red.g, p.red.b, 0.25)
+                Color::from_rgba(p.red.r, p.red.g, p.red.b, 0.22)
             } else {
-                p.red_container
+                p.red_soft
             })),
             text_color: p.red,
-            border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 10.0.into() },
+            border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 9.0.into() },
             ..Default::default()
         }
     }
@@ -330,48 +329,14 @@ pub fn pill_btn_style(p: Palette, active: bool) -> impl Fn(&Theme, button::Statu
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
             background: Some(Background::Color(if active {
-                p.accent_container
+                p.ink_pill
             } else if hovered {
                 p.surface_hover
             } else {
                 p.surface_high
             })),
-            text_color: if active { p.accent_on_container } else { p.text_secondary },
-            border: Border {
-                color: if active {
-                    Color::from_rgba(p.accent.r, p.accent.g, p.accent.b, 0.30)
-                } else {
-                    Color::TRANSPARENT
-                },
-                width: if active { 1.0 } else { 0.0 },
-                radius: 999.0.into(),
-            },
-            ..Default::default()
-        }
-    }
-}
-
-pub fn toggle_pill_style(p: Palette, on: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_, status| {
-        let hovered = matches!(status, button::Status::Hovered);
-        button::Style {
-            background: Some(Background::Color(if on {
-                p.green_container
-            } else if hovered {
-                p.surface_hover
-            } else {
-                p.surface_high
-            })),
-            text_color: if on { p.green_on_container } else { p.text_secondary },
-            border: Border {
-                color: if on {
-                    Color::from_rgba(p.green.r, p.green.g, p.green.b, 0.32)
-                } else {
-                    p.border
-                },
-                width: 1.0,
-                radius: 999.0.into(),
-            },
+            text_color: if active { p.ink_pill_text } else { p.text_secondary },
+            border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 999.0.into() },
             ..Default::default()
         }
     }
@@ -382,21 +347,26 @@ pub fn node_row_btn_style(p: Palette, active: bool) -> impl Fn(&Theme, button::S
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
             background: Some(Background::Color(if active {
-                p.accent_container
+                p.surface
             } else if hovered {
                 p.surface_high
             } else {
-                Color::TRANSPARENT
+                p.surface
             })),
             text_color: p.text,
             border: Border {
                 color: if active {
-                    Color::from_rgba(p.accent.r, p.accent.g, p.accent.b, 0.35)
+                    Color::from_rgba(p.jade.r, p.jade.g, p.jade.b, 0.45)
                 } else {
-                    Color::TRANSPARENT
+                    p.border
                 },
-                width: if active { 1.0 } else { 0.0 },
+                width: if active { 1.2 } else { 0.8 },
                 radius: 10.0.into(),
+            },
+            shadow: Shadow {
+                color: p.shadow,
+                offset: Vector::new(0.0, 1.5),
+                blur_radius: 5.0,
             },
             ..Default::default()
         }
@@ -407,18 +377,21 @@ pub fn node_card_btn_style(p: Palette, active: bool) -> impl Fn(&Theme, button::
     move |_, status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
-            background: Some(Background::Color(if active {
-                p.accent_container
-            } else if hovered {
-                p.surface_hover
+            background: Some(Background::Color(if hovered && !active {
+                p.bg
             } else {
                 p.surface
             })),
             text_color: p.text,
             border: Border {
-                color: if active { p.accent } else { p.border },
-                width: 1.0,
+                color: if active { p.jade } else { p.border },
+                width: if active { 1.4 } else { 0.8 },
                 radius: 14.0.into(),
+            },
+            shadow: Shadow {
+                color: p.shadow,
+                offset: Vector::new(0.0, 2.5),
+                blur_radius: 10.0,
             },
             ..Default::default()
         }
@@ -431,14 +404,14 @@ pub fn input_style(p: Palette) -> impl Fn(&Theme, text_input::Status) -> text_in
         text_input::Style {
             background: Background::Color(p.recessed),
             border: Border {
-                color: if focused { p.accent } else { p.border_strong },
-                width: if focused { 1.5 } else { 1.0 },
-                radius: 10.0.into(),
+                color: if focused { p.jade } else { Color::TRANSPARENT },
+                width: if focused { 1.5 } else { 0.0 },
+                radius: 999.0.into(),
             },
             icon: p.text_muted,
             placeholder: p.text_muted,
             value: p.text,
-            selection: p.accent_container,
+            selection: p.jade_soft,
         }
     }
 }
@@ -450,12 +423,12 @@ pub fn win_ctrl_btn_style(p: Palette, close: bool) -> impl Fn(&Theme, button::St
             background: Some(Background::Color(if hovered && close {
                 p.red
             } else if hovered {
-                p.surface_hover
+                Color::from_rgba(0.0, 0.0, 0.0, 0.08)
             } else {
                 Color::TRANSPARENT
             })),
             text_color: if hovered && close { Color::WHITE } else { p.text_secondary },
-            border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 6.0.into() },
+            border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 4.0.into() },
             ..Default::default()
         }
     }

@@ -4,6 +4,7 @@ use iced::{Color, Point, Rectangle, Renderer, Theme};
 
 use crate::theme::Palette;
 
+/// Crisp Swiss Jade live throughput curve on clean matte paper surface.
 pub struct TrafficSparkline {
     pub rx: Vec<f32>,
     pub tx: Vec<f32>,
@@ -28,19 +29,6 @@ impl<Message> canvas::Program<Message> for TrafficSparkline {
             return vec![frame.into_geometry()];
         }
 
-        // Subtle horizontal reference hairlines
-        let grid_color = Color::from_rgba(
-            self.palette.text.r,
-            self.palette.text.g,
-            self.palette.text.b,
-            0.055,
-        );
-        for frac in [0.25f32, 0.5, 0.75] {
-            let y = h * frac;
-            let line = Path::line(Point::new(0.0, y), Point::new(w, y));
-            frame.stroke(&line, Stroke::default().with_color(grid_color).with_width(1.0));
-        }
-
         let peak = self
             .rx
             .iter()
@@ -50,17 +38,16 @@ impl<Message> canvas::Program<Message> for TrafficSparkline {
 
         if peak > 0.5 {
             let max_val = peak.max(1024.0);
-            draw_smooth_series(&mut frame, &self.tx, max_val, w, h, self.palette.accent, 0.13);
-            draw_smooth_series(&mut frame, &self.rx, max_val, w, h, self.palette.green, 0.22);
+            draw_smooth_series(&mut frame, &self.tx, max_val, w, h, self.palette.text_muted, 0.08);
+            draw_smooth_series(&mut frame, &self.rx, max_val, w, h, self.palette.jade, 0.16);
         } else {
-            // Calm idle baseline
-            let base_y = h - 8.0;
-            let base = Path::line(Point::new(0.0, base_y), Point::new(w, base_y));
+            // Crisp idle jade baseline (matches Swiss mockup)
+            let base_y = h - 4.0;
             frame.stroke(
-                &base,
+                &Path::line(Point::new(0.0, base_y), Point::new(w, base_y)),
                 Stroke::default()
-                    .with_color(Color::from_rgba(self.palette.accent.r, self.palette.accent.g, self.palette.accent.b, 0.16))
-                    .with_width(1.4),
+                    .with_color(Color::from_rgba(self.palette.jade.r, self.palette.jade.g, self.palette.jade.b, 0.45))
+                    .with_width(1.6),
             );
         }
 
@@ -81,8 +68,8 @@ fn draw_smooth_series(
         return;
     }
     let step = w / (data.len() - 1) as f32;
-    let pad_top = 12.0;
-    let pad_bot = 6.0;
+    let pad_top = 8.0;
+    let pad_bot = 4.0;
     let usable_h = (h - pad_top - pad_bot).max(1.0);
 
     let pts: Vec<Point> = data
@@ -123,11 +110,5 @@ fn draw_smooth_series(
             );
         }
     });
-    frame.stroke(&stroke_path, Stroke::default().with_color(color).with_width(2.2));
-
-    // Glowing live endpoint dot
-    if let Some(&last) = pts.last() {
-        frame.fill(&Path::circle(last, 5.5), Color::from_rgba(color.r, color.g, color.b, 0.28));
-        frame.fill(&Path::circle(last, 2.8), color);
-    }
+    frame.stroke(&stroke_path, Stroke::default().with_color(color).with_width(1.8));
 }
