@@ -83,6 +83,8 @@ pub struct NodeProfile {
     pub name: String,
     pub host: String,
     pub port: u16,
+    #[serde(default)]
+    pub source_id: Option<String>,
     #[serde(flatten)]
     pub kind: NodeKind,
 }
@@ -176,6 +178,7 @@ fn parse_socks5(body: &str, fragment: String) -> io::Result<NodeProfile> {
         name,
         host,
         port,
+        source_id: None,
         kind: NodeKind::Socks5 { username, password },
     })
 }
@@ -208,6 +211,7 @@ fn parse_vless(body: &str, fragment: String) -> io::Result<NodeProfile> {
         name,
         host,
         port,
+        source_id: None,
         kind: NodeKind::Vless {
             uuid: uuid.to_owned(),
             flow: params.get("flow").cloned(),
@@ -268,6 +272,7 @@ fn parse_vmess(body: &str, fragment: String) -> io::Result<NodeProfile> {
         name,
         host,
         port,
+        source_id: None,
         kind: NodeKind::Vmess {
             uuid,
             alter_id,
@@ -300,6 +305,7 @@ fn parse_trojan(body: &str, fragment: String) -> io::Result<NodeProfile> {
         name,
         host,
         port,
+        source_id: None,
         kind: NodeKind::Trojan {
             password: percent_decode(password),
             sni: params.get("sni").or_else(|| params.get("peer")).cloned(),
@@ -338,6 +344,7 @@ fn parse_shadowsocks(body: &str, fragment: String) -> io::Result<NodeProfile> {
         name,
         host,
         port,
+        source_id: None,
         kind: NodeKind::Shadowsocks { method, password },
     })
 }
@@ -686,6 +693,7 @@ fn map_to_node(map: &std::collections::HashMap<String, String>) -> Option<NodePr
         name,
         host,
         port,
+        source_id: None,
         kind,
     })
 }

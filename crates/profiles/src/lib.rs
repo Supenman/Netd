@@ -14,6 +14,15 @@ use tokio::net::TcpStream;
 
 pub use parser::{NodeKind, NodeProfile, parse_node_uri, parse_subscription_text};
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+pub struct SubscriptionTraffic {
+    pub upload: u64,
+    pub download: u64,
+    pub total: u64,
+    #[serde(default)]
+    pub expire: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SubscriptionSource {
     pub id: String,
@@ -21,6 +30,8 @@ pub struct SubscriptionSource {
     pub url: String,
     #[serde(default)]
     pub last_updated_secs: u64,
+    #[serde(default)]
+    pub traffic: Option<SubscriptionTraffic>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -145,9 +156,20 @@ impl ProfileStore {
     }
 
     pub fn import_text(&mut self, input: &str) -> io::Result<usize> {
+        self.import_text_with_source(input, None)
+    }
+
+    pub fn import_text_with_source(
+        &mut self,
+        input: &str,
+        source_id: Option<&str>,
+    ) -> io::Result<usize> {
         let imported = parse_subscription_text(input)?;
         let mut added = 0;
-        for node in imported {
+        for mut node in imported {
+            if let Some(sid) = source_id {
+                node.source_id = Some(sid.to_owned());
+            }
             if let Some(existing) = self.nodes.iter_mut().find(|n| n.id == node.id) {
                 *existing = node;
             } else {
@@ -171,6 +193,15 @@ impl ProfileStore {
     }
 
     pub fn upsert_subscription(&mut self, name: &str, url: &str) -> io::Result<SubscriptionSource> {
+        self.upsert_subscription_meta(name, url, None)
+    }
+
+    pub fn upsert_subscription_meta(
+        &mut self,
+        name: &str,
+        url: &str,
+        traffic: Option<SubscriptionTraffic>,
+    ) -> io::Result<SubscriptionSource> {
         let trimmed_url = url.trim();
         if !(trimmed_url.starts_with("https://") || trimmed_url.starts_with("http://")) {
             return Err(io::Error::new(
@@ -182,13 +213,24 @@ impl ProfileStore {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let label = if name.trim().is_empty() {
-            trimmed_url.to_owned()
+            trimmed_url
+                .split("://")
+                .nth(1)
+                .and_then(|s| s.split('/').next())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(trimmed_url)
+                .to_owned()
         } else {
             name.trim().to_owned()
         };
         if let Some(existing) = self.subscriptions.iter_mut().find(|s| s.url == trimmed_url) {
-            existing.name = label;
+            if !name.trim().is_empty() || existing.name.is_empty() {
+                existing.name = label;
+            }
             existing.last_updated_secs = now;
+            if traffic.is_some() {
+                existing.traffic = traffic;
+            }
             return Ok(existing.clone());
         }
         let sub = SubscriptionSource {
@@ -196,6 +238,7 @@ impl ProfileStore {
             name: label,
             url: trimmed_url.to_owned(),
             last_updated_secs: now,
+            traffic,
         };
         self.subscriptions.push(sub.clone());
         Ok(sub)
@@ -559,9 +602,71 @@ fn escape_toml(s: &str) -> String {
 }
 
 
+#[derive(Debug, Clone)]
+pub struct FetchedSubscription {
+    pub body: String,
+    pub traffic: Option<SubscriptionTraffic>,
+}
+
+/// Parses standard Clash/airport `subscription-userinfo` header values such as
+/// `upload=123; download=456; total=10737418240; expire=1798761600`.
+pub fn parse_subscription_userinfo(raw: &str) -> Option<SubscriptionTraffic> {
+    let mut upload = 0u64;
+    let mut download = 0u64;
+    let mut total = 0u64;
+    let mut expire = None;
+    let mut matched = false;
+    for part in raw.split(';') {
+        if let Some((k, v)) = part.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val_str = v.trim();
+            if let Ok(num) = val_str.parse::<u64>() {
+                match key.as_str() {
+                    "upload" => { upload = num; matched = true; }
+                    "download" => { download = num; matched = true; }
+                    "total" => { total = num; matched = true; }
+                    "expire" if num > 0 => { expire = Some(num); matched = true; }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if matched && (total > 0 || upload > 0 || download > 0 || expire.is_some()) {
+        Some(SubscriptionTraffic { upload, download, total, expire })
+    } else {
+        None
+    }
+}
+
+fn split_http_headers_and_body(raw: &str) -> (String, Option<SubscriptionTraffic>) {
+    let mut rest = raw;
+    let mut traffic = None;
+    while rest.starts_with("HTTP/") {
+        let sep = rest
+            .find("\r\n\r\n")
+            .map(|i| (i, 4))
+            .or_else(|| rest.find("\n\n").map(|i| (i, 2)));
+        let Some((idx, sep_len)) = sep else {
+            break;
+        };
+        let headers = &rest[..idx];
+        for line in headers.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("subscription-userinfo") {
+                    if let Some(parsed) = parse_subscription_userinfo(v) {
+                        traffic = Some(parsed);
+                    }
+                }
+            }
+        }
+        rest = &rest[idx + sep_len..];
+    }
+    (rest.to_owned(), traffic)
+}
+
 /// Fetches a remote HTTP(S) subscription URL using Windows' built-in `curl.exe`
-/// (native TLS, zero extra Rust HTTP/TLS dependencies) and imports its nodes.
-pub fn fetch_subscription_url(url: &str) -> io::Result<String> {
+/// and extracts optional `subscription-userinfo` traffic/expiry metadata.
+pub fn fetch_subscription_with_meta(url: &str) -> io::Result<FetchedSubscription> {
     let trimmed = url.trim();
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
         return Err(io::Error::new(
@@ -570,7 +675,17 @@ pub fn fetch_subscription_url(url: &str) -> io::Result<String> {
         ));
     }
     let output = std::process::Command::new("curl.exe")
-        .args(["-fsSL", "--max-time", "15", "--max-filesize", "2097152", trimmed])
+        .args([
+            "-fsSL",
+            "-i",
+            "--max-time",
+            "15",
+            "--max-filesize",
+            "2097152",
+            "-A",
+            "ClashMeta/1.18",
+            trimmed,
+        ])
         .output()?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
@@ -578,8 +693,85 @@ pub fn fetch_subscription_url(url: &str) -> io::Result<String> {
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
-    String::from_utf8(output.stdout)
-        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
+    let raw = String::from_utf8(output.stdout)
+        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+    let (body, traffic) = split_http_headers_and_body(&raw);
+    Ok(FetchedSubscription { body, traffic })
+}
+
+/// Fetches a remote HTTP(S) subscription URL body.
+pub fn fetch_subscription_url(url: &str) -> io::Result<String> {
+    fetch_subscription_with_meta(url).map(|f| f.body)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExitProbeResult {
+    pub reachable: bool,
+    pub latency_ms: Option<u64>,
+    pub exit_ip: Option<String>,
+    pub country: Option<String>,
+    pub error: Option<String>,
+}
+
+fn parse_cloudflare_trace(raw: &str) -> (Option<String>, Option<String>, Option<u64>) {
+    let mut ip = None;
+    let mut country = None;
+    let mut latency_ms = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("ip=") {
+            ip = Some(val.to_owned());
+        } else if let Some(val) = trimmed.strip_prefix("loc=") {
+            country = Some(val.to_owned());
+        } else if let Some(val) = trimmed.strip_prefix("NETD_TIME=") {
+            if let Ok(secs) = val.trim().parse::<f64>() {
+                latency_ms = Some((secs * 1000.0).round() as u64);
+            }
+        }
+    }
+    (ip, country, latency_ms)
+}
+
+/// Probes real end-to-end HTTPS connectivity, latency, and exit IP/country
+/// through the currently active system route / TUN tunnel via Cloudflare trace.
+pub fn probe_exit_connectivity() -> ExitProbeResult {
+    let output = std::process::Command::new("curl.exe")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "6",
+            "-w",
+            "\nNETD_TIME=%{time_total}\n",
+            "https://cloudflare.com/cdn-cgi/trace",
+        ])
+        .output();
+    match output {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let (exit_ip, country, latency_ms) = parse_cloudflare_trace(&text);
+            ExitProbeResult {
+                reachable: exit_ip.is_some(),
+                latency_ms,
+                exit_ip,
+                country,
+                error: None,
+            }
+        }
+        Ok(out) => ExitProbeResult {
+            reachable: false,
+            latency_ms: None,
+            exit_ip: None,
+            country: None,
+            error: Some(String::from_utf8_lossy(&out.stderr).trim().to_owned()),
+        },
+        Err(e) => ExitProbeResult {
+            reachable: false,
+            latency_ms: None,
+            exit_ip: None,
+            country: None,
+            error: Some(e.to_string()),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -666,5 +858,23 @@ mod tests {
         assert!(xray2.contains("\"wsSettings\""));
         assert!(xray2.contains("\"/ws\""));
         assert!(xray2.contains("\"Host\": \"cdn.example.com\""));
+    }
+
+    #[test]
+    fn parses_subscription_userinfo_headers_and_cloudflare_trace() {
+        let raw = "HTTP/1.1 200 OK\r\nSubscription-Userinfo: upload=1048576; download=2097152; total=10737418240; expire=1800000000\r\n\r\nsocks5://198.51.100.5:1080#NodeA";
+        let (body, traffic) = split_http_headers_and_body(raw);
+        assert_eq!(body, "socks5://198.51.100.5:1080#NodeA");
+        let t = traffic.unwrap();
+        assert_eq!(t.upload, 1_048_576);
+        assert_eq!(t.download, 2_097_152);
+        assert_eq!(t.total, 10_737_418_240);
+        assert_eq!(t.expire, Some(1_800_000_000));
+
+        let trace = "fl=123\nip=203.0.113.88\nloc=HK\nNETD_TIME=0.142\n";
+        let (ip, loc, ms) = parse_cloudflare_trace(trace);
+        assert_eq!(ip.as_deref(), Some("203.0.113.88"));
+        assert_eq!(loc.as_deref(), Some("HK"));
+        assert_eq!(ms, Some(142));
     }
 }
