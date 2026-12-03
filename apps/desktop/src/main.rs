@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod backend;
+mod hero_canvas;
 mod icons;
 mod sparkline;
 mod theme;
@@ -10,7 +11,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use iced::widget::{
-    Space, button, canvas, column, container, row, scrollable, text, text_input,
+    Space, button, canvas, column, container, row, scrollable, stack, text, text_input,
 };
 use iced::{Alignment, Element, Font, Length, Size, Subscription, Task, Theme, clipboard, event, font, keyboard, time, window};
 use netd_profiles::{ExitProbeResult, NodeProfile, PingResult, ProfileStore, SpeedTestResult, WebDavConfig};
@@ -20,6 +21,7 @@ use crate::backend::{
     EnvironmentStatus, SettingsSnapshot, SysProxyStatus, TrayAction, detect_region, format_bytes, format_uptime,
     proto_key, proto_label,
 };
+use crate::hero_canvas::HeroBackdrop;
 use crate::sparkline::TrafficSparkline;
 use crate::theme::*;
 
@@ -1452,40 +1454,42 @@ impl NetdApp {
 
     fn view_home(&self, p: Palette) -> Element<'_, Message> {
         let bold = bold_font();
-        let mut col = column![].spacing(16).max_width(940);
+        let mut col = column![].spacing(18).max_width(940);
 
         let phase = self.diag.as_ref().map(|d| d.phase);
         let is_active = phase == Some(Phase::Active);
         let is_busy = self.busy_power || matches!(phase, Some(Phase::Preparing | Phase::Restoring));
+        let needs_setup = !self.env_status.wintun_ready || !self.env_status.xray_ready || phase.is_none();
+
         let (title, sub, uptime_txt) = match phase {
             Some(Phase::Active) => (
                 "已连接 · 系统级保护中",
-                "全部系统流量已通过 Wintun 安全转发",
+                "全部流量已通过 Wintun 安全转发",
                 format!("已运行 {}", format_uptime(self.diag.as_ref().map_or(0, |d| d.uptime_secs))),
             ),
             Some(Phase::Preparing) => ("正在建立 TUN 隧道…", "请稍候片刻", "启动中".to_owned()),
             Some(Phase::Restoring) => ("正在还原系统路由…", "请稍候片刻", "断开中".to_owned()),
-            Some(Phase::Idle) => ("未连接", "点击下方电源键一键开启系统级 TUN 隧道", "待机".to_owned()),
-            None => ("守护服务未运行", "请点击初始化按钮或检查 Windows 服务 NetdService", "离线".to_owned()),
+            Some(Phase::Idle) => ("已就绪 · 未连接", "点击电源键一键开启系统级 TUN 隧道", "待机".to_owned()),
+            None => ("等待初始化", "点击下方按钮一键下载组件并启动后台服务", "未启动".to_owned()),
         };
 
-        // Top Header Row: Title + Segmented Route Mode Switch
+        // Top Header: Clean Editorial Title + M3 Pill Mode Switch
         col = col.push(
             row![
                 column![
-                    text("控制总览").size(20).font(bold).color(p.text),
-                    text(sub).size(12).color(p.text_secondary),
+                    text("Netd 总览").size(22).font(bold).color(p.text),
+                    text(sub).size(12.5).color(p.text_secondary),
                 ]
-                .spacing(2)
+                .spacing(3)
                 .width(Length::Fill),
                 container(
                     row![
                         button(text("规则分流").size(12.5))
-                            .padding([6, 14])
+                            .padding([7, 16])
                             .style(seg_btn_style(p, self.store.routing.bypass_cn))
                             .on_press(Message::SetBypassCn(true)),
                         button(text("全局代理").size(12.5))
-                            .padding([6, 14])
+                            .padding([7, 16])
                             .style(seg_btn_style(p, !self.store.routing.bypass_cn))
                             .on_press(Message::SetBypassCn(false)),
                     ]
@@ -1498,188 +1502,98 @@ impl NetdApp {
             .align_y(Alignment::Center),
         );
 
-        // Conditional Setup Notice Card
-        if !self.env_status.wintun_ready || !self.env_status.xray_ready {
-            let mut pills = row![].spacing(6);
-            if !self.env_status.wintun_ready {
-                pills = pills.push(
-                    container(text("Wintun 缺失").size(11).color(p.amber))
-                        .padding([2, 8])
-                        .style(badge_style(p.amber_container, p.amber)),
-                );
-            }
-            if !self.env_status.xray_ready {
-                pills = pills.push(
-                    container(text("Xray 缺失").size(11).color(p.amber))
-                        .padding([2, 8])
-                        .style(badge_style(p.amber_container, p.amber)),
-                );
-            }
-            let desc_text = self
-                .setup_error
-                .as_deref()
-                .unwrap_or("点击右侧单次管理员授权，自动下载校验组件并拉起 NetdService。");
-            let desc_color = if self.setup_error.is_some() { p.red } else { p.text_secondary };
-
-            col = col.push(
-                container(
-                    row![
-                        icons::alert(20.0, p.amber),
-                        column![
-                            row![
-                                text("运行组件初始化").size(13.5).font(bold).color(p.text),
-                                pills,
-                            ]
-                            .spacing(8)
-                            .align_y(Alignment::Center),
-                            text(desc_text).size(12).color(desc_color),
-                        ]
-                        .spacing(4)
-                        .width(Length::Fill),
-                        button(text(if self.busy_setup { "正在下载安装…" } else { "一键安装并启动" }).size(12.5))
-                            .padding([8, 14])
-                            .style(primary_btn_style(p))
-                            .on_press_maybe((!self.busy_setup).then_some(Message::SetupAll)),
-                    ]
-                    .spacing(12)
-                    .align_y(Alignment::Center),
-                )
-                .padding([13, 18])
-                .width(Length::Fill)
-                .style(banner_style(p)),
-            );
-        }
-
-        // BENTO ROW 1: Left Power Dial Card + Right Active Node & Real Exit Card
-        let power_icon_color = if is_busy { iced::Color::from_rgb8(24, 18, 8) } else if is_active { iced::Color::from_rgb8(7, 39, 17) } else { p.accent_on_container };
+        // EXPRESSIVE HERO CARD with GPU Concentric Radar Backdrop (ZERO ugly brown banner!)
+        let power_icon_color = if is_busy {
+            iced::Color::from_rgb8(24, 18, 8)
+        } else if is_active {
+            iced::Color::from_rgb8(7, 39, 17)
+        } else {
+            p.accent_on_container
+        };
         let power_btn = container(
             button(
-                container(icons::power(32.0, power_icon_color))
+                container(icons::power(34.0, power_icon_color))
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .center_x(Length::Fill)
                     .center_y(Length::Fill),
             )
-            .width(84)
-            .height(84)
+            .width(86)
+            .height(86)
             .style(power_btn_style(p, is_active, is_busy))
             .on_press(Message::TogglePower),
         )
-        .padding(8)
+        .padding(9)
         .style(power_halo_style(p, is_active, is_busy));
 
-        let left_card = container(
+        let mut hero_status_col = column![
+            text(title).size(22).font(bold).color(p.text),
+            row![
+                container(text(uptime_txt).size(11.5).color(if is_active { p.green_on_container } else { p.text_secondary }))
+                    .padding([3, 10])
+                    .style(badge_style(if is_active { p.green_container } else { p.surface_high }, if is_active { p.green_on_container } else { p.text_secondary })),
+                container(text(if self.store.routing.bypass_cn { "绕过大陆" } else { "全局模式" }).size(11.5).color(p.text_secondary))
+                    .padding([3, 10])
+                    .style(badge_style(p.surface_high, p.text_secondary)),
+            ]
+            .spacing(8),
+        ]
+        .spacing(8)
+        .width(Length::Fill);
+
+        if needs_setup {
+            let setup_label = if self.busy_setup {
+                "正在自动下载并配置组件…"
+            } else {
+                "一键初始化驱动与服务"
+            };
+            hero_status_col = hero_status_col.push(
+                row![
+                    button(text(setup_label).size(12.5).font(bold))
+                        .padding([8, 16])
+                        .style(primary_btn_style(p))
+                        .on_press_maybe((!self.busy_setup).then_some(Message::SetupAll)),
+                ]
+                .spacing(8),
+            );
+            if let Some(ref err) = self.setup_error {
+                hero_status_col = hero_status_col.push(text(err).size(11.5).color(p.red));
+            }
+        }
+
+        let hero_foreground = container(
             column![
                 row![
                     power_btn,
-                    column![
-                        text(title).size(19).font(bold).color(p.text),
-                        row![
-                            container(text(uptime_txt).size(11).color(if is_active { p.green } else { p.text_secondary }))
-                                .padding([3, 9])
-                                .style(badge_style(if is_active { p.green_container } else { p.recessed }, if is_active { p.green } else { p.text_secondary })),
-                            container(text(self.diag.as_ref().and_then(|d| d.engine.as_deref()).unwrap_or("Wintun")).size(11).color(p.text_secondary))
-                                .padding([3, 9])
-                                .style(recessed_style(p)),
-                        ]
-                        .spacing(6),
-                    ]
-                    .spacing(8)
-                    .width(Length::Fill),
+                    hero_status_col,
                 ]
-                .spacing(16)
+                .spacing(22)
                 .align_y(Alignment::Center),
-                container(Space::with_height(1)).width(Length::Fill).style(divider_style(p)),
+                Space::with_height(6),
                 row![
                     button(
                         row![
-                            icons::shield(14.0, if self.store.routing.strict_dns { p.green } else { p.text_muted }),
+                            icons::shield(14.0, if self.store.routing.strict_dns { p.green_on_container } else { p.text_muted }),
                             text("防 DNS 泄漏").size(12.5),
                         ]
                         .spacing(6)
                         .align_y(Alignment::Center),
                     )
-                    .padding([7, 12])
-                    .width(Length::Fill)
+                    .padding([8, 16])
                     .style(toggle_pill_style(p, self.store.routing.strict_dns))
                     .on_press(Message::ToggleStrictDns),
                     button(
                         row![
-                            icons::lock(14.0, if self.store.routing.exit_lock { p.green } else { p.text_muted }),
+                            icons::lock(14.0, if self.store.routing.exit_lock { p.green_on_container } else { p.text_muted }),
                             text("出口锁定").size(12.5),
                         ]
                         .spacing(6)
                         .align_y(Alignment::Center),
                     )
-                    .padding([7, 12])
-                    .width(Length::Fill)
+                    .padding([8, 16])
                     .style(toggle_pill_style(p, self.store.routing.exit_lock))
                     .on_press(Message::ToggleExitLock),
-                ]
-                .spacing(8),
-            ]
-            .spacing(14),
-        )
-        .padding(18)
-        .width(Length::FillPortion(11))
-        .style(hero_card_style(p, is_active));
-
-        let active_node = self
-            .store
-            .nodes
-            .iter()
-            .find(|n| self.store.active_id.as_deref() == Some(n.id.as_str()));
-
-        let exit_summary = match &self.exit_probe {
-            Some(r) if r.reachable => format!(
-                "{} · {} · {} ms",
-                r.exit_ip.as_deref().unwrap_or("-"),
-                r.country.as_deref().unwrap_or("-"),
-                r.latency_ms.unwrap_or(0)
-            ),
-            Some(_) => "出口不可达".to_owned(),
-            None => "点击下方按钮验证真实出口".to_owned(),
-        };
-
-        let mut exit_row = row![
-            text(exit_summary).size(12).color(p.text_secondary).width(Length::Fill),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
-        if let Some(ref s) = self.speed_result {
-            if s.ok {
-                exit_row = exit_row.push(
-                    container(text(format!("{:.1} MB/s", s.mbps)).size(11).font(bold).color(p.green))
-                        .padding([2, 8])
-                        .style(badge_style(p.green_container, p.green)),
-                );
-            }
-        }
-
-        let right_card = container(
-            column![
-                row![
-                    text("当前节点与出口").size(12).color(p.text_muted),
                     Space::with_width(Length::Fill),
-                    button(text("切换节点 →").size(12).color(p.accent))
-                        .padding([2, 6])
-                        .style(nav_button_style(p, false))
-                        .on_press(Message::SwitchPage(Page::Nodes)),
-                ]
-                .align_y(Alignment::Center),
-                text(active_node.map_or("尚未选择节点", |n| n.name.as_str()))
-                    .size(16)
-                    .font(bold)
-                    .color(p.text),
-                text(active_node.map_or_else(
-                    || "前往节点页粘贴订阅或拖入 Clash YAML".to_owned(),
-                    |n| format!("{} · {} · {}:{}", detect_region(&n.name), proto_label(&n.kind), n.host, n.port)
-                ))
-                .size(12)
-                .color(p.text_muted),
-                container(Space::with_height(1)).width(Length::Fill).style(divider_style(p)),
-                exit_row,
-                row![
                     button(
                         row![
                             icons::refresh(13.0, p.text_secondary),
@@ -1688,8 +1602,7 @@ impl NetdApp {
                         .spacing(5)
                         .align_y(Alignment::Center),
                     )
-                    .padding([6, 11])
-                    .width(Length::Fill)
+                    .padding([8, 14])
                     .style(secondary_btn_style(p))
                     .on_press_maybe((!self.busy_probe).then_some(Message::ProbeExit)),
                     button(
@@ -1700,25 +1613,107 @@ impl NetdApp {
                         .spacing(5)
                         .align_y(Alignment::Center),
                     )
-                    .padding([6, 11])
-                    .width(Length::Fill)
+                    .padding([8, 14])
                     .style(secondary_btn_style(p))
                     .on_press_maybe((!self.busy_speed).then_some(Message::RunSpeedTest)),
                 ]
-                .spacing(8),
+                .spacing(8)
+                .align_y(Alignment::Center),
             ]
-            .spacing(10),
+            .spacing(16),
         )
-        .padding(18)
-        .width(Length::FillPortion(9))
-        .style(card_style(p));
+        .padding(24)
+        .width(Length::Fill);
 
-        col = col.push(row![left_card, right_card].spacing(14));
+        let hero_bg = canvas(HeroBackdrop {
+            active: is_active,
+            busy: is_busy,
+            palette: p,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill);
 
-        // BENTO ROW 2: Live Telemetry & Smooth Bezier Sparkline
+        col = col.push(
+            container(stack![hero_bg, hero_foreground])
+                .width(Length::Fill)
+                .style(hero_card_style(p, is_active)),
+        );
+
+        // QUICK-SWITCH NODES & EXIT SUMMARY ROW
+        let active_node = self
+            .store
+            .nodes
+            .iter()
+            .find(|n| self.store.active_id.as_deref() == Some(n.id.as_str()));
+
+        let mut quick_nodes = row![].spacing(8).align_y(Alignment::Center);
+        let mut preview_nodes: Vec<&NodeProfile> = self.store.nodes.iter().collect();
+        preview_nodes.sort_by_key(|n| {
+            let is_act = if self.store.active_id.as_deref() == Some(n.id.as_str()) { 0u8 } else { 1u8 };
+            let is_pin = if self.store.pinned_ids.iter().any(|pid| pid == &n.id) { 0u8 } else { 1u8 };
+            (is_act, is_pin)
+        });
+        for n in preview_nodes.into_iter().take(4) {
+            let sel = self.store.active_id.as_deref() == Some(n.id.as_str());
+            quick_nodes = quick_nodes.push(
+                button(text(format!("{} · {}", detect_region(&n.name), n.name)).size(12))
+                    .padding([6, 12])
+                    .style(pill_btn_style(p, sel))
+                    .on_press(Message::SwitchNode(n.id.clone())),
+            );
+        }
+
+        let exit_chip_text = match (&self.exit_probe, &self.speed_result) {
+            (Some(r), Some(s)) if r.reachable && s.ok => format!(
+                "{} ({}) · {} ms · {:.1} MB/s",
+                r.exit_ip.as_deref().unwrap_or("-"),
+                r.country.as_deref().unwrap_or("-"),
+                r.latency_ms.unwrap_or(0),
+                s.mbps
+            ),
+            (Some(r), _) if r.reachable => format!(
+                "{} ({}) · {} ms",
+                r.exit_ip.as_deref().unwrap_or("-"),
+                r.country.as_deref().unwrap_or("-"),
+                r.latency_ms.unwrap_or(0)
+            ),
+            (_, Some(s)) if s.ok => format!("下行 {:.1} MB/s", s.mbps),
+            _ => active_node.map_or_else(
+                || "尚未导入节点 — 点击右侧导入订阅".to_owned(),
+                |n| format!("当前：{} ({}:{})", n.name, n.host, n.port),
+            ),
+        };
+
+        let mut node_strip_col = column![
+            row![
+                text("快捷节点与出口").size(13).font(bold).color(p.text),
+                Space::with_width(Length::Fill),
+                text(exit_chip_text).size(12).color(p.text_secondary),
+                button(text("管理全部节点 →").size(12).color(p.accent))
+                    .padding([2, 8])
+                    .style(nav_button_style(p, false))
+                    .on_press(Message::SwitchPage(Page::Nodes)),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(10);
+
+        if !self.store.nodes.is_empty() {
+            node_strip_col = node_strip_col.push(quick_nodes.wrap());
+        }
+        col = col.push(
+            container(node_strip_col)
+                .padding([16, 20])
+                .width(Length::Fill)
+                .style(card_style(p)),
+        );
+
+        // LIVE TELEMETRY (Compact when idle, auto-expands smooth Bezier chart when active!)
         let rx_total = self.diag.as_ref().map_or(0, |d| d.rx_bytes);
         let tx_total = self.diag.as_ref().map_or(0, |d| d.tx_bytes);
         let sessions = self.diag.as_ref().map_or(0, |d| d.active_sessions);
+        let has_traffic = is_active || rx_total > 0 || tx_total > 0;
 
         let kpi = |label: &'static str, val: String, color: iced::Color| {
             column![
@@ -1729,31 +1724,33 @@ impl NetdApp {
             .width(Length::Fill)
         };
 
-        let chart = canvas(TrafficSparkline {
-            rx: self.rx_history.clone(),
-            tx: self.tx_history.clone(),
-            palette: p,
-        })
-        .width(Length::Fill)
-        .height(126);
+        let mut telemetry_col = column![
+            row![
+                kpi("实时下载", format!("↓ {}/s", format_bytes(self.rx_speed as u64)), p.green),
+                kpi("实时上传", format!("↑ {}/s", format_bytes(self.tx_speed as u64)), p.accent),
+                kpi("累计流量", format!("{} / {}", format_bytes(rx_total), format_bytes(tx_total)), p.text),
+                kpi("活跃连接", sessions.to_string(), p.text),
+            ]
+            .spacing(12),
+        ]
+        .spacing(14);
+
+        if has_traffic {
+            let chart = canvas(TrafficSparkline {
+                rx: self.rx_history.clone(),
+                tx: self.tx_history.clone(),
+                palette: p,
+            })
+            .width(Length::Fill)
+            .height(120);
+            telemetry_col = telemetry_col.push(container(chart).padding(4).width(Length::Fill).style(recessed_style(p)));
+        }
 
         col = col.push(
-            container(
-                column![
-                    row![
-                        kpi("实时下载", format!("↓ {}/s", format_bytes(self.rx_speed as u64)), p.green),
-                        kpi("实时上传", format!("↑ {}/s", format_bytes(self.tx_speed as u64)), p.accent),
-                        kpi("累计流量", format!("{} / {}", format_bytes(rx_total), format_bytes(tx_total)), p.text),
-                        kpi("活跃连接", sessions.to_string(), p.text),
-                    ]
-                    .spacing(10),
-                    container(chart).padding(4).width(Length::Fill).style(recessed_style(p)),
-                ]
-                .spacing(12),
-            )
-            .padding(18)
-            .width(Length::Fill)
-            .style(card_style(p)),
+            container(telemetry_col)
+                .padding([18, 22])
+                .width(Length::Fill)
+                .style(card_style(p)),
         );
 
         col.into()

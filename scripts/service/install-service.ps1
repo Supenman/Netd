@@ -40,8 +40,14 @@ if ($existing -and $existing.Status -ne "Stopped") {
 }
 
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-Copy-Item -Path $srcDaemon -Destination (Join-Path $InstallDir "netd.exe") -Force
-Copy-Item -Path $srcCli    -Destination (Join-Path $InstallDir "netd-cli.exe") -Force
+$dstDaemon = Join-Path $InstallDir "netd.exe"
+$dstCli    = Join-Path $InstallDir "netd-cli.exe"
+if ([IO.Path]::GetFullPath($srcDaemon) -ine [IO.Path]::GetFullPath($dstDaemon)) {
+    Copy-Item -Path $srcDaemon -Destination $dstDaemon -Force
+}
+if ([IO.Path]::GetFullPath($srcCli) -ine [IO.Path]::GetFullPath($dstCli)) {
+    Copy-Item -Path $srcCli -Destination $dstCli -Force
+}
 
 $binPath = "`"$(Join-Path $InstallDir 'netd.exe')`""
 if ($existing) {

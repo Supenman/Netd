@@ -18,7 +18,6 @@ pub struct Palette {
     pub surface_hover: Color,
     pub recessed: Color,
     pub border: Color,
-    pub border_strong: Color,
     pub text: Color,
     pub text_secondary: Color,
     pub text_muted: Color,
@@ -53,7 +52,6 @@ impl AppTheme {
                 surface_hover: Color::from_rgb8(42, 50, 68),      // State Layer Hover
                 recessed: Color::from_rgb8(18, 22, 31),           // Subtle Recessed
                 border: Color::from_rgba8(255, 255, 255, 0.05),   // Hairline only when needed
-                border_strong: Color::from_rgba8(255, 255, 255, 0.12),
                 text: Color::from_rgb8(227, 232, 240),            // On Surface
                 text_secondary: Color::from_rgb8(168, 178, 195),  // On Surface Variant
                 text_muted: Color::from_rgb8(116, 127, 146),      // Outline
@@ -77,7 +75,6 @@ impl AppTheme {
                 surface_hover: Color::from_rgb8(225, 232, 242),
                 recessed: Color::from_rgb8(243, 246, 251),
                 border: Color::from_rgba8(15, 23, 42, 0.06),
-                border_strong: Color::from_rgba8(15, 23, 42, 0.14),
                 text: Color::from_rgb8(31, 31, 31),
                 text_secondary: Color::from_rgb8(68, 71, 70),
                 text_muted: Color::from_rgb8(116, 119, 117),

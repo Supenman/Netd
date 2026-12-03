@@ -451,99 +451,184 @@ pub fn environment_status() -> EnvironmentStatus {
     }
 }
 
+fn curl_download_file(url: &str, dest: &std::path::Path, proxy: Option<&str>) -> Result<(), String> {
+    let mut cmd = hidden_command("curl.exe");
+    cmd.args(["-fsSL", "--retry", "2", "--connect-timeout", "15", "--max-time", "120"]);
+    if let Some(p) = proxy {
+        cmd.args(["-x", p]);
+    }
+    cmd.args(["-o", &dest.to_string_lossy(), url]);
+    let out = cmd.output().map_err(|e| format!("调用 curl.exe 失败: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(if err.is_empty() {
+            format!("下载失败 ({url})")
+        } else {
+            format!("下载失败: {err}")
+        });
+    }
+    Ok(())
+}
+
+fn sha256_file_certutil(path: &std::path::Path) -> Result<String, String> {
+    let out = hidden_command("certutil.exe")
+        .args(["-hashfile", &path.to_string_lossy(), "SHA256"])
+        .output()
+        .map_err(|e| format!("计算 SHA-256 失败: {e}"))?;
+    if !out.status.success() {
+        return Err("certutil 校验返回失败".to_owned());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines()
+        .map(str::trim)
+        .find(|l| l.len() == 64 && l.chars().all(|c| c.is_ascii_hexdigit()))
+        .map(|s| s.to_ascii_lowercase())
+        .ok_or_else(|| "无法解析 SHA-256 输出".to_owned())
+}
+
 pub fn setup_all_elevated() -> Result<String, String> {
     let env = environment_status();
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Netd"));
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Netd");
-    let _ = fs::create_dir_all(&base);
-    let runner = base.join("run-setup.ps1");
-    let log_path = base.join("setup.log");
-    let _ = fs::remove_file(&log_path);
 
-    let mut lines = vec![
-        "$ErrorActionPreference = 'Stop'".to_owned(),
-        "$ProgressPreference = 'SilentlyContinue'".to_owned(),
-        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12".to_owned(),
-        format!("$logFile = '{}'", log_path.display().to_string().replace('\'', "''")),
-    ];
+    // Use pure-ASCII public/temp staging dir to avoid any non-ASCII username encoding issues
+    let stage = std::env::temp_dir().join("netd-stage");
+    let _ = fs::remove_dir_all(&stage);
+    let stage_sidecars = stage.join("sidecars");
+    fs::create_dir_all(&stage_sidecars).map_err(|e| format!("创建临时目录失败: {e}"))?;
 
-    // Forward current user's active WinINet proxy into the elevated Admin session
-    if let Ok(sp) = sysproxy_status() {
+    let active_proxy = sysproxy_status().ok().and_then(|sp| {
         if sp.enabled {
-            if let Some(srv) = sp.server.filter(|s| !s.trim().is_empty()) {
-                let proxy_url = if srv.contains("://") { srv } else { format!("http://{srv}") };
-                let esc = proxy_url.replace('\'', "''");
-                lines.push(format!("$env:HTTP_PROXY = '{esc}'"));
-                lines.push(format!("$env:HTTPS_PROXY = '{esc}'"));
+            sp.server
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| if s.contains("://") { s } else { format!("http://{s}") })
+        } else {
+            None
+        }
+    });
+
+    // Step 1: Download & extract Wintun 0.14.1 in pure Rust (inherits user proxy!)
+    if !env.wintun_ready {
+        let zip = stage.join("wintun.zip");
+        let extract_dir = stage.join("wintun_ext");
+        let _ = fs::create_dir_all(&extract_dir);
+        curl_download_file(
+            "https://www.wintun.net/builds/wintun-0.14.1.zip",
+            &zip,
+            active_proxy.as_deref(),
+        )?;
+        let st = hidden_command("tar.exe")
+            .args(["-xf", &zip.to_string_lossy(), "-C", &extract_dir.to_string_lossy()])
+            .status()
+            .map_err(|e| format!("解压 Wintun 失败: {e}"))?;
+        if !st.success() {
+            return Err("解压 wintun-0.14.1.zip 失败".to_owned());
+        }
+        let dll = extract_dir.join("wintun").join("bin").join("amd64").join("wintun.dll");
+        if !dll.is_file() {
+            return Err("压缩包中缺少 amd64/wintun.dll".to_owned());
+        }
+        let hash = sha256_file_certutil(&dll)?;
+        if hash != "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce" {
+            return Err(format!("Wintun SHA-256 校验失败: {hash}"));
+        }
+        fs::copy(&dll, stage.join("wintun.dll")).map_err(|e| format!("暂存 wintun.dll 失败: {e}"))?;
+    }
+
+    // Step 2: Download & extract Xray-core v25.3.6 in pure Rust
+    if !env.xray_ready {
+        let zip = stage.join("xray.zip");
+        let extract_dir = stage.join("xray_ext");
+        let _ = fs::create_dir_all(&extract_dir);
+        curl_download_file(
+            "https://github.com/XTLS/Xray-core/releases/download/v25.3.6/Xray-windows-64.zip",
+            &zip,
+            active_proxy.as_deref(),
+        )?;
+        let st = hidden_command("tar.exe")
+            .args(["-xf", &zip.to_string_lossy(), "-C", &extract_dir.to_string_lossy()])
+            .status()
+            .map_err(|e| format!("解压 Xray 失败: {e}"))?;
+        if !st.success() {
+            return Err("解压 Xray-windows-64.zip 失败".to_owned());
+        }
+        for name in ["xray.exe", "geoip.dat", "geosite.dat"] {
+            let src = extract_dir.join(name);
+            if src.is_file() {
+                fs::copy(&src, stage_sidecars.join(name))
+                    .map_err(|e| format!("暂存 {name} 失败: {e}"))?;
             }
         }
+        let xray_exe = stage_sidecars.join("xray.exe");
+        if !xray_exe.is_file() {
+            return Err("压缩包中缺少 xray.exe".to_owned());
+        }
+        let sha256 = sha256_file_certutil(&xray_exe)?;
+        let manifest = serde_json::json!({
+            "name": "xray-core",
+            "version": "25.3.6",
+            "license": "MPL-2.0",
+            "executable_rel_path": "sidecars/xray.exe",
+            "sha256": sha256,
+        });
+        fs::write(
+            stage_sidecars.join("xray.manifest.json"),
+            serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| format!("写入 xray.manifest.json 失败: {e}"))?;
     }
 
-    lines.push("try {".to_owned());
-    if !env.wintun_ready {
-        let s = exe_dir.join("scripts").join("setup-wintun.ps1");
-        if !s.exists() {
-            return Err(format!("未找到安装脚本：{}", s.display()));
-        }
-        lines.push(format!(
-            "  & '{}' 2>&1 | Out-File -FilePath $logFile -Append -Encoding utf8",
-            s.display().to_string().replace('\'', "''")
+    // Step 3: Tiny 1-second elevated batch script to copy verified files into C:\ProgramData\Netd
+    // and ensure NetdService is registered & started!
+    let bat = stage.join("install-netd-components.bat");
+    let netd_exe = exe_dir.join("netd.exe");
+    let mut bat_lines = vec![
+        "@echo off".to_owned(),
+        r"mkdir C:\ProgramData\Netd\sidecars >nul 2>&1".to_owned(),
+    ];
+    if stage.join("wintun.dll").is_file() {
+        bat_lines.push(format!(
+            "copy /Y \"{}\" \"C:\\ProgramData\\Netd\\wintun.dll\" >nul",
+            stage.join("wintun.dll").display()
         ));
     }
-    if !env.xray_ready {
-        let s = exe_dir.join("scripts").join("setup-xray.ps1");
-        if !s.exists() {
-            return Err(format!("未找到安装脚本：{}", s.display()));
-        }
-        lines.push(format!(
-            "  & '{}' 2>&1 | Out-File -FilePath $logFile -Append -Encoding utf8",
-            s.display().to_string().replace('\'', "''")
+    if stage_sidecars.join("xray.exe").is_file() {
+        bat_lines.push(format!(
+            "xcopy /Y /Q \"{}\\*\" \"C:\\ProgramData\\Netd\\sidecars\\\" >nul",
+            stage_sidecars.display()
         ));
     }
-    lines.push("  $svc = Get-Service -Name NetdService -ErrorAction SilentlyContinue".to_owned());
-    lines.push("  if ($svc -and $svc.Status -ne 'Running') { Start-Service -Name NetdService -ErrorAction SilentlyContinue }".to_owned());
-    lines.push("} catch {".to_owned());
-    lines.push("  ('ERROR: ' + $_.Exception.Message) | Out-File -FilePath $logFile -Append -Encoding utf8".to_owned());
-    lines.push("  exit 1".to_owned());
-    lines.push("}".to_owned());
+    if netd_exe.is_file() {
+        bat_lines.push("sc.exe query NetdService >nul 2>&1".to_owned());
+        bat_lines.push(format!(
+            "if errorlevel 1 sc.exe create NetdService binPath= \"\\\"{}\\\"\" start= auto DisplayName= \"Netd Tunnel Service\" >nul",
+            netd_exe.display()
+        ));
+        bat_lines.push("sc.exe start NetdService >nul 2>&1".to_owned());
+    }
+    fs::write(&bat, bat_lines.join("\r\n")).map_err(|e| format!("生成安装批处理失败: {e}"))?;
 
-    fs::write(&runner, lines.join("\r\n")).map_err(|e| format!("写入安装脚本失败: {e}"))?;
-    let runner_escaped = runner.display().to_string().replace('\'', "''");
-    let cmd = format!(
-        "$arg = '-NoProfile -ExecutionPolicy Bypass -File \"{runner_escaped}\"'; $p = Start-Process powershell.exe -Verb RunAs -PassThru -Wait -ArgumentList $arg; exit $p.ExitCode"
+    let bat_esc = bat.display().to_string().replace('\'', "''");
+    let ps_cmd = format!(
+        "$p = Start-Process cmd.exe -Verb RunAs -PassThru -Wait -ArgumentList '/c','\"{bat_esc}\"'; exit $p.ExitCode"
     );
-    let status = hidden_command("powershell.exe")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &cmd])
+    let _ = hidden_command("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
         .status()
-        .map_err(|e| format!("启动管理员安装失败: {e}"))?;
+        .map_err(|e| format!("请求管理员权限失败: {e}"))?;
 
     let after = environment_status();
     if after.wintun_ready && after.xray_ready {
-        return Ok("Wintun 驱动与 Xray 内核均已安装并校验就绪".to_owned());
+        Ok("Wintun、Xray 与 NetdService 均已就绪！".to_owned())
+    } else {
+        Err(format!(
+            "管理员拷贝未完成（Wintun: {}, Xray: {}），请确认已点击 UAC 允许",
+            if after.wintun_ready { "就绪" } else { "缺失" },
+            if after.xray_ready { "就绪" } else { "缺失" }
+        ))
     }
-    let detail = fs::read_to_string(&log_path)
-        .ok()
-        .and_then(|txt| {
-            txt.trim_start_matches('\u{feff}')
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .map(|l| l.trim().to_owned())
-        })
-        .unwrap_or_else(|| {
-            if !status.success() {
-                "管理员授权被取消或网络下载受阻".to_owned()
-            } else {
-                r"脚本已结束但文件未落地到 C:\ProgramData\Netd".to_owned()
-            }
-        });
-    Err(format!("安装未完成：{detail}"))
 }
 
 pub fn sysproxy_status() -> Result<SysProxyStatus, String> {
@@ -603,11 +688,6 @@ pub fn uwp_status() -> Result<netd_sysproxy::uwp::UwpLoopbackStatus, String> {
 pub fn uwp_exempt() -> Result<netd_sysproxy::uwp::UwpLoopbackStatus, String> {
     let path = netd_sysproxy::uwp::default_uwp_journal_path().map_err(|e| e.to_string())?;
     netd_sysproxy::uwp::exempt_all(&path).map_err(|e| e.to_string())
-}
-
-pub fn uwp_restore() -> Result<netd_sysproxy::uwp::UwpLoopbackStatus, String> {
-    let path = netd_sysproxy::uwp::default_uwp_journal_path().map_err(|e| e.to_string())?;
-    netd_sysproxy::uwp::restore(&path).map_err(|e| e.to_string())
 }
 
 pub fn autostart_status() -> bool {
