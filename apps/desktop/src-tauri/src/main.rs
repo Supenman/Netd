@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 use std::process::Command as StdCommand;
-use netd_profiles::{PingResult, ProfileStore, RenderOptions, RouteMode, RoutingPreferences, default_store_path, fetch_subscription_url, ping_all_nodes, render_node_configs, tcp_ping_ms};
+use netd_profiles::{ExitProbeResult, PingResult, ProfileStore, RenderOptions, RouteMode, RoutingPreferences, default_store_path, fetch_subscription_with_meta, ping_all_nodes, probe_exit_connectivity, render_node_configs, tcp_ping_ms};
 use netd_protocol::{Command, ConnectionEntry, Diagnostics, LogEntry, PIPE_PATH, Phase, Request, Response, request};
 use netd_sysproxy::{
     DEFAULT_BYPASS, ProxyState, SysProxyBackend, SysProxyJournal, WindowsSysProxy,
@@ -357,14 +357,72 @@ fn subscriptions_refresh_all() -> Result<ProfileStore, String> {
         return Err("尚未保存任何订阅链接".to_owned());
     }
     for (name, url) in urls {
-        let body = fetch_subscription_url(&url).map_err(|e| format!("拉取 {name} 失败: {e}"))?;
+        let fetched = fetch_subscription_with_meta(&url).map_err(|e| format!("拉取 {name} 失败: {e}"))?;
+        let sub = store
+            .upsert_subscription_meta(&name, &url, fetched.traffic)
+            .map_err(|e| format!("更新订阅元信息失败: {e}"))?;
         store
-            .import_text(&body)
+            .import_text_with_source(&fetched.body, Some(&sub.id))
             .map_err(|e| format!("解析 {name} 失败: {e}"))?;
-        let _ = store.upsert_subscription(&name, &url);
     }
     store.save(&path).map_err(|e| format!("save profiles: {e}"))?;
     Ok(store)
+}
+
+#[tauri::command]
+fn setup_all_elevated() -> Result<String, String> {
+    let env = environment_status();
+    if env.wintun_ready && env.xray_ready {
+        return Ok("Wintun 与 Xray 均已就绪，无需重复安装".to_owned());
+    }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Netd"));
+    let mut parts = Vec::new();
+    if !env.wintun_ready {
+        let s = exe_dir.join("scripts").join("setup-wintun.ps1");
+        if !s.exists() {
+            return Err(format!("未找到安装脚本：{}", s.display()));
+        }
+        parts.push(format!("& '{}'", s.display().to_string().replace(''', "''")));
+    }
+    if !env.xray_ready {
+        let s = exe_dir.join("scripts").join("setup-xray.ps1");
+        if !s.exists() {
+            return Err(format!("未找到安装脚本：{}", s.display()));
+        }
+        parts.push(format!("& '{}'", s.display().to_string().replace(''', "''")));
+    }
+    let inner = format!("$ErrorActionPreference='Stop'; {}", parts.join("; "));
+    let ps_args = format!("-NoProfile -ExecutionPolicy Bypass -Command "{}"", inner.replace('"', "`""));
+    let escaped = ps_args.replace(''', "''");
+    let cmd = format!(
+        "$p = Start-Process powershell.exe -Verb RunAs -PassThru -Wait -ArgumentList '{escaped}'; exit $p.ExitCode"
+    );
+    let status = StdCommand::new("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &cmd])
+        .status()
+        .map_err(|e| format!("launch one-click setup failed: {e}"))?;
+    if status.success() {
+        Ok("底层运行组件已单次授权安装并校验完成".to_owned())
+    } else {
+        Err("一键初始化被取消或部分组件下载失败".to_owned())
+    }
+}
+
+#[tauri::command]
+async fn probe_exit() -> Result<ExitProbeResult, String> {
+    tauri::async_runtime::spawn_blocking(probe_exit_connectivity)
+        .await
+        .map_err(|e| format!("probe task failed: {e}"))
+}
+
+#[tauri::command]
+fn tray_sync_tooltip(app: AppHandle, text: String) {
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let _ = tray.set_tooltip(Some(text));
+    }
 }
 
 #[tauri::command]
@@ -400,13 +458,15 @@ async fn export_support_bundle() -> Result<String, String> {
 
 #[tauri::command]
 fn profiles_import_url(url: String) -> Result<ProfileStore, String> {
-    let body = fetch_subscription_url(&url).map_err(|e| format!("fetch subscription: {e}"))?;
+    let fetched = fetch_subscription_with_meta(&url).map_err(|e| format!("fetch subscription: {e}"))?;
     let path = default_store_path().map_err(|e| format!("resolve profiles path: {e}"))?;
     let mut store = ProfileStore::load(&path).map_err(|e| format!("load profiles: {e}"))?;
+    let sub = store
+        .upsert_subscription_meta("", &url, fetched.traffic)
+        .map_err(|e| format!("save subscription meta: {e}"))?;
     store
-        .import_text(&body)
+        .import_text_with_source(&fetched.body, Some(&sub.id))
         .map_err(|e| format!("parse subscription: {e}"))?;
-    let _ = store.upsert_subscription("", &url);
     store.save(&path).map_err(|e| format!("save profiles: {e}"))?;
     Ok(store)
 }
@@ -809,7 +869,7 @@ fn main() {
             let quit = MenuItem::with_id(app, "quit", "退出 Netd 托盘", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &sep1, &toggle, &mode_cn, &mode_global, &sep2, &quit])?;
 
-            let mut tray = TrayIconBuilder::new()
+            let mut tray = TrayIconBuilder::with_id("main-tray")
                 .menu(&menu)
                 .tooltip("Netd — 系统级 TUN 代理");
             if let Some(icon) = app.default_window_icon() {
@@ -862,6 +922,9 @@ fn main() {
             profiles_import,
             environment_status,
             setup_component_elevated,
+            setup_all_elevated,
+            probe_exit,
+            tray_sync_tooltip,
             profiles_import_url,
             subscriptions_refresh_all,
             export_support_bundle,
