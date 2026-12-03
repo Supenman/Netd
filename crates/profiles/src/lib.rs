@@ -52,6 +52,10 @@ pub struct RoutingPreferences {
     pub auto_connect: bool,
     #[serde(default)]
     pub sub_auto_update_hours: u32,
+    #[serde(default)]
+    pub allow_lan: bool,
+    #[serde(default)]
+    pub theme: Option<String>,
 }
 
 const fn default_true() -> bool {
@@ -69,6 +73,8 @@ impl Default for RoutingPreferences {
             proxy_domains: Vec::new(),
             auto_connect: false,
             sub_auto_update_hours: 0,
+            allow_lan: false,
+            theme: None,
         }
     }
 }
@@ -100,6 +106,7 @@ pub struct RenderOptions {
     pub route_mode: RouteMode,
     pub direct_domains: Vec<String>,
     pub proxy_domains: Vec<String>,
+    pub allow_lan: bool,
     pub sidecar_socks_port: u16,
     pub sidecar_manifest: String,
     pub xray_config_path: String,
@@ -115,6 +122,7 @@ impl Default for RenderOptions {
             route_mode: RouteMode::Global,
             direct_domains: Vec::new(),
             proxy_domains: Vec::new(),
+            allow_lan: false,
             sidecar_socks_port: 10808,
             sidecar_manifest: "sidecars/xray.manifest.json".to_owned(),
             xray_config_path: r"C:\ProgramData\Netd\sidecars\xray.local.json".to_owned(),
@@ -576,7 +584,7 @@ fn build_xray_config(node: &NodeProfile, opts: &RenderOptions) -> serde_json::Va
     json!({
         "log": { "loglevel": "warning" },
         "inbounds": [{
-            "listen": "127.0.0.1",
+            "listen": if opts.allow_lan { "0.0.0.0" } else { "127.0.0.1" },
             "port": opts.sidecar_socks_port,
             "protocol": "socks",
             "settings": { "auth": "noauth", "udp": true, "ip": "127.0.0.1" }

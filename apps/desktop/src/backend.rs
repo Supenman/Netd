@@ -309,6 +309,7 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
         strict_dns: routing.strict_dns,
         exit_lock: routing.exit_lock,
         auto_bypass_lan: routing.auto_bypass_lan,
+        allow_lan: routing.allow_lan,
         route_mode: if routing.bypass_cn { RouteMode::BypassCn } else { RouteMode::Global },
         direct_domains: routing.direct_domains,
         proxy_domains: routing.proxy_domains,
@@ -775,4 +776,33 @@ pub fn format_uptime(secs: u64) -> String {
     } else {
         format!("{m:02}:{s:02}")
     }
+}
+
+pub fn detect_lan_ipv4() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(v4) if !v4.is_loopback() => Some(v4.to_string()),
+        _ => None,
+    }
+}
+
+pub fn build_window_icon() -> Option<iced::window::Icon> {
+    let mut rgba = vec![0u8; 32 * 32 * 4];
+    for y in 0..32usize {
+        for x in 0..32usize {
+            let dx = x as f32 - 15.5;
+            let dy = y as f32 - 15.5;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let idx = (y * 32 + x) * 4;
+            if dist <= 14.0 {
+                let inner = dist <= 8.2;
+                rgba[idx] = if inner { 16 } else { 59 };
+                rgba[idx + 1] = if inner { 185 } else { 130 };
+                rgba[idx + 2] = if inner { 129 } else { 246 };
+                rgba[idx + 3] = 255;
+            }
+        }
+    }
+    iced::window::icon::from_rgba(rgba, 32, 32).ok()
 }

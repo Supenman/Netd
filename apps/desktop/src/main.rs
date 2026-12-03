@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use iced::widget::{
     Space, button, canvas, column, container, horizontal_rule, row, scrollable, text, text_input,
 };
-use iced::{Alignment, Element, Font, Length, Size, Subscription, Task, Theme, clipboard, event, time, window};
+use iced::{Alignment, Element, Font, Length, Size, Subscription, Task, Theme, clipboard, event, keyboard, time, window};
 use netd_profiles::{ExitProbeResult, NodeProfile, PingResult, ProfileStore, SpeedTestResult};
 use netd_protocol::{ConnectionEntry, Diagnostics, LogEntry, Phase};
 
@@ -63,7 +63,11 @@ enum Message {
     ToggleStrictDns,
     ToggleExitLock,
     ToggleBypassLan,
+    ToggleAllowLan,
     ToggleAutoConnect,
+    ToggleOnlyActiveConns,
+    ApplyDomainPreset(&'static str),
+    FocusNodeSearch,
     SetSubAutoUpdate(u32),
     SetTheme(AppTheme),
     RoutingApplied(Result<ProfileStore, String>),
@@ -162,6 +166,9 @@ struct NetdApp {
     sub_filter: String,
     sort_by_latency: bool,
     hide_timeout: bool,
+    only_active_conns: bool,
+    lan_ip: Option<String>,
+    node_search_id: text_input::Id,
     exit_probe: Option<ExitProbeResult>,
     speed_result: Option<SpeedTestResult>,
     sysproxy_input: String,
@@ -193,10 +200,12 @@ impl NetdApp {
         let git_proxy = backend::git_proxy_status();
         let show_import = store.nodes.is_empty();
 
+        let initial_theme = if store.routing.theme.as_deref() == Some("light") { AppTheme::Light } else { AppTheme::Dark };
+        let lan_ip = backend::detect_lan_ipv4();
         let app = Self {
             page: Page::Home,
             activity_tab: ActivityTab::Connections,
-            theme: AppTheme::Dark,
+            theme: initial_theme,
             diag: None,
             store,
             env_status,
@@ -228,6 +237,9 @@ impl NetdApp {
             sub_filter: "all".to_owned(),
             sort_by_latency: false,
             hide_timeout: false,
+            only_active_conns: false,
+            lan_ip,
+            node_search_id: text_input::Id::unique(),
             exit_probe: None,
             speed_result: None,
             sysproxy_input: "127.0.0.1:10808".to_owned(),
@@ -298,6 +310,23 @@ impl NetdApp {
         let win_events = event::listen_with(|ev, _status, id| match ev {
             iced::Event::Window(window::Event::CloseRequested) => Some(Message::WindowCloseRequested(id)),
             iced::Event::Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
+            iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                if modifiers.control() && !modifiers.alt() {
+                    match key.as_ref() {
+                        keyboard::Key::Character("k") | keyboard::Key::Character("K") => Some(Message::FocusNodeSearch),
+                        keyboard::Key::Character("1") => Some(Message::SwitchPage(Page::Home)),
+                        keyboard::Key::Character("2") => Some(Message::SwitchPage(Page::Nodes)),
+                        keyboard::Key::Character("3") => Some(Message::SwitchPage(Page::Activity)),
+                        keyboard::Key::Character("4") => Some(Message::SwitchPage(Page::Settings)),
+                        keyboard::Key::Character("c") | keyboard::Key::Character("C") if modifiers.shift() => {
+                            Some(Message::TogglePower)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }
             _ => None,
         });
         Subscription::batch([diag_tick, tray_tick, win_events])
@@ -543,8 +572,67 @@ impl NetdApp {
                 }
                 Task::none()
             }
+            Message::ToggleAllowLan => {
+                self.store.routing.allow_lan = !self.store.routing.allow_lan;
+                self.lan_ip = backend::detect_lan_ipv4();
+                let r = self.store.routing.clone();
+                Task::perform(backend::apply_routing_now(r), Message::RoutingApplied)
+            }
+            Message::ToggleOnlyActiveConns => {
+                self.only_active_conns = !self.only_active_conns;
+                Task::none()
+            }
+            Message::FocusNodeSearch => {
+                self.page = Page::Nodes;
+                text_input::focus(self.node_search_id.clone())
+            }
+            Message::ApplyDomainPreset(preset) => {
+                let domains: &[&str] = match preset {
+                    "ai" => &[
+                        "domain:openai.com",
+                        "domain:chatgpt.com",
+                        "domain:anthropic.com",
+                        "domain:claude.ai",
+                        "domain:gemini.google.com",
+                    ],
+                    "dev" => &[
+                        "domain:github.com",
+                        "domain:githubusercontent.com",
+                        "domain:npmjs.org",
+                        "domain:crates.io",
+                        "domain:huggingface.co",
+                    ],
+                    "media" => &[
+                        "domain:youtube.com",
+                        "domain:googlevideo.com",
+                        "domain:netflix.com",
+                        "domain:spotify.com",
+                    ],
+                    _ => &[],
+                };
+                let all_present = domains
+                    .iter()
+                    .all(|d| self.store.routing.proxy_domains.iter().any(|x| x == d));
+                if all_present {
+                    self.store.routing.proxy_domains.retain(|x| !domains.contains(&x.as_str()));
+                } else {
+                    for d in domains {
+                        if !self.store.routing.proxy_domains.iter().any(|x| x == d) {
+                            self.store.routing.proxy_domains.push((*d).to_owned());
+                        }
+                    }
+                }
+                self.proxy_domains_input = self.store.routing.proxy_domains.join(", ");
+                let r = self.store.routing.clone();
+                Task::perform(backend::apply_routing_now(r), Message::RoutingApplied)
+            }
             Message::SetTheme(t) => {
                 self.theme = t;
+                self.store.routing.theme = Some(match t {
+                    AppTheme::Dark => "dark".to_owned(),
+                    AppTheme::Light => "light".to_owned(),
+                });
+                let _ = backend::save_routing_prefs(self.store.routing.clone());
                 Task::none()
             }
             Message::RoutingApplied(res) => {
@@ -1521,7 +1609,8 @@ impl NetdApp {
 
         // Search & Protocol Filter + Latency Sort / Hide Timeout
         let mut proto_row = row![
-            text_input("搜索节点名称或服务器地址…", &self.node_search)
+            text_input("搜索节点名称或服务器地址… (Ctrl+K)", &self.node_search)
+                .id(self.node_search_id.clone())
                 .on_input(Message::NodeSearchChanged)
                 .padding(8)
                 .style(input_style(p))
@@ -1734,6 +1823,10 @@ impl NetdApp {
                     .padding([6, 12])
                     .style(seg_btn_style(p, self.activity_tab == ActivityTab::Logs))
                     .on_press(Message::SwitchActivityTab(ActivityTab::Logs)),
+                button(text("仅看活跃").size(12))
+                    .padding([6, 10])
+                    .style(pill_btn_style(p, self.only_active_conns))
+                    .on_press(Message::ToggleOnlyActiveConns),
                 button(text("刷新").size(12))
                     .padding([6, 12])
                     .style(secondary_btn_style(p))
@@ -1755,6 +1848,9 @@ impl NetdApp {
             let mut list = column![].spacing(6);
             let mut count = 0;
             for c in self.conns.iter().rev() {
+                if self.only_active_conns && !c.active {
+                    continue;
+                }
                 if !q.is_empty() && !format!("{} {}", c.protocol, c.destination).to_ascii_lowercase().contains(&q) {
                     continue;
                 }
@@ -1870,6 +1966,24 @@ impl NetdApp {
                         .padding([6, 14])
                         .style(toggle_pill_style(p, self.store.routing.auto_bypass_lan))
                         .on_press(Message::ToggleBypassLan),
+                ]
+                .align_y(Alignment::Center),
+                row![
+                    column![
+                        text("局域网共享代理（LAN Sharing）").size(14).color(p.text),
+                        text(if self.store.routing.allow_lan {
+                            format!("已开放给同 Wi-Fi 设备连接：{}:10808", self.lan_ip.as_deref().unwrap_or("0.0.0.0"))
+                        } else {
+                            "开启后允许同局域网的手机、平板或游戏机连接本机代理端口".to_owned()
+                        })
+                        .size(12)
+                        .color(p.text_muted),
+                    ]
+                    .width(Length::Fill),
+                    button(text(if self.store.routing.allow_lan { "已开启" } else { "已关闭" }).size(12))
+                        .padding([6, 14])
+                        .style(toggle_pill_style(p, self.store.routing.allow_lan))
+                        .on_press(Message::ToggleAllowLan),
                 ]
                 .align_y(Alignment::Center),
                 row![
@@ -2015,6 +2129,23 @@ impl NetdApp {
         let domains_card = container(
             column![
                 text("自定义分流域名").size(13).color(p.text_secondary),
+                row![
+                    text("常用场景一键预设：").size(12).color(p.text_muted),
+                    button(text("+ AI 服务代理").size(11))
+                        .padding([4, 10])
+                        .style(pill_btn_style(p, self.store.routing.proxy_domains.iter().any(|x| x == "domain:openai.com")))
+                        .on_press(Message::ApplyDomainPreset("ai")),
+                    button(text("+ 开发者代理").size(11))
+                        .padding([4, 10])
+                        .style(pill_btn_style(p, self.store.routing.proxy_domains.iter().any(|x| x == "domain:github.com")))
+                        .on_press(Message::ApplyDomainPreset("dev")),
+                    button(text("+ 流媒体代理").size(11))
+                        .padding([4, 10])
+                        .style(pill_btn_style(p, self.store.routing.proxy_domains.iter().any(|x| x == "domain:youtube.com")))
+                        .on_press(Message::ApplyDomainPreset("media")),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
                 text("直连域名（逗号分隔）").size(12).color(p.text_muted),
                 text_input("example.cn, internal.corp", &self.direct_domains_input)
                     .on_input(Message::DirectDomainsChanged)
@@ -2128,6 +2259,7 @@ fn main() -> iced::Result {
             min_size: Some(Size::new(780.0, 540.0)),
             resizable: true,
             exit_on_close_request: false,
+            icon: backend::build_window_icon(),
             ..Default::default()
         });
 
