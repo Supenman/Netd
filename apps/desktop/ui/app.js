@@ -1,367 +1,875 @@
 const invoke = window.__TAURI__?.core?.invoke;
 
-const phaseBadge = document.getElementById("phase-badge");
-const uptimeEl = document.getElementById("uptime");
-const bypassesEl = document.getElementById("bypasses");
-const journalEl = document.getElementById("journal");
-const strictDnsEl = document.getElementById("strict-dns");
-const restartsEl = document.getElementById("restarts");
-const sysproxyStateEl = document.getElementById("sysproxy-state");
-const engineSessionsEl = document.getElementById("engine-sessions");
-const txTotalEl = document.getElementById("tx-total");
-const rxTotalEl = document.getElementById("rx-total");
-const sysproxyDetailEl = document.getElementById("sysproxy-detail");
-const sysproxyInput = document.getElementById("sysproxy-input");
-const uwpDetailEl = document.getElementById("uwp-detail");
-const messageEl = document.getElementById("message");
-const nodeListEl = document.getElementById("node-list");
-const connListEl = document.getElementById("conn-list");
-const logListEl = document.getElementById("log-list");
-const directDomainsEl = document.getElementById("direct-domains");
-const proxyDomainsEl = document.getElementById("proxy-domains");
-const subInput = document.getElementById("sub-input");
-const subUrlInput = document.getElementById("sub-url-input");
-const chkAutostart = document.getElementById("chk-autostart");
-const cfgStrictDns = document.getElementById("cfg-strict-dns");
-const cfgExitLock = document.getElementById("cfg-exit-lock");
-const cfgBypassLan = document.getElementById("cfg-bypass-lan");
-const cfgBypassCn = document.getElementById("cfg-bypass-cn");
+const state = {
+  page: "home",
+  activityTab: "conns",
+  phase: "offline",
+  store: { active_id: null, nodes: [], subscriptions: [], routing: { strict_dns: true, exit_lock: false, auto_bypass_lan: true, bypass_cn: true, direct_domains: [], proxy_domains: [] } },
+  latencies: new Map(), // id -> number | "timeout"
+  protoFilter: "all",
+  nodeSearch: "",
+  actSearch: "",
+  conns: [],
+  logs: [],
+  prevTraffic: null,
+  rxHistory: new Array(48).fill(0),
+  txHistory: new Array(48).fill(0),
+  busyPower: false,
+  switchingId: null,
+};
 
-let activeTab = "overview";
-let prevTraffic = null;
+const $ = (id) => document.getElementById(id);
 
-document.querySelectorAll(".tab").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    activeTab = btn.dataset.tab;
-    document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b === btn));
-    document.querySelectorAll(".tab-pane").forEach((p) => p.classList.toggle("active", p.id === `tab-${activeTab}`));
-    if (activeTab === "profiles") loadProfiles();
-    if (activeTab === "connections") { refreshConnections(); refreshLogs(); }
-  });
-});
+function showToast(msg, kind = "info") {
+  const container = $("toast-container");
+  const el = document.createElement("div");
+  el.className = `toast toast-${kind}`;
+  el.textContent = msg;
+  container.appendChild(el);
+  setTimeout(() => {
+    el.style.opacity = "0";
+    el.style.transition = "opacity 0.2s ease";
+    setTimeout(() => el.remove(), 220);
+  }, 3200);
+}
 
 function formatBytes(n) {
-  const units = ["B", "KB", "MB", "GB"];
-  let val = Number(n || 0);
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let val = Math.max(0, Number(n || 0));
   let idx = 0;
-  while (val >= 1024 && idx < units.length - 1) { val /= 1024; idx += 1; }
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
   return `${val >= 10 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
 }
 
-function renderPhase(phase) {
-  phaseBadge.textContent = phase;
-  phaseBadge.className = "badge " + (
-    phase === "active" ? "badge-active" :
-    phase === "idle" ? "badge-idle" :
-    phase === "offline" ? "badge-offline" : "badge-busy"
-  );
+function formatUptime(secs) {
+  const s = Math.max(0, Math.floor(Number(secs || 0)));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  const pad = (v) => String(v).padStart(2, "0");
+  return h > 0 ? `${pad(h)}:${pad(m)}:${pad(rem)}` : `${pad(m)}:${pad(rem)}`;
 }
 
-function renderSysProxy(sp) {
-  sysproxyStateEl.textContent = sp.enabled ? "开" : "关";
-  sysproxyDetailEl.textContent = sp.journal_active
-    ? `已由 Netd 接管：${sp.server ?? "-"}`
-    : sp.enabled ? `外部代理生效中：${sp.server ?? "-"}` : "未接管当前用户系统代理";
+function protoLabel(proto) {
+  const map = { vless: "VLESS", trojan: "Trojan", shadowsocks: "SS", socks5: "SOCKS5" };
+  return map[proto] || String(proto || "-").toUpperCase();
 }
 
-function renderUwp(u) {
-  uwpDetailEl.textContent = `UWP 回环豁免：${u.currently_exempt}/${u.total_containers}（Netd 新增 ${u.added_by_netd}）`;
+function switchPage(page) {
+  state.page = page;
+  document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.page === page));
+  document.querySelectorAll(".page").forEach((p) => p.classList.toggle("active", p.id === `page-${page}`));
+  if (page === "nodes") loadProfiles();
+  if (page === "activity") refreshActivity();
+  if (page === "settings") refreshSettings();
 }
 
-async function refresh() {
-  if (!invoke) { renderPhase("offline"); return; }
-  try {
-    const diag = await invoke("netd_diagnostics");
-    renderPhase(diag.phase);
-    uptimeEl.textContent = `${diag.uptime_secs}s`;
-    bypassesEl.textContent = String(diag.bypass_routes);
-    journalEl.textContent = String(diag.pending_journal_changes);
-    strictDnsEl.textContent = diag.strict_dns ? "开" : "关";
-    restartsEl.textContent = String(diag.sidecar_restarts ?? 0);
-    engineSessionsEl.textContent = `${diag.engine || "-"} (${diag.active_sessions ?? 0})`;
-    const now = Date.now();
-    let txSpeed = "";
-    let rxSpeed = "";
-    if (prevTraffic && now > prevTraffic.ts && diag.tx_bytes >= prevTraffic.tx && diag.rx_bytes >= prevTraffic.rx) {
-      const dt = (now - prevTraffic.ts) / 1000;
-      txSpeed = ` (${formatBytes((diag.tx_bytes - prevTraffic.tx) / dt)}/s)`;
-      rxSpeed = ` (${formatBytes((diag.rx_bytes - prevTraffic.rx) / dt)}/s)`;
-    }
-    prevTraffic = { ts: now, tx: diag.tx_bytes, rx: diag.rx_bytes };
-    txTotalEl.textContent = formatBytes(diag.tx_bytes) + txSpeed;
-    rxTotalEl.textContent = formatBytes(diag.rx_bytes) + rxSpeed;
-    messageEl.textContent = diag.last_error || "NetdService 正常在线";
-  } catch (error) {
-    renderPhase("offline");
-    messageEl.textContent = String(error);
+document.querySelectorAll(".nav-item").forEach((btn) => {
+  btn.addEventListener("click", () => switchPage(btn.dataset.page));
+});
+
+$("btn-go-nodes").addEventListener("click", () => switchPage("nodes"));
+
+// --- Sparkline Renderer ---
+function renderSparkline() {
+  const w = 640;
+  const h = 120;
+  const padTop = 12;
+  const padBot = 6;
+  const maxVal = Math.max(1024, ...state.rxHistory, ...state.txHistory);
+  $("spark-scale").textContent = `${formatBytes(maxVal)}/s`;
+
+  const buildPath = (arr) => {
+    const step = w / (arr.length - 1);
+    const pts = arr.map((v, i) => {
+      const x = (i * step).toFixed(1);
+      const y = (h - padBot - (v / maxVal) * (h - padTop - padBot)).toFixed(1);
+      return `${x},${y}`;
+    });
+    const line = `M ${pts.join(" L ")}`;
+    const area = `${line} L ${w},${h} L 0,${h} Z`;
+    return { line, area };
+  };
+
+  const rx = buildPath(state.rxHistory);
+  const tx = buildPath(state.txHistory);
+  $("line-rx").setAttribute("d", rx.line);
+  $("area-rx").setAttribute("d", rx.area);
+  $("line-tx").setAttribute("d", tx.line);
+  $("area-tx").setAttribute("d", tx.area);
+}
+
+// --- Phase & Home Rendering ---
+function renderPhase(diag) {
+  const phase = diag ? diag.phase : "offline";
+  state.phase = phase;
+
+  const powerBtn = $("power-btn");
+  const heroCard = $("hero-card");
+  const dot = $("sidebar-dot");
+  const sideLabel = $("sidebar-status-text");
+
+  powerBtn.classList.remove("state-active", "state-busy");
+  heroCard.classList.toggle("is-active", phase === "active");
+  dot.className = "status-dot";
+
+  if (phase === "active") {
+    powerBtn.classList.add("state-active");
+    dot.classList.add("dot-active");
+    sideLabel.textContent = "隧道运行中";
+    $("hero-state-title").textContent = "已连接 · 系统级保护中";
+    $("hero-state-sub").textContent = diag?.last_error || "所有流量已通过 Wintun 安全转发";
+    $("chip-uptime").textContent = `已运行 ${formatUptime(diag?.uptime_secs)}`;
+    $("chip-engine").textContent = diag?.engine ? `引擎 ${diag.engine}` : "TUN";
+  } else if (phase === "preparing" || phase === "restoring") {
+    powerBtn.classList.add("state-busy");
+    dot.classList.add("dot-busy");
+    sideLabel.textContent = phase === "preparing" ? "正在启动…" : "正在断开…";
+    $("hero-state-title").textContent = phase === "preparing" ? "正在建立 TUN 隧道…" : "正在还原系统路由…";
+    $("hero-state-sub").textContent = "请稍候片刻";
+    $("chip-uptime").textContent = "处理中";
+  } else if (phase === "idle") {
+    dot.classList.add("dot-idle");
+    sideLabel.textContent = "服务就绪 · 未连接";
+    $("hero-state-title").textContent = "未连接";
+    $("hero-state-sub").textContent = diag?.last_error || "点击左侧按钮一键开启系统级 TUN 隧道";
+    $("chip-uptime").textContent = "待机";
+    $("chip-engine").textContent = "TUN 就绪";
+  } else {
+    dot.classList.add("dot-offline");
+    sideLabel.textContent = "守护服务离线";
+    $("hero-state-title").textContent = "服务离线";
+    $("hero-state-sub").textContent = "请确认 NetdService 已在 Windows 服务中启动";
+    $("chip-uptime").textContent = "离线";
+    $("chip-engine").textContent = "-";
   }
-  try { renderSysProxy(await invoke("sysproxy_status")); } catch {}
-  if (activeTab === "connections") refreshConnections();
 }
 
-async function refreshConnections() {
-  if (!invoke) return;
+function renderActiveNodeSummary() {
+  const active = state.store.nodes.find((n) => n.id === state.store.active_id);
+  const protoEl = $("home-node-proto");
+  const latEl = $("home-node-latency");
+  if (!active) {
+    $("home-node-name").textContent = "尚未选择节点";
+    $("home-node-meta").textContent = "前往“节点”页导入 Clash YAML 或订阅链接";
+    protoEl.classList.add("hidden");
+    latEl.classList.add("hidden");
+    return;
+  }
+  $("home-node-name").textContent = active.name;
+  $("home-node-meta").textContent = `${active.host}:${active.port}`;
+  protoEl.textContent = protoLabel(active.protocol);
+  protoEl.classList.remove("hidden");
+
+  const lat = state.latencies.get(active.id);
+  if (lat !== undefined) {
+    latEl.classList.remove("hidden", "latency-good", "latency-warn", "latency-bad");
+    if (lat === "timeout") {
+      latEl.textContent = "超时";
+      latEl.classList.add("latency-bad");
+    } else {
+      latEl.textContent = `${lat} ms`;
+      latEl.classList.add(lat < 130 ? "latency-good" : lat < 280 ? "latency-warn" : "latency-bad");
+    }
+  } else {
+    latEl.classList.add("hidden");
+  }
+}
+
+function renderRoutingControls() {
+  const r = state.store.routing || {};
+  $("mode-bypass-cn").classList.toggle("active", Boolean(r.bypass_cn));
+  $("mode-global").classList.toggle("active", !r.bypass_cn);
+  $("pill-strict-dns").classList.toggle("active", Boolean(r.strict_dns));
+  $("pill-strict-dns").setAttribute("aria-pressed", String(Boolean(r.strict_dns)));
+  $("pill-exit-lock").classList.toggle("active", Boolean(r.exit_lock));
+  $("pill-exit-lock").setAttribute("aria-pressed", String(Boolean(r.exit_lock)));
+  $("chk-bypass-lan").checked = Boolean(r.auto_bypass_lan);
+  $("direct-domains").value = (r.direct_domains || []).join(", ");
+  $("proxy-domains").value = (r.proxy_domains || []).join(", ");
+}
+
+// --- Power Button ---
+$("power-btn").addEventListener("click", async () => {
+  if (!invoke || state.busyPower) return;
+  if (state.phase === "offline") {
+    showToast("守护服务离线，无法启动隧道", "error");
+    return;
+  }
+  state.busyPower = true;
   try {
-    const conns = await invoke("netd_connections");
-    if (!conns.length) {
-      connListEl.innerHTML = '<div class="subtext">暂无连接记录</div>';
-      return;
+    if (state.phase === "active") {
+      await invoke("netd_stop");
+      showToast("隧道已断开，系统路由已还原", "info");
+    } else {
+      await invoke("netd_start");
+      showToast("系统级 TUN 隧道已启动", "success");
     }
-    connListEl.innerHTML = "";
-    for (const c of conns.slice().reverse()) {
-      const div = document.createElement("div");
-      div.className = "conn-item";
-      div.textContent = `[${c.protocol.toUpperCase()}] ${c.destination}  ${c.active ? "●" : "○"}  ↑${formatBytes(c.tx_bytes)} ↓${formatBytes(c.rx_bytes)}`;
-      connListEl.appendChild(div);
+    await refreshDiagnostics();
+  } catch (err) {
+    showToast(String(err), "error");
+  } finally {
+    state.busyPower = false;
+  }
+});
+
+// --- Quick Routing Mode & Protection Toggles (Zero-UAC Live Apply) ---
+async function applyRoutingPatch(patch) {
+  if (!invoke) return;
+  const r = { ...state.store.routing, ...patch };
+  state.store.routing = r;
+  renderRoutingControls();
+  try {
+    const res = await invoke("routing_apply_now", {
+      strictDns: Boolean(r.strict_dns),
+      exitLock: Boolean(r.exit_lock),
+      autoBypassLan: Boolean(r.auto_bypass_lan),
+      bypassCn: Boolean(r.bypass_cn),
+    });
+    showToast(res === "saved" ? "分流偏好已保存" : "分流策略已实时生效（免 UAC）", "success");
+    refreshDiagnostics();
+  } catch (err) {
+    showToast(`应用策略失败：${err}`, "error");
+  }
+}
+
+$("mode-bypass-cn").addEventListener("click", () => {
+  if (!state.store.routing.bypass_cn) applyRoutingPatch({ bypass_cn: true });
+});
+
+$("mode-global").addEventListener("click", () => {
+  if (state.store.routing.bypass_cn) applyRoutingPatch({ bypass_cn: false });
+});
+
+$("pill-strict-dns").addEventListener("click", () => {
+  applyRoutingPatch({ strict_dns: !state.store.routing.strict_dns });
+});
+
+$("pill-exit-lock").addEventListener("click", () => {
+  applyRoutingPatch({ exit_lock: !state.store.routing.exit_lock });
+});
+
+$("chk-bypass-lan").addEventListener("change", () => {
+  applyRoutingPatch({ auto_bypass_lan: $("chk-bypass-lan").checked });
+});
+
+// --- Nodes Page ---
+$("btn-toggle-import").addEventListener("click", () => {
+  $("import-panel").classList.toggle("hidden");
+});
+
+$("node-search").addEventListener("input", (e) => {
+  state.nodeSearch = e.target.value.trim().toLowerCase();
+  renderNodeGrid();
+});
+
+$("proto-filters").addEventListener("click", (e) => {
+  const btn = e.target.closest(".filter-pill");
+  if (!btn) return;
+  state.protoFilter = btn.dataset.proto;
+  document.querySelectorAll("#proto-filters .filter-pill").forEach((b) => b.classList.toggle("active", b === btn));
+  renderNodeGrid();
+});
+
+function renderSubscriptions() {
+  const subs = state.store.subscriptions || [];
+  const strip = $("subs-strip");
+  const chips = $("subs-chips");
+  if (!subs.length) {
+    strip.classList.add("hidden");
+    return;
+  }
+  strip.classList.remove("hidden");
+  chips.innerHTML = "";
+  for (const s of subs) {
+    const chip = document.createElement("span");
+    chip.className = "sub-chip";
+    const label = document.createElement("span");
+    label.textContent = s.name || s.url;
+    const del = document.createElement("button");
+    del.className = "sub-chip-del";
+    del.title = "移除此订阅";
+    del.textContent = "×";
+    del.onclick = async () => {
+      try {
+        state.store = await invoke("subscription_remove", { id: s.id });
+        renderSubscriptions();
+        showToast("已移除订阅源", "info");
+      } catch (err) {
+        showToast(String(err), "error");
+      }
+    };
+    chip.append(label, del);
+    chips.appendChild(chip);
+  }
+}
+
+function renderNodeGrid() {
+  const grid = $("node-grid");
+  const nodes = state.store.nodes || [];
+  $("nav-node-count").textContent = String(nodes.length);
+
+  if (!nodes.length) {
+    $("import-panel").classList.remove("hidden");
+    grid.innerHTML = `
+      <div class="empty-state">
+        <div class="empty-state-title">还没有任何节点</div>
+        <div>在上方粘贴订阅链接或 Clash YAML / 节点链接，导入后点击卡片即可零弹窗切换。</div>
+      </div>`;
+    return;
+  }
+
+  const filtered = nodes.filter((n) => {
+    if (state.protoFilter !== "all" && n.protocol !== state.protoFilter) return false;
+    if (state.nodeSearch) {
+      const hay = `${n.name} ${n.host} ${n.port} ${n.protocol}`.toLowerCase();
+      if (!hay.includes(state.nodeSearch)) return false;
     }
-  } catch (error) {
-    connListEl.textContent = String(error);
+    return true;
+  });
+
+  if (!filtered.length) {
+    grid.innerHTML = `
+      <div class="empty-state">
+        <div class="empty-state-title">没有匹配的节点</div>
+        <div>尝试清空搜索关键字或切换协议筛选条件。</div>
+      </div>`;
+    return;
+  }
+
+  grid.innerHTML = "";
+  for (const node of filtered) {
+    const isActive = state.store.active_id === node.id;
+    const isSwitching = state.switchingId === node.id;
+    const card = document.createElement("div");
+    card.className = "node-card" + (isActive ? " active" : "") + (isSwitching ? " switching" : "");
+
+    const top = document.createElement("div");
+    top.className = "node-card-top";
+    const name = document.createElement("div");
+    name.className = "node-name";
+    name.textContent = node.name;
+    top.appendChild(name);
+    if (isSwitching) {
+      const tag = document.createElement("span");
+      tag.className = "node-active-tag";
+      tag.textContent = "切换中…";
+      top.appendChild(tag);
+    } else if (isActive) {
+      const tag = document.createElement("span");
+      tag.className = "node-active-tag";
+      tag.textContent = "当前";
+      top.appendChild(tag);
+    }
+
+    const host = document.createElement("div");
+    host.className = "node-host mono";
+    host.textContent = `${node.host}:${node.port}`;
+
+    const foot = document.createElement("div");
+    foot.className = "node-card-foot";
+
+    const proto = document.createElement("span");
+    proto.className = "proto-tag";
+    proto.textContent = protoLabel(node.protocol);
+
+    const actions = document.createElement("div");
+    actions.className = "node-actions";
+
+    const latBtn = document.createElement("button");
+    latBtn.className = "latency-badge";
+    const lat = state.latencies.get(node.id);
+    if (lat === undefined) {
+      latBtn.textContent = "测速";
+    } else if (lat === "timeout") {
+      latBtn.textContent = "超时";
+      latBtn.classList.add("latency-bad");
+    } else {
+      latBtn.textContent = `${lat} ms`;
+      latBtn.classList.add(lat < 130 ? "latency-good" : lat < 280 ? "latency-warn" : "latency-bad");
+    }
+    latBtn.onclick = async (ev) => {
+      ev.stopPropagation();
+      latBtn.textContent = "…";
+      try {
+        const ms = await invoke("profile_ping", { host: node.host, port: node.port });
+        state.latencies.set(node.id, ms);
+      } catch {
+        state.latencies.set(node.id, "timeout");
+      }
+      renderNodeGrid();
+      renderActiveNodeSummary();
+    };
+
+    const delBtn = document.createElement("button");
+    delBtn.className = "node-del-btn";
+    delBtn.title = "删除节点";
+    delBtn.textContent = "×";
+    delBtn.onclick = async (ev) => {
+      ev.stopPropagation();
+      try {
+        state.store = await invoke("profile_remove", { id: node.id });
+        renderNodeGrid();
+        renderActiveNodeSummary();
+      } catch (err) {
+        showToast(String(err), "error");
+      }
+    };
+
+    actions.append(latBtn, delBtn);
+    foot.append(proto, actions);
+    card.append(top, host, foot);
+
+    card.onclick = () => switchNodeNow(node);
+    grid.appendChild(card);
+  }
+}
+
+async function switchNodeNow(node) {
+  if (!invoke || state.switchingId) return;
+  state.switchingId = node.id;
+  renderNodeGrid();
+  try {
+    const r = state.store.routing || {};
+    await invoke("profile_switch_now", {
+      id: node.id,
+      strictDns: Boolean(r.strict_dns),
+      exitLock: Boolean(r.exit_lock),
+      autoBypassLan: Boolean(r.auto_bypass_lan),
+      bypassCn: Boolean(r.bypass_cn),
+    });
+    state.store.active_id = node.id;
+    showToast(`已切换到 ${node.name}（免 UAC 生效）`, "success");
+    refreshDiagnostics();
+  } catch (err) {
+    showToast(`切换失败：${err}`, "error");
+  } finally {
+    state.switchingId = null;
+    renderNodeGrid();
+    renderActiveNodeSummary();
   }
 }
 
 async function loadProfiles() {
   if (!invoke) return;
   try {
-    const store = await invoke("profiles_list");
-    if (store.routing) {
-      cfgStrictDns.checked = Boolean(store.routing.strict_dns);
-      cfgExitLock.checked = Boolean(store.routing.exit_lock);
-      cfgBypassLan.checked = Boolean(store.routing.auto_bypass_lan);
-      cfgBypassCn.checked = Boolean(store.routing.bypass_cn);
-      directDomainsEl.value = (store.routing.direct_domains || []).join(", ");
-      proxyDomainsEl.value = (store.routing.proxy_domains || []).join(", ");
-    }
-    renderProfiles(store);
-  } catch (error) {
-    messageEl.textContent = String(error);
+    state.store = await invoke("profiles_list");
+    renderRoutingControls();
+    renderSubscriptions();
+    renderNodeGrid();
+    renderActiveNodeSummary();
+  } catch (err) {
+    showToast(String(err), "error");
   }
 }
 
-function renderProfiles(store) {
-  if (!store.nodes || !store.nodes.length) {
-    nodeListEl.innerHTML = '<div class="subtext">暂无节点，请在上方粘贴链接导入。</div>';
-    return;
-  }
-  nodeListEl.innerHTML = "";
-  for (const node of store.nodes) {
-    const row = document.createElement("div");
-    row.className = "node-item" + (store.active_id === node.id ? " active" : "");
-    const info = document.createElement("div");
-    info.textContent = `${node.name} (${node.protocol} · ${node.host}:${node.port})`;
-    const btns = document.createElement("div");
-    btns.className = "row";
-
-    const pingBtn = document.createElement("button");
-    pingBtn.className = "btn btn-sm";
-    pingBtn.textContent = "测速";
-    pingBtn.onclick = async () => {
-      pingBtn.textContent = "...";
-      try {
-        const ms = await invoke("profile_ping", { host: node.host, port: node.port });
-        pingBtn.textContent = `${ms}ms`;
-      } catch {
-        pingBtn.textContent = "超时";
-      }
-    };
-
-    const useBtn = document.createElement("button");
-    useBtn.className = "btn btn-sm btn-primary";
-    useBtn.textContent = "选用";
-    useBtn.onclick = async () => {
-      try {
-        const saved = await invoke("profile_select_and_export", {
-          id: node.id,
-          strictDns: cfgStrictDns.checked,
-          exitLock: cfgExitLock.checked,
-          autoBypassLan: cfgBypassLan.checked,
-          bypassCn: cfgBypassCn.checked,
-        });
-        messageEl.textContent = `已生成配置草稿 ${saved}（管理员运行 apply-config.ps1 即可生效）`;
-        loadProfiles();
-      } catch (error) {
-        messageEl.textContent = String(error);
-      }
-    };
-
-    const delBtn = document.createElement("button");
-    delBtn.className = "btn btn-sm";
-    delBtn.textContent = "删";
-    delBtn.onclick = async () => {
-      try { renderProfiles(await invoke("profile_remove", { id: node.id })); } catch (e) { messageEl.textContent = String(e); }
-    };
-    btns.append(pingBtn, useBtn, delBtn);
-    row.append(info, btns);
-    nodeListEl.appendChild(row);
-  }
-}
-
-document.getElementById("btn-start").onclick = () => invoke?.("netd_start").then(refresh).catch((e) => (messageEl.textContent = String(e)));
-document.getElementById("btn-stop").onclick = () => invoke?.("netd_stop").then(refresh).catch((e) => (messageEl.textContent = String(e)));
-document.getElementById("btn-recover").onclick = () => invoke?.("netd_recover").then(refresh).catch((e) => (messageEl.textContent = String(e)));
-document.getElementById("btn-sp-enable").onclick = () => invoke?.("sysproxy_enable", { server: sysproxyInput.value, bypass: null }).then(renderSysProxy).catch((e) => (messageEl.textContent = String(e)));
-document.getElementById("btn-sp-disable").onclick = () => invoke?.("sysproxy_disable").then(renderSysProxy).catch((e) => (messageEl.textContent = String(e)));
-document.getElementById("btn-uwp-exempt").onclick = () => invoke?.("uwp_exempt").then(renderUwp).catch((e) => (messageEl.textContent = String(e)));
-document.getElementById("btn-uwp-restore").onclick = () => invoke?.("uwp_restore").then(renderUwp).catch((e) => (messageEl.textContent = String(e)));
-document.getElementById("btn-import-sub").onclick = async () => {
+$("btn-fetch-sub").addEventListener("click", async () => {
   if (!invoke) return;
-  try {
-    const store = await invoke("profiles_import", { text: subInput.value });
-    subInput.value = "";
-    renderProfiles(store);
-    messageEl.textContent = `导入成功，当前共 ${store.nodes.length} 个节点`;
-  } catch (error) {
-    messageEl.textContent = String(error);
-  }
-};
-
-document.getElementById("btn-apply-elevated").onclick = () => invoke?.("apply_draft_elevated").then((m) => { messageEl.textContent = m; refresh(); }).catch((e) => (messageEl.textContent = String(e)));
-
-refresh();
-invoke?.("uwp_status").then(renderUwp).catch(() => {});
-setInterval(refresh, 1500);
-
-document.getElementById("btn-fetch-sub").onclick = async () => {
-  if (!invoke) return;
-  const url = subUrlInput.value.trim();
+  const url = $("sub-url-input").value.trim();
   if (!url) return;
-  messageEl.textContent = "正在拉取订阅...";
+  const btn = $("btn-fetch-sub");
+  btn.disabled = true;
+  btn.textContent = "拉取中…";
   try {
-    const store = await invoke("profiles_import_url", { url });
-    renderProfiles(store);
-    messageEl.textContent = `订阅拉取成功，当前共 ${store.nodes.length} 个节点`;
-  } catch (error) {
-    messageEl.textContent = String(error);
+    state.store = await invoke("profiles_import_url", { url });
+    $("sub-url-input").value = "";
+    $("import-panel").classList.add("hidden");
+    renderSubscriptions();
+    renderNodeGrid();
+    renderActiveNodeSummary();
+    showToast(`订阅导入成功，当前共 ${state.store.nodes.length} 个节点`, "success");
+  } catch (err) {
+    showToast(`拉取订阅失败：${err}`, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "拉取订阅";
   }
-};
+});
 
-document.getElementById("btn-ping-all").onclick = async () => {
+$("btn-import-text").addEventListener("click", async () => {
   if (!invoke) return;
-  messageEl.textContent = "正在并发测速并筛选最快节点...";
+  const text = $("sub-text-input").value.trim();
+  if (!text) return;
+  try {
+    state.store = await invoke("profiles_import", { text });
+    $("sub-text-input").value = "";
+    $("import-panel").classList.add("hidden");
+    renderNodeGrid();
+    renderActiveNodeSummary();
+    showToast(`解析成功，当前共 ${state.store.nodes.length} 个节点`, "success");
+  } catch (err) {
+    showToast(`解析失败：${err}`, "error");
+  }
+});
+
+$("btn-refresh-subs").addEventListener("click", async () => {
+  if (!invoke) return;
+  const btn = $("btn-refresh-subs");
+  btn.disabled = true;
+  btn.textContent = "刷新中…";
+  try {
+    state.store = await invoke("subscriptions_refresh_all");
+    renderSubscriptions();
+    renderNodeGrid();
+    renderActiveNodeSummary();
+    showToast(`全部订阅已更新（共 ${state.store.nodes.length} 个节点）`, "success");
+  } catch (err) {
+    showToast(String(err), "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "刷新全部订阅";
+  }
+});
+
+async function runPingAll(autoSelectFastest) {
+  if (!invoke) return;
+  const btn = autoSelectFastest ? $("btn-select-fastest") : $("btn-ping-all");
+  const prevText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "测速中…";
   try {
     const results = await invoke("profiles_ping_all");
-    const fastest = results.find((r) => r.latency_ms !== null && r.latency_ms !== undefined);
-    if (!fastest) {
-      messageEl.textContent = "全部节点测速超时或不可达";
-      return;
+    for (const r of results) {
+      state.latencies.set(r.id, r.latency_ms !== null && r.latency_ms !== undefined ? r.latency_ms : "timeout");
     }
-    const saved = await invoke("profile_select_and_export", {
-      id: fastest.id,
-      strictDns: cfgStrictDns.checked,
-      exitLock: cfgExitLock.checked,
-      autoBypassLan: cfgBypassLan.checked,
-      bypassCn: cfgBypassCn.checked,
-    });
-    messageEl.textContent = `已自动选中最快节点 (${fastest.latency_ms}ms) 并生成草稿 ${saved}`;
-    loadProfiles();
-  } catch (e) {
-    messageEl.textContent = String(e);
+    renderNodeGrid();
+    renderActiveNodeSummary();
+    if (autoSelectFastest) {
+      const fastest = results.find((r) => r.latency_ms !== null && r.latency_ms !== undefined);
+      if (!fastest) {
+        showToast("全部节点测速超时或不可达", "warn");
+      } else {
+        const node = state.store.nodes.find((n) => n.id === fastest.id);
+        if (node) {
+          await switchNodeNow(node);
+        }
+      }
+    } else {
+      showToast("全部节点测速完成", "info");
+    }
+  } catch (err) {
+    showToast(String(err), "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = prevText;
   }
-};
+}
 
-document.getElementById("btn-save-rules").onclick = async () => {
+$("btn-ping-all").addEventListener("click", () => runPingAll(false));
+$("btn-select-fastest").addEventListener("click", () => runPingAll(true));
+
+// --- Activity & Logs Page ---
+function switchActivityTab(tab) {
+  state.activityTab = tab;
+  $("act-tab-conns").classList.toggle("active", tab === "conns");
+  $("act-tab-logs").classList.toggle("active", tab === "logs");
+  $("conns-view").classList.toggle("hidden", tab !== "conns");
+  $("logs-view").classList.toggle("hidden", tab !== "logs");
+  refreshActivity();
+}
+
+$("act-tab-conns").addEventListener("click", () => switchActivityTab("conns"));
+$("act-tab-logs").addEventListener("click", () => switchActivityTab("logs"));
+$("btn-refresh-act").addEventListener("click", () => refreshActivity());
+$("act-search").addEventListener("input", (e) => {
+  state.actSearch = e.target.value.trim().toLowerCase();
+  renderConnections();
+  renderLogs();
+});
+
+function renderConnections() {
+  const tbody = $("conn-tbody");
+  const list = state.conns.slice().reverse().filter((c) => {
+    if (!state.actSearch) return true;
+    return `${c.protocol} ${c.destination}`.toLowerCase().includes(state.actSearch);
+  });
+  if (!list.length) {
+    tbody.innerHTML = `<tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:32px;">暂无匹配的连接记录</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = "";
+  for (const c of list) {
+    const tr = document.createElement("tr");
+    const protoClass = c.protocol.toLowerCase() === "udp" ? "proto-udp" : "proto-tcp";
+    tr.innerHTML = `
+      <td><span class="proto-tag ${protoClass}">${c.protocol.toUpperCase()}</span></td>
+      <td class="mono">${escapeHtml(c.destination)}</td>
+      <td>${c.active ? '<span style="color:#34d399;">● 活跃</span>' : '<span style="color:var(--text-muted);">○ 已关闭</span>'}</td>
+      <td class="mono" style="text-align:right;color:#60a5fa;">${formatBytes(c.tx_bytes)}</td>
+      <td class="mono" style="text-align:right;color:#34d399;">${formatBytes(c.rx_bytes)}</td>
+    `;
+    tbody.appendChild(tr);
+  }
+}
+
+function renderLogs() {
+  const box = $("log-list");
+  const list = state.logs.slice().reverse().filter((l) => {
+    if (!state.actSearch) return true;
+    return `${l.level} ${l.message}`.toLowerCase().includes(state.actSearch);
+  });
+  if (!list.length) {
+    box.innerHTML = `<div style="text-align:center;color:var(--text-muted);padding:28px;">暂无运行日志</div>`;
+    return;
+  }
+  box.innerHTML = "";
+  for (const l of list) {
+    const row = document.createElement("div");
+    row.className = "log-row";
+    const lvl = String(l.level || "INFO").toUpperCase();
+    const cls = lvl.includes("ERR") ? "log-error" : lvl.includes("WARN") ? "log-warn" : "log-info";
+    const lvlEl = document.createElement("span");
+    lvlEl.className = `log-lvl ${cls}`;
+    lvlEl.textContent = lvl;
+    const msgEl = document.createElement("span");
+    msgEl.textContent = l.message;
+    row.append(lvlEl, msgEl);
+    box.appendChild(row);
+  }
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/&/g, "&").replace(/</g, "<").replace(/>/g, ">").replace(/"/g, """);
+}
+
+async function refreshActivity() {
   if (!invoke) return;
-  const parseList = (s) => s.split(",").map((x) => x.trim()).filter(Boolean);
   try {
-    await invoke("routing_save", {
-      prefs: {
-        strict_dns: cfgStrictDns.checked,
-        exit_lock: cfgExitLock.checked,
-        auto_bypass_lan: cfgBypassLan.checked,
-        bypass_cn: cfgBypassCn.checked,
-        direct_domains: parseList(directDomainsEl.value),
-        proxy_domains: parseList(proxyDomainsEl.value),
-      },
-    });
-    messageEl.textContent = "自定义分流规则已保存";
-  } catch (e) {
-    messageEl.textContent = String(e);
+    if (state.activityTab === "conns") {
+      state.conns = await invoke("netd_connections");
+      renderConnections();
+    } else {
+      state.logs = await invoke("netd_logs");
+      renderLogs();
+    }
+  } catch {
+    // Daemon offline; silently handled by sidebar dot
   }
-};
+}
 
-chkAutostart.onchange = async () => {
-  if (!invoke) return;
-  try {
-    chkAutostart.checked = await invoke("autostart_set", { enabled: chkAutostart.checked });
-  } catch (error) {
-    messageEl.textContent = String(error);
-  }
-};
-invoke?.("autostart_status").then((v) => (chkAutostart.checked = Boolean(v))).catch(() => {});
+// --- Settings Page ---
+function renderSysProxy(sp) {
+  $("sysproxy-detail").textContent = sp.journal_active
+    ? `已由 Netd 接管：${sp.server ?? "-"}`
+    : sp.enabled
+      ? `外部代理生效中：${sp.server ?? "-"}`
+      : "未接管当前用户系统代理";
+}
 
-async function refreshEnv() {
+function renderUwp(u) {
+  $("uwp-detail").textContent = `已豁免 ${u.currently_exempt}/${u.total_containers} 个 UWP 容器（Netd 新增 ${u.added_by_netd}）`;
+}
+
+async function refreshEnvironment() {
   if (!invoke) return;
   try {
     const env = await invoke("environment_status");
-    const bar = document.getElementById("onboarding-bar");
-    const btnW = document.getElementById("btn-setup-wintun");
-    const btnX = document.getElementById("btn-setup-xray");
-    btnW.style.display = env.wintun_ready ? "none" : "";
-    btnX.style.display = env.xray_ready ? "none" : "";
-    bar.style.display = (!env.wintun_ready || !env.xray_ready) ? "flex" : "none";
+    const setPill = (id, label, ok) => {
+      const el = $(id);
+      el.textContent = `${label}：${ok ? "就绪" : "缺失"}`;
+      el.className = `env-pill ${ok ? "ok" : "missing"}`;
+    };
+    setPill("env-wintun", "Wintun", env.wintun_ready);
+    setPill("env-xray", "Xray", env.xray_ready);
+    setPill("env-config", "配置", env.config_ready);
+
+    const banner = $("setup-banner");
+    const needWintun = !env.wintun_ready;
+    const needXray = !env.xray_ready;
+    if (needWintun || needXray) {
+      banner.classList.remove("hidden");
+      $("banner-install-wintun").classList.toggle("hidden", !needWintun);
+      $("banner-install-xray").classList.toggle("hidden", !needXray);
+    } else {
+      banner.classList.add("hidden");
+    }
   } catch {}
 }
 
-document.getElementById("btn-setup-wintun").onclick = async () => {
-  messageEl.textContent = "正在提权安装官方 Wintun 0.14.1...";
-  try { messageEl.textContent = await invoke("setup_component_elevated", { component: "wintun" }); refreshEnv(); }
-  catch (e) { messageEl.textContent = String(e); }
-};
-
-document.getElementById("btn-setup-xray").onclick = async () => {
-  messageEl.textContent = "正在提权安装官方 Xray-core (MPL-2.0)...";
-  try { messageEl.textContent = await invoke("setup_component_elevated", { component: "xray" }); refreshEnv(); }
-  catch (e) { messageEl.textContent = String(e); }
-};
-
-document.getElementById("btn-refresh-subs").onclick = async () => {
-  messageEl.textContent = "正在刷新已保存的订阅...";
-  try {
-    const store = await invoke("subscriptions_refresh_all");
-    renderProfiles(store);
-    messageEl.textContent = `订阅已刷新，共 ${store.nodes.length} 个节点`;
-  } catch (e) { messageEl.textContent = String(e); }
-};
-
-document.getElementById("btn-export-bundle").onclick = async () => {
-  try {
-    const out = await invoke("export_support_bundle");
-    messageEl.textContent = `脱敏排障报告已导出至 ${out}`;
-  } catch (e) { messageEl.textContent = String(e); }
-};
-
-refreshEnv();
-
-async function refreshLogs() {
+async function refreshSettings() {
   if (!invoke) return;
-  try {
-    const logs = await invoke("netd_logs");
-    if (!logs.length) {
-      logListEl.innerHTML = '<div class="subtext">暂无告警日志</div>';
-      return;
-    }
-    logListEl.innerHTML = "";
-    for (const entry of logs.slice().reverse()) {
-      const div = document.createElement("div");
-      div.className = "conn-item";
-      div.textContent = `[${entry.level}] ${entry.message}`;
-      logListEl.appendChild(div);
-    }
-  } catch {}
+  refreshEnvironment();
+  try { $("chk-autostart").checked = await invoke("autostart_status"); } catch {}
+  try { renderSysProxy(await invoke("sysproxy_status")); } catch {}
+  try { renderUwp(await invoke("uwp_status")); } catch {}
 }
 
-document.getElementById("btn-check-update").onclick = async () => {
-  messageEl.textContent = "正在检查 GitHub 最新版本...";
+$("chk-autostart").addEventListener("change", async () => {
   try {
-    const info = await invoke("check_for_updates");
-    messageEl.textContent = info.update_available
-      ? `发现新版本 v${info.latest_version}（当前 v${info.current_version}）：${info.release_url}`
-      : `当前已是最新版本 v${info.current_version}`;
-  } catch (e) { messageEl.textContent = String(e); }
-};
+    const on = await invoke("autostart_set", { enabled: $("chk-autostart").checked });
+    showToast(on ? "已开启开机静默自启" : "已关闭开机自启", "info");
+  } catch (err) {
+    showToast(String(err), "error");
+  }
+});
 
-document.getElementById("btn-backup").onclick = async () => {
+$("btn-sp-enable").addEventListener("click", async () => {
+  try {
+    renderSysProxy(await invoke("sysproxy_enable", { server: $("sysproxy-input").value, bypass: null }));
+    showToast("已接管当前用户系统代理", "success");
+  } catch (err) { showToast(String(err), "error"); }
+});
+
+$("btn-sp-disable").addEventListener("click", async () => {
+  try {
+    renderSysProxy(await invoke("sysproxy_disable"));
+    showToast("已还原系统代理设置", "info");
+  } catch (err) { showToast(String(err), "error"); }
+});
+
+$("btn-uwp-exempt").addEventListener("click", async () => {
+  try {
+    renderUwp(await invoke("uwp_exempt"));
+    showToast("已完成 UWP 应用回环豁免", "success");
+  } catch (err) { showToast(String(err), "error"); }
+});
+
+$("btn-uwp-restore").addEventListener("click", async () => {
+  try {
+    renderUwp(await invoke("uwp_restore"));
+    showToast("已还原 UWP 豁免状态", "info");
+  } catch (err) { showToast(String(err), "error"); }
+});
+
+$("btn-save-routing").addEventListener("click", async () => {
+  if (!invoke) return;
+  const parseList = (v) => v.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+  const prefs = {
+    strict_dns: Boolean(state.store.routing.strict_dns),
+    exit_lock: Boolean(state.store.routing.exit_lock),
+    auto_bypass_lan: $("chk-bypass-lan").checked,
+    bypass_cn: Boolean(state.store.routing.bypass_cn),
+    direct_domains: parseList($("direct-domains").value),
+    proxy_domains: parseList($("proxy-domains").value),
+  };
+  try {
+    await invoke("routing_save", { prefs });
+    state.store.routing = prefs;
+    await invoke("routing_apply_now", {
+      strictDns: prefs.strict_dns,
+      exitLock: prefs.exit_lock,
+      autoBypassLan: prefs.auto_bypass_lan,
+      bypassCn: prefs.bypass_cn,
+    });
+    showToast("自定义分流规则已保存并热生效", "success");
+  } catch (err) {
+    showToast(String(err), "error");
+  }
+});
+
+async function runSetupComponent(component) {
+  try {
+    showToast(`正在调用安装脚本安装 ${component}…`, "info");
+    const msg = await invoke("setup_component_elevated", { component });
+    showToast(msg, "success");
+    refreshEnvironment();
+  } catch (err) {
+    showToast(String(err), "error");
+  }
+}
+
+$("banner-install-wintun").addEventListener("click", () => runSetupComponent("wintun"));
+$("banner-install-xray").addEventListener("click", () => runSetupComponent("xray"));
+$("btn-setup-wintun").addEventListener("click", () => runSetupComponent("wintun"));
+$("btn-setup-xray").addEventListener("click", () => runSetupComponent("xray"));
+
+$("btn-backup").addEventListener("click", async () => {
   try {
     const out = await invoke("profiles_export_backup");
-    messageEl.textContent = `节点与分流规则已备份至 ${out}`;
-  } catch (e) { messageEl.textContent = String(e); }
-};
+    showToast(`节点配置已备份到 ${out}`, "success");
+  } catch (err) { showToast(String(err), "error"); }
+});
+
+$("btn-update").addEventListener("click", async () => {
+  try {
+    const info = await invoke("check_for_updates");
+    showToast(
+      info.update_available
+        ? `发现新版本 v${info.latest_version}（当前 v${info.current_version}）`
+        : `当前已是最新版本 v${info.current_version}`,
+      info.update_available ? "warn" : "success"
+    );
+  } catch (err) { showToast(String(err), "error"); }
+});
+
+$("btn-support-bundle").addEventListener("click", async () => {
+  try {
+    const out = await invoke("export_support_bundle");
+    showToast(`诊断包已导出至 ${out}`, "success");
+  } catch (err) { showToast(String(err), "error"); }
+});
+
+$("btn-apply-elevated").addEventListener("click", async () => {
+  try {
+    const msg = await invoke("apply_draft_elevated");
+    showToast(msg, "success");
+    refreshDiagnostics();
+  } catch (err) { showToast(String(err), "error"); }
+});
+
+$("btn-recover").addEventListener("click", async () => {
+  try {
+    await invoke("netd_recover");
+    showToast("已完成网络状态恢复与清理", "success");
+    refreshDiagnostics();
+  } catch (err) { showToast(String(err), "error"); }
+});
+
+// --- Periodic Telemetry Loop ---
+async function refreshDiagnostics() {
+  if (!invoke) {
+    renderPhase(null);
+    return;
+  }
+  try {
+    const diag = await invoke("netd_diagnostics");
+    renderPhase(diag);
+
+    const now = Date.now();
+    let rxRate = 0;
+    let txRate = 0;
+    if (state.prevTraffic && now > state.prevTraffic.ts && diag.rx_bytes >= state.prevTraffic.rx && diag.tx_bytes >= state.prevTraffic.tx) {
+      const dt = (now - state.prevTraffic.ts) / 1000;
+      rxRate = (diag.rx_bytes - state.prevTraffic.rx) / dt;
+      txRate = (diag.tx_bytes - state.prevTraffic.tx) / dt;
+    }
+    state.prevTraffic = { ts: now, rx: diag.rx_bytes, tx: diag.tx_bytes };
+
+    state.rxHistory.push(rxRate);
+    state.rxHistory.shift();
+    state.txHistory.push(txRate);
+    state.txHistory.shift();
+    renderSparkline();
+
+    const rxText = `${formatBytes(rxRate)}/s`;
+    const txText = `${formatBytes(txRate)}/s`;
+    $("home-rx-speed").textContent = rxText;
+    $("home-tx-speed").textContent = txText;
+    $("sidebar-rx-speed").textContent = rxText;
+    $("sidebar-tx-speed").textContent = txText;
+    $("home-rx-total").textContent = formatBytes(diag.rx_bytes);
+    $("home-tx-total").textContent = formatBytes(diag.tx_bytes);
+    $("home-sessions").textContent = String(diag.active_sessions ?? 0);
+
+    const connPill = $("nav-conn-count");
+    const activeCount = Number(diag.active_sessions || 0);
+    connPill.textContent = String(activeCount);
+    connPill.classList.toggle("hidden", activeCount === 0);
+  } catch {
+    renderPhase(null);
+  }
+
+  if (state.page === "activity" && state.activityTab === "conns") {
+    refreshActivity();
+  }
+}
+
+// Initial bootstrap
+renderSparkline();
+loadProfiles();
+refreshEnvironment();
+refreshDiagnostics();
+setInterval(refreshDiagnostics, 1200);
