@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 use std::process::Command as StdCommand;
-use netd_profiles::{ExitProbeResult, PingResult, ProfileStore, RenderOptions, RouteMode, RoutingPreferences, default_store_path, fetch_subscription_with_meta, ping_all_nodes, probe_exit_connectivity, render_node_configs, tcp_ping_ms};
+use netd_profiles::{ExitProbeResult, PingResult, ProfileStore, RenderOptions, RouteMode, RoutingPreferences, SpeedTestResult, default_store_path, fetch_subscription_with_meta, hidden_command, measure_download_speed, ping_all_nodes, probe_exit_connectivity, render_node_configs, tcp_ping_ms};
 use netd_protocol::{Command, ConnectionEntry, Diagnostics, LogEntry, PIPE_PATH, Phase, Request, Response, request};
 use netd_sysproxy::{
     DEFAULT_BYPASS, ProxyState, SysProxyBackend, SysProxyJournal, WindowsSysProxy,
@@ -333,7 +333,7 @@ fn setup_component_elevated(component: String) -> Result<String, String> {
     let cmd = format!(
         "$p = Start-Process powershell.exe -Verb RunAs -PassThru -Wait -ArgumentList '{escaped}'; exit $p.ExitCode"
     );
-    let status = StdCommand::new("powershell.exe")
+    let status = hidden_command("powershell.exe")
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &cmd])
         .status()
         .map_err(|e| format!("launch setup helper failed: {e}"))?;
@@ -400,7 +400,7 @@ fn setup_all_elevated() -> Result<String, String> {
     let cmd = format!(
         "$p = Start-Process powershell.exe -Verb RunAs -PassThru -Wait -ArgumentList '{escaped}'; exit $p.ExitCode"
     );
-    let status = StdCommand::new("powershell.exe")
+    let status = hidden_command("powershell.exe")
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &cmd])
         .status()
         .map_err(|e| format!("launch one-click setup failed: {e}"))?;
@@ -473,7 +473,7 @@ fn profiles_import_url(url: String) -> Result<ProfileStore, String> {
 
 #[tauri::command]
 fn autostart_status() -> Result<bool, String> {
-    let out = StdCommand::new("reg.exe")
+    let out = hidden_command("reg.exe")
         .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "NetdDesktop"])
         .output()
         .map_err(|e| format!("query autostart: {e}"))?;
@@ -485,7 +485,7 @@ fn autostart_set(enabled: bool) -> Result<bool, String> {
     if enabled {
         let exe = std::env::current_exe().map_err(|e| format!("resolve exe path: {e}"))?;
         let cmd = format!("\"{}\" --minimized", exe.display());
-        let status = StdCommand::new("reg.exe")
+        let status = hidden_command("reg.exe")
             .args([
                 "add",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -504,7 +504,7 @@ fn autostart_set(enabled: bool) -> Result<bool, String> {
         }
         Ok(true)
     } else {
-        let _ = StdCommand::new("reg.exe")
+        let _ = hidden_command("reg.exe")
             .args([
                 "delete",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -583,7 +583,7 @@ fn apply_draft_elevated() -> Result<String, String> {
         "$p = Start-Process powershell.exe -Verb RunAs -PassThru -Wait -ArgumentList '{}'; exit $p.ExitCode",
         ps_args.replace('\'', "''")
     );
-    let status = StdCommand::new("powershell.exe")
+    let status = hidden_command("powershell.exe")
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &cmd])
         .status()
         .map_err(|e| format!("launch UAC helper failed: {e}"))?;
@@ -770,7 +770,7 @@ fn open_external_url(url: String) -> Result<(), String> {
     if !trimmed.starts_with("https://github.com/Supenman/Netd") {
         return Err("unsupported external URL".to_owned());
     }
-    StdCommand::new("cmd.exe")
+    hidden_command("cmd.exe")
         .args(["/C", "start", "", trimmed])
         .spawn()
         .map_err(|e| format!("open browser failed: {e}"))?;
@@ -893,6 +893,104 @@ fn spawn_background_subscription_updater() {
     });
 }
 
+#[tauri::command]
+async fn speed_test_download() -> Result<SpeedTestResult, String> {
+    tauri::async_runtime::spawn_blocking(measure_download_speed)
+        .await
+        .map_err(|e| format!("speed test task failed: {e}"))
+}
+
+#[tauri::command]
+fn git_proxy_status() -> Result<Option<String>, String> {
+    let out = hidden_command("git")
+        .args(["config", "--global", "--get", "http.proxy"])
+        .output()
+        .map_err(|e| format!("未检测到 git 或调用失败: {e}"))?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let val = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    Ok(if val.is_empty() { None } else { Some(val) })
+}
+
+#[tauri::command]
+fn git_proxy_set(proxy: Option<String>) -> Result<Option<String>, String> {
+    if let Some(url) = proxy.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        for key in ["http.proxy", "https.proxy"] {
+            let status = hidden_command("git")
+                .args(["config", "--global", key, &url])
+                .status()
+                .map_err(|e| format!("设置 git {key} 失败: {e}"))?;
+            if !status.success() {
+                return Err(format!("设置 git {key} 返回非零状态"));
+            }
+        }
+        Ok(Some(url))
+    } else {
+        for key in ["http.proxy", "https.proxy"] {
+            let _ = hidden_command("git")
+                .args(["config", "--global", "--unset-all", key])
+                .status();
+        }
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+fn open_data_dir() -> Result<String, String> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .ok_or_else(|| "LOCALAPPDATA is not set".to_owned())?;
+    let dir = base.join("Netd");
+    fs::create_dir_all(&dir).map_err(|e| format!("create data dir: {e}"))?;
+    StdCommand::new("explorer.exe")
+        .arg(&dir)
+        .spawn()
+        .map_err(|e| format!("open explorer failed: {e}"))?;
+    Ok(dir.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn profiles_restore_default_backup() -> Result<ProfileStore, String> {
+    let path = default_store_path().map_err(|e| format!("resolve profiles path: {e}"))?;
+    let backup = path
+        .parent()
+        .ok_or_else(|| "missing parent dir".to_owned())?
+        .join("netd-profiles-backup.json");
+    if !backup.exists() {
+        return Err(format!("未找到默认备份文件：{}", backup.display()));
+    }
+    profiles_import_backup(backup.to_string_lossy().into_owned())
+}
+
+const SINGLE_INSTANCE_ADDR: &str = "127.0.0.1:47891";
+
+fn try_acquire_single_instance() -> Option<std::net::TcpListener> {
+    match std::net::TcpListener::bind(SINGLE_INSTANCE_ADDR) {
+        Ok(listener) => Some(listener),
+        Err(_) => {
+            if let Ok(mut stream) = std::net::TcpStream::connect(SINGLE_INSTANCE_ADDR) {
+                let _ = std::io::Write::write_all(&mut stream, b"SHOW\n");
+            }
+            None
+        }
+    }
+}
+
+fn spawn_single_instance_listener(listener: std::net::TcpListener, app: AppHandle) {
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut buf = [0u8; 16];
+            let mut s = stream;
+            if let Ok(n) = std::io::Read::read(&mut s, &mut buf) {
+                if std::str::from_utf8(&buf[..n]).is_ok_and(|t| t.contains("SHOW")) {
+                    show_or_create_main_window(&app);
+                }
+            }
+        }
+    });
+}
+
 fn show_or_create_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
@@ -914,11 +1012,19 @@ fn show_or_create_main_window(app: &AppHandle) {
 }
 
 fn main() {
+    let Some(instance_listener) = try_acquire_single_instance() else {
+        return;
+    };
+
     // Self-heal any leftover user-session system proxy state on UI startup.
     restore_sysproxy_if_active();
 
+    let mut listener_slot = Some(instance_listener);
     let app = tauri::Builder::default()
-        .setup(|app| {
+        .setup(move |app| {
+            if let Some(listener) = listener_slot.take() {
+                spawn_single_instance_listener(listener, app.handle().clone());
+            }
             let show = MenuItem::with_id(app, "show", "打开 Netd 主界面", true, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
             let toggle = MenuItem::with_id(app, "toggle_tunnel", "开启 / 断开 TUN 隧道", true, None::<&str>)?;
@@ -984,6 +1090,11 @@ fn main() {
             setup_component_elevated,
             setup_all_elevated,
             probe_exit,
+            speed_test_download,
+            git_proxy_status,
+            git_proxy_set,
+            open_data_dir,
+            profiles_restore_default_backup,
             tray_sync_tooltip,
             profiles_import_url,
             subscriptions_refresh_all,
