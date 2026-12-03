@@ -218,6 +218,13 @@ async fn import_text(text: String) -> Result<ProfileStore, String> {
 }
 
 #[tauri::command]
+async fn remove_subscription(id: String) -> Result<ProfileStore, String> {
+    tokio::task::spawn_blocking(move || backend::remove_subscription(id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn refresh_subs() -> Result<ProfileStore, String> {
     tokio::task::spawn_blocking(backend::refresh_all_subscriptions)
         .await
@@ -507,6 +514,7 @@ fn main() {
             clear_nodes,
             import_url,
             import_text,
+            remove_subscription,
             refresh_subs,
             probe_exit,
             run_speed_test,

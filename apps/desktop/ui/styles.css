@@ -584,10 +584,41 @@ html, body {
 
 .sub-strip {
   display: flex;
-  align-items: center;
-  gap: 14px;
+  flex-direction: column;
+  gap: 8px;
   padding: 10px 16px;
 }
+.sub-strip-top, .sub-strip-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.sub-chip-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.sub-del-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 12px;
+  padding: 2px 5px;
+  border-radius: 99px;
+}
+.sub-del-btn:hover { color: var(--red); background: var(--red-soft); }
+.copy-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 6px;
+}
+.copy-btn:hover { color: var(--text); background: var(--surface-high); }
 .sub-strip-label { font-size: 12.5px; font-weight: 600; white-space: nowrap; }
 .sub-progress-track { flex: 1; height: 6px; border-radius: 99px; background: var(--recessed); overflow: hidden; }
 .sub-progress-fill { height: 100%; border-radius: 99px; background: var(--jade); width: 25%; transition: width 0.35s ease; }

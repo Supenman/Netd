@@ -27,9 +27,11 @@
     speedTest: null,
     regionFilter: "all",
     protoFilter: "all",
+    subFilter: "all",
     onlyPinned: false,
-    sortLatency: false,
-    onlyActiveConns: false,
+    sortLatency: localStorage.getItem("netd.sortLatency") === "1",
+    hideTimeout: localStorage.getItem("netd.hideTimeout") === "1",
+    onlyActiveConns: localStorage.getItem("netd.onlyActiveConns") === "1",
     sortConnsTraffic: false,
     confirmClear: false,
     busyPower: false,
@@ -296,12 +298,31 @@
       order.slice(0, 5).map((r) => `<button class="pill-chip ${state.regionFilter === r ? "active" : ""}" data-reg="${r}">${r}</button>`).join("");
     rp.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { state.regionFilter = b.dataset.reg; renderNodes(); }));
 
-    const sub = (state.store.subscriptions || [])[0];
-    if (sub) {
+    const subs = state.store.subscriptions || [];
+    if (subs.length > 0) {
       $("sub-strip").classList.remove("hidden");
-      const used = sub.traffic ? (sub.traffic.upload + sub.traffic.download) : 0;
-      const total = sub.traffic ? sub.traffic.total : 0;
-      $("sub-strip-label").textContent = total > 0 ? `${sub.name} · 已用 ${fmtBytes(used)} / ${fmtBytes(total)}` : `${sub.name} · 共 ${nodes.length} 个节点`;
+      const sp = $("sub-pills");
+      sp.innerHTML = `<button class="pill-chip ${state.subFilter === "all" ? "active" : ""}" data-sub="all">全部订阅 (${subs.length})</button>` +
+        subs.map((s) => `<span class="sub-chip-wrap"><button class="pill-chip ${state.subFilter === s.id ? "active" : ""}" data-sub="${s.id}">${escapeHtml(s.name)}</button><button class="sub-del-btn" data-delsub="${s.id}" title="移除订阅">×</button></span>`).join("");
+      sp.querySelectorAll("[data-sub]").forEach((b) => b.addEventListener("click", () => { state.subFilter = b.dataset.sub; renderNodes(); }));
+      sp.querySelectorAll("[data-delsub]").forEach((b) => b.addEventListener("click", async () => {
+        try {
+          state.store = await invoke("remove_subscription", { id: b.dataset.delsub });
+          if (state.subFilter === b.dataset.delsub) state.subFilter = "all";
+          toast("已移除订阅源");
+          renderAll();
+        } catch (err) { toast(String(err), true); }
+      }));
+
+      const curSub = subs.find((s) => s.id === state.subFilter) || subs.at(0);
+      const used = curSub.traffic ? (curSub.traffic.upload + curSub.traffic.download) : 0;
+      const total = curSub.traffic ? curSub.traffic.total : 0;
+      let expTxt = "";
+      if (curSub.traffic && curSub.traffic.expire) {
+        const dt = new Date(curSub.traffic.expire * 1000);
+        if (!Number.isNaN(dt.getTime())) expTxt = ` · 到期 ${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+      }
+      $("sub-strip-label").textContent = total > 0 ? `${curSub.name} · 已用 ${fmtBytes(used)} / ${fmtBytes(total)}${expTxt}` : `${curSub.name} · 共 ${nodes.length} 个节点`;
       $("sub-progress-fill").style.width = total > 0 ? `${Math.max(4, Math.min(100, (used / total) * 100))}%` : "28%";
     } else {
       $("sub-strip").classList.add("hidden");
@@ -311,17 +332,21 @@
     const protos = [["all", "全部协议"], ["vless", "VLESS"], ["vmess", "VMess"], ["trojan", "Trojan"], ["shadowsocks", "SS"]];
     pp.innerHTML = protos.map(([k, l]) => `<button class="pill-chip ${state.protoFilter === k ? "active" : ""}" data-proto="${k}">${l}</button>`).join("") +
       `<button class="pill-chip ${state.sortLatency ? "active" : ""}" id="chip-sort-lat">按延迟排序</button>` +
-      `<button class="pill-chip ${state.onlyPinned ? "active" : ""}" id="chip-only-pin">★ 仅收藏</button>`;
+      `<button class="pill-chip ${state.onlyPinned ? "active" : ""}" id="chip-only-pin">★ 仅收藏</button>` +
+      `<button class="pill-chip ${state.hideTimeout ? "active" : ""}" id="chip-hide-to">隐藏超时</button>`;
     pp.querySelectorAll("[data-proto]").forEach((b) => b.addEventListener("click", () => { state.protoFilter = b.dataset.proto; renderNodes(); }));
-    $("chip-sort-lat").addEventListener("click", () => { state.sortLatency = !state.sortLatency; renderNodes(); });
+    $("chip-sort-lat").addEventListener("click", () => { state.sortLatency = !state.sortLatency; localStorage.setItem("netd.sortLatency", state.sortLatency ? "1" : "0"); renderNodes(); });
     $("chip-only-pin").addEventListener("click", () => { state.onlyPinned = !state.onlyPinned; renderNodes(); });
+    $("chip-hide-to").addEventListener("click", () => { state.hideTimeout = !state.hideTimeout; localStorage.setItem("netd.hideTimeout", state.hideTimeout ? "1" : "0"); renderNodes(); });
 
     const q = ($("node-search").value || "").trim().toLowerCase();
     const pins = new Set(state.store.pinned_ids || []);
     let list = nodes.filter((n) => {
       if (state.regionFilter !== "all" && detectRegion(n.name) !== state.regionFilter) return false;
       if (state.protoFilter !== "all" && protoInfo(n.kind).key !== state.protoFilter) return false;
+      if (state.subFilter !== "all" && n.source_id !== state.subFilter) return false;
       if (state.onlyPinned && !pins.has(n.id)) return false;
+      if (state.hideTimeout && Object.prototype.hasOwnProperty.call(state.latencies, n.id) && state.latencies[n.id] === "timeout") return false;
       if (q && !`${n.name} ${n.host} ${n.port}`.toLowerCase().includes(q)) return false;
       return true;
     });
@@ -352,7 +377,10 @@
         </div>
         <div class="node-card-mid">
           <span class="proto-pill">${pi.label}</span>
-          <button class="del-btn" data-del="${n.id}" title="删除节点">×</button>
+          <div>
+            <button class="copy-btn" data-copy="${escapeHtml(n.host)}:${n.port}" title="复制服务器地址">复制</button>
+            <button class="del-btn" data-del="${n.id}" title="删除节点">×</button>
+          </div>
         </div>
         <div class="node-card-bot">
           <button class="node-lat-btn mono" data-ping="${n.id}" data-host="${escapeHtml(n.host)}" data-port="${n.port}">${msTxt}</button>
@@ -366,6 +394,10 @@
     grid.querySelectorAll("[data-pin]").forEach((b) => b.addEventListener("click", async (e) => {
       e.stopPropagation();
       try { state.store = await invoke("toggle_pin", { id: b.dataset.pin }); renderAll(); } catch (err) { toast(String(err)); }
+    }));
+    grid.querySelectorAll("[data-copy]").forEach((b) => b.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      try { await navigator.clipboard.writeText(b.dataset.copy); toast(`已复制地址：${b.dataset.copy}`); } catch {}
     }));
     grid.querySelectorAll("[data-del]").forEach((b) => b.addEventListener("click", async (e) => {
       e.stopPropagation();
@@ -850,7 +882,7 @@
   $("tab-conns").addEventListener("click", () => { state.actTab = "conns"; $("tab-conns").classList.add("active"); $("tab-logs").classList.remove("active"); pollActivity(); });
   $("tab-logs").addEventListener("click", () => { state.actTab = "logs"; $("tab-logs").classList.add("active"); $("tab-conns").classList.remove("active"); pollActivity(); });
   $("act-search").addEventListener("input", renderActivity);
-  $("btn-only-active").addEventListener("click", () => { state.onlyActiveConns = !state.onlyActiveConns; renderActivity(); });
+  $("btn-only-active").addEventListener("click", () => { state.onlyActiveConns = !state.onlyActiveConns; localStorage.setItem("netd.onlyActiveConns", state.onlyActiveConns ? "1" : "0"); renderActivity(); });
   $("btn-sort-traffic").addEventListener("click", () => { state.sortConnsTraffic = !state.sortConnsTraffic; renderActivity(); });
 
   $("settings-tabs").querySelectorAll("[data-stab]").forEach((b) => b.addEventListener("click", () => switchSettingsTab(b.dataset.stab)));
