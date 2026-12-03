@@ -59,8 +59,9 @@ if ($existing) {
 }
 
 & sc.exe description $ServiceName "Headless Windows TUN proxy daemon with journaled network recovery." | Out-Null
-# Restart automatically on unexpected crash so startup journal recovery runs promptly.
-& sc.exe failure $ServiceName reset= 60 actions= restart/2000/restart/5000/""/0 | Out-Null
+# Full 3-tier automatic crash recovery (3s -> 5s -> 10s, reset counter every 24h, trigger on non-zero exit)
+& sc.exe failure $ServiceName reset= 86400 actions= restart/3000/restart/5000/restart/10000 | Out-Null
+& sc.exe failureflag $ServiceName 1 | Out-Null
 
 $dataDir = "C:\ProgramData\Netd"
 $wintunPath = Join-Path $dataDir "wintun.dll"

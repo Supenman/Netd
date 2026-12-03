@@ -405,7 +405,12 @@ fn build_stream_settings(
     grpc_service_name: Option<&str>,
     allow_insecure: bool,
 ) -> serde_json::Value {
-    let net = network.unwrap_or("tcp");
+    let raw_net = network.unwrap_or("tcp");
+    let net = if raw_net.eq_ignore_ascii_case("splithttp") || raw_net.eq_ignore_ascii_case("xhttp") {
+        "xhttp"
+    } else {
+        raw_net
+    };
     let mut stream = json!({ "network": net });
     if net == "ws" {
         let mut ws = json!({ "path": ws_path.unwrap_or("/") });
@@ -419,6 +424,12 @@ fn build_stream_settings(
             hu["host"] = json!(h);
         }
         stream["httpupgradeSettings"] = hu;
+    } else if net == "xhttp" {
+        let mut xh = json!({ "path": ws_path.unwrap_or("/") });
+        if let Some(h) = ws_host {
+            xh["host"] = json!(h);
+        }
+        stream["xhttpSettings"] = xh;
     } else if net == "grpc" {
         stream["grpcSettings"] = json!({ "serviceName": grpc_service_name.unwrap_or("") });
     }
@@ -1118,5 +1129,19 @@ mod tests {
             password: "p".to_owned(),
         };
         assert_eq!(wd.remote_backup_url().unwrap(), "https://dav.example.com/dav/netd/netd-profiles-backup.json");
+    }
+
+    #[test]
+    fn renders_vless_xhttp_splithttp_transport() {
+        let node = parse_node_uri(
+            "vless://11111111-2222-3333-4444-555555555555@xhttp.example.com:443?type=xhttp&security=tls&sni=xhttp.example.com&path=%2Fxh&host=cdn.example.com#XHTTP-HK",
+        )
+        .unwrap();
+        let rendered = render_node_configs(&node, &RenderOptions::default()).unwrap();
+        let j: serde_json::Value = serde_json::from_str(rendered.xray_json.as_deref().unwrap()).unwrap();
+        let stream = &j["outbounds"][0]["streamSettings"];
+        assert_eq!(stream["network"], "xhttp");
+        assert_eq!(stream["xhttpSettings"]["path"], "/xh");
+        assert_eq!(stream["xhttpSettings"]["host"], "cdn.example.com");
     }
 }

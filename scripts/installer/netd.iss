@@ -1,7 +1,6 @@
 ; Netd Windows 11 x64 Installer (Inno Setup 6)
 ; Bundles Wintun 0.14.1 & Xray-core v25.3.6 offline out-of-the-box.
-; One-time UAC elevation registers NetdService under LocalSystem in Program Files.
-; Daily start/stop via netd-cli or netd-desktop requires zero UAC prompts.
+; Supports seamless in-place upgrade without file-in-use restart prompts.
 
 #define MyAppName "Netd"
 #define MyAppVersion "0.11.0"
@@ -22,6 +21,7 @@ DefaultGroupName=Netd
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
+CloseApplications=yes
 OutputDir=..\..\target\installer
 OutputBaseFilename=Netd-Setup-{#MyAppVersion}-x64
 Compression=lzma2
@@ -63,3 +63,19 @@ Filename: "{app}\netd-cli.exe"; Parameters: "stop"; Flags: runhidden waituntilte
 Filename: "{app}\netd-sysproxy.exe"; Parameters: "disable"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "RestoreNetdSysProxy"
 Filename: "{app}\netd-sysproxy.exe"; Parameters: "uwp restore"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "RestoreNetdUwp"
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\uninstall-service.ps1"" -InstallDir ""{app}"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveNetdService"
+
+[Code]
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+  CliPath: String;
+begin
+  Result := '';
+  { Gracefully stop any running desktop UI, tunnel, and Windows service before overwriting binaries }
+  Exec('taskkill.exe', '/F /IM netd-desktop.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  CliPath := ExpandConstant('{app}\netd-cli.exe');
+  if FileExists(CliPath) then
+    Exec(CliPath, 'stop', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('sc.exe', 'stop NetdService', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(800);
+end;

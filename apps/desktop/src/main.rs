@@ -18,7 +18,7 @@ use netd_profiles::{ExitProbeResult, NodeProfile, PingResult, ProfileStore, Spee
 use netd_protocol::{ConnectionEntry, Diagnostics, LogEntry, Phase};
 
 use crate::backend::{
-    EnvironmentStatus, SettingsSnapshot, SysProxyStatus, TrayAction, detect_region, format_bytes, format_uptime,
+    EnvironmentStatus, SettingsSnapshot, SysProxyStatus, TrayAction, TrayVisualState, detect_region, format_bytes, format_uptime,
     proto_key, proto_label,
 };
 use crate::hero_canvas::{LatencyBars, PowerOrbCanvas};
@@ -220,6 +220,7 @@ struct NetdApp {
     tray_rx: Arc<Mutex<mpsc::Receiver<TrayAction>>>,
     _tray_guard: Option<tray_icon::TrayIcon>,
     last_tooltip: String,
+    last_tray_state: Option<TrayVisualState>,
     minimized_start: bool,
     pulse: f32,
     cmd_open: bool,
@@ -330,6 +331,7 @@ impl NetdApp {
             tray_rx,
             _tray_guard: tray_guard,
             last_tooltip: String::new(),
+            last_tray_state: None,
             minimized_start,
             pulse: 0.0,
             cmd_open: false,
@@ -372,6 +374,19 @@ impl NetdApp {
             Some(Phase::Restoring) => "Netd · 正在断开…".to_owned(),
             None => "Netd · 守护服务离线".to_owned(),
         };
+        let visual = match self.diag.as_ref().map(|d| d.phase) {
+            Some(Phase::Active) => TrayVisualState::Active,
+            Some(_) => TrayVisualState::Idle,
+            None => TrayVisualState::Offline,
+        };
+        if self.last_tray_state != Some(visual) {
+            self.last_tray_state = Some(visual);
+            if let Some(ref tray) = self._tray_guard {
+                if let Some(icon) = backend::build_tray_icon(visual) {
+                    let _ = tray.set_icon(Some(icon));
+                }
+            }
+        }
         if tip != self.last_tooltip {
             self.last_tooltip = tip.clone();
             if let Some(ref tray) = self._tray_guard {
@@ -2382,7 +2397,7 @@ impl NetdApp {
 
         // Dedicated full-width search bar (zero overlap!)
         col = col.push(
-            text_input("搜索节点名称或服务器地址… (Ctrl+K)", &self.node_search)
+            text_input("搜索节点名称或服务器地址… (Ctrl+F)", &self.node_search)
                 .id(self.node_search_id.clone())
                 .on_input(Message::NodeSearchChanged)
                 .padding(9)
@@ -2563,14 +2578,22 @@ impl NetdApp {
             );
         }
 
+        let history: Vec<Option<u64>> = self
+            .latency_history
+            .get(&node.id)
+            .map(|d| d.iter().copied().collect())
+            .unwrap_or_default();
+        let bars = canvas(LatencyBars { history, palette: p }).width(54).height(13);
+
         let card_body = column![
             top,
-            text(format!("{}:{}", node.host, node.port)).size(12).color(p.text_muted),
+            text(format!("{}:{}", node.host, node.port)).size(12).font(Font::MONOSPACE).color(p.text_muted),
             row![
                 container(text(proto_label(&node.kind)).size(11).color(p.text_secondary))
                     .padding([2, 7])
                     .style(recessed_style(p)),
                 Space::with_width(Length::Fill),
+                bars,
                 button(text(lat_text).size(11).color(lat_color))
                     .padding([3, 8])
                     .style(secondary_btn_style(p))

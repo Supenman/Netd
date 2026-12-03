@@ -37,6 +37,38 @@ pub struct EnvironmentStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayVisualState {
+    Active,
+    Idle,
+    Offline,
+}
+
+pub fn build_tray_icon(state: TrayVisualState) -> Option<tray_icon::Icon> {
+    let (outer, inner) = match state {
+        TrayVisualState::Active => ([45u8, 212, 168], [186u8, 247, 229]),   // Mint Emerald
+        TrayVisualState::Idle => ([100u8, 116, 139], [203u8, 213, 225]),    // Calm Slate
+        TrayVisualState::Offline => ([244u8, 108, 118], [254u8, 202, 202]), // Soft Coral
+    };
+    let mut rgba = vec![0u8; 32 * 32 * 4];
+    for y in 0..32usize {
+        for x in 0..32usize {
+            let dx = x as f32 - 15.5;
+            let dy = y as f32 - 15.5;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let idx = (y * 32 + x) * 4;
+            if dist <= 13.5 {
+                let col = if dist <= 7.5 { inner } else { outer };
+                rgba[idx] = col[0];
+                rgba[idx + 1] = col[1];
+                rgba[idx + 2] = col[2];
+                rgba[idx + 3] = 255;
+            }
+        }
+    }
+    tray_icon::Icon::from_rgba(rgba, 32, 32).ok()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     ShowWindow,
     ToggleTunnel,
@@ -92,7 +124,7 @@ pub fn spawn_single_instance_listener(listener: TcpListener, tx: mpsc::Sender<Tr
 
 pub fn init_system_tray(tx: mpsc::Sender<TrayAction>) -> Option<tray_icon::TrayIcon> {
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-    use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
     let show = MenuItem::with_id("show", "打开 Netd 主界面", true, None);
     let sep1 = PredefinedMenuItem::separator();
@@ -106,24 +138,7 @@ pub fn init_system_tray(tx: mpsc::Sender<TrayAction>) -> Option<tray_icon::TrayI
     let menu = Menu::new();
     let _ = menu.append_items(&[&show, &sep1, &toggle, &mode_cn, &mode_global, &fastest, &sep2, &quit]);
 
-    // Generate a crisp 32x32 cobalt-emerald shield RGBA icon in pure Rust (zero asset file dependency)
-    let mut rgba = vec![0u8; 32 * 32 * 4];
-    for y in 0..32usize {
-        for x in 0..32usize {
-            let dx = x as f32 - 15.5;
-            let dy = y as f32 - 15.5;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let idx = (y * 32 + x) * 4;
-            if dist <= 13.5 {
-                let inner = dist <= 8.0;
-                rgba[idx] = if inner { 16 } else { 59 };
-                rgba[idx + 1] = if inner { 185 } else { 130 };
-                rgba[idx + 2] = if inner { 129 } else { 246 };
-                rgba[idx + 3] = 255;
-            }
-        }
-    }
-    let icon = Icon::from_rgba(rgba, 32, 32).ok()?;
+    let icon = build_tray_icon(TrayVisualState::Idle)?;
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("Netd — 纯 Rust 系统级 TUN 代理")
