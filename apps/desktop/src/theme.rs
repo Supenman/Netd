@@ -40,11 +40,11 @@ impl AppTheme {
     pub fn palette(self) -> Palette {
         match self {
             Self::Dark => Palette {
-                bg: Color::from_rgb8(11, 14, 20),
-                sidebar: Color::from_rgb8(15, 19, 27),
-                surface: Color::from_rgb8(20, 25, 35),
-                surface_hover: Color::from_rgb8(26, 33, 46),
-                recessed: Color::from_rgb8(13, 17, 25),
+                bg: Color::from_rgb8(9, 11, 16),
+                sidebar: Color::from_rgb8(13, 16, 23),
+                surface: Color::from_rgb8(19, 24, 36),
+                surface_hover: Color::from_rgb8(26, 33, 48),
+                recessed: Color::from_rgb8(12, 15, 22),
                 border: Color::from_rgba8(255, 255, 255, 0.08),
                 border_strong: Color::from_rgba8(255, 255, 255, 0.16),
                 text: Color::from_rgb8(238, 242, 248),
@@ -113,7 +113,7 @@ pub fn card_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
         shadow: Shadow {
             color: Color::from_rgba8(0, 0, 0, 0.12),
             offset: Vector::new(0.0, 2.0),
-            blur_radius: 8.0,
+            blur_radius: 0.0,
         },
         ..Default::default()
     }
@@ -138,7 +138,7 @@ pub fn hero_card_style(p: Palette, active: bool) -> impl Fn(&Theme) -> container
                 Color::from_rgba8(0, 0, 0, 0.14)
             },
             offset: Vector::new(0.0, 4.0),
-            blur_radius: 14.0,
+            blur_radius: 0.0,
         },
         ..Default::default()
     }
@@ -158,11 +158,30 @@ pub fn recessed_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
 
 pub fn banner_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
-        background: Some(Background::Color(p.amber_soft)),
+        background: Some(Background::Color(p.surface)),
         border: Border {
-            color: Color::from_rgba(p.amber.r, p.amber.g, p.amber.b, 0.35),
+            color: Color::from_rgba(p.amber.r, p.amber.g, p.amber.b, 0.42),
             width: 1.0,
-            radius: 12.0.into(),
+            radius: 14.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn divider_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(p.border)),
+        ..Default::default()
+    }
+}
+
+pub fn segmented_wrap_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(p.surface)),
+        border: Border {
+            color: p.border,
+            width: 1.0,
+            radius: 11.0.into(),
         },
         ..Default::default()
     }
@@ -335,7 +354,7 @@ pub fn power_btn_style(p: Palette, active: bool, busy: bool) -> impl Fn(&Theme, 
                     Color::from_rgba8(0, 0, 0, 0.25)
                 },
                 offset: Vector::new(0.0, 6.0),
-                blur_radius: 18.0,
+                blur_radius: 0.0,
             },
         }
     }

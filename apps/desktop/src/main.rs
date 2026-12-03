@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod backend;
+mod icons;
 mod sparkline;
 mod theme;
 
@@ -9,18 +10,19 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use iced::widget::{
-    Space, button, canvas, column, container, horizontal_rule, row, scrollable, text, text_input,
+    Space, button, canvas, column, container, row, scrollable, text, text_input,
 };
-use iced::{Alignment, Element, Font, Length, Size, Subscription, Task, Theme, clipboard, event, keyboard, time, window};
+use iced::{Alignment, Element, Font, Length, Size, Subscription, Task, Theme, clipboard, event, font, keyboard, time, window};
 use netd_profiles::{ExitProbeResult, NodeProfile, PingResult, ProfileStore, SpeedTestResult, WebDavConfig};
 use netd_protocol::{ConnectionEntry, Diagnostics, LogEntry, Phase};
 
 use crate::backend::{
-    EnvironmentStatus, SysProxyStatus, TrayAction, detect_region, format_bytes, format_uptime,
+    EnvironmentStatus, SettingsSnapshot, SysProxyStatus, TrayAction, detect_region, format_bytes, format_uptime,
     proto_key, proto_label,
 };
 use crate::sparkline::TrafficSparkline;
 use crate::theme::{
+    divider_style, segmented_wrap_style,
     AppTheme, Palette, badge_style, banner_style, card_style, danger_btn_style, hero_card_style,
     input_style, main_bg_style, nav_button_style, node_card_btn_style, pill_btn_style,
     power_btn_style, primary_btn_style, recessed_style, secondary_btn_style, seg_btn_style, sidebar_style,
@@ -115,6 +117,7 @@ enum Message {
     SpeedTested(SpeedTestResult),
     SetupAll,
     SetupDone(Result<String, String>),
+    SettingsLoaded(SettingsSnapshot),
     ToggleAutostart,
     AutostartDone(Result<bool, String>),
     SysProxyInputChanged(String),
@@ -169,6 +172,7 @@ struct NetdApp {
     busy_probe: bool,
     busy_speed: bool,
     busy_setup: bool,
+    setup_error: Option<String>,
     switching_id: Option<String>,
     show_import: bool,
     sub_url_input: String,
@@ -249,6 +253,7 @@ impl NetdApp {
             busy_probe: false,
             busy_speed: false,
             busy_setup: false,
+            setup_error: None,
             switching_id: None,
             show_import,
             sub_url_input: String::new(),
@@ -336,8 +341,8 @@ impl NetdApp {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let diag_tick = time::every(Duration::from_millis(1200)).map(|_| Message::Tick);
-        let tray_tick = time::every(Duration::from_millis(180)).map(|_| Message::TrayPoll);
+        let diag_tick = time::every(Duration::from_millis(2000)).map(|_| Message::Tick);
+        let tray_tick = time::every(Duration::from_millis(450)).map(|_| Message::TrayPoll);
         let win_events = event::listen_with(|ev, _status, id| match ev {
             iced::Event::Window(window::Event::CloseRequested) => Some(Message::WindowCloseRequested(id)),
             iced::Event::Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
@@ -506,13 +511,13 @@ impl NetdApp {
                             Task::perform(backend::fetch_logs(), Message::LogsLoaded)
                         }
                     }
-                    Page::Settings => {
-                        self.env_status = backend::environment_status();
-                        self.sysproxy = backend::sysproxy_status().ok();
-                        self.autostart = backend::autostart_status();
-                        self.git_proxy = backend::git_proxy_status();
-                        Task::none()
-                    }
+                    Page::Settings => Task::perform(
+                        tokio::task::spawn_blocking(backend::load_settings_snapshot),
+                        |r| match r {
+                            Ok(snap) => Message::SettingsLoaded(snap),
+                            Err(_) => Message::Toast("刷新设置状态失败".to_owned()),
+                        },
+                    ),
                     Page::Home => Task::none(),
                 }
             }
@@ -1075,13 +1080,27 @@ impl NetdApp {
                     |r| Message::SetupDone(r.unwrap_or_else(|e| Err(e.to_string()))),
                 )
             }
+            Message::SettingsLoaded(snap) => {
+                self.env_status = snap.env_status;
+                self.sysproxy = snap.sysproxy;
+                self.autostart = snap.autostart;
+                self.git_proxy = snap.git_proxy;
+                Task::none()
+            }
             Message::SetupDone(res) => {
                 self.busy_setup = false;
                 self.env_status = backend::environment_status();
                 match res {
-                    Ok(m) | Err(m) => self.set_toast(m),
+                    Ok(msg) => {
+                        self.setup_error = None;
+                        self.set_toast(msg);
+                    }
+                    Err(e) => {
+                        self.setup_error = Some(e.clone());
+                        self.set_toast(e);
+                    }
                 }
-                Task::none()
+                Task::perform(backend::fetch_diagnostics(), Message::DiagnosticsLoaded)
             }
             Message::ToggleAutostart => {
                 let target = !self.autostart;
@@ -1310,43 +1329,61 @@ impl NetdApp {
             None => (p.red, "守护服务离线"),
         };
 
-        let nav_btn = |label: String, page: Page| {
-            button(text(label).size(14))
-                .padding([10, 14])
+        let bold = Font {
+            weight: font::Weight::Bold,
+            ..Font::with_name("Microsoft YaHei UI")
+        };
+        let nav_btn = |icon_el: Element<'static, Message>, label: String, badge: Option<String>, page: Page| {
+            let active = self.page == page;
+            let mut r = row![
+                icon_el,
+                text(label).size(13.5).font(if active { bold } else { Font::with_name("Microsoft YaHei UI") }),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center);
+            if let Some(b) = badge {
+                r = r.push(Space::with_width(Length::Fill)).push(
+                    container(text(b).size(11).color(if active { p.accent } else { p.text_muted }))
+                        .padding([1, 7])
+                        .style(badge_style(
+                            if active { p.accent_soft } else { p.recessed },
+                            if active { p.accent } else { p.text_muted },
+                        )),
+                );
+            }
+            button(r)
+                .padding([10, 12])
                 .width(Length::Fill)
-                .style(nav_button_style(p, self.page == page))
+                .style(nav_button_style(p, active))
                 .on_press(Message::SwitchPage(page))
         };
 
         let sessions = self.diag.as_ref().map_or(0, |d| d.active_sessions);
-        let act_label = if sessions > 0 {
-            format!("连接  ({sessions})")
-        } else {
-            "连接".to_owned()
-        };
+        let nav_color = |pg: Page| if self.page == pg { p.accent } else { p.text_secondary };
 
         container(
             column![
                 row![
-                    container(text("N").size(16).color(iced::Color::WHITE))
-                        .padding([6, 11])
+                    container(icons::shield_logo(20.0, iced::Color::WHITE))
+                        .padding(8)
                         .style(badge_style(p.accent, iced::Color::WHITE)),
                     column![
-                        text("Netd").size(17).color(p.text),
-                        text(format!("v{} · Pure Rust", env!("CARGO_PKG_VERSION")))
+                        text("Netd").size(17).font(bold).color(p.text),
+                        text(format!("v{} · Native GPU", env!("CARGO_PKG_VERSION")))
                             .size(11)
                             .color(p.text_muted),
                     ]
+                    .spacing(1)
                 ]
-                .spacing(10)
+                .spacing(11)
                 .align_y(Alignment::Center),
-                Space::with_height(18),
-                nav_btn("总览".to_owned(), Page::Home),
-                nav_btn(format!("节点  ({})", self.store.nodes.len()), Page::Nodes),
-                nav_btn(act_label, Page::Activity),
-                nav_btn("设置".to_owned(), Page::Settings),
+                Space::with_height(20),
+                nav_btn(icons::home(16.0, nav_color(Page::Home)).into(), "总览".to_owned(), None, Page::Home),
+                nav_btn(icons::globe(16.0, nav_color(Page::Nodes)).into(), "节点".to_owned(), Some(self.store.nodes.len().to_string()), Page::Nodes),
+                nav_btn(icons::activity(16.0, nav_color(Page::Activity)).into(), "连接".to_owned(), (sessions > 0).then(|| sessions.to_string()), Page::Activity),
+                nav_btn(icons::settings(16.0, nav_color(Page::Settings)).into(), "设置".to_owned(), None, Page::Settings),
                 Space::with_height(Length::Fill),
-                horizontal_rule(1),
+                container(Space::with_height(1)).width(Length::Fill).style(divider_style(p)),
                 Space::with_height(10),
                 row![
                     text("●").size(12).color(dot_color),
@@ -1376,26 +1413,48 @@ impl NetdApp {
     fn view_home(&self, p: Palette) -> Element<'_, Message> {
         let mut col = column![].spacing(16).max_width(920);
 
-        // Conditional Setup Banner
+        let bold = Font {
+            weight: font::Weight::Bold,
+            ..Font::with_name("Microsoft YaHei UI")
+        };
+
         if !self.env_status.wintun_ready || !self.env_status.xray_ready {
-            let mut missing = Vec::new();
+            let mut pills = row![].spacing(6);
             if !self.env_status.wintun_ready {
-                missing.push("Wintun 驱动");
+                pills = pills.push(
+                    container(text("Wintun 缺失").size(11).color(p.amber))
+                        .padding([2, 8])
+                        .style(badge_style(p.amber_soft, p.amber)),
+                );
             }
             if !self.env_status.xray_ready {
-                missing.push("Xray 内核");
+                pills = pills.push(
+                    container(text("Xray 缺失").size(11).color(p.amber))
+                        .padding([2, 8])
+                        .style(badge_style(p.amber_soft, p.amber)),
+                );
             }
+            let desc_text = self
+                .setup_error
+                .as_deref()
+                .unwrap_or("点击右侧单次管理员授权，自动下载校验组件并拉起 NetdService。");
+            let desc_color = if self.setup_error.is_some() { p.red } else { p.text_secondary };
+
             let banner = container(
                 row![
+                    icons::alert(20.0, p.amber),
                     column![
-                        text("运行组件尚未就绪").size(14).color(p.amber),
-                        text(format!("缺少 {}，点击右侧按钮单次授权即可自动下载并校验安装。", missing.join(" 与 ")))
-                            .size(12)
-                            .color(p.text_secondary),
+                        row![
+                            text("运行组件初始化").size(13.5).font(bold).color(p.text),
+                            pills,
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        text(desc_text).size(12).color(desc_color),
                     ]
-                    .spacing(3)
+                    .spacing(4)
                     .width(Length::Fill),
-                    button(text(if self.busy_setup { "正在安装…" } else { "一键安装所需组件" }).size(13))
+                    button(text(if self.busy_setup { "正在下载安装…" } else { "一键安装并启动" }).size(12.5))
                         .padding([8, 14])
                         .style(primary_btn_style(p))
                         .on_press_maybe((!self.busy_setup).then_some(Message::SetupAll)),
@@ -1403,7 +1462,7 @@ impl NetdApp {
                 .spacing(12)
                 .align_y(Alignment::Center),
             )
-            .padding([14, 18])
+            .padding([13, 18])
             .width(Length::Fill)
             .style(banner_style(p));
             col = col.push(banner);
@@ -1416,18 +1475,18 @@ impl NetdApp {
         let (title, sub, uptime_txt) = match phase {
             Some(Phase::Active) => (
                 "已连接 · 系统级保护中",
-                "所有流量已通过 Wintun 安全转发",
+                "全部系统流量已通过 Wintun 安全转发",
                 format!("已运行 {}", format_uptime(self.diag.as_ref().map_or(0, |d| d.uptime_secs))),
             ),
             Some(Phase::Preparing) => ("正在建立 TUN 隧道…", "请稍候片刻", "启动中".to_owned()),
             Some(Phase::Restoring) => ("正在还原系统路由…", "请稍候片刻", "断开中".to_owned()),
-            Some(Phase::Idle) => ("未连接", "点击左侧按钮一键开启系统级 TUN 隧道", "待机".to_owned()),
-            None => ("服务离线", "请确认 NetdService 已在 Windows 服务中启动", "离线".to_owned()),
+            Some(Phase::Idle) => ("未连接", "点击左侧电源键一键开启系统级 TUN 隧道", "待机".to_owned()),
+            None => ("守护服务未运行", "请点击上方一键安装或检查 Windows 服务 NetdService", "离线".to_owned()),
         };
 
-        let power_label = if is_busy { "…" } else if is_active { "断开" } else { "开启" };
+        let power_icon_color = if is_active || is_busy { iced::Color::WHITE } else { p.text };
         let power_btn = button(
-            container(text(power_label).size(18))
+            container(icons::power(32.0, power_icon_color))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .center_x(Length::Fill)
@@ -1456,7 +1515,8 @@ impl NetdApp {
                 ]
                 .align_y(Alignment::Center),
                 text(active_node.map_or("尚未选择节点", |n| n.name.as_str()))
-                    .size(16)
+                    .size(15.5)
+                    .font(bold)
                     .color(p.text),
                 text(active_node.map_or_else(
                     || "前往“节点”页导入订阅或拖入 Clash YAML".to_owned(),
@@ -1476,7 +1536,7 @@ impl NetdApp {
                 row![
                     power_btn,
                     column![
-                        text(title).size(20).color(p.text),
+                        text(title).size(21).font(bold).color(p.text),
                         text(sub).size(12).color(p.text_secondary),
                         row![
                             container(text(uptime_txt).size(11).color(p.text_secondary))
@@ -1505,26 +1565,44 @@ impl NetdApp {
 
         // Quick Mode & Protection Strip
         let controls = row![
-            row![
-                button(text("规则分流（绕过大陆）").size(13))
-                    .padding([8, 14])
-                    .style(seg_btn_style(p, self.store.routing.bypass_cn))
-                    .on_press(Message::SetBypassCn(true)),
-                button(text("全局代理").size(13))
-                    .padding([8, 14])
-                    .style(seg_btn_style(p, !self.store.routing.bypass_cn))
-                    .on_press(Message::SetBypassCn(false)),
-            ]
-            .spacing(6),
+            container(
+                row![
+                    button(text("规则分流（绕过大陆）").size(12.5))
+                        .padding([7, 14])
+                        .style(seg_btn_style(p, self.store.routing.bypass_cn))
+                        .on_press(Message::SetBypassCn(true)),
+                    button(text("全局代理").size(12.5))
+                        .padding([7, 14])
+                        .style(seg_btn_style(p, !self.store.routing.bypass_cn))
+                        .on_press(Message::SetBypassCn(false)),
+                ]
+                .spacing(4),
+            )
+            .padding(3)
+            .style(segmented_wrap_style(p)),
             Space::with_width(Length::Fill),
-            button(text(if self.store.routing.strict_dns { "● 防 DNS 泄漏" } else { "○ 防 DNS 泄漏" }).size(13))
-                .padding([8, 13])
-                .style(toggle_pill_style(p, self.store.routing.strict_dns))
-                .on_press(Message::ToggleStrictDns),
-            button(text(if self.store.routing.exit_lock { "● 出口锁定" } else { "○ 出口锁定" }).size(13))
-                .padding([8, 13])
-                .style(toggle_pill_style(p, self.store.routing.exit_lock))
-                .on_press(Message::ToggleExitLock),
+            button(
+                row![
+                    icons::shield(14.0, if self.store.routing.strict_dns { p.green } else { p.text_muted }),
+                    text("防 DNS 泄漏").size(12.5),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 13])
+            .style(toggle_pill_style(p, self.store.routing.strict_dns))
+            .on_press(Message::ToggleStrictDns),
+            button(
+                row![
+                    icons::lock(14.0, if self.store.routing.exit_lock { p.green } else { p.text_muted }),
+                    text("出口锁定").size(12.5),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 13])
+            .style(toggle_pill_style(p, self.store.routing.exit_lock))
+            .on_press(Message::ToggleExitLock),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -1655,37 +1733,48 @@ impl NetdApp {
             format!("共 {} 个节点（点击任意卡片免 UAC 即时切换，支持拖入 Clash YAML 文件）", self.store.nodes.len())
         };
 
+        let bold = Font {
+            weight: font::Weight::Bold,
+            ..Font::with_name("Microsoft YaHei UI")
+        };
         col = col.push(
-            row![
-                column![
-                    text("节点与订阅").size(20).color(p.text),
-                    text(sub_text).size(12).color(p.text_secondary),
+            column![
+                row![
+                    column![
+                        text("节点与订阅").size(20).font(bold).color(p.text),
+                        text(sub_text).size(12).color(p.text_secondary),
+                    ]
+                    .spacing(3)
+                    .width(Length::Fill),
+                    button(text("自动选最快").size(12.5))
+                        .padding([7, 14])
+                        .style(primary_btn_style(p))
+                        .on_press_maybe((!self.busy_ping_all).then_some(Message::PingAll(true))),
                 ]
-                .spacing(2),
-                Space::with_width(Length::Fill),
-                button(text("剪贴板导入").size(12))
-                    .padding([7, 12])
-                    .style(secondary_btn_style(p))
-                    .on_press(Message::PasteImport),
-                button(text("+ 手动导入").size(12))
-                    .padding([7, 12])
-                    .style(secondary_btn_style(p))
-                    .on_press(Message::ToggleImportPanel),
-                button(text(if self.busy_ping_all { "测速中…" } else { "全部测速" }).size(12))
-                    .padding([7, 12])
-                    .style(secondary_btn_style(p))
-                    .on_press_maybe((!self.busy_ping_all).then_some(Message::PingAll(false))),
-                button(text(if self.confirm_clear_nodes { "确认清空?" } else { "清空" }).size(12))
-                    .padding([7, 11])
-                    .style(danger_btn_style(p))
-                    .on_press(Message::ClearNodesClicked),
-                button(text("自动选最快").size(12))
-                    .padding([7, 12])
-                    .style(primary_btn_style(p))
-                    .on_press_maybe((!self.busy_ping_all).then_some(Message::PingAll(true))),
+                .spacing(10)
+                .align_y(Alignment::Center),
+                row![
+                    button(text("剪贴板导入").size(12))
+                        .padding([6, 12])
+                        .style(secondary_btn_style(p))
+                        .on_press(Message::PasteImport),
+                    button(text("+ 手动导入").size(12))
+                        .padding([6, 12])
+                        .style(secondary_btn_style(p))
+                        .on_press(Message::ToggleImportPanel),
+                    button(text(if self.busy_ping_all { "测速中…" } else { "全部测速" }).size(12))
+                        .padding([6, 12])
+                        .style(secondary_btn_style(p))
+                        .on_press_maybe((!self.busy_ping_all).then_some(Message::PingAll(false))),
+                    button(text(if self.confirm_clear_nodes { "确认清空?" } else { "清空节点" }).size(12))
+                        .padding([6, 12])
+                        .style(danger_btn_style(p))
+                        .on_press(Message::ClearNodesClicked),
+                ]
+                .spacing(8)
+                .wrap(),
             ]
-            .spacing(8)
-            .align_y(Alignment::Center),
+            .spacing(10),
         );
 
         // Collapsible Import Drawer
@@ -1768,18 +1857,18 @@ impl NetdApp {
             );
         }
 
-        // Search & Protocol Filter + Latency Sort / Hide Timeout
-        let mut proto_row = row![
+        // Dedicated full-width search bar (zero overlap!)
+        col = col.push(
             text_input("搜索节点名称或服务器地址… (Ctrl+K)", &self.node_search)
                 .id(self.node_search_id.clone())
                 .on_input(Message::NodeSearchChanged)
-                .padding(8)
+                .padding(9)
                 .style(input_style(p))
-                .width(Length::FillPortion(2)),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
+                .width(Length::Fill),
+        );
 
+        // Wrapped protocol & quick-filter pills
+        let mut proto_row = row![].spacing(6);
         for (key, lbl) in [
             ("all", "全部"),
             ("vless", "VLESS"),
@@ -1790,30 +1879,30 @@ impl NetdApp {
         ] {
             proto_row = proto_row.push(
                 button(text(lbl).size(12))
-                    .padding([6, 10])
+                    .padding([5, 11])
                     .style(pill_btn_style(p, self.proto_filter == key))
                     .on_press(Message::SetProtoFilter(key.to_owned())),
             );
         }
         proto_row = proto_row.push(
             button(text("按延迟排序").size(12))
-                .padding([6, 10])
+                .padding([5, 11])
                 .style(pill_btn_style(p, self.sort_by_latency))
                 .on_press(Message::ToggleSortLatency),
         );
         proto_row = proto_row.push(
             button(text("★ 收藏").size(12))
-                .padding([6, 10])
+                .padding([5, 11])
                 .style(pill_btn_style(p, self.only_pinned))
                 .on_press(Message::ToggleOnlyPinned),
         );
         proto_row = proto_row.push(
             button(text("隐藏超时").size(12))
-                .padding([6, 10])
+                .padding([5, 11])
                 .style(pill_btn_style(p, self.hide_timeout))
                 .on_press(Message::ToggleHideTimeout),
         );
-        col = col.push(proto_row);
+        col = col.push(proto_row.wrap());
 
         // Auto-detected Region Filter Pills
         let mut region_counts: HashMap<&'static str, usize> = HashMap::new();
@@ -2560,10 +2649,12 @@ fn main() -> iced::Result {
             ..Default::default()
         });
 
-    if let Some(font_bytes) = backend::load_cjk_font_bytes() {
-        app = app
-            .font(font_bytes)
-            .default_font(Font::with_name("Microsoft YaHei UI"));
+    let cjk_fonts = backend::load_cjk_fonts();
+    if !cjk_fonts.is_empty() {
+        for bytes in cjk_fonts {
+            app = app.font(bytes);
+        }
+        app = app.default_font(Font::with_name("Microsoft YaHei UI"));
     }
 
     app.run_with(move || {

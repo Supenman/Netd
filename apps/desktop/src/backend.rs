@@ -46,18 +46,20 @@ pub enum TrayAction {
     Quit,
 }
 
-pub fn load_cjk_font_bytes() -> Option<Vec<u8>> {
-    let candidates = [
+pub fn load_cjk_fonts() -> Vec<Vec<u8>> {
+    let mut loaded = Vec::new();
+    for p in [
         r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\msyhbd.ttc",
         r"C:\Windows\Fonts\msyh.ttf",
         r"C:\Windows\Fonts\segoeui.ttf",
-    ];
-    for p in candidates {
+        r"C:\Windows\Fonts\segoeuib.ttf",
+    ] {
         if let Ok(bytes) = fs::read(p) {
-            return Some(bytes);
+            loaded.push(bytes);
         }
     }
-    None
+    loaded
 }
 
 pub fn try_acquire_single_instance() -> Option<TcpListener> {
@@ -451,43 +453,78 @@ pub fn environment_status() -> EnvironmentStatus {
 
 pub fn setup_all_elevated() -> Result<String, String> {
     let env = environment_status();
-    if env.wintun_ready && env.xray_ready {
-        return Ok("Wintun 与 Xray 均已就绪".to_owned());
-    }
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Netd"));
-    let mut parts = Vec::new();
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Netd");
+    let _ = fs::create_dir_all(&base);
+    let runner = base.join("run-setup.ps1");
+    let log_path = base.join("setup.log");
+    let _ = fs::remove_file(&log_path);
+
+    let mut lines = vec![
+        "$ErrorActionPreference = 'Stop'".to_owned(),
+        "$ProgressPreference = 'SilentlyContinue'".to_owned(),
+        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12".to_owned(),
+        format!("$logFile = '{}'", log_path.display().to_string().replace('\'', "''")),
+        "try {".to_owned(),
+    ];
+
     if !env.wintun_ready {
         let s = exe_dir.join("scripts").join("setup-wintun.ps1");
         if !s.exists() {
             return Err(format!("未找到安装脚本：{}", s.display()));
         }
-        parts.push(format!("& '{}'", s.display().to_string().replace('\'', "''")));
+        lines.push(format!("  & '{}' *>> $logFile", s.display().to_string().replace('\'', "''")));
     }
     if !env.xray_ready {
         let s = exe_dir.join("scripts").join("setup-xray.ps1");
         if !s.exists() {
             return Err(format!("未找到安装脚本：{}", s.display()));
         }
-        parts.push(format!("& '{}'", s.display().to_string().replace('\'', "''")));
+        lines.push(format!("  & '{}' *>> $logFile", s.display().to_string().replace('\'', "''")));
     }
-    let inner = format!("$ErrorActionPreference='Stop'; {}", parts.join("; "));
-    let ps_args = format!("-NoProfile -ExecutionPolicy Bypass -Command \"{}\"", inner.replace('"', "`\""));
-    let escaped = ps_args.replace('\'', "''");
+    lines.push("  $svc = Get-Service -Name NetdService -ErrorAction SilentlyContinue".to_owned());
+    lines.push("  if ($svc -and $svc.Status -ne 'Running') { Start-Service -Name NetdService -ErrorAction SilentlyContinue }".to_owned());
+    lines.push("} catch {".to_owned());
+    lines.push("  ('ERROR: ' + $_.Exception.Message) | Out-File -FilePath $logFile -Append -Encoding UTF8".to_owned());
+    lines.push("  exit 1".to_owned());
+    lines.push("}".to_owned());
+
+    fs::write(&runner, lines.join("\r\n")).map_err(|e| format!("写入安装脚本失败: {e}"))?;
+    let runner_escaped = runner.display().to_string().replace('\'', "''");
     let cmd = format!(
-        "$p = Start-Process powershell.exe -Verb RunAs -PassThru -Wait -ArgumentList '{escaped}'; exit $p.ExitCode"
+        "$p = Start-Process powershell.exe -Verb RunAs -PassThru -Wait -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','{runner_escaped}'); exit $p.ExitCode"
     );
     let status = hidden_command("powershell.exe")
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &cmd])
         .status()
-        .map_err(|e| format!("启动一键安装失败: {e}"))?;
-    if status.success() {
-        Ok("底层运行组件已单次授权安装完成".to_owned())
-    } else {
-        Err("一键安装被取消或组件下载失败".to_owned())
+        .map_err(|e| format!("启动管理员安装失败: {e}"))?;
+
+    let after = environment_status();
+    if after.wintun_ready && after.xray_ready {
+        return Ok("Wintun 驱动与 Xray 内核均已安装并校验就绪".to_owned());
     }
+    let detail = fs::read_to_string(&log_path)
+        .ok()
+        .and_then(|txt| {
+            txt.lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .map(|l| l.trim().to_owned())
+        })
+        .unwrap_or_else(|| {
+            if !status.success() {
+                "管理员授权被取消或 GitHub/Wintun 下载受阻".to_owned()
+            } else {
+                r"脚本已结束但文件未落地到 C:\ProgramData\Netd".to_owned()
+            }
+        });
+    Err(format!("安装未完成：{detail}"))
 }
 
 pub fn sysproxy_status() -> Result<SysProxyStatus, String> {
@@ -927,4 +964,21 @@ pub fn webdav_sync_download(cfg: WebDavConfig) -> Result<ProfileStore, String> {
     store.import_json_backup(&text).map_err(|e| e.to_string())?;
     store.save(&p_path).map_err(|e| e.to_string())?;
     Ok(store)
+}
+
+#[derive(Debug, Clone)]
+pub struct SettingsSnapshot {
+    pub env_status: EnvironmentStatus,
+    pub sysproxy: Option<SysProxyStatus>,
+    pub autostart: bool,
+    pub git_proxy: Option<String>,
+}
+
+pub fn load_settings_snapshot() -> SettingsSnapshot {
+    SettingsSnapshot {
+        env_status: environment_status(),
+        sysproxy: sysproxy_status().ok(),
+        autostart: autostart_status(),
+        git_proxy: git_proxy_status(),
+    }
 }

@@ -14,6 +14,8 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $sidecarDir = Join-Path $DataDir "sidecars"
 New-Item -ItemType Directory -Path $sidecarDir -Force | Out-Null

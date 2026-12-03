@@ -41,15 +41,17 @@ impl<Message> canvas::Program<Message> for TrafficSparkline {
             frame.stroke(&line, Stroke::default().with_color(grid_color).with_width(1.0));
         }
 
-        let max_val = self
+        let peak = self
             .rx
             .iter()
             .chain(self.tx.iter())
             .copied()
-            .fold(1024.0f32, f32::max);
-
-        draw_series(&mut frame, &self.tx, max_val, w, h, self.palette.accent, 0.14);
-        draw_series(&mut frame, &self.rx, max_val, w, h, self.palette.green, 0.20);
+            .fold(0.0f32, f32::max);
+        if peak > 0.5 {
+            let max_val = peak.max(1024.0);
+            draw_series(&mut frame, &self.tx, max_val, w, h, self.palette.accent, 0.14);
+            draw_series(&mut frame, &self.rx, max_val, w, h, self.palette.green, 0.20);
+        }
 
         vec![frame.into_geometry()]
     }
