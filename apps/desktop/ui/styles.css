@@ -1426,3 +1426,37 @@ html, body {
   flex-wrap: wrap;
   gap: 6px;
 }
+
+/* Light Theme (Windows 11 Fluent) */
+:root[data-theme="light"] {
+  --bg: #f3f5f9;
+  --sidebar-bg: #e9edf5;
+  --surface: #ffffff;
+  --surface-hover: #f8fafc;
+  --surface-recessed: #f1f5f9;
+  --border: rgba(15, 23, 42, 0.09);
+  --border-strong: rgba(15, 23, 42, 0.18);
+  --text: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --accent-soft: rgba(59, 130, 246, 0.12);
+}
+
+:root[data-theme="light"] .nav-item.active {
+  color: #1d4ed8;
+}
+
+:root[data-theme="light"] .power-btn:not(.state-active):not(.state-busy) {
+  background: radial-gradient(circle at 30% 25%, #ffffff, #e2e8f0);
+  color: #475569;
+  box-shadow: 0 8px 22px rgba(15, 23, 42, 0.12);
+}
+
+:root[data-theme="light"] .data-table th {
+  background: #f1f5f9;
+}
+
+:root[data-theme="light"] .toast {
+  background: rgba(255, 255, 255, 0.96);
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.16);
+}

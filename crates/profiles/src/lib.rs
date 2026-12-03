@@ -50,6 +50,8 @@ pub struct RoutingPreferences {
     pub proxy_domains: Vec<String>,
     #[serde(default)]
     pub auto_connect: bool,
+    #[serde(default)]
+    pub sub_auto_update_hours: u32,
 }
 
 const fn default_true() -> bool {
@@ -66,6 +68,7 @@ impl Default for RoutingPreferences {
             direct_domains: Vec::new(),
             proxy_domains: Vec::new(),
             auto_connect: false,
+            sub_auto_update_hours: 0,
         }
     }
 }

@@ -4,7 +4,7 @@ const state = {
   page: "home",
   activityTab: "conns",
   phase: "offline",
-  store: { active_id: null, nodes: [], subscriptions: [], routing: { strict_dns: true, exit_lock: false, auto_bypass_lan: true, bypass_cn: true, direct_domains: [], proxy_domains: [], auto_connect: false } },
+  store: { active_id: null, nodes: [], subscriptions: [], routing: { strict_dns: true, exit_lock: false, auto_bypass_lan: true, bypass_cn: true, direct_domains: [], proxy_domains: [], auto_connect: false, sub_auto_update_hours: 0 } },
   latencies: new Map(), // id -> number | "timeout"
   protoFilter: "all",
   regionFilter: "all",
@@ -233,6 +233,7 @@ function renderRoutingControls() {
   $("pill-exit-lock").setAttribute("aria-pressed", String(Boolean(r.exit_lock)));
   $("chk-bypass-lan").checked = Boolean(r.auto_bypass_lan);
   $("chk-auto-connect").checked = Boolean(r.auto_connect);
+  $("sel-sub-auto-update").value = String(r.sub_auto_update_hours || 0);
   $("direct-domains").value = (r.direct_domains || []).join(", ");
   $("proxy-domains").value = (r.proxy_domains || []).join(", ");
 }
@@ -960,6 +961,7 @@ $("btn-save-routing").addEventListener("click", async () => {
     direct_domains: parseList($("direct-domains").value),
     proxy_domains: parseList($("proxy-domains").value),
     auto_connect: Boolean(state.store.routing.auto_connect),
+    sub_auto_update_hours: Number(state.store.routing.sub_auto_update_hours || 0),
   };
   try {
     await invoke("routing_save", { prefs });
@@ -1109,6 +1111,36 @@ async function refreshDiagnostics() {
     refreshActivity();
   }
 }
+
+
+function applyTheme(theme) {
+  const mode = theme === "light" ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", mode);
+  $("theme-dark").classList.toggle("active", mode === "dark");
+  $("theme-light").classList.toggle("active", mode === "light");
+  try { localStorage.setItem("netd_theme", mode); } catch {}
+  invoke?.("window_set_theme", { theme: mode }).catch(() => {});
+}
+
+$("theme-dark").addEventListener("click", () => applyTheme("dark"));
+$("theme-light").addEventListener("click", () => applyTheme("light"));
+
+$("sel-sub-auto-update").addEventListener("change", async () => {
+  if (!invoke) return;
+  const hours = Number($("sel-sub-auto-update").value || 0);
+  try {
+    const saved = await invoke("sub_auto_update_set", { hours });
+    state.store.routing.sub_auto_update_hours = saved;
+    showToast(saved > 0 ? `已开启每 ${saved} 小时静默更新订阅` : "已关闭订阅定时自动刷新", "info");
+  } catch (err) {
+    showToast(String(err), "error");
+  }
+});
+
+// Apply persisted theme immediately
+try {
+  applyTheme(localStorage.getItem("netd_theme") || "dark");
+} catch {}
 
 // Initial bootstrap
 renderSparkline();

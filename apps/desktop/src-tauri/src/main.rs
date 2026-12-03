@@ -834,6 +834,65 @@ async fn maybe_auto_connect_on_startup() {
     let _ = send_command(Command::Start).await;
 }
 
+#[tauri::command]
+fn sub_auto_update_set(hours: u32) -> Result<u32, String> {
+    let path = default_store_path().map_err(|e| format!("resolve profiles path: {e}"))?;
+    let mut store = ProfileStore::load(&path).map_err(|e| format!("load profiles: {e}"))?;
+    store.routing.sub_auto_update_hours = hours;
+    store.save(&path).map_err(|e| format!("save profiles: {e}"))?;
+    Ok(hours)
+}
+
+#[tauri::command]
+fn window_set_theme(app: AppHandle, theme: String) {
+    if let Some(window) = app.get_webview_window("main") {
+        let target = if theme.eq_ignore_ascii_case("light") {
+            Theme::Light
+        } else {
+            Theme::Dark
+        };
+        let _ = window.set_theme(Some(target));
+    }
+}
+
+fn spawn_background_subscription_updater() {
+    std::thread::spawn(|| loop {
+        std::thread::sleep(Duration::from_secs(900));
+        let Ok(path) = default_store_path() else { continue; };
+        let Ok(mut store) = ProfileStore::load(&path) else { continue; };
+        let hours = store.routing.sub_auto_update_hours;
+        if hours == 0 || store.subscriptions.is_empty() {
+            continue;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let interval = u64::from(hours) * 3600;
+        let due: Vec<(String, String)> = store
+            .subscriptions
+            .iter()
+            .filter(|s| now.saturating_sub(s.last_updated_secs) >= interval)
+            .map(|s| (s.name.clone(), s.url.clone()))
+            .collect();
+        if due.is_empty() {
+            continue;
+        }
+        let mut changed = false;
+        for (name, url) in due {
+            if let Ok(fetched) = fetch_subscription_with_meta(&url) {
+                if let Ok(sub) = store.upsert_subscription_meta(&name, &url, fetched.traffic) {
+                    if store.import_text_with_source(&fetched.body, Some(&sub.id)).is_ok() {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            let _ = store.save(&path);
+        }
+    });
+}
+
 fn show_or_create_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
@@ -909,6 +968,7 @@ fn main() {
                 }
             }
             tauri::async_runtime::spawn(maybe_auto_connect_on_startup());
+            spawn_background_subscription_updater();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -940,6 +1000,8 @@ fn main() {
             routing_apply_now,
             subscription_remove,
             auto_connect_set,
+            sub_auto_update_set,
+            window_set_theme,
             open_external_url,
             apply_draft_elevated,
             netd_start,

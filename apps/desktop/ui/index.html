@@ -339,6 +339,28 @@
                   <span class="slider"></span>
                 </label>
               </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-name">外观主题</div>
+                  <div class="setting-desc">切换深色 / 浅色界面并同步 Windows 原生标题栏</div>
+                </div>
+                <div class="segmented segmented-sm">
+                  <button id="theme-dark" class="seg-btn active" data-theme="dark">深色</button>
+                  <button id="theme-light" class="seg-btn" data-theme="light">浅色</button>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-name">订阅定时自动刷新</div>
+                  <div class="setting-desc">在托盘常驻期间按周期静默更新已保存的订阅节点与流量</div>
+                </div>
+                <select id="sel-sub-auto-update" class="input input-sm">
+                  <option value="0">关闭</option>
+                  <option value="6">每 6 小时</option>
+                  <option value="12">每 12 小时</option>
+                  <option value="24">每 24 小时</option>
+                </select>
+              </div>
             </div>
 
             <!-- System Proxy & UWP -->
