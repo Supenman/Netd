@@ -372,6 +372,31 @@ async function runExitProbe(silent = false) {
 
 $("btn-probe-exit").addEventListener("click", () => runExitProbe(false));
 
+$("btn-speed-test").addEventListener("click", async () => {
+  if (!invoke) return;
+  const btn = $("btn-speed-test");
+  btn.disabled = true;
+  btn.textContent = "测速中…";
+  try {
+    const res = await invoke("speed_test_download");
+    const spdEl = $("exit-probe-speed");
+    if (res.ok) {
+      spdEl.textContent = `${Number(res.mbps).toFixed(1)} MB/s`;
+      spdEl.className = "latency-badge " + (res.mbps >= 8 ? "latency-good" : res.mbps >= 2 ? "latency-warn" : "latency-bad");
+      showToast(`10MB 真实下行测速：${Number(res.mbps).toFixed(1)} MB/s（耗时 ${res.elapsed_ms} ms）`, "success");
+    } else {
+      spdEl.textContent = "测速失败";
+      spdEl.className = "latency-badge latency-bad";
+      showToast(res.error || "下行测速失败", "error");
+    }
+  } catch (err) {
+    showToast(String(err), "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "10MB 测速";
+  }
+});
+
 function renderSubscriptions() {
   const subs = state.store.subscriptions || [];
   const strip = $("subs-strip");
@@ -895,12 +920,17 @@ async function refreshEnvironment() {
   } catch {}
 }
 
+function renderGitProxy(val) {
+  $("git-proxy-status").textContent = val ? `当前 Git 全局代理：${val}` : "未配置 Git 全局代理";
+}
+
 async function refreshSettings() {
   if (!invoke) return;
   refreshEnvironment();
   try { $("chk-autostart").checked = await invoke("autostart_status"); } catch {}
   try { renderSysProxy(await invoke("sysproxy_status")); } catch {}
   try { renderUwp(await invoke("uwp_status")); } catch {}
+  try { renderGitProxy(await invoke("git_proxy_status")); } catch {}
 }
 
 $("chk-autostart").addEventListener("change", async () => {
@@ -1132,6 +1162,141 @@ $("sel-sub-auto-update").addEventListener("change", async () => {
     const saved = await invoke("sub_auto_update_set", { hours });
     state.store.routing.sub_auto_update_hours = saved;
     showToast(saved > 0 ? `已开启每 ${saved} 小时静默更新订阅` : "已关闭订阅定时自动刷新", "info");
+  } catch (err) {
+    showToast(String(err), "error");
+  }
+});
+
+
+async function importSmartText(rawText) {
+  if (!invoke) return;
+  const text = String(rawText || "").trim();
+  if (!text) {
+    showToast("内容为空，未发现可导入的订阅或节点", "warn");
+    return;
+  }
+  try {
+    if (/^https?:\/\/\S+$/i.test(text) && !text.includes("\n")) {
+      showToast("识别到订阅链接，正在拉取…", "info");
+      state.store = await invoke("profiles_import_url", { url: text });
+    } else {
+      state.store = await invoke("profiles_import", { text });
+    }
+    $("import-panel").classList.add("hidden");
+    renderSubscriptions();
+    renderNodeGrid();
+    renderActiveNodeSummary();
+    showToast(`导入成功，当前共 ${state.store.nodes.length} 个节点`, "success");
+  } catch (err) {
+    showToast(`导入失败：${err}`, "error");
+  }
+}
+
+$("btn-paste-import").addEventListener("click", async () => {
+  try {
+    const clip = await navigator.clipboard.readText();
+    await importSmartText(clip);
+  } catch {
+    $("import-panel").classList.remove("hidden");
+    showToast("请直接在下方输入框按 Ctrl+V 粘贴导入", "info");
+  }
+});
+
+// Window-wide Drag & Drop YAML / subscription file import
+let dragDepth = 0;
+window.addEventListener("dragenter", (e) => {
+  e.preventDefault();
+  dragDepth += 1;
+  $("drop-overlay").classList.remove("hidden");
+});
+window.addEventListener("dragover", (e) => {
+  e.preventDefault();
+});
+window.addEventListener("dragleave", () => {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) $("drop-overlay").classList.add("hidden");
+});
+window.addEventListener("drop", async (e) => {
+  e.preventDefault();
+  dragDepth = 0;
+  $("drop-overlay").classList.add("hidden");
+  const file = e.dataTransfer?.files?.[0];
+  if (!file) return;
+  try {
+    const content = await file.text();
+    switchPage("nodes");
+    await importSmartText(content);
+  } catch (err) {
+    showToast(`读取拖入文件失败：${err}`, "error");
+  }
+});
+
+// Developer tools proxy helpers
+function currentProxyAddr() {
+  return ($("sysproxy-input").value || "127.0.0.1:10808").trim();
+}
+
+async function copyShellSnippet(label, snippet) {
+  try {
+    await navigator.clipboard.writeText(snippet);
+    showToast(`已复制 ${label} 代理命令到剪贴板`, "success");
+  } catch {
+    showToast("复制失败，请手动复制：" + snippet, "warn");
+  }
+}
+
+$("btn-copy-ps").addEventListener("click", () => {
+  const addr = currentProxyAddr();
+  copyShellSnippet("PowerShell", `$env:HTTP_PROXY="http://${addr}"; $env:HTTPS_PROXY="http://${addr}"; $env:ALL_PROXY="socks5h://${addr}"`);
+});
+$("btn-copy-cmd").addEventListener("click", () => {
+  const addr = currentProxyAddr();
+  copyShellSnippet("CMD", `set HTTP_PROXY=http://${addr} && set HTTPS_PROXY=http://${addr} && set ALL_PROXY=socks5h://${addr}`);
+});
+$("btn-copy-bash").addEventListener("click", () => {
+  const addr = currentProxyAddr();
+  copyShellSnippet("Bash", `export HTTP_PROXY="http://${addr}" HTTPS_PROXY="http://${addr}" ALL_PROXY="socks5h://${addr}"`);
+});
+
+$("btn-git-enable").addEventListener("click", async () => {
+  if (!invoke) return;
+  try {
+    const url = `socks5h://${currentProxyAddr()}`;
+    renderGitProxy(await invoke("git_proxy_set", { proxy: url }));
+    showToast(`已启用 Git 全局代理（${url}）`, "success");
+  } catch (err) {
+    showToast(String(err), "error");
+  }
+});
+
+$("btn-git-clear").addEventListener("click", async () => {
+  if (!invoke) return;
+  try {
+    renderGitProxy(await invoke("git_proxy_set", { proxy: null }));
+    showToast("已清除 Git 全局代理", "info");
+  } catch (err) {
+    showToast(String(err), "error");
+  }
+});
+
+$("btn-restore-backup").addEventListener("click", async () => {
+  if (!invoke) return;
+  try {
+    state.store = await invoke("profiles_restore_default_backup");
+    renderRoutingControls();
+    renderSubscriptions();
+    renderNodeGrid();
+    renderActiveNodeSummary();
+    showToast(`已从备份恢复 ${state.store.nodes.length} 个节点`, "success");
+  } catch (err) {
+    showToast(String(err), "error");
+  }
+});
+
+$("btn-open-data-dir").addEventListener("click", async () => {
+  if (!invoke) return;
+  try {
+    await invoke("open_data_dir");
   } catch (err) {
     showToast(String(err), "error");
   }

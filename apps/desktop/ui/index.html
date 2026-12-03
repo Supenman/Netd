@@ -138,12 +138,16 @@
           <!-- Real Exit Connectivity Bar -->
           <div class="card exit-bar">
             <div class="exit-info">
-              <span class="label-caps">真实出口验证</span>
+              <span class="label-caps">真实出口与带宽</span>
               <span id="exit-probe-ip" class="exit-ip mono">尚未检测</span>
               <span id="exit-probe-loc" class="chip hidden">--</span>
               <span id="exit-probe-ms" class="latency-badge hidden">--</span>
+              <span id="exit-probe-speed" class="latency-badge hidden">--</span>
             </div>
-            <button id="btn-probe-exit" class="btn btn-sm btn-secondary">检测真实出口</button>
+            <div class="inline-controls">
+              <button id="btn-probe-exit" class="btn btn-sm btn-secondary">检测出口</button>
+              <button id="btn-speed-test" class="btn btn-sm btn-secondary">10MB 测速</button>
+            </div>
           </div>
 
           <!-- Live Throughput Chart Card -->
@@ -204,7 +208,8 @@
               <p id="nodes-summary-sub" class="page-sub">点击任意节点卡片即可免 UAC 实时切换生效</p>
             </div>
             <div class="head-actions">
-              <button id="btn-toggle-import" class="btn btn-secondary">+ 导入</button>
+              <button id="btn-paste-import" class="btn btn-secondary" title="直接读取剪贴板中的订阅链接、Clash YAML 或节点链接">剪贴板导入</button>
+              <button id="btn-toggle-import" class="btn btn-secondary">+ 手动导入</button>
               <button id="btn-ping-all" class="btn btn-secondary">全部测速</button>
               <button id="btn-select-fastest" class="btn btn-primary">自动选最快</button>
             </div>
@@ -406,6 +411,32 @@
               </div>
             </div>
 
+            <!-- Developer Tools Proxy -->
+            <div class="card setting-group">
+              <div class="group-title">终端与开发工具代理</div>
+              <div class="setting-row setting-row-wrap">
+                <div>
+                  <div class="setting-name">一键复制终端代理环境变量</div>
+                  <div class="setting-desc">让 PowerShell / CMD / Bash 下的 curl、pip、npm、cargo 快速走本地代理端口</div>
+                </div>
+                <div class="inline-controls">
+                  <button id="btn-copy-ps" class="btn btn-sm btn-secondary">PowerShell</button>
+                  <button id="btn-copy-cmd" class="btn btn-sm btn-secondary">CMD</button>
+                  <button id="btn-copy-bash" class="btn btn-sm btn-secondary">Bash</button>
+                </div>
+              </div>
+              <div class="setting-row setting-row-wrap">
+                <div>
+                  <div class="setting-name">Git 全局代理</div>
+                  <div id="git-proxy-status" class="setting-desc">正在检查 git 全局代理状态…</div>
+                </div>
+                <div class="inline-controls">
+                  <button id="btn-git-enable" class="btn btn-sm btn-primary">启用 Git 代理</button>
+                  <button id="btn-git-clear" class="btn btn-sm btn-secondary">清除</button>
+                </div>
+              </div>
+            </div>
+
             <!-- Runtime & Maintenance -->
             <div class="card setting-group">
               <div class="group-title">运行组件与维护</div>
@@ -422,6 +453,8 @@
                 <button id="btn-setup-wintun" class="btn btn-sm btn-secondary">安装 / 修复 Wintun</button>
                 <button id="btn-setup-xray" class="btn btn-sm btn-secondary">安装 / 修复 Xray</button>
                 <button id="btn-backup" class="btn btn-sm btn-secondary">备份节点配置</button>
+                <button id="btn-restore-backup" class="btn btn-sm btn-secondary">从备份恢复</button>
+                <button id="btn-open-data-dir" class="btn btn-sm btn-secondary">打开配置目录</button>
                 <button id="btn-update" class="btn btn-sm btn-secondary">检查版本更新</button>
                 <button id="btn-support-bundle" class="btn btn-sm btn-secondary">导出诊断包</button>
                 <button id="btn-apply-elevated" class="btn btn-sm btn-secondary">提权应用草稿（离线兜底）</button>
@@ -431,6 +464,14 @@
           </div>
         </section>
       </main>
+    </div>
+
+    <!-- Drag & Drop Overlay -->
+    <div id="drop-overlay" class="drop-overlay hidden">
+      <div class="drop-box">
+        <div class="drop-title">松开即可导入节点配置</div>
+        <div class="drop-sub">支持 Clash / mihomo YAML、Base64 订阅或节点链接文本文件</div>
+      </div>
     </div>
 
     <!-- Floating Toast -->
