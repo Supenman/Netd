@@ -31,7 +31,7 @@ impl fmt::Display for Phase {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Command {
     Start,
@@ -41,6 +41,13 @@ pub enum Command {
     Diagnostics,
     Connections,
     Logs,
+    ApplyConfig {
+        netd_toml: String,
+        #[serde(default)]
+        xray_json: Option<String>,
+        #[serde(default)]
+        restart_if_active: bool,
+    },
 }
 
 impl FromStr for Command {

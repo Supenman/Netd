@@ -179,7 +179,7 @@ mod tests {
             Command::Diagnostics,
             Command::Status,
         ] {
-            let response = request(&path, &Request { command }).await.unwrap();
+            let response = request(&path, &Request { command: command.clone() }).await.unwrap();
             match command {
                 Command::Start => assert!(
                     matches!(response, Response::Error { message } if message.contains("read Netd configuration"))

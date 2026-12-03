@@ -46,15 +46,27 @@ impl Control {
                 entries: crate::events::recent_logs(),
             };
         }
+        let clear_err = matches!(
+            request.command,
+            Command::Start | Command::Recover | Command::ApplyConfig { .. }
+        );
         let result = match request.command {
             Command::Start => self.start().await,
             Command::Stop | Command::Recover => self.recover().await,
             Command::Status => Ok(()),
+            Command::ApplyConfig {
+                netd_toml,
+                xray_json,
+                restart_if_active,
+            } => {
+                self.apply_config(&netd_toml, xray_json.as_deref(), restart_if_active)
+                    .await
+            }
             Command::Diagnostics | Command::Connections | Command::Logs => unreachable!(),
         };
         match result {
             Ok(()) => {
-                if matches!(request.command, Command::Start | Command::Recover) {
+                if clear_err {
                     self.last_error = None;
                 }
                 Response::Ok {
@@ -96,6 +108,47 @@ impl Control {
             tx_bytes: traffic.tx_bytes,
             rx_bytes: traffic.rx_bytes,
         }
+    }
+
+    async fn apply_config(
+        &mut self,
+        netd_toml: &str,
+        xray_json: Option<&str>,
+        restart_if_active: bool,
+    ) -> io::Result<()> {
+        // Validate before touching any file on disk.
+        let _ = Config::parse_and_validate(netd_toml)?;
+        if let Some(xray) = xray_json {
+            if xray.len() > 256 * 1024 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Xray configuration is too large",
+                ));
+            }
+            let _: serde_json::Value = serde_json::from_str(xray).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid Xray JSON configuration")
+            })?;
+            let sidecar_dir = self
+                .config
+                .parent()
+                .ok_or_else(|| io::Error::other("Netd config has no parent directory"))?
+                .join("sidecars");
+            std::fs::create_dir_all(&sidecar_dir)?;
+            let xray_path = sidecar_dir.join("xray.local.json");
+            let xray_tmp = xray_path.with_extension("json.tmp");
+            std::fs::write(&xray_tmp, xray)?;
+            std::fs::rename(&xray_tmp, &xray_path)?;
+        }
+
+        let tmp = self.config.with_extension("toml.tmp");
+        std::fs::write(&tmp, netd_toml)?;
+        std::fs::rename(&tmp, &self.config)?;
+
+        if restart_if_active && self.journal.phase() == Phase::Active {
+            self.recover().await?;
+            self.start().await?;
+        }
+        Ok(())
     }
 
     async fn start(&mut self) -> io::Result<()> {

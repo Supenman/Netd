@@ -53,8 +53,18 @@ impl Config {
                 "Netd configuration is too large",
             ));
         }
+        Self::parse_and_validate(&text)
+    }
+
+    pub fn parse_and_validate(text: &str) -> io::Result<Self> {
+        if text.len() > 16 * 1024 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "Netd configuration is too large",
+            ));
+        }
         // Parser errors can quote the input, which may include SOCKS5 credentials.
-        let config: Self = toml::from_str(&text)
+        let config: Self = toml::from_str(text)
             .map_err(|_| io::Error::new(ErrorKind::InvalidData, "invalid Netd configuration"))?;
         config.validate()?;
         Ok(config)

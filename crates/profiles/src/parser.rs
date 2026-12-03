@@ -43,11 +43,23 @@ pub fn parse_subscription_text(input: &str) -> io::Result<Vec<NodeProfile>> {
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
+    if looks_like_clash_yaml(trimmed) {
+        let yaml_nodes = parse_clash_yaml_proxies(trimmed);
+        if !yaml_nodes.is_empty() {
+            return Ok(yaml_nodes);
+        }
+    }
     let decoded = if looks_like_uri_list(trimmed) {
         trimmed.to_owned()
     } else {
         decode_base64_utf8(trimmed).unwrap_or_else(|_| trimmed.to_owned())
     };
+    if looks_like_clash_yaml(&decoded) {
+        let yaml_nodes = parse_clash_yaml_proxies(&decoded);
+        if !yaml_nodes.is_empty() {
+            return Ok(yaml_nodes);
+        }
+    }
 
     let mut nodes = Vec::new();
     for (idx, line) in decoded.lines().enumerate() {
@@ -336,6 +348,166 @@ fn decode_base64_utf8(input: &str) -> io::Result<String> {
     String::from_utf8(out).map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
 }
 
+
+fn looks_like_clash_yaml(text: &str) -> bool {
+    text.lines().any(|line| line.trim_start().starts_with("proxies:"))
+}
+
+/// Lightweight parser for standard Clash / mihomo YAML `proxies:` blocks
+/// (supports both flow-style `- {name: ..., type: ss, ...}` and block-style items).
+fn parse_clash_yaml_proxies(text: &str) -> Vec<NodeProfile> {
+    let mut in_proxies = false;
+    let mut nodes = Vec::new();
+    let mut current: Option<std::collections::HashMap<String, String>> = None;
+
+    let flush = |cur: &mut Option<std::collections::HashMap<String, String>>,
+                 out: &mut Vec<NodeProfile>| {
+        if let Some(map) = cur.take() {
+            if let Some(node) = map_to_node(&map) {
+                out.push(node);
+            }
+        }
+    };
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !raw_line.starts_with(' ') && !raw_line.starts_with('\t') {
+            if trimmed.starts_with("proxies:") {
+                in_proxies = true;
+                continue;
+            } else if in_proxies {
+                flush(&mut current, &mut nodes);
+                break;
+            }
+        }
+        if !in_proxies {
+            continue;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("- ") {
+            flush(&mut current, &mut nodes);
+            let rest = rest.trim();
+            if rest.starts_with('{') && rest.ends_with('}') {
+                let inner = &rest[1..rest.len() - 1];
+                let map = parse_flow_map(inner);
+                if let Some(node) = map_to_node(&map) {
+                    nodes.push(node);
+                }
+            } else {
+                let mut map = std::collections::HashMap::new();
+                if let Some((k, v)) = parse_kv(rest) {
+                    map.insert(k, v);
+                }
+                current = Some(map);
+            }
+        } else if let Some(map) = current.as_mut() {
+            if let Some((k, v)) = parse_kv(trimmed) {
+                map.insert(k, v);
+            }
+        }
+    }
+    flush(&mut current, &mut nodes);
+    nodes
+}
+
+fn parse_flow_map(inner: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let mut part = String::new();
+    let mut in_quote: Option<char> = None;
+    let mut brace_depth = 0usize;
+    for ch in inner.chars() {
+        match ch {
+            '\'' | '"' if in_quote.is_none() => {
+                in_quote = Some(ch);
+                part.push(ch);
+            }
+            q if in_quote == Some(q) => {
+                in_quote = None;
+                part.push(ch);
+            }
+            '{' | '[' if in_quote.is_none() => {
+                brace_depth += 1;
+                part.push(ch);
+            }
+            '}' | ']' if in_quote.is_none() => {
+                brace_depth = brace_depth.saturating_sub(1);
+                part.push(ch);
+            }
+            ',' if in_quote.is_none() && brace_depth == 0 => {
+                if let Some((k, v)) = parse_kv(part.trim()) {
+                    map.insert(k, v);
+                }
+                part.clear();
+            }
+            _ => part.push(ch),
+        }
+    }
+    if let Some((k, v)) = parse_kv(part.trim()) {
+        map.insert(k, v);
+    }
+    map
+}
+
+fn parse_kv(line: &str) -> Option<(String, String)> {
+    let (k, v) = line.split_once(':')?;
+    let key = k.trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
+    let val = v.trim().trim_matches(|c| c == '"' || c == '\'').to_owned();
+    if key.is_empty() || val.is_empty() {
+        None
+    } else {
+        Some((key, val))
+    }
+}
+
+fn map_to_node(map: &std::collections::HashMap<String, String>) -> Option<NodeProfile> {
+    let kind_str = map.get("type")?.to_ascii_lowercase();
+    let host = map.get("server")?.clone();
+    let port: u16 = map.get("port")?.parse().ok()?;
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    let name = map
+        .get("name")
+        .cloned()
+        .unwrap_or_else(|| format!("{host}:{port}"));
+    let kind = match kind_str.as_str() {
+        "socks5" => NodeKind::Socks5 {
+            username: map.get("username").cloned(),
+            password: map.get("password").cloned(),
+        },
+        "ss" => NodeKind::Shadowsocks {
+            method: map.get("cipher")?.clone(),
+            password: map.get("password")?.clone(),
+        },
+        "trojan" => NodeKind::Trojan {
+            password: map.get("password")?.clone(),
+            sni: map.get("sni").cloned(),
+        },
+        "vless" => NodeKind::Vless {
+            uuid: map.get("uuid")?.clone(),
+            flow: map.get("flow").cloned(),
+            security: if map.get("tls").is_some_and(|v| v == "true") {
+                Some("tls".to_owned())
+            } else {
+                None
+            },
+            sni: map.get("servername").or_else(|| map.get("sni")).cloned(),
+            network: map.get("network").cloned(),
+        },
+        _ => return None,
+    };
+    Some(NodeProfile {
+        id: make_id(&kind_str, &host, port),
+        name,
+        host,
+        port,
+        kind,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,5 +540,25 @@ ss://YWVzLTI1Ni1nY206c2VjcmV0@203.0.113.12:8388#HK\n";
         assert_eq!(nodes[0].host, "198.51.100.5");
         assert_eq!(nodes[0].port, 1080);
         assert_eq!(nodes[0].name, "NodeA");
+    }
+
+    #[test]
+    fn parses_clash_yaml_flow_and_block_proxies() {
+        let yaml = r#"
+proxies:
+  - { name: "HK 01", type: ss, server: 203.0.113.20, port: 8388, cipher: aes-256-gcm, password: "secret" }
+  - name: "JP Trojan"
+    type: trojan
+    server: 203.0.113.21
+    port: 443
+    password: "pw"
+    sni: jp.example.com
+proxy-groups:
+  - name: AUTO
+"#;
+        let nodes = parse_subscription_text(yaml).unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].name, "HK 01");
+        assert_eq!(nodes[1].name, "JP Trojan");
     }
 }
