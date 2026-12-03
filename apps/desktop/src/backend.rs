@@ -1,0 +1,778 @@
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::Command as StdCommand;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use netd_profiles::{
+    ExitProbeResult, NodeKind, NodeProfile, PingResult, ProfileStore, RenderOptions, RouteMode,
+    RoutingPreferences, SpeedTestResult, default_store_path, fetch_subscription_with_meta,
+    hidden_command, measure_download_speed, ping_all_nodes, probe_exit_connectivity,
+    render_node_configs, tcp_ping_ms,
+};
+use netd_protocol::{
+    Command, ConnectionEntry, Diagnostics, LogEntry, PIPE_PATH, Phase, Request, Response, request,
+};
+use netd_sysproxy::{
+    DEFAULT_BYPASS, ProxyState, SysProxyBackend, SysProxyJournal, WindowsSysProxy,
+    default_journal_path,
+};
+
+pub const SINGLE_INSTANCE_ADDR: &str = "127.0.0.1:47891";
+
+#[derive(Debug, Clone)]
+pub struct SysProxyStatus {
+    pub journal_active: bool,
+    pub enabled: bool,
+    pub server: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EnvironmentStatus {
+    pub wintun_ready: bool,
+    pub xray_ready: bool,
+    pub config_ready: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAction {
+    ShowWindow,
+    ToggleTunnel,
+    ModeBypassCn,
+    ModeGlobal,
+    Quit,
+}
+
+pub fn load_cjk_font_bytes() -> Option<Vec<u8>> {
+    let candidates = [
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\msyh.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+    ];
+    for p in candidates {
+        if let Ok(bytes) = fs::read(p) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+pub fn try_acquire_single_instance() -> Option<TcpListener> {
+    match TcpListener::bind(SINGLE_INSTANCE_ADDR) {
+        Ok(listener) => Some(listener),
+        Err(_) => {
+            if let Ok(mut stream) = TcpStream::connect(SINGLE_INSTANCE_ADDR) {
+                let _ = stream.write_all(b"SHOW\n");
+            }
+            None
+        }
+    }
+}
+
+pub fn spawn_single_instance_listener(listener: TcpListener, tx: mpsc::Sender<TrayAction>) {
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut buf = [0u8; 16];
+            if let Ok(n) = stream.read(&mut buf) {
+                if std::str::from_utf8(&buf[..n]).is_ok_and(|t| t.contains("SHOW")) {
+                    let _ = tx.send(TrayAction::ShowWindow);
+                }
+            }
+        }
+    });
+}
+
+pub fn init_system_tray(tx: mpsc::Sender<TrayAction>) -> Option<tray_icon::TrayIcon> {
+    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+    use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let show = MenuItem::with_id("show", "打开 Netd 主界面", true, None);
+    let sep1 = PredefinedMenuItem::separator();
+    let toggle = MenuItem::with_id("toggle", "开启 / 断开 TUN 隧道", true, None);
+    let mode_cn = MenuItem::with_id("mode_cn", "切换模式：规则分流（绕过大陆）", true, None);
+    let mode_global = MenuItem::with_id("mode_global", "切换模式：全局代理", true, None);
+    let sep2 = PredefinedMenuItem::separator();
+    let quit = MenuItem::with_id("quit", "退出 Netd 托盘", true, None);
+
+    let menu = Menu::new();
+    let _ = menu.append_items(&[&show, &sep1, &toggle, &mode_cn, &mode_global, &sep2, &quit]);
+
+    // Generate a crisp 32x32 cobalt-emerald shield RGBA icon in pure Rust (zero asset file dependency)
+    let mut rgba = vec![0u8; 32 * 32 * 4];
+    for y in 0..32usize {
+        for x in 0..32usize {
+            let dx = x as f32 - 15.5;
+            let dy = y as f32 - 15.5;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let idx = (y * 32 + x) * 4;
+            if dist <= 13.5 {
+                let inner = dist <= 8.0;
+                rgba[idx] = if inner { 16 } else { 59 };
+                rgba[idx + 1] = if inner { 185 } else { 130 };
+                rgba[idx + 2] = if inner { 129 } else { 246 };
+                rgba[idx + 3] = 255;
+            }
+        }
+    }
+    let icon = Icon::from_rgba(rgba, 32, 32).ok()?;
+    let tray = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip("Netd — 纯 Rust 系统级 TUN 代理")
+        .with_icon(icon)
+        .build()
+        .ok()?;
+
+    let tx_menu = tx.clone();
+    std::thread::spawn(move || {
+        let rx = MenuEvent::receiver();
+        while let Ok(ev) = rx.recv() {
+            let action = match ev.id.0.as_str() {
+                "show" => Some(TrayAction::ShowWindow),
+                "toggle" => Some(TrayAction::ToggleTunnel),
+                "mode_cn" => Some(TrayAction::ModeBypassCn),
+                "mode_global" => Some(TrayAction::ModeGlobal),
+                "quit" => Some(TrayAction::Quit),
+                _ => None,
+            };
+            if let Some(a) = action {
+                let _ = tx_menu.send(a);
+            }
+        }
+    });
+
+    std::thread::spawn(move || {
+        let rx = TrayIconEvent::receiver();
+        while let Ok(ev) = rx.recv() {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = ev
+            {
+                let _ = tx.send(TrayAction::ShowWindow);
+            }
+        }
+    });
+
+    Some(tray)
+}
+
+pub fn spawn_background_subscription_updater() {
+    std::thread::spawn(|| loop {
+        std::thread::sleep(Duration::from_secs(900));
+        let Ok(path) = default_store_path() else { continue; };
+        let Ok(mut store) = ProfileStore::load(&path) else { continue; };
+        let hours = store.routing.sub_auto_update_hours;
+        if hours == 0 || store.subscriptions.is_empty() {
+            continue;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let interval = u64::from(hours) * 3600;
+        let due: Vec<(String, String)> = store
+            .subscriptions
+            .iter()
+            .filter(|s| now.saturating_sub(s.last_updated_secs) >= interval)
+            .map(|s| (s.name.clone(), s.url.clone()))
+            .collect();
+        if due.is_empty() {
+            continue;
+        }
+        let mut changed = false;
+        for (name, url) in due {
+            if let Ok(fetched) = fetch_subscription_with_meta(&url) {
+                if let Ok(sub) = store.upsert_subscription_meta(&name, &url, fetched.traffic) {
+                    if store.import_text_with_source(&fetched.body, Some(&sub.id)).is_ok() {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            let _ = store.save(&path);
+        }
+    });
+}
+
+pub fn restore_sysproxy_if_active() {
+    if let Ok(path) = default_journal_path() {
+        if let Ok(mut journal) = SysProxyJournal::open(path) {
+            if journal.is_active() {
+                let mut backend = WindowsSysProxy::new();
+                let _ = journal.restore(&mut backend);
+            }
+        }
+    }
+}
+
+pub async fn send_command(command: Command) -> Result<Response, String> {
+    request(PIPE_PATH, &Request { command })
+        .await
+        .map_err(|e| format!("IPC 请求失败: {e}"))
+}
+
+pub async fn fetch_diagnostics() -> Result<Diagnostics, String> {
+    match send_command(Command::Diagnostics).await? {
+        Response::Diagnostics { diagnostics } => Ok(diagnostics),
+        Response::Ok { phase } => Ok(Diagnostics {
+            phase,
+            uptime_secs: 0,
+            bypass_routes: 0,
+            pending_journal_changes: 0,
+            last_error: None,
+            strict_dns: false,
+            exit_lock: false,
+            sidecar_restarts: 0,
+            engine: None,
+            active_sessions: 0,
+            tx_bytes: 0,
+            rx_bytes: 0,
+        }),
+        Response::Error { message } => Err(message),
+        _ => Err("意外的响应类型".to_owned()),
+    }
+}
+
+pub async fn netd_start() -> Result<Phase, String> {
+    match send_command(Command::Start).await? {
+        Response::Ok { phase } => Ok(phase),
+        Response::Diagnostics { diagnostics } => Ok(diagnostics.phase),
+        Response::Error { message } => Err(message),
+        _ => Err("启动响应异常".to_owned()),
+    }
+}
+
+pub async fn netd_stop() -> Result<Phase, String> {
+    match send_command(Command::Stop).await? {
+        Response::Ok { phase } => Ok(phase),
+        Response::Diagnostics { diagnostics } => Ok(diagnostics.phase),
+        Response::Error { message } => Err(message),
+        _ => Err("停止响应异常".to_owned()),
+    }
+}
+
+pub async fn netd_recover() -> Result<Phase, String> {
+    match send_command(Command::Recover).await? {
+        Response::Ok { phase } => Ok(phase),
+        Response::Diagnostics { diagnostics } => Ok(diagnostics.phase),
+        Response::Error { message } => Err(message),
+        _ => Err("恢复响应异常".to_owned()),
+    }
+}
+
+pub async fn fetch_connections() -> Result<Vec<ConnectionEntry>, String> {
+    match send_command(Command::Connections).await? {
+        Response::Connections { connections } => Ok(connections),
+        Response::Error { message } => Err(message),
+        _ => Ok(Vec::new()),
+    }
+}
+
+pub async fn fetch_logs() -> Result<Vec<LogEntry>, String> {
+    match send_command(Command::Logs).await? {
+        Response::Logs { entries } => Ok(entries),
+        Response::Error { message } => Err(message),
+        _ => Ok(Vec::new()),
+    }
+}
+
+pub fn load_profiles() -> Result<ProfileStore, String> {
+    let path = default_store_path().map_err(|e| format!("解析配置路径失败: {e}"))?;
+    ProfileStore::load(&path).map_err(|e| format!("加载节点配置失败: {e}"))
+}
+
+pub fn save_routing_prefs(prefs: RoutingPreferences) -> Result<ProfileStore, String> {
+    let path = default_store_path().map_err(|e| format!("解析配置路径失败: {e}"))?;
+    let mut store = ProfileStore::load(&path).map_err(|e| format!("加载配置失败: {e}"))?;
+    store.routing = prefs;
+    store.save(&path).map_err(|e| format!("保存配置失败: {e}"))?;
+    Ok(store)
+}
+
+pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<ProfileStore, String> {
+    let path = default_store_path().map_err(|e| format!("解析配置路径失败: {e}"))?;
+    let mut store = ProfileStore::load(&path).map_err(|e| format!("加载配置失败: {e}"))?;
+    let node = store
+        .nodes
+        .iter()
+        .find(|n| n.id == id)
+        .cloned()
+        .ok_or_else(|| "未找到目标节点".to_owned())?;
+    store.active_id = Some(id);
+    store.routing = routing.clone();
+    store.save(&path).map_err(|e| format!("保存配置失败: {e}"))?;
+
+    let opts = RenderOptions {
+        strict_dns: routing.strict_dns,
+        exit_lock: routing.exit_lock,
+        auto_bypass_lan: routing.auto_bypass_lan,
+        route_mode: if routing.bypass_cn { RouteMode::BypassCn } else { RouteMode::Global },
+        direct_domains: routing.direct_domains,
+        proxy_domains: routing.proxy_domains,
+        ..RenderOptions::default()
+    };
+    let rendered = render_node_configs(&node, &opts).map_err(|e| format!("渲染节点配置失败: {e}"))?;
+    if let Some(dir) = path.parent() {
+        let _ = fs::write(dir.join("netd.draft.toml"), &rendered.netd_toml);
+        if let Some(ref xray_json) = rendered.xray_json {
+            let _ = fs::write(dir.join("xray.draft.json"), xray_json);
+        }
+    }
+    match send_command(Command::ApplyConfig {
+        netd_toml: rendered.netd_toml,
+        xray_json: rendered.xray_json,
+        restart_if_active: true,
+    })
+    .await?
+    {
+        Response::Ok { .. } | Response::Diagnostics { .. } => Ok(store),
+        Response::Error { message } => Err(message),
+        _ => Err("热切换返回异常响应".to_owned()),
+    }
+}
+
+pub async fn apply_routing_now(routing: RoutingPreferences) -> Result<ProfileStore, String> {
+    let store = save_routing_prefs(routing.clone())?;
+    if let Some(active_id) = store.active_id.clone() {
+        return switch_node_now(active_id, routing).await;
+    }
+    Ok(store)
+}
+
+pub async fn maybe_auto_connect_on_startup() {
+    let Ok(store) = load_profiles() else { return; };
+    if !store.routing.auto_connect {
+        return;
+    }
+    let Some(active_id) = store.active_id.clone() else { return; };
+    let Ok(Response::Ok { phase }) = send_command(Command::Status).await else { return; };
+    if phase != Phase::Idle {
+        return;
+    }
+    let _ = switch_node_now(active_id, store.routing).await;
+    let _ = netd_start().await;
+}
+
+pub fn import_text(text: String) -> Result<ProfileStore, String> {
+    let path = default_store_path().map_err(|e| format!("解析路径失败: {e}"))?;
+    let mut store = ProfileStore::load(&path).map_err(|e| format!("加载配置失败: {e}"))?;
+    store.import_text(&text).map_err(|e| format!("解析节点失败: {e}"))?;
+    store.save(&path).map_err(|e| format!("保存配置失败: {e}"))?;
+    Ok(store)
+}
+
+pub fn import_url(url: String) -> Result<ProfileStore, String> {
+    let fetched = fetch_subscription_with_meta(&url).map_err(|e| format!("拉取订阅失败: {e}"))?;
+    let path = default_store_path().map_err(|e| format!("解析路径失败: {e}"))?;
+    let mut store = ProfileStore::load(&path).map_err(|e| format!("加载配置失败: {e}"))?;
+    let sub = store
+        .upsert_subscription_meta("", &url, fetched.traffic)
+        .map_err(|e| format!("保存订阅信息失败: {e}"))?;
+    store
+        .import_text_with_source(&fetched.body, Some(&sub.id))
+        .map_err(|e| format!("解析订阅内容失败: {e}"))?;
+    store.save(&path).map_err(|e| format!("保存配置失败: {e}"))?;
+    Ok(store)
+}
+
+pub fn refresh_all_subscriptions() -> Result<ProfileStore, String> {
+    let path = default_store_path().map_err(|e| format!("解析路径失败: {e}"))?;
+    let mut store = ProfileStore::load(&path).map_err(|e| format!("加载配置失败: {e}"))?;
+    let urls: Vec<(String, String)> = store
+        .subscriptions
+        .iter()
+        .map(|s| (s.name.clone(), s.url.clone()))
+        .collect();
+    if urls.is_empty() {
+        return Err("尚未保存任何订阅链接".to_owned());
+    }
+    for (name, url) in urls {
+        let fetched = fetch_subscription_with_meta(&url).map_err(|e| format!("拉取 {name} 失败: {e}"))?;
+        let sub = store
+            .upsert_subscription_meta(&name, &url, fetched.traffic)
+            .map_err(|e| format!("更新订阅信息失败: {e}"))?;
+        store
+            .import_text_with_source(&fetched.body, Some(&sub.id))
+            .map_err(|e| format!("解析 {name} 失败: {e}"))?;
+    }
+    store.save(&path).map_err(|e| format!("保存配置失败: {e}"))?;
+    Ok(store)
+}
+
+pub fn remove_node(id: String) -> Result<ProfileStore, String> {
+    let path = default_store_path().map_err(|e| format!("解析路径失败: {e}"))?;
+    let mut store = ProfileStore::load(&path).map_err(|e| format!("加载配置失败: {e}"))?;
+    store.remove_node(&id);
+    store.save(&path).map_err(|e| format!("保存配置失败: {e}"))?;
+    Ok(store)
+}
+
+pub fn remove_subscription(id: String) -> Result<ProfileStore, String> {
+    let path = default_store_path().map_err(|e| format!("解析路径失败: {e}"))?;
+    let mut store = ProfileStore::load(&path).map_err(|e| format!("加载配置失败: {e}"))?;
+    store.subscriptions.retain(|s| s.id != id);
+    store.save(&path).map_err(|e| format!("保存配置失败: {e}"))?;
+    Ok(store)
+}
+
+pub async fn ping_all(nodes: Vec<NodeProfile>) -> Vec<PingResult> {
+    ping_all_nodes(&nodes, Duration::from_secs(3)).await
+}
+
+pub async fn ping_one(host: String, port: u16) -> Option<u64> {
+    tcp_ping_ms(&host, port, Duration::from_secs(3)).await.ok()
+}
+
+pub fn probe_exit_sync() -> ExitProbeResult {
+    probe_exit_connectivity()
+}
+
+pub fn speed_test_sync() -> SpeedTestResult {
+    measure_download_speed()
+}
+
+pub fn environment_status() -> EnvironmentStatus {
+    let data = PathBuf::from(r"C:\ProgramData\Netd");
+    EnvironmentStatus {
+        wintun_ready: data.join("wintun.dll").is_file(),
+        xray_ready: data.join("sidecars").join("xray.exe").is_file()
+            && data.join("sidecars").join("xray.manifest.json").is_file(),
+        config_ready: data.join("netd.local.toml").is_file(),
+    }
+}
+
+pub fn setup_all_elevated() -> Result<String, String> {
+    let env = environment_status();
+    if env.wintun_ready && env.xray_ready {
+        return Ok("Wintun 与 Xray 均已就绪".to_owned());
+    }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Netd"));
+    let mut parts = Vec::new();
+    if !env.wintun_ready {
+        let s = exe_dir.join("scripts").join("setup-wintun.ps1");
+        if !s.exists() {
+            return Err(format!("未找到安装脚本：{}", s.display()));
+        }
+        parts.push(format!("& '{}'", s.display().to_string().replace('\'', "''")));
+    }
+    if !env.xray_ready {
+        let s = exe_dir.join("scripts").join("setup-xray.ps1");
+        if !s.exists() {
+            return Err(format!("未找到安装脚本：{}", s.display()));
+        }
+        parts.push(format!("& '{}'", s.display().to_string().replace('\'', "''")));
+    }
+    let inner = format!("$ErrorActionPreference='Stop'; {}", parts.join("; "));
+    let ps_args = format!("-NoProfile -ExecutionPolicy Bypass -Command \"{}\"", inner.replace('"', "`\""));
+    let escaped = ps_args.replace('\'', "''");
+    let cmd = format!(
+        "$p = Start-Process powershell.exe -Verb RunAs -PassThru -Wait -ArgumentList '{escaped}'; exit $p.ExitCode"
+    );
+    let status = hidden_command("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &cmd])
+        .status()
+        .map_err(|e| format!("启动一键安装失败: {e}"))?;
+    if status.success() {
+        Ok("底层运行组件已单次授权安装完成".to_owned())
+    } else {
+        Err("一键安装被取消或组件下载失败".to_owned())
+    }
+}
+
+pub fn sysproxy_status() -> Result<SysProxyStatus, String> {
+    let mut backend = WindowsSysProxy::new();
+    let journal = SysProxyJournal::open(
+        default_journal_path().map_err(|e| format!("解析代理日志失败: {e}"))?,
+    )
+    .map_err(|e| format!("打开代理日志失败: {e}"))?;
+    let state = backend.read().map_err(|e| format!("读取系统代理失败: {e}"))?;
+    Ok(SysProxyStatus {
+        journal_active: journal.is_active(),
+        enabled: state.enabled,
+        server: state.server,
+    })
+}
+
+pub fn sysproxy_enable(server: String) -> Result<SysProxyStatus, String> {
+    let trimmed = server.trim();
+    if trimmed.is_empty() {
+        return Err("代理地址不能为空".to_owned());
+    }
+    let mut backend = WindowsSysProxy::new();
+    let mut journal = SysProxyJournal::open(
+        default_journal_path().map_err(|e| format!("解析代理日志失败: {e}"))?,
+    )
+    .map_err(|e| format!("打开代理日志失败: {e}"))?;
+    journal
+        .apply(
+            &mut backend,
+            ProxyState {
+                enabled: true,
+                server: Some(trimmed.to_owned()),
+                bypass: Some(DEFAULT_BYPASS.to_owned()),
+            },
+        )
+        .map_err(|e| format!("启用系统代理失败: {e}"))?;
+    sysproxy_status()
+}
+
+pub fn sysproxy_disable() -> Result<SysProxyStatus, String> {
+    let mut backend = WindowsSysProxy::new();
+    let mut journal = SysProxyJournal::open(
+        default_journal_path().map_err(|e| format!("解析代理日志失败: {e}"))?,
+    )
+    .map_err(|e| format!("打开代理日志失败: {e}"))?;
+    journal
+        .restore(&mut backend)
+        .map_err(|e| format!("还原系统代理失败: {e}"))?;
+    sysproxy_status()
+}
+
+pub fn uwp_status() -> Result<netd_sysproxy::uwp::UwpLoopbackStatus, String> {
+    let path = netd_sysproxy::uwp::default_uwp_journal_path().map_err(|e| e.to_string())?;
+    netd_sysproxy::uwp::status(&path).map_err(|e| e.to_string())
+}
+
+pub fn uwp_exempt() -> Result<netd_sysproxy::uwp::UwpLoopbackStatus, String> {
+    let path = netd_sysproxy::uwp::default_uwp_journal_path().map_err(|e| e.to_string())?;
+    netd_sysproxy::uwp::exempt_all(&path).map_err(|e| e.to_string())
+}
+
+pub fn uwp_restore() -> Result<netd_sysproxy::uwp::UwpLoopbackStatus, String> {
+    let path = netd_sysproxy::uwp::default_uwp_journal_path().map_err(|e| e.to_string())?;
+    netd_sysproxy::uwp::restore(&path).map_err(|e| e.to_string())
+}
+
+pub fn autostart_status() -> bool {
+    hidden_command("reg.exe")
+        .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "NetdDesktop"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+pub fn autostart_set(enabled: bool) -> Result<bool, String> {
+    if enabled {
+        let exe = std::env::current_exe().map_err(|e| format!("解析路径失败: {e}"))?;
+        let cmd = format!("\"{}\" --minimized", exe.display());
+        let st = hidden_command("reg.exe")
+            .args([
+                "add",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "NetdDesktop",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &cmd,
+                "/f",
+            ])
+            .status()
+            .map_err(|e| format!("设置自启失败: {e}"))?;
+        if !st.success() {
+            return Err("写入注册表自启项失败".to_owned());
+        }
+        Ok(true)
+    } else {
+        let _ = hidden_command("reg.exe")
+            .args([
+                "delete",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "NetdDesktop",
+                "/f",
+            ])
+            .status();
+        Ok(false)
+    }
+}
+
+pub fn git_proxy_status() -> Option<String> {
+    let out = hidden_command("git")
+        .args(["config", "--global", "--get", "http.proxy"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if val.is_empty() { None } else { Some(val) }
+}
+
+pub fn git_proxy_set(proxy: Option<String>) -> Result<Option<String>, String> {
+    if let Some(url) = proxy.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        for key in ["http.proxy", "https.proxy"] {
+            let st = hidden_command("git")
+                .args(["config", "--global", key, &url])
+                .status()
+                .map_err(|e| format!("设置 git {key} 失败: {e}"))?;
+            if !st.success() {
+                return Err(format!("设置 git {key} 失败"));
+            }
+        }
+        Ok(Some(url))
+    } else {
+        for key in ["http.proxy", "https.proxy"] {
+            let _ = hidden_command("git")
+                .args(["config", "--global", "--unset-all", key])
+                .status();
+        }
+        Ok(None)
+    }
+}
+
+pub fn export_backup() -> Result<String, String> {
+    let path = default_store_path().map_err(|e| e.to_string())?;
+    let store = ProfileStore::load(&path).map_err(|e| e.to_string())?;
+    let json = store.export_json_pretty().map_err(|e| e.to_string())?;
+    let out = path
+        .parent()
+        .ok_or_else(|| "missing parent dir".to_owned())?
+        .join("netd-profiles-backup.json");
+    fs::write(&out, json).map_err(|e| e.to_string())?;
+    Ok(out.to_string_lossy().into_owned())
+}
+
+pub fn restore_default_backup() -> Result<ProfileStore, String> {
+    let path = default_store_path().map_err(|e| e.to_string())?;
+    let backup = path
+        .parent()
+        .ok_or_else(|| "missing parent dir".to_owned())?
+        .join("netd-profiles-backup.json");
+    if !backup.exists() {
+        return Err(format!("未找到默认备份文件：{}", backup.display()));
+    }
+    let text = fs::read_to_string(&backup).map_err(|e| e.to_string())?;
+    let mut store = ProfileStore::load(&path).map_err(|e| e.to_string())?;
+    store.import_json_backup(&text).map_err(|e| e.to_string())?;
+    store.save(&path).map_err(|e| e.to_string())?;
+    Ok(store)
+}
+
+pub fn open_data_dir() -> Result<String, String> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .ok_or_else(|| "LOCALAPPDATA is not set".to_owned())?;
+    let dir = base.join("Netd");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    StdCommand::new("explorer.exe")
+        .arg(&dir)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(dir.to_string_lossy().into_owned())
+}
+
+pub fn open_release_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://github.com/Supenman/Netd") {
+        return Err("不支持的外部链接".to_owned());
+    }
+    hidden_command("cmd.exe")
+        .args(["/C", "start", "", trimmed])
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn check_updates_sync() -> Result<netd_profiles::update::UpdateInfo, String> {
+    netd_profiles::update::check_latest_release(env!("CARGO_PKG_VERSION"))
+        .map_err(|e| format!("检查更新失败: {e}"))
+}
+
+pub async fn export_support_bundle() -> Result<String, String> {
+    let env_status = environment_status();
+    let diag = fetch_diagnostics().await.ok();
+    let conns = fetch_connections().await.unwrap_or_default();
+    let logs = fetch_logs().await.unwrap_or_default();
+    let bundle = serde_json::json!({
+        "app_version": env!("CARGO_PKG_VERSION"),
+        "ui_engine": "iced-pure-rust-no-webview",
+        "wintun_ready": env_status.wintun_ready,
+        "xray_ready": env_status.xray_ready,
+        "config_ready": env_status.config_ready,
+        "diagnostics": diag,
+        "connections_count": conns.len(),
+        "recent_logs": logs,
+    });
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .ok_or_else(|| "LOCALAPPDATA is not set".to_owned())?;
+    let dir = base.join("Netd");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let out = dir.join("netd-support-bundle.json");
+    let text = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
+    fs::write(&out, text).map_err(|e| e.to_string())?;
+    Ok(out.to_string_lossy().into_owned())
+}
+
+pub fn proto_label(kind: &NodeKind) -> &'static str {
+    match kind {
+        NodeKind::Vless { .. } => "VLESS",
+        NodeKind::Vmess { .. } => "VMess",
+        NodeKind::Trojan { .. } => "Trojan",
+        NodeKind::Shadowsocks { .. } => "SS",
+        NodeKind::Socks5 { .. } => "SOCKS5",
+    }
+}
+
+pub fn proto_key(kind: &NodeKind) -> &'static str {
+    match kind {
+        NodeKind::Vless { .. } => "vless",
+        NodeKind::Vmess { .. } => "vmess",
+        NodeKind::Trojan { .. } => "trojan",
+        NodeKind::Shadowsocks { .. } => "shadowsocks",
+        NodeKind::Socks5 { .. } => "socks5",
+    }
+}
+
+pub fn detect_region(name: &str) -> &'static str {
+    let u = name.to_ascii_uppercase();
+    if name.contains("香港") || name.contains("🇭🇰") || u.contains("HK") || u.contains("HONG") {
+        "香港"
+    } else if name.contains("台湾") || name.contains("台灣") || name.contains("🇹🇼") || u.contains("TW") || u.contains("TAIWAN") {
+        "台湾"
+    } else if name.contains("日本") || name.contains("东京") || name.contains("大阪") || name.contains("🇯🇵") || u.contains("JP") || u.contains("JAPAN") || u.contains("TOKYO") {
+        "日本"
+    } else if name.contains("新加坡") || name.contains("狮城") || name.contains("🇸🇬") || u.contains("SG") || u.contains("SINGAPORE") {
+        "新加坡"
+    } else if name.contains("美国") || name.contains("美國") || name.contains("洛杉矶") || name.contains("硅谷") || name.contains("🇺🇸") || u.contains("US") || u.contains("USA") {
+        "美国"
+    } else if name.contains("韩国") || name.contains("韓國") || name.contains("首尔") || name.contains("🇰🇷") || u.contains("KR") || u.contains("KOREA") {
+        "韩国"
+    } else if name.contains("英国") || name.contains("德国") || name.contains("法国") || name.contains("荷兰") || name.contains("欧洲") || u.contains("UK") || u.contains("DE") || u.contains("FR") || u.contains("NL") {
+        "欧洲"
+    } else {
+        "其他"
+    }
+}
+
+pub fn format_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut val = n as f64;
+    let mut idx = 0;
+    while val >= 1024.0 && idx < UNITS.len() - 1 {
+        val /= 1024.0;
+        idx += 1;
+    }
+    if val >= 10.0 || idx == 0 {
+        format!("{val:.0} {}", UNITS[idx])
+    } else {
+        format!("{val:.1} {}", UNITS[idx])
+    }
+}
+
+pub fn format_uptime(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}

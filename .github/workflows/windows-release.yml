@@ -46,14 +46,14 @@ jobs:
       - name: Build headless release binaries
         run: cargo build --workspace --release --target x86_64-pc-windows-msvc --locked
 
-      - name: Build Tauri v2 desktop shell
-        run: cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml --release --target x86_64-pc-windows-msvc
+      - name: Build pure-Rust native desktop UI (Iced, zero WebView2)
+        run: cargo build --manifest-path apps/desktop/Cargo.toml --release --target x86_64-pc-windows-msvc --locked
 
       - name: Copy desktop binary for Inno Setup
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Path apps\desktop\src-tauri\target\release -Force | Out-Null
-          Copy-Item apps\desktop\src-tauri\target\x86_64-pc-windows-msvc\release\netd-desktop.exe apps\desktop\src-tauri\target\release\netd-desktop.exe -Force
+          New-Item -ItemType Directory -Path apps\desktop\target\release -Force | Out-Null
+          Copy-Item apps\desktop\target\x86_64-pc-windows-msvc\release\netd-desktop.exe apps\desktop\target\release\netd-desktop.exe -Force
 
       - name: Build Inno Setup installer
         shell: pwsh
@@ -71,7 +71,7 @@ jobs:
           Copy-Item target\x86_64-pc-windows-msvc\release\netd.exe $portable\
           Copy-Item target\x86_64-pc-windows-msvc\release\netd-cli.exe $portable\
           Copy-Item target\x86_64-pc-windows-msvc\release\netd-sysproxy.exe $portable\
-          Copy-Item apps\desktop\src-tauri\target\release\netd-desktop.exe $portable\
+          Copy-Item apps\desktop\target\release\netd-desktop.exe $portable\
           Copy-Item LICENSE, THIRD_PARTY_NOTICES.md $portable\
           Compress-Archive -Path "$portable\*" -DestinationPath "$stage\Netd-Portable-x64.zip" -Force
           Copy-Item target\installer\Netd-Setup-*.exe $stage\
