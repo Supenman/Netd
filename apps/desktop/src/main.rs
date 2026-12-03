@@ -12,7 +12,7 @@ use iced::widget::{
     Space, button, canvas, column, container, horizontal_rule, row, scrollable, text, text_input,
 };
 use iced::{Alignment, Element, Font, Length, Size, Subscription, Task, Theme, clipboard, event, keyboard, time, window};
-use netd_profiles::{ExitProbeResult, NodeProfile, PingResult, ProfileStore, SpeedTestResult};
+use netd_profiles::{ExitProbeResult, NodeProfile, PingResult, ProfileStore, SpeedTestResult, WebDavConfig};
 use netd_protocol::{ConnectionEntry, Diagnostics, LogEntry, Phase};
 
 use crate::backend::{
@@ -65,7 +65,16 @@ enum Message {
     ToggleBypassLan,
     ToggleAllowLan,
     ToggleAutoConnect,
+    ToggleAutoFailover,
     ToggleOnlyActiveConns,
+    ToggleSortConnsTraffic,
+    ClearNodesClicked,
+    WebDavUrlChanged(String),
+    WebDavUserChanged(String),
+    WebDavPassChanged(String),
+    WebDavUpload,
+    WebDavDownload,
+    WebDavUploadDone(Result<String, String>),
     ApplyDomainPreset(&'static str),
     FocusNodeSearch,
     SetSubAutoUpdate(u32),
@@ -173,6 +182,11 @@ struct NetdApp {
     hide_timeout: bool,
     only_active_conns: bool,
     only_pinned: bool,
+    sort_conns_traffic: bool,
+    confirm_clear_nodes: bool,
+    last_sidecar_restarts: u32,
+    webdav: WebDavConfig,
+    busy_webdav: bool,
     busy_health: bool,
     health_items: Vec<(String, bool, String)>,
     lan_ip: Option<String>,
@@ -206,6 +220,7 @@ impl NetdApp {
             .unwrap_or_else(|_| "UWP 状态不可用".to_owned());
         let autostart = backend::autostart_status();
         let git_proxy = backend::git_proxy_status();
+        let webdav = backend::load_webdav_config();
         let show_import = store.nodes.is_empty();
 
         let initial_theme = if store.routing.theme.as_deref() == Some("light") { AppTheme::Light } else { AppTheme::Dark };
@@ -247,6 +262,11 @@ impl NetdApp {
             hide_timeout: false,
             only_active_conns: false,
             only_pinned: false,
+            sort_conns_traffic: false,
+            confirm_clear_nodes: false,
+            last_sidecar_restarts: 0,
+            webdav,
+            busy_webdav: false,
             busy_health: false,
             health_items: Vec::new(),
             lan_ip,
@@ -387,6 +407,9 @@ impl NetdApp {
                         TrayAction::ModeGlobal => {
                             tasks.push(Task::done(Message::SetBypassCn(false)));
                         }
+                        TrayAction::SwitchFastest => {
+                            tasks.push(Task::done(Message::PingAll(true)));
+                        }
                         TrayAction::Quit => {
                             backend::restore_sysproxy_if_active();
                             return iced::exit();
@@ -429,7 +452,18 @@ impl NetdApp {
                         if self.tx_history.len() > 48 {
                             self.tx_history.remove(0);
                         }
+                        let trigger_failover = self.store.routing.auto_failover
+                            && diag.phase == Phase::Active
+                            && diag.sidecar_restarts >= self.last_sidecar_restarts.saturating_add(2)
+                            && self.store.nodes.len() > 1
+                            && !self.busy_ping_all;
+                        self.last_sidecar_restarts = diag.sidecar_restarts;
                         self.diag = Some(diag);
+                        if trigger_failover {
+                            self.set_toast("检测到当前节点异常重启，正在自动切换至最快备用节点…");
+                            self.sync_tray_tooltip();
+                            return Task::done(Message::PingAll(true));
+                        }
                     }
                     Err(_) => {
                         self.diag = None;
@@ -592,6 +626,86 @@ impl NetdApp {
             Message::ToggleOnlyActiveConns => {
                 self.only_active_conns = !self.only_active_conns;
                 Task::none()
+            }
+            Message::ToggleSortConnsTraffic => {
+                self.sort_conns_traffic = !self.sort_conns_traffic;
+                Task::none()
+            }
+            Message::ToggleAutoFailover => {
+                self.store.routing.auto_failover = !self.store.routing.auto_failover;
+                match backend::save_routing_prefs(self.store.routing.clone()) {
+                    Ok(s) => {
+                        self.store = s;
+                        self.set_toast(if self.store.routing.auto_failover {
+                            "已开启节点异常自动故障转移"
+                        } else {
+                            "已关闭自动故障转移"
+                        });
+                    }
+                    Err(e) => self.set_toast(e),
+                }
+                Task::none()
+            }
+            Message::ClearNodesClicked => {
+                if !self.confirm_clear_nodes {
+                    self.confirm_clear_nodes = true;
+                    self.set_toast("再次点击“确认清空”将删除全部节点");
+                    return Task::none();
+                }
+                self.confirm_clear_nodes = false;
+                match backend::clear_all_nodes() {
+                    Ok(s) => {
+                        self.store = s;
+                        self.latencies.clear();
+                        self.set_toast("已清空全部节点");
+                    }
+                    Err(e) => self.set_toast(e),
+                }
+                Task::none()
+            }
+            Message::WebDavUrlChanged(v) => {
+                self.webdav.url = v;
+                Task::none()
+            }
+            Message::WebDavUserChanged(v) => {
+                self.webdav.username = v;
+                Task::none()
+            }
+            Message::WebDavPassChanged(v) => {
+                self.webdav.password = v;
+                Task::none()
+            }
+            Message::WebDavUpload => {
+                if self.busy_webdav {
+                    return Task::none();
+                }
+                self.busy_webdav = true;
+                self.set_toast("正在上传配置到 WebDAV 云端…");
+                let cfg = self.webdav.clone();
+                Task::perform(
+                    tokio::task::spawn_blocking(move || backend::webdav_sync_upload(cfg)),
+                    |r| Message::WebDavUploadDone(r.unwrap_or_else(|e| Err(e.to_string()))),
+                )
+            }
+            Message::WebDavUploadDone(res) => {
+                self.busy_webdav = false;
+                match res {
+                    Ok(url) => self.set_toast(format!("已成功同步至 {url}")),
+                    Err(e) => self.set_toast(e),
+                }
+                Task::none()
+            }
+            Message::WebDavDownload => {
+                if self.busy_webdav {
+                    return Task::none();
+                }
+                self.busy_webdav = true;
+                self.set_toast("正在从 WebDAV 拉取并恢复配置…");
+                let cfg = self.webdav.clone();
+                Task::perform(
+                    tokio::task::spawn_blocking(move || backend::webdav_sync_download(cfg)),
+                    |r| Message::ImportDone(r.unwrap_or_else(|e| Err(e.to_string()))),
+                )
             }
             Message::FocusNodeSearch => {
                 self.page = Page::Nodes;
@@ -857,6 +971,7 @@ impl NetdApp {
                 )
             }
             Message::ImportDone(res) => {
+                self.busy_webdav = false;
                 match res {
                     Ok(store) => {
                         let count = store.nodes.len();
@@ -1560,6 +1675,10 @@ impl NetdApp {
                     .padding([7, 12])
                     .style(secondary_btn_style(p))
                     .on_press_maybe((!self.busy_ping_all).then_some(Message::PingAll(false))),
+                button(text(if self.confirm_clear_nodes { "确认清空?" } else { "清空" }).size(12))
+                    .padding([7, 11])
+                    .style(danger_btn_style(p))
+                    .on_press(Message::ClearNodesClicked),
                 button(text("自动选最快").size(12))
                     .padding([7, 12])
                     .style(primary_btn_style(p))
@@ -1888,6 +2007,10 @@ impl NetdApp {
                     .padding([6, 10])
                     .style(pill_btn_style(p, self.only_active_conns))
                     .on_press(Message::ToggleOnlyActiveConns),
+                button(text("按流量排序").size(12))
+                    .padding([6, 10])
+                    .style(pill_btn_style(p, self.sort_conns_traffic))
+                    .on_press(Message::ToggleSortConnsTraffic),
                 button(text("刷新").size(12))
                     .padding([6, 12])
                     .style(secondary_btn_style(p))
@@ -1907,15 +2030,25 @@ impl NetdApp {
         let q = self.act_search.trim().to_ascii_lowercase();
         if self.activity_tab == ActivityTab::Connections {
             let mut list = column![].spacing(6);
-            let mut count = 0;
-            for c in self.conns.iter().rev() {
-                if self.only_active_conns && !c.active {
-                    continue;
-                }
-                if !q.is_empty() && !format!("{} {}", c.protocol, c.destination).to_ascii_lowercase().contains(&q) {
-                    continue;
-                }
-                count += 1;
+            let mut visible_conns: Vec<&ConnectionEntry> = self
+                .conns
+                .iter()
+                .rev()
+                .filter(|c| {
+                    if self.only_active_conns && !c.active {
+                        return false;
+                    }
+                    if !q.is_empty() && !format!("{} {}", c.protocol, c.destination).to_ascii_lowercase().contains(&q) {
+                        return false;
+                    }
+                    true
+                })
+                .collect();
+            if self.sort_conns_traffic {
+                visible_conns.sort_by(|a, b| (b.rx_bytes + b.tx_bytes).cmp(&(a.rx_bytes + a.tx_bytes)));
+            }
+            let count = visible_conns.len();
+            for c in visible_conns {
                 list = list.push(
                     container(
                         row![
@@ -2015,6 +2148,18 @@ impl NetdApp {
                         .padding([6, 14])
                         .style(toggle_pill_style(p, self.store.routing.auto_connect))
                         .on_press(Message::ToggleAutoConnect),
+                ]
+                .align_y(Alignment::Center),
+                row![
+                    column![
+                        text("节点异常自动故障转移").size(14).color(p.text),
+                        text("检测到当前节点连续重启异常时，自动测速并免 UAC 切换至最快备用节点").size(12).color(p.text_muted),
+                    ]
+                    .width(Length::Fill),
+                    button(text(if self.store.routing.auto_failover { "已开启" } else { "已关闭" }).size(12))
+                        .padding([6, 14])
+                        .style(toggle_pill_style(p, self.store.routing.auto_failover))
+                        .on_press(Message::ToggleAutoFailover),
                 ]
                 .align_y(Alignment::Center),
                 row![
@@ -2258,6 +2403,50 @@ impl NetdApp {
         .width(Length::Fill)
         .style(card_style(p));
         col = col.push(domains_card);
+
+        // 4.5 WebDAV Cloud Sync
+        let webdav_card = container(
+            column![
+                text("WebDAV 云同步（多设备配置备份）").size(13).color(p.text_secondary),
+                text_input("WebDAV 目录地址（如 https://dav.jianguoyun.com/dav/Netd）", &self.webdav.url)
+                    .on_input(Message::WebDavUrlChanged)
+                    .padding(8)
+                    .style(input_style(p)),
+                row![
+                    text_input("用户名", &self.webdav.username)
+                        .on_input(Message::WebDavUserChanged)
+                        .padding(8)
+                        .style(input_style(p))
+                        .width(Length::Fill),
+                    text_input("应用专用密码", &self.webdav.password)
+                        .on_input(Message::WebDavPassChanged)
+                        .secure(true)
+                        .padding(8)
+                        .style(input_style(p))
+                        .width(Length::Fill),
+                ]
+                .spacing(8),
+                row![
+                    text("凭据单独保存于本地 webdav.json，不会随节点备份文件外泄").size(11).color(p.text_muted),
+                    Space::with_width(Length::Fill),
+                    button(text(if self.busy_webdav { "同步中…" } else { "上传至云端" }).size(12))
+                        .padding([6, 12])
+                        .style(primary_btn_style(p))
+                        .on_press_maybe((!self.busy_webdav).then_some(Message::WebDavUpload)),
+                    button(text("从云端恢复").size(12))
+                        .padding([6, 12])
+                        .style(secondary_btn_style(p))
+                        .on_press_maybe((!self.busy_webdav).then_some(Message::WebDavDownload)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(10),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(card_style(p));
+        col = col.push(webdav_card);
 
         // 5. Runtime & Maintenance
         let env_badge = |label: &str, ok: bool| {

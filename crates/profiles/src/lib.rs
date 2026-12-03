@@ -58,6 +58,8 @@ pub struct RoutingPreferences {
     pub theme: Option<String>,
     #[serde(default)]
     pub dns_server: Option<String>,
+    #[serde(default)]
+    pub auto_failover: bool,
 }
 
 const fn default_true() -> bool {
@@ -78,6 +80,7 @@ impl Default for RoutingPreferences {
             allow_lan: false,
             theme: None,
             dns_server: None,
+            auto_failover: false,
         }
     }
 }
@@ -894,6 +897,99 @@ pub fn probe_exit_connectivity() -> ExitProbeResult {
     }
 }
 
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct WebDavConfig {
+    pub url: String,
+    pub username: String,
+    pub password: String,
+}
+
+pub fn default_webdav_config_path() -> io::Result<PathBuf> {
+    let base = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "LOCALAPPDATA is not set"))?;
+    Ok(base.join("Netd").join("webdav.json"))
+}
+
+impl WebDavConfig {
+    pub fn load(path: &Path) -> io::Result<Self> {
+        match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| io::Error::new(ErrorKind::InvalidData, e)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
+        fs::write(path, json)
+    }
+
+    pub fn remote_backup_url(&self) -> io::Result<String> {
+        let base = self.url.trim().trim_end_matches('/');
+        if !(base.starts_with("https://") || base.starts_with("http://")) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "WebDAV 地址必须以 https:// 或 http:// 开头",
+            ));
+        }
+        if base.ends_with(".json") {
+            Ok(base.to_owned())
+        } else {
+            Ok(format!("{base}/netd-profiles-backup.json"))
+        }
+    }
+}
+
+pub fn webdav_upload_json(cfg: &WebDavConfig, json_body: &str) -> io::Result<String> {
+    let remote = cfg.remote_backup_url()?;
+    let tmp_dir = env::temp_dir();
+    let tmp_file = tmp_dir.join(format!("netd-webdav-upload-{}.json", std::process::id()));
+    fs::write(&tmp_file, json_body)?;
+    let auth = format!("{}:{}", cfg.username.trim(), cfg.password);
+    let output = hidden_command("curl.exe")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "15",
+            "-u",
+            &auth,
+            "-T",
+            &tmp_file.to_string_lossy(),
+            &remote,
+        ])
+        .output();
+    let _ = fs::remove_file(&tmp_file);
+    let out = output?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!(
+            "WebDAV 上传失败: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(remote)
+}
+
+pub fn webdav_download_json(cfg: &WebDavConfig) -> io::Result<String> {
+    let remote = cfg.remote_backup_url()?;
+    let auth = format!("{}:{}", cfg.username.trim(), cfg.password);
+    let out = hidden_command("curl.exe")
+        .args(["-fsSL", "--max-time", "15", "-u", &auth, &remote])
+        .output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!(
+            "WebDAV 下载失败: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    String::from_utf8(out.stdout).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1015,5 +1111,12 @@ mod tests {
         let xray = rendered.xray_json.unwrap();
         assert!(xray.contains("\"httpupgradeSettings\""));
         assert!(xray.contains("\"/hu\""));
+
+        let wd = WebDavConfig {
+            url: "https://dav.example.com/dav/netd/".to_owned(),
+            username: "u".to_owned(),
+            password: "p".to_owned(),
+        };
+        assert_eq!(wd.remote_backup_url().unwrap(), "https://dav.example.com/dav/netd/netd-profiles-backup.json");
     }
 }

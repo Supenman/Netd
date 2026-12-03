@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use netd_profiles::{
     ExitProbeResult, NodeKind, NodeProfile, PingResult, ProfileStore, RenderOptions, RouteMode,
-    RoutingPreferences, SpeedTestResult, default_store_path, fetch_subscription_with_meta,
+    RoutingPreferences, SpeedTestResult, WebDavConfig, default_store_path, default_webdav_config_path, webdav_download_json, webdav_upload_json, fetch_subscription_with_meta,
     hidden_command, measure_download_speed, ping_all_nodes, probe_exit_connectivity,
     render_node_configs, tcp_ping_ms,
 };
@@ -42,6 +42,7 @@ pub enum TrayAction {
     ToggleTunnel,
     ModeBypassCn,
     ModeGlobal,
+    SwitchFastest,
     Quit,
 }
 
@@ -93,11 +94,12 @@ pub fn init_system_tray(tx: mpsc::Sender<TrayAction>) -> Option<tray_icon::TrayI
     let toggle = MenuItem::with_id("toggle", "开启 / 断开 TUN 隧道", true, None);
     let mode_cn = MenuItem::with_id("mode_cn", "切换模式：规则分流（绕过大陆）", true, None);
     let mode_global = MenuItem::with_id("mode_global", "切换模式：全局代理", true, None);
+    let fastest = MenuItem::with_id("fastest", "自动切换最快节点", true, None);
     let sep2 = PredefinedMenuItem::separator();
     let quit = MenuItem::with_id("quit", "退出 Netd 托盘", true, None);
 
     let menu = Menu::new();
-    let _ = menu.append_items(&[&show, &sep1, &toggle, &mode_cn, &mode_global, &sep2, &quit]);
+    let _ = menu.append_items(&[&show, &sep1, &toggle, &mode_cn, &mode_global, &fastest, &sep2, &quit]);
 
     // Generate a crisp 32x32 cobalt-emerald shield RGBA icon in pure Rust (zero asset file dependency)
     let mut rgba = vec![0u8; 32 * 32 * 4];
@@ -133,6 +135,7 @@ pub fn init_system_tray(tx: mpsc::Sender<TrayAction>) -> Option<tray_icon::TrayI
                 "toggle" => Some(TrayAction::ToggleTunnel),
                 "mode_cn" => Some(TrayAction::ModeBypassCn),
                 "mode_global" => Some(TrayAction::ModeGlobal),
+                "fastest" => Some(TrayAction::SwitchFastest),
                 "quit" => Some(TrayAction::Quit),
                 _ => None,
             };
@@ -887,4 +890,41 @@ pub async fn run_network_health_check() -> Vec<(String, bool, String)> {
     }
 
     items
+}
+
+pub fn clear_all_nodes() -> Result<ProfileStore, String> {
+    let path = default_store_path().map_err(|e| e.to_string())?;
+    let mut store = ProfileStore::load(&path).map_err(|e| e.to_string())?;
+    store.nodes.clear();
+    store.pinned_ids.clear();
+    store.active_id = None;
+    store.save(&path).map_err(|e| e.to_string())?;
+    Ok(store)
+}
+
+pub fn load_webdav_config() -> WebDavConfig {
+    default_webdav_config_path()
+        .ok()
+        .and_then(|p| WebDavConfig::load(&p).ok())
+        .unwrap_or_default()
+}
+
+pub fn webdav_sync_upload(cfg: WebDavConfig) -> Result<String, String> {
+    let wd_path = default_webdav_config_path().map_err(|e| e.to_string())?;
+    cfg.save(&wd_path).map_err(|e| e.to_string())?;
+    let p_path = default_store_path().map_err(|e| e.to_string())?;
+    let store = ProfileStore::load(&p_path).map_err(|e| e.to_string())?;
+    let json = store.export_json_pretty().map_err(|e| e.to_string())?;
+    webdav_upload_json(&cfg, &json).map_err(|e| e.to_string())
+}
+
+pub fn webdav_sync_download(cfg: WebDavConfig) -> Result<ProfileStore, String> {
+    let wd_path = default_webdav_config_path().map_err(|e| e.to_string())?;
+    cfg.save(&wd_path).map_err(|e| e.to_string())?;
+    let text = webdav_download_json(&cfg).map_err(|e| e.to_string())?;
+    let p_path = default_store_path().map_err(|e| e.to_string())?;
+    let mut store = ProfileStore::load(&p_path).map_err(|e| e.to_string())?;
+    store.import_json_backup(&text).map_err(|e| e.to_string())?;
+    store.save(&p_path).map_err(|e| e.to_string())?;
+    Ok(store)
 }
