@@ -37,6 +37,8 @@ pub struct RoutingPreferences {
     pub direct_domains: Vec<String>,
     #[serde(default)]
     pub proxy_domains: Vec<String>,
+    #[serde(default)]
+    pub auto_connect: bool,
 }
 
 const fn default_true() -> bool {
@@ -52,6 +54,7 @@ impl Default for RoutingPreferences {
             bypass_cn: true,
             direct_domains: Vec::new(),
             proxy_domains: Vec::new(),
+            auto_connect: false,
         }
     }
 }

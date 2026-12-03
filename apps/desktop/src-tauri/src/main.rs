@@ -3,7 +3,7 @@
 use std::time::Duration;
 use std::process::Command as StdCommand;
 use netd_profiles::{PingResult, ProfileStore, RenderOptions, RouteMode, RoutingPreferences, default_store_path, fetch_subscription_url, ping_all_nodes, render_node_configs, tcp_ping_ms};
-use netd_protocol::{Command, ConnectionEntry, Diagnostics, LogEntry, PIPE_PATH, Request, Response, request};
+use netd_protocol::{Command, ConnectionEntry, Diagnostics, LogEntry, PIPE_PATH, Phase, Request, Response, request};
 use netd_sysproxy::{
     DEFAULT_BYPASS, ProxyState, SysProxyBackend, SysProxyJournal, WindowsSysProxy,
     default_journal_path,
@@ -12,8 +12,8 @@ use std::fs;
 use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use tauri::{
-    AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder,
-    menu::{Menu, MenuItem},
+    AppHandle, Manager, RunEvent, Theme, WebviewUrl, WebviewWindowBuilder,
+    menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 
@@ -695,6 +695,85 @@ fn subscription_remove(id: String) -> Result<ProfileStore, String> {
     Ok(store)
 }
 
+#[tauri::command]
+fn auto_connect_set(enabled: bool) -> Result<bool, String> {
+    let path = default_store_path().map_err(|e| format!("resolve profiles path: {e}"))?;
+    let mut store = ProfileStore::load(&path).map_err(|e| format!("load profiles: {e}"))?;
+    store.routing.auto_connect = enabled;
+    store.save(&path).map_err(|e| format!("save profiles: {e}"))?;
+    Ok(enabled)
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://github.com/Supenman/Netd") {
+        return Err("unsupported external URL".to_owned());
+    }
+    StdCommand::new("cmd.exe")
+        .args(["/C", "start", "", trimmed])
+        .spawn()
+        .map_err(|e| format!("open browser failed: {e}"))?;
+    Ok(())
+}
+
+async fn tray_toggle_tunnel() {
+    let phase = match send_command(Command::Status).await {
+        Ok(Response::Ok { phase }) => phase,
+        Ok(Response::Diagnostics { diagnostics }) => diagnostics.phase,
+        _ => return,
+    };
+    if phase == Phase::Active {
+        let _ = send_command(Command::Stop).await;
+    } else if phase == Phase::Idle {
+        let _ = send_command(Command::Start).await;
+    }
+}
+
+async fn tray_set_route_mode(bypass_cn: bool) {
+    let Ok(path) = default_store_path() else { return; };
+    let Ok(store) = ProfileStore::load(&path) else { return; };
+    let _ = routing_apply_now(
+        store.routing.strict_dns,
+        store.routing.exit_lock,
+        store.routing.auto_bypass_lan,
+        bypass_cn,
+    )
+    .await;
+}
+
+async fn maybe_auto_connect_on_startup() {
+    let Ok(path) = default_store_path() else { return; };
+    let Ok(store) = ProfileStore::load(&path) else { return; };
+    if !store.routing.auto_connect {
+        return;
+    }
+    let Some(active_id) = store.active_id.clone() else { return; };
+    let Some(node) = store.nodes.iter().find(|n| n.id == active_id).cloned() else { return; };
+    let Ok(Response::Ok { phase }) = send_command(Command::Status).await else { return; };
+    if phase != Phase::Idle {
+        return;
+    }
+    let opts = RenderOptions {
+        strict_dns: store.routing.strict_dns,
+        exit_lock: store.routing.exit_lock,
+        auto_bypass_lan: store.routing.auto_bypass_lan,
+        route_mode: if store.routing.bypass_cn { RouteMode::BypassCn } else { RouteMode::Global },
+        direct_domains: store.routing.direct_domains.clone(),
+        proxy_domains: store.routing.proxy_domains.clone(),
+        ..RenderOptions::default()
+    };
+    if let Ok(rendered) = render_node_configs(&node, &opts) {
+        let _ = send_command(Command::ApplyConfig {
+            netd_toml: rendered.netd_toml,
+            xray_json: rendered.xray_json,
+            restart_if_active: false,
+        })
+        .await;
+    }
+    let _ = send_command(Command::Start).await;
+}
+
 fn show_or_create_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
@@ -706,6 +785,7 @@ fn show_or_create_main_window(app: &AppHandle) {
         .inner_size(940.0, 640.0)
         .min_inner_size(780.0, 540.0)
         .resizable(true)
+        .theme(Some(Theme::Dark))
         .center()
         .build()
     {
@@ -720,16 +800,32 @@ fn main() {
 
     let app = tauri::Builder::default()
         .setup(|app| {
-            let show = MenuItem::with_id(app, "show", "Open Netd", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "Quit UI", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &quit])?;
+            let show = MenuItem::with_id(app, "show", "打开 Netd 主界面", true, None::<&str>)?;
+            let sep1 = PredefinedMenuItem::separator(app)?;
+            let toggle = MenuItem::with_id(app, "toggle_tunnel", "开启 / 断开 TUN 隧道", true, None::<&str>)?;
+            let mode_cn = MenuItem::with_id(app, "mode_bypass_cn", "切换模式：规则分流（绕过大陆）", true, None::<&str>)?;
+            let mode_global = MenuItem::with_id(app, "mode_global", "切换模式：全局代理", true, None::<&str>)?;
+            let sep2 = PredefinedMenuItem::separator(app)?;
+            let quit = MenuItem::with_id(app, "quit", "退出 Netd 托盘", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show, &sep1, &toggle, &mode_cn, &mode_global, &sep2, &quit])?;
 
-            let mut tray = TrayIconBuilder::new().menu(&menu);
+            let mut tray = TrayIconBuilder::new()
+                .menu(&menu)
+                .tooltip("Netd — 系统级 TUN 代理");
             if let Some(icon) = app.default_window_icon() {
                 tray = tray.icon(icon.clone());
             }
             tray.on_menu_event(|app, event| match event.id.as_ref() {
                 "show" => show_or_create_main_window(app),
+                "toggle_tunnel" => {
+                    tauri::async_runtime::spawn(tray_toggle_tunnel());
+                }
+                "mode_bypass_cn" => {
+                    tauri::async_runtime::spawn(tray_set_route_mode(true));
+                }
+                "mode_global" => {
+                    tauri::async_runtime::spawn(tray_set_route_mode(false));
+                }
                 "quit" => {
                     restore_sysproxy_if_active();
                     app.exit(0);
@@ -752,6 +848,7 @@ fn main() {
                     let _ = window.close();
                 }
             }
+            tauri::async_runtime::spawn(maybe_auto_connect_on_startup());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -779,6 +876,8 @@ fn main() {
             profile_switch_now,
             routing_apply_now,
             subscription_remove,
+            auto_connect_set,
+            open_external_url,
             apply_draft_elevated,
             netd_start,
             netd_stop,
