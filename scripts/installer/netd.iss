@@ -3,7 +3,7 @@
 ; Supports seamless in-place upgrade without file-in-use restart prompts.
 
 #define MyAppName "Netd"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.0.1"
 #define MyAppPublisher "Netd Contributors"
 #define MyAppURL "https://github.com/Supenman/Netd"
 #define ReleaseDir "..\..\target\x86_64-pc-windows-msvc\release"
@@ -27,6 +27,7 @@ OutputBaseFilename=Netd-Setup-{#MyAppVersion}-x64
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=..\..\apps\desktop\src-tauri\icons\icon.ico
 UninstallDisplayIcon={app}\netd-desktop.exe
 
 [Tasks]

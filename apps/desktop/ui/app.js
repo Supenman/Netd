@@ -34,14 +34,20 @@
     confirmClear: false,
     busyPower: false,
     busyPing: false,
+    busyProbe: false,
+    busySpeed: false,
+    busySetup: false,
+    lastSidecarRestarts: 0,
     toastTimer: null,
   };
 
-  function toast(msg) {
+  function toast(msg, isErr = false) {
     $("toast-msg").textContent = msg;
+    const dot = $("toast").querySelector(".toast-dot");
+    if (dot) dot.classList.toggle("err", !!isErr);
     $("toast").classList.remove("hidden");
     clearTimeout(state.toastTimer);
-    state.toastTimer = setTimeout(() => $("toast").classList.add("hidden"), 3400);
+    state.toastTimer = setTimeout(() => $("toast").classList.add("hidden"), 3600);
   }
 
   function fmtBytesParts(n) {
@@ -200,7 +206,26 @@
 
     const activeNode = (state.store.nodes || []).find((n) => n.id === state.store.active_id);
     const reg = activeNode ? detectRegion(activeNode.name) : "日本";
-    $("map-dst-lbl").textContent = reg === "日本" ? "东京" : reg;
+    const mapCoords = {
+      "香港": { lbl: "香港", x: 224, y: 126, cx: 230, cy: 105 },
+      "台湾": { lbl: "台北", x: 256, y: 112, cx: 264, cy: 96 },
+      "日本": { lbl: "东京", x: 338, y: 72, cx: 294, cy: 48 },
+      "新加坡": { lbl: "新加坡", x: 236, y: 148, cx: 262, cy: 118 },
+      "韩国": { lbl: "首尔", x: 292, y: 66, cx: 270, cy: 56 },
+      "美国": { lbl: "洛杉矶", x: 422, y: 58, cx: 340, cy: 26 },
+      "欧洲": { lbl: "法兰克福", x: 108, y: 46, cx: 178, cy: 28 },
+    };
+    const tgt = mapCoordsreg || mapCoords"日本";
+    const arcPath = `M 248 84 Q ${tgt.cx} ${tgt.cy} ${tgt.x} ${tgt.y}`;
+    $("map-arc-main").setAttribute("d", arcPath);
+    const animEl = $("map-pulse").querySelector("animateMotion");
+    if (animEl && animEl.getAttribute("path") !== arcPath) animEl.setAttribute("path", arcPath);
+    $("map-dst-dot").setAttribute("cx", tgt.x);
+    $("map-dst-dot").setAttribute("cy", tgt.y);
+    $("map-dst-lbl").setAttribute("x", tgt.x > 380 ? tgt.x - 10 : tgt.x + 9);
+    $("map-dst-lbl").setAttribute("y", tgt.y + 4);
+    $("map-dst-lbl").setAttribute("text-anchor", tgt.x > 380 ? "end" : "start");
+    $("map-dst-lbl").textContent = tgt.lbl;
 
     const rxP = fmtBytesParts(state.rxSpeed);
     const txP = fmtBytesParts(state.txSpeed);
@@ -438,15 +463,24 @@
   // Actions
   async function doTogglePower() {
     if (state.busyPower) return;
-    if (!state.diag) { toast("守护服务离线，请先点击一键安装并启动"); return; }
+    if (!state.diag) { toast("守护服务离线，请先点击右上角「一键安装并启动」", true); return; }
+    const wasActive = state.diag.phase === "Active";
+    if (!wasActive && (!state.store.nodes.length || !state.store.active_id)) {
+      toast("请先在「节点」页导入并选择一个节点，再开启隧道", true);
+      switchPage("nodes");
+      $("import-drawer").classList.remove("hidden");
+      return;
+    }
     state.busyPower = true;
     renderHome();
     try {
-      const wasActive = state.diag.phase === "Active";
+      if (!wasActive && !state.env.config_ready && state.store.active_id) {
+        state.store = await invoke("switch_node", { id: state.store.active_id, routing: state.store.routing });
+      }
       await invoke("toggle_power", { active: wasActive });
       toast(wasActive ? "隧道已断开，系统路由已还原" : "系统级 TUN 隧道已启动");
       await pollDiag();
-    } catch (e) { toast(String(e)); }
+    } catch (e) { toast(String(e), true); }
     state.busyPower = false;
     renderHome();
   }
@@ -500,40 +534,66 @@
     renderAll();
   }
 
+  async function ensureActiveNodeAfterImport() {
+    if (!state.store.active_id && state.store.nodes.length > 0) {
+      try {
+        state.store = await invoke("switch_node", { id: state.store.nodes[0].id, routing: state.store.routing });
+      } catch {}
+    }
+  }
+
   async function doPasteImport() {
     try {
       const txt = (await navigator.clipboard.readText()).trim();
-      if (!txt) { toast("剪贴板为空"); return; }
+      if (!txt) { toast("剪贴板为空", true); return; }
       if (/^https?:\/\//i.test(txt) && !txt.includes("\n")) {
         toast("正在拉取剪贴板订阅链接…");
         state.store = await invoke("import_url", { url: txt });
       } else {
         state.store = await invoke("import_text", { text: txt });
       }
+      await ensureActiveNodeAfterImport();
       toast(`导入成功，共 ${state.store.nodes.length} 个节点`);
       $("import-drawer").classList.add("hidden");
       renderAll();
-    } catch (e) { toast(String(e)); }
+    } catch (e) { toast(String(e), true); }
   }
 
   async function doProbeExit() {
-    toast("正在探测真实出口 IP…");
+    if (state.busyProbe) return;
+    state.busyProbe = true;
+    $("btn-probe-exit").disabled = true;
+    $("btn-probe-exit").textContent = "探测中…";
     try {
       const r = await invoke("probe_exit");
       state.exitProbe = r;
-      toast(r.reachable ? `真实出口：${r.exit_ip} (${r.country} · ${r.latency_ms}ms)` : (r.error || "出口探测失败"));
+      toast(r.reachable ? `真实出口：${r.exit_ip} (${r.country} · ${r.latency_ms}ms)` : (r.error || "出口探测失败"), !r.reachable);
       renderHome();
-    } catch (e) { toast(String(e)); }
+    } catch (e) { toast(String(e), true); }
+    finally {
+      state.busyProbe = false;
+      $("btn-probe-exit").disabled = false;
+      $("btn-probe-exit").textContent = "检测出口";
+    }
   }
 
   async function doSpeedTest() {
+    if (state.busySpeed) return;
+    state.busySpeed = true;
+    $("btn-speed-test").disabled = true;
+    $("btn-speed-test").textContent = "测速中…";
     toast("正在执行 10MB 真实下行测速…");
     try {
       const r = await invoke("run_speed_test");
       state.speedTest = r;
-      toast(r.ok ? `10MB 实测下行：${r.mbps.toFixed(1)} MB/s` : (r.error || "测速失败"));
+      toast(r.ok ? `10MB 实测下行：${r.mbps.toFixed(1)} MB/s` : (r.error || "测速失败"), !r.ok);
       renderHome();
-    } catch (e) { toast(String(e)); }
+    } catch (e) { toast(String(e), true); }
+    finally {
+      state.busySpeed = false;
+      $("btn-speed-test").disabled = false;
+      $("btn-speed-test").textContent = "10MB 测速";
+    }
   }
 
   async function doHealthCheck() {
@@ -549,6 +609,10 @@
   }
 
   async function doSetupAll() {
+    if (state.busySetup) return;
+    state.busySetup = true;
+    $("btn-setup-all").disabled = true;
+    $("btn-setup-all").textContent = "安装中…";
     toast("正在部署内置运行组件并启动服务…");
     try {
       const msg = await invoke("setup_all");
@@ -557,7 +621,11 @@
       await pollDiag();
     } catch (e) {
       $("setup-banner-sub").textContent = String(e);
-      toast(String(e));
+      toast(String(e), true);
+    } finally {
+      state.busySetup = false;
+      $("btn-setup-all").disabled = false;
+      $("btn-setup-all").textContent = "一键安装并启动";
     }
   }
 
@@ -633,13 +701,29 @@
       state.prevTraffic = { t: now, rx: d.rx_bytes, tx: d.tx_bytes };
       state.rxHist.push(state.rxSpeed);
       if (state.rxHist.length > 40) state.rxHist.shift();
+      const triggerFailover = state.store.routing.auto_failover
+        && d.phase === "Active"
+        && (d.sidecar_restarts || 0) >= state.lastSidecarRestarts + 2
+        && (state.store.nodes || []).length > 1
+        && !state.busyPing;
+      state.lastSidecarRestarts = d.sidecar_restarts || 0;
       state.diag = d;
+      state.env = {
+        wintun_ready: !!d.wintun_ready,
+        xray_ready: !!d.xray_ready,
+        config_ready: !!d.config_ready,
+      };
+      if (triggerFailover) {
+        toast("检测到当前节点异常重启，正在自动切换至最快备用节点…");
+        doPingAll(true);
+      }
     } catch {
       state.diag = null;
       state.rxSpeed = 0;
       state.txSpeed = 0;
     }
     renderHome();
+    if (state.page === "settings") renderSettings();
     if (state.page === "activity") pollActivity();
   }
 
@@ -690,7 +774,8 @@
   // Event wiring
   renderStaticMapDots();
   ["chrome-drag", "brand-drag", "nav-drag"].forEach((id) => {
-    $(id).addEventListener("mousedown", (e) => { if (e.buttons === 1 && invoke) invoke("win_drag"); });
+    $(id).addEventListener("mousedown", (e) => { if (e.buttons === 1 && e.detail === 1 && invoke) invoke("win_drag"); });
+    $(id).addEventListener("dblclick", () => invoke?.("win_toggle_maximize"));
   });
   $("btn-min").addEventListener("click", () => invoke?.("win_minimize"));
   $("btn-max").addEventListener("click", () => invoke?.("win_toggle_maximize"));
@@ -706,7 +791,8 @@
   });
 
   window.addEventListener("keydown", (e) => {
-    if (e.ctrlKey && e.key.toLowerCase() === "k") { e.preventDefault(); openCmd(); }
+    if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "c") { e.preventDefault(); doTogglePower(); }
+    else if (e.ctrlKey && e.key.toLowerCase() === "k") { e.preventDefault(); openCmd(); }
     else if (e.ctrlKey && e.key.toLowerCase() === "f") { e.preventDefault(); switchPage("nodes"); $("node-search").focus(); }
     else if (e.key === "Escape") closeCmd();
   });
@@ -731,12 +817,12 @@
     const url = $("input-sub-url").value.trim();
     if (!url) return;
     toast("正在拉取订阅…");
-    try { state.store = await invoke("import_url", { url }); $("input-sub-url").value = ""; $("import-drawer").classList.add("hidden"); toast(`导入成功，共 ${state.store.nodes.length} 个节点`); renderAll(); } catch (e) { toast(String(e)); }
+    try { state.store = await invoke("import_url", { url }); await ensureActiveNodeAfterImport(); $("input-sub-url").value = ""; $("import-drawer").classList.add("hidden"); toast(`导入成功，共 ${state.store.nodes.length} 个节点`); renderAll(); } catch (e) { toast(String(e), true); }
   });
   $("btn-import-text").addEventListener("click", async () => {
     const text = $("input-sub-text").value.trim();
     if (!text) return;
-    try { state.store = await invoke("import_text", { text }); $("input-sub-text").value = ""; $("import-drawer").classList.add("hidden"); toast(`导入成功，共 ${state.store.nodes.length} 个节点`); renderAll(); } catch (e) { toast(String(e)); }
+    try { state.store = await invoke("import_text", { text }); await ensureActiveNodeAfterImport(); $("input-sub-text").value = ""; $("import-drawer").classList.add("hidden"); toast(`导入成功，共 ${state.store.nodes.length} 个节点`); renderAll(); } catch (e) { toast(String(e), true); }
   });
   $("btn-clear-nodes").addEventListener("click", async () => {
     if (!state.confirmClear) { state.confirmClear = true; $("btn-clear-nodes").textContent = "确认清空?"; setTimeout(() => { state.confirmClear = false; $("btn-clear-nodes").textContent = "清空节点"; }, 4000); return; }
@@ -807,6 +893,23 @@
   });
   $("btn-support").addEventListener("click", async () => { try { toast(`诊断包已导出：${await invoke("export_support_bundle")}`); } catch (e) { toast(String(e)); } });
   $("btn-recover").addEventListener("click", async () => { try { await invoke("recover_network"); toast("已完成网络状态恢复"); } catch (e) { toast(String(e)); } });
+
+  // Drag-and-drop Clash YAML / subscription text file directly onto window
+  document.addEventListener("dragover", (e) => { e.preventDefault(); });
+  document.addEventListener("drop", async (e) => {
+    e.preventDefault();
+    const file = e.dataTransfer?.files?.0;
+    if (!file || !invoke) return;
+    try {
+      const content = await file.text();
+      if (!content.trim()) return;
+      state.store = await invoke("import_text", { text: content });
+      await ensureActiveNodeAfterImport();
+      toast(`已从拖入文件导入 ${state.store.nodes.length} 个节点`);
+      switchPage("nodes");
+      renderAll();
+    } catch (err) { toast(String(err), true); }
+  });
 
   bootstrap().then(pollDiag);
   setInterval(pollDiag, 2000);

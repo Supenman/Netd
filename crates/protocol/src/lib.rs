@@ -95,6 +95,12 @@ pub struct Diagnostics {
     pub tx_bytes: u64,
     #[serde(default)]
     pub rx_bytes: u64,
+    #[serde(default)]
+    pub wintun_ready: bool,
+    #[serde(default)]
+    pub xray_ready: bool,
+    #[serde(default)]
+    pub config_ready: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -179,6 +185,9 @@ mod tests {
                 active_sessions: 3,
                 tx_bytes: 1024,
                 rx_bytes: 4096,
+                wintun_ready: false,
+                xray_ready: false,
+                config_ready: false,
             },
         };
         let json = serde_json::to_string(&response).unwrap();

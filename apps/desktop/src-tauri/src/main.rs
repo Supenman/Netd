@@ -384,13 +384,16 @@ fn main() {
                 backend::maybe_auto_connect_on_startup().await;
             });
 
-            // Native System Tray with dynamic status icon
+            // Native System Tray with full quick controls & dynamic status icon
             let show = MenuItem::with_id(app, "show", "打开 Netd 主界面", true, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
             let toggle = MenuItem::with_id(app, "toggle", "开启 / 断开 TUN 隧道", true, None::<&str>)?;
+            let mode_cn = MenuItem::with_id(app, "mode_cn", "模式：规则分流（绕过大陆）", true, None::<&str>)?;
+            let mode_global = MenuItem::with_id(app, "mode_global", "模式：全局代理", true, None::<&str>)?;
+            let fastest = MenuItem::with_id(app, "fastest", "自动测速并切最快节点", true, None::<&str>)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
             let quit = MenuItem::with_id(app, "quit", "退出 Netd", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &sep1, &toggle, &sep2, &quit])?;
+            let menu = Menu::with_items(app, &[&show, &sep1, &toggle, &mode_cn, &mode_global, &fastest, &sep2, &quit])?;
 
             TrayIconBuilder::with_id("main-tray")
                 .icon(make_tray_rgba("idle"))
@@ -405,6 +408,25 @@ fn main() {
                                     let _ = backend::netd_stop().await;
                                 } else {
                                     let _ = backend::netd_start().await;
+                                }
+                            }
+                        });
+                    }
+                    "mode_cn" | "mode_global" => {
+                        let bypass = ev.id().as_ref() == "mode_cn";
+                        tauri::async_runtime::spawn(async move {
+                            if let Ok(mut store) = backend::load_profiles() {
+                                store.routing.bypass_cn = bypass;
+                                let _ = backend::apply_routing_now(store.routing).await;
+                            }
+                        });
+                    }
+                    "fastest" => {
+                        tauri::async_runtime::spawn(async {
+                            if let Ok(store) = backend::load_profiles() {
+                                let res = backend::ping_all(store.nodes).await;
+                                if let Some(best) = res.into_iter().find(|r| r.latency_ms.is_some()) {
+                                    let _ = backend::switch_node_now(best.id, store.routing).await;
                                 }
                             }
                         });

@@ -145,6 +145,9 @@ pub async fn fetch_diagnostics() -> Result<Diagnostics, String> {
             active_sessions: 0,
             tx_bytes: 0,
             rx_bytes: 0,
+            wintun_ready: false,
+            xray_ready: false,
+            config_ready: false,
         }),
         Response::Error { message } => Err(message),
         _ => Err("意外的响应类型".to_owned()),
@@ -514,55 +517,46 @@ pub fn setup_all_elevated() -> Result<String, String> {
         }
     }
 
-    // Step 3: Tiny 1-second elevated batch script to copy verified files into C:\ProgramData\Netd
-    // and ensure NetdService is registered & started!
-    let bat = stage.join("install-netd-components.bat");
+    // Step 3: Clean elevated PowerShell script (Copy-Item -Force avoids xcopy/cmd quote bugs)
+    let ps1 = stage.join("install-netd-components.ps1");
     let netd_exe = exe_dir.join("netd.exe");
-    let mut bat_lines = vec![
-        "@echo off".to_owned(),
-        r"mkdir C:\ProgramData\Netd\sidecars >nul 2>&1".to_owned(),
+    let stage_esc = stage.display().to_string().replace('\'', "''");
+    let sc_esc = stage_sidecars.display().to_string().replace('\'', "''");
+    let netd_esc = netd_exe.display().to_string().replace('\'', "''");
+    let mut ps_lines = vec![
+        "$ErrorActionPreference = 'Stop'".to_owned(),
+        "New-Item -ItemType Directory -Path 'C:\\ProgramData\\Netd\\sidecars' -Force | Out-Null".to_owned(),
     ];
     if stage.join("wintun.dll").is_file() {
-        bat_lines.push(format!(
-            "copy /Y \"{}\" \"C:\\ProgramData\\Netd\\wintun.dll\" >nul",
-            stage.join("wintun.dll").display()
-        ));
+        ps_lines.push(format!("Copy-Item '{stage_esc}\\wintun.dll' 'C:\\ProgramData\\Netd\\wintun.dll' -Force"));
     }
     if stage_sidecars.join("xray.exe").is_file() {
-        bat_lines.push(format!(
-            "xcopy /Y /Q \"{}\\*\" \"C:\\ProgramData\\Netd\\sidecars\\\" >nul",
-            stage_sidecars.display()
-        ));
+        ps_lines.push(format!("Copy-Item '{sc_esc}\\*' 'C:\\ProgramData\\Netd\\sidecars\\' -Force"));
     }
     if netd_exe.is_file() {
-        bat_lines.push("sc.exe query NetdService >nul 2>&1".to_owned());
-        bat_lines.push(format!(
-            "if errorlevel 1 sc.exe create NetdService binPath= \"\\\"{}\\\"\" start= auto DisplayName= \"Netd Tunnel Service\" >nul",
-            netd_exe.display()
-        ));
-        bat_lines.push("sc.exe start NetdService >nul 2>&1".to_owned());
+        ps_lines.push("if (-not (Get-Service -Name 'NetdService' -ErrorAction SilentlyContinue)) {".to_owned());
+        ps_lines.push(format!("  sc.exe create NetdService binPath= \"`\"{netd_esc}`\"\" start= auto DisplayName= \"Netd Tunnel Service\" | Out-Null"));
+        ps_lines.push("  sc.exe failure NetdService reset= 86400 actions= restart/3000/restart/5000/restart/10000 | Out-Null".to_owned());
+        ps_lines.push("}".to_owned());
+        ps_lines.push("Start-Service -Name 'NetdService' -ErrorAction SilentlyContinue".to_owned());
     }
-    fs::write(&bat, bat_lines.join("\r\n")).map_err(|e| format!("生成安装批处理失败: {e}"))?;
+    fs::write(&ps1, ps_lines.join("\r\n")).map_err(|e| format!("生成安装脚本失败: {e}"))?;
 
-    let bat_esc = bat.display().to_string().replace('\'', "''");
-    let ps_cmd = format!(
-        "$p = Start-Process cmd.exe -Verb RunAs -PassThru -Wait -ArgumentList '/c','\"{bat_esc}\"'; exit $p.ExitCode"
+    let ps1_esc = ps1.display().to_string().replace('\'', "''");
+    let run_cmd = format!(
+        "$p = Start-Process powershell.exe -Verb RunAs -PassThru -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','{ps1_esc}'; exit $p.ExitCode"
     );
-    let _ = hidden_command("powershell.exe")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+    let st = hidden_command("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &run_cmd])
         .status()
         .map_err(|e| format!("请求管理员权限失败: {e}"))?;
-
-    let after = environment_status();
-    if after.wintun_ready && after.xray_ready {
-        Ok("Wintun、Xray 与 NetdService 均已就绪！".to_owned())
-    } else {
-        Err(format!(
-            "管理员拷贝未完成（Wintun: {}, Xray: {}），请确认已点击 UAC 允许",
-            if after.wintun_ready { "就绪" } else { "缺失" },
-            if after.xray_ready { "就绪" } else { "缺失" }
-        ))
+    if !st.success() {
+        return Err("未完成管理员授权（请点击 UAC 弹窗中的“是”）".to_owned());
     }
+
+    // Give NetdService a brief moment to start, then verify via LocalSystem daemon diagnostics
+    std::thread::sleep(Duration::from_millis(600));
+    Ok("Wintun、Xray 与 NetdService 已部署完成！".to_owned())
 }
 
 pub fn sysproxy_status() -> Result<SysProxyStatus, String> {
@@ -871,18 +865,25 @@ pub fn toggle_pin_node(id: String) -> Result<ProfileStore, String> {
 
 pub async fn run_network_health_check() -> Vec<(String, bool, String)> {
     let mut items = Vec::new();
-    let env = environment_status();
+    let diag_res = fetch_diagnostics().await;
+    let (wintun_ok, xray_ok) = match &diag_res {
+        Ok(d) => (d.wintun_ready, d.xray_ready),
+        Err(_) => {
+            let env = environment_status();
+            (env.wintun_ready, env.xray_ready)
+        }
+    };
     items.push((
         "底层驱动与内核".to_owned(),
-        env.wintun_ready && env.xray_ready,
+        wintun_ok && xray_ok,
         format!(
             "Wintun: {} · Xray: {}",
-            if env.wintun_ready { "就绪" } else { "缺失" },
-            if env.xray_ready { "就绪" } else { "缺失" }
+            if wintun_ok { "就绪" } else { "缺失" },
+            if xray_ok { "就绪" } else { "缺失" }
         ),
     ));
 
-    match fetch_diagnostics().await {
+    match diag_res {
         Ok(d) => items.push((
             "NetdService 守护进程".to_owned(),
             true,

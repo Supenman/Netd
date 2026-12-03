@@ -702,6 +702,7 @@ html, body {
   z-index: 90;
 }
 .toast-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--jade); }
+.toast-dot.err { background: var(--orange); }
 
 /* Command Palette */
 .cmd-backdrop {

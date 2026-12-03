@@ -94,6 +94,11 @@ impl Control {
                 )
             },
         );
+        let data_dir = std::path::Path::new(r"C:\ProgramData\Netd");
+        let wintun_ready = data_dir.join("wintun.dll").is_file();
+        let xray_ready = data_dir.join("sidecars").join("xray.exe").is_file()
+            && data_dir.join("sidecars").join("xray.manifest.json").is_file();
+        let config_ready = data_dir.join("netd.local.toml").is_file();
         Diagnostics {
             phase: self.journal.phase(),
             uptime_secs,
@@ -107,6 +112,9 @@ impl Control {
             active_sessions: traffic.active_sessions,
             tx_bytes: traffic.tx_bytes,
             rx_bytes: traffic.rx_bytes,
+            wintun_ready,
+            xray_ready,
+            config_ready,
         }
     }
 
