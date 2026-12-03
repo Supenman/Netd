@@ -13,7 +13,7 @@ pub struct UpdateInfo {
 }
 
 pub fn check_latest_release(current_version: &str) -> io::Result<UpdateInfo> {
-    let output = std::process::Command::new("curl.exe")
+    let output = crate::hidden_command("curl.exe")
         .args([
             "-fsSL",
             "--max-time",

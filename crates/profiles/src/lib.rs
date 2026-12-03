@@ -667,6 +667,93 @@ fn split_http_headers_and_body(raw: &str) -> (String, Option<SubscriptionTraffic
     (rest.to_owned(), traffic)
 }
 
+/// Creates a `std::process::Command` that suppresses the Windows console window
+/// flash (`CREATE_NO_WINDOW = 0x0800_0000`) when invoked from a GUI process.
+pub fn hidden_command(program: &str) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SpeedTestResult {
+    pub ok: bool,
+    pub mbps: f64,
+    pub bytes: u64,
+    pub elapsed_ms: u64,
+    pub error: Option<String>,
+}
+
+fn parse_curl_speed_output(raw: &str) -> Option<(u64, f64)> {
+    let mut parts = raw.split_whitespace();
+    let bytes: u64 = parts.next()?.parse().ok()?;
+    let secs: f64 = parts.next()?.parse().ok()?;
+    if bytes == 0 || !secs.is_finite() || secs <= 0.0 {
+        return None;
+    }
+    Some((bytes, secs))
+}
+
+/// Measures real end-to-end download throughput (in MB/s) through the active route
+/// using a 10 MiB Cloudflare edge payload with `CREATE_NO_WINDOW`.
+pub fn measure_download_speed() -> SpeedTestResult {
+    let sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let output = hidden_command("curl.exe")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "15",
+            "-o",
+            sink,
+            "-w",
+            "%{size_download} %{time_total}",
+            "https://speed.cloudflare.com/__down?bytes=10485760",
+        ])
+        .output();
+    match output {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some((bytes, secs)) = parse_curl_speed_output(&text) {
+                let mbps = (bytes as f64 / 1_048_576.0) / secs;
+                SpeedTestResult {
+                    ok: true,
+                    mbps: (mbps * 100.0).round() / 100.0,
+                    bytes,
+                    elapsed_ms: (secs * 1000.0).round() as u64,
+                    error: None,
+                }
+            } else {
+                SpeedTestResult {
+                    ok: false,
+                    mbps: 0.0,
+                    bytes: 0,
+                    elapsed_ms: 0,
+                    error: Some("无法解析测速输出".to_owned()),
+                }
+            }
+        }
+        Ok(out) => SpeedTestResult {
+            ok: false,
+            mbps: 0.0,
+            bytes: 0,
+            elapsed_ms: 0,
+            error: Some(String::from_utf8_lossy(&out.stderr).trim().to_owned()),
+        },
+        Err(e) => SpeedTestResult {
+            ok: false,
+            mbps: 0.0,
+            bytes: 0,
+            elapsed_ms: 0,
+            error: Some(e.to_string()),
+        },
+    }
+}
+
 /// Fetches a remote HTTP(S) subscription URL using Windows' built-in `curl.exe`
 /// and extracts optional `subscription-userinfo` traffic/expiry metadata.
 pub fn fetch_subscription_with_meta(url: &str) -> io::Result<FetchedSubscription> {
@@ -677,7 +764,7 @@ pub fn fetch_subscription_with_meta(url: &str) -> io::Result<FetchedSubscription
             "subscription URL must start with https:// or http://",
         ));
     }
-    let output = std::process::Command::new("curl.exe")
+    let output = hidden_command("curl.exe")
         .args([
             "-fsSL",
             "-i",
@@ -738,7 +825,7 @@ fn parse_cloudflare_trace(raw: &str) -> (Option<String>, Option<String>, Option<
 /// Probes real end-to-end HTTPS connectivity, latency, and exit IP/country
 /// through the currently active system route / TUN tunnel via Cloudflare trace.
 pub fn probe_exit_connectivity() -> ExitProbeResult {
-    let output = std::process::Command::new("curl.exe")
+    let output = hidden_command("curl.exe")
         .args([
             "-fsSL",
             "--max-time",
@@ -879,5 +966,9 @@ mod tests {
         assert_eq!(ip.as_deref(), Some("203.0.113.88"));
         assert_eq!(loc.as_deref(), Some("HK"));
         assert_eq!(ms, Some(142));
+
+        let (bytes, secs) = parse_curl_speed_output("10485760 0.800000").unwrap();
+        assert_eq!(bytes, 10_485_760);
+        assert!((secs - 0.8).abs() < 1e-6);
     }
 }
