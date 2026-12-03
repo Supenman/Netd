@@ -34,6 +34,11 @@ pub fn settings<'a>(size: f32, color: Color) -> Svg<'a, Theme> {
     icon(DATA, size, color)
 }
 
+pub fn search<'a>(size: f32, color: Color) -> Svg<'a, Theme> {
+    const DATA: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7.5"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>"#;
+    icon(DATA, size, color)
+}
+
 pub fn power<'a>(size: f32, color: Color) -> Svg<'a, Theme> {
     const DATA: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.5v9"/><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/></svg>"#;
     icon(DATA, size, color)

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use iced::widget::{
-    Space, button, canvas, column, container, mouse_area, row, scrollable, text, text_input,
+    Space, button, canvas, column, container, mouse_area, row, scrollable, stack, text, text_input,
 };
 use iced::{Alignment, Element, Font, Length, Size, Subscription, Task, Theme, clipboard, event, font, keyboard, time, window};
 use netd_profiles::{ExitProbeResult, NodeProfile, PingResult, ProfileStore, SpeedTestResult, WebDavConfig};
@@ -21,7 +21,7 @@ use crate::backend::{
     EnvironmentStatus, SettingsSnapshot, SysProxyStatus, TrayAction, detect_region, format_bytes, format_uptime,
     proto_key, proto_label,
 };
-use crate::hero_canvas::{LatencyBars, RouteMapCanvas};
+use crate::hero_canvas::{LatencyBars, PowerOrbCanvas};
 use crate::sparkline::TrafficSparkline;
 use crate::theme::*;
 
@@ -45,17 +45,6 @@ enum SettingsTab {
     Network,
     DevSync,
     Maintenance,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HomeDrawer {
-    None,
-    Mode,
-    Shield,
-    Rules,
-    Speed,
-    Exit,
-    Status,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,10 +154,10 @@ enum Message {
     WindowMinimize,
     WindowToggleMaximize,
     AnimTick,
-    ToggleHomeDrawer(HomeDrawer),
-    HomeMapRegionClicked(String),
-    ClearHomeRegionFilter,
-    SetAutoFailover(bool),
+    OpenCmdPalette,
+    CloseCmdPalette,
+    CmdQueryChanged(String),
+    CmdSubmit,
     EscapePressed,
 }
 
@@ -233,10 +222,9 @@ struct NetdApp {
     last_tooltip: String,
     minimized_start: bool,
     pulse: f32,
-    home_drawer: HomeDrawer,
-    active_drawer_view: HomeDrawer,
-    drawer_progress: f32,
-    home_region_filter: Option<String>,
+    cmd_open: bool,
+    cmd_query: String,
+    cmd_input_id: text_input::Id,
 }
 
 fn toggle_switch<'a>(p: Palette, on: bool, msg: Message) -> Element<'a, Message> {
@@ -344,10 +332,9 @@ impl NetdApp {
             last_tooltip: String::new(),
             minimized_start,
             pulse: 0.0,
-            home_drawer: HomeDrawer::None,
-            active_drawer_view: HomeDrawer::None,
-            drawer_progress: 0.0,
-            home_region_filter: None,
+            cmd_open: false,
+            cmd_query: String::new(),
+            cmd_input_id: text_input::Id::unique(),
         };
 
         let mut tasks = vec![
@@ -413,7 +400,8 @@ impl NetdApp {
                 }
                 if modifiers.control() && !modifiers.alt() {
                     match key.as_ref() {
-                        keyboard::Key::Character("k") | keyboard::Key::Character("K") => Some(Message::FocusNodeSearch),
+                        keyboard::Key::Character("k") | keyboard::Key::Character("K") => Some(Message::OpenCmdPalette),
+                        keyboard::Key::Character("f") | keyboard::Key::Character("F") => Some(Message::FocusNodeSearch),
                         keyboard::Key::Character("1") => Some(Message::SwitchPage(Page::Home)),
                         keyboard::Key::Character("2") => Some(Message::SwitchPage(Page::Nodes)),
                         keyboard::Key::Character("3") => Some(Message::SwitchPage(Page::Activity)),
@@ -429,11 +417,15 @@ impl NetdApp {
             }
             _ => None,
         });
-        let is_active = self.diag.as_ref().is_some_and(|d| d.phase == Phase::Active);
-        let drawer_target = if self.home_drawer == HomeDrawer::None { 0.0f32 } else { 1.0f32 };
-        let drawer_animating = (drawer_target - self.drawer_progress).abs() > 0.008;
-        if is_active || drawer_animating {
-            let interval = if drawer_animating { 16 } else { 32 };
+        let phase = self.diag.as_ref().map(|d| d.phase);
+        let animating = self.busy_power
+            || matches!(phase, Some(Phase::Active | Phase::Preparing | Phase::Restoring));
+        if animating {
+            let interval = if self.busy_power || matches!(phase, Some(Phase::Preparing | Phase::Restoring)) {
+                16
+            } else {
+                28
+            };
             let anim = time::every(Duration::from_millis(interval)).map(|_| Message::AnimTick);
             Subscription::batch([diag_tick, tray_tick, win_events, anim])
         } else {
@@ -450,63 +442,37 @@ impl NetdApp {
 
         match message {
             Message::AnimTick => {
-                if self.diag.as_ref().is_some_and(|d| d.phase == Phase::Active) {
-                    self.pulse = (self.pulse + 0.014).fract();
-                }
-                let target = if self.home_drawer == HomeDrawer::None { 0.0f32 } else { 1.0f32 };
-                let diff = target - self.drawer_progress;
-                if diff.abs() <= 0.01 {
-                    self.drawer_progress = target;
-                    if self.home_drawer == HomeDrawer::None {
-                        self.active_drawer_view = HomeDrawer::None;
-                    }
-                } else {
-                    self.drawer_progress += diff * 0.24;
-                }
+                let speed = if self.busy_power { 0.028 } else { 0.010 };
+                self.pulse = (self.pulse + speed).fract();
                 Task::none()
             }
-            Message::ToggleHomeDrawer(drawer) => {
-                if self.home_drawer == drawer {
-                    self.home_drawer = HomeDrawer::None;
-                } else {
-                    self.home_drawer = drawer;
-                    self.active_drawer_view = drawer;
-                }
+            Message::OpenCmdPalette => {
+                self.cmd_open = true;
+                self.cmd_query.clear();
+                text_input::focus(self.cmd_input_id.clone())
+            }
+            Message::CloseCmdPalette => {
+                self.cmd_open = false;
+                self.cmd_query.clear();
                 Task::none()
             }
-            Message::HomeMapRegionClicked(region) => {
-                if region.is_empty() {
-                    self.home_region_filter = None;
-                } else if self.home_region_filter.as_deref() == Some(region.as_str()) {
-                    self.home_region_filter = None;
-                } else {
-                    self.home_region_filter = Some(region);
-                }
+            Message::CmdQueryChanged(q) => {
+                self.cmd_query = q;
                 Task::none()
             }
-            Message::ClearHomeRegionFilter => {
-                self.home_region_filter = None;
-                Task::none()
-            }
-            Message::SetAutoFailover(on) => {
-                if self.store.routing.auto_failover != on {
-                    self.store.routing.auto_failover = on;
-                    if let Ok(s) = backend::save_routing_prefs(self.store.routing.clone()) {
-                        self.store = s;
-                    }
+            Message::CmdSubmit => {
+                let q = self.cmd_query.trim().to_lowercase();
+                self.cmd_open = false;
+                self.cmd_query.clear();
+                if let Some(msg) = self.first_cmd_match(&q) {
+                    return Task::done(msg);
                 }
-                self.set_toast(if on {
-                    "已切换为：故障自动备用模式"
-                } else {
-                    "已切换为：固定节点模式"
-                });
                 Task::none()
             }
             Message::EscapePressed => {
-                if self.home_drawer != HomeDrawer::None {
-                    self.home_drawer = HomeDrawer::None;
-                } else if self.home_region_filter.is_some() {
-                    self.home_region_filter = None;
+                if self.cmd_open {
+                    self.cmd_open = false;
+                    self.cmd_query.clear();
                 }
                 Task::none()
             }
@@ -919,6 +885,7 @@ impl NetdApp {
                 Task::none()
             }
             Message::SwitchNode(id) => {
+                self.cmd_open = false;
                 if self.switching_id.is_some() {
                     return Task::none();
                 }
@@ -1432,117 +1399,168 @@ impl NetdApp {
         }
     }
 
+    fn cmd_actions(&self) -> Vec<(&'static str, &'static str, Message)> {
+        let is_active = self.diag.as_ref().is_some_and(|d| d.phase == Phase::Active);
+        vec![
+            (
+                if is_active { "断开系统级 TUN 隧道" } else { "开启系统级 TUN 隧道" },
+                "电源 · Ctrl+Shift+C",
+                Message::TogglePower,
+            ),
+            ("切换为：规则分流（绕过大陆）", "模式", Message::SetBypassCn(true)),
+            ("切换为：全局代理", "模式", Message::SetBypassCn(false)),
+            ("自动测速并切换到最快节点", "测速", Message::PingAll(true)),
+            ("检测真实出口 IP 与延迟", "出口", Message::ProbeExit),
+            ("执行 10MB 真实下行测速", "测速", Message::RunSpeedTest),
+            ("执行四项网络健康体检", "诊断", Message::RunHealthCheck),
+            (
+                if self.theme == AppTheme::Dark { "切换为浅色外观（Pearl）" } else { "切换为深色外观（Obsidian）" },
+                "外观",
+                Message::SetTheme(if self.theme == AppTheme::Dark { AppTheme::Light } else { AppTheme::Dark }),
+            ),
+        ]
+    }
+
+    fn first_cmd_match(&self, q: &str) -> Option<Message> {
+        for (title, tag, msg) in self.cmd_actions() {
+            if q.is_empty() || title.to_lowercase().contains(q) || tag.to_lowercase().contains(q) {
+                return Some(msg);
+            }
+        }
+        for n in &self.store.nodes {
+            let reg = detect_region(&n.name);
+            if n.name.to_lowercase().contains(q)
+                || reg.to_lowercase().contains(q)
+                || n.host.to_lowercase().contains(q)
+                || proto_label(&n.kind).to_lowercase().contains(q)
+            {
+                return Some(Message::SwitchNode(n.id.clone()));
+            }
+        }
+        None
+    }
+
     fn view(&self) -> Element<'_, Message> {
         let p = self.theme.palette();
-        let masthead = self.view_masthead(p);
-        let body: Element<'_, Message> = match self.page {
-            Page::Home => container(self.view_home(p))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into(),
-            Page::Nodes => scrollable(container(self.view_nodes(p)).padding([20, 24]).width(Length::Fill))
-                .height(Length::Fill)
-                .into(),
-            Page::Activity => scrollable(container(self.view_activity(p)).padding([20, 24]).width(Length::Fill))
-                .height(Length::Fill)
-                .into(),
-            Page::Settings => scrollable(container(self.view_settings(p)).padding([20, 24]).width(Length::Fill))
-                .height(Length::Fill)
-                .into(),
+        let titlebar = self.view_titlebar(p);
+        let rail = self.view_rail(p);
+
+        let page_content: Element<'_, Message> = match self.page {
+            Page::Home => scrollable(
+                container(self.view_home(p))
+                    .padding([22, 28])
+                    .width(Length::Fill)
+                    .center_x(Length::Fill),
+            )
+            .height(Length::Fill)
+            .into(),
+            Page::Nodes => scrollable(
+                container(self.view_nodes(p))
+                    .padding([22, 28])
+                    .width(Length::Fill)
+                    .center_x(Length::Fill),
+            )
+            .height(Length::Fill)
+            .into(),
+            Page::Activity => scrollable(
+                container(self.view_activity(p))
+                    .padding([22, 28])
+                    .width(Length::Fill)
+                    .center_x(Length::Fill),
+            )
+            .height(Length::Fill)
+            .into(),
+            Page::Settings => scrollable(
+                container(self.view_settings(p))
+                    .padding([22, 28])
+                    .width(Length::Fill)
+                    .center_x(Length::Fill),
+            )
+            .height(Length::Fill)
+            .into(),
         };
 
+        let workspace = row![
+            rail,
+            container(Space::with_width(1)).height(Length::Fill).style(divider_style(p)),
+            container(page_content).width(Length::Fill).height(Length::Fill),
+        ]
+        .height(Length::Fill);
+
         let mut shell = column![
-            masthead,
+            titlebar,
             container(Space::with_height(1)).width(Length::Fill).style(divider_style(p)),
-            body,
+            workspace,
         ];
 
         if let Some((ref msg, _)) = self.toast {
             shell = shell.push(
                 container(
                     row![
-                        text("●").size(10).color(p.lime),
+                        text("●").size(9).color(p.green),
                         text(msg.as_str()).size(12.5).color(p.text),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
                 )
-                .padding([8, 18])
+                .padding([8, 20])
                 .width(Length::Fill)
                 .style(sidebar_style(p)),
             );
         }
 
-        container(shell)
+        let base: Element<'_, Message> = container(shell)
             .width(Length::Fill)
             .height(Length::Fill)
             .style(main_bg_style(p))
-            .into()
+            .into();
+
+        if self.cmd_open {
+            stack![base, self.view_command_palette(p)].into()
+        } else {
+            base
+        }
     }
 
-    fn view_masthead(&self, p: Palette) -> Element<'_, Message> {
+    fn view_titlebar(&self, p: Palette) -> Element<'_, Message> {
         let bold = bold_font();
-        let phase = self.diag.as_ref().map(|d| d.phase);
-        let (dot_color, status_short) = match phase {
-            Some(Phase::Active) => (p.green, "正常"),
-            Some(Phase::Idle) => (p.text_muted, "待机"),
-            Some(Phase::Preparing) => (p.amber, "启动中"),
-            Some(Phase::Restoring) => (p.amber, "断开中"),
-            None => (p.red, "离线"),
-        };
+        let drag_l = mouse_area(Space::with_width(Length::Fill).height(34)).on_press(Message::WindowDrag);
+        let drag_r = mouse_area(Space::with_width(Length::Fill).height(34)).on_press(Message::WindowDrag);
 
-        let nav_tab = |label: String, page: Page| {
-            let active = self.page == page;
-            button(
-                text(label)
-                    .size(13)
-                    .font(if active { bold } else { Font::with_name("Microsoft YaHei UI") }),
-            )
-            .padding([6, 15])
-            .style(nav_button_style(p, active))
-            .on_press(Message::SwitchPage(page))
-        };
-
-        let sessions = self.diag.as_ref().map_or(0, |d| d.active_sessions);
-        let act_lbl = if sessions > 0 { format!("连接 ({sessions})") } else { "连接".to_owned() };
-        let drag_spacer = mouse_area(Space::with_width(Length::Fill).height(34)).on_press(Message::WindowDrag);
-        let theme_lbl = if self.theme == AppTheme::Dark { "浅色" } else { "深色" };
+        let cmd_pill = button(
+            row![
+                icons::search(13.0, p.text_muted),
+                text("搜索节点、切模式、测速…").size(12).color(p.text_muted),
+                Space::with_width(Length::Fill),
+                container(text("Ctrl K").size(10.5).font(Font::MONOSPACE).color(p.text_muted))
+                    .padding([1, 6])
+                    .style(badge_style(p.surface_high, p.text_muted)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fixed(310.0))
+        .padding([5, 11])
+        .style(cmd_trigger_style(p))
+        .on_press(Message::OpenCmdPalette);
 
         container(
             row![
-                nav_tab("总览".to_owned(), Page::Home),
-                nav_tab(format!("节点 ({})", self.store.nodes.len()), Page::Nodes),
-                nav_tab(act_lbl, Page::Activity),
-                drag_spacer,
-                container(
+                mouse_area(
                     row![
-                        text("●").size(10).color(dot_color),
-                        text(status_short).size(12).color(p.text),
+                        icons::shield_logo(17.0, p.accent),
+                        text("Netd").size(14).font(bold).color(p.text),
+                        container(text("v0.11").size(10).font(Font::MONOSPACE).color(p.text_muted))
+                            .padding([1, 6])
+                            .style(badge_style(p.surface_high, p.text_muted)),
                     ]
-                    .spacing(6)
+                    .spacing(7)
                     .align_y(Alignment::Center),
                 )
-                .padding([5, 12])
-                .style(recessed_style(p)),
-                button(text(theme_lbl).size(12))
-                    .padding([5, 11])
-                    .style(secondary_btn_style(p))
-                    .on_press(Message::SetTheme(if self.theme == AppTheme::Dark {
-                        AppTheme::Light
-                    } else {
-                        AppTheme::Dark
-                    })),
-                button(
-                    row![
-                        icons::settings(13.5, if self.page == Page::Settings { p.lime_ink } else { p.text_secondary }),
-                        text("设置").size(12.5),
-                    ]
-                    .spacing(5)
-                    .align_y(Alignment::Center),
-                )
-                .padding([6, 12])
-                .style(nav_button_style(p, self.page == Page::Settings))
-                .on_press(Message::SwitchPage(Page::Settings)),
+                .on_press(Message::WindowDrag),
+                drag_l,
+                cmd_pill,
+                drag_r,
                 button(text("─").size(12)).padding([4, 10]).style(win_ctrl_btn_style(p, false)).on_press(Message::WindowMinimize),
                 button(text("□").size(12)).padding([4, 10]).style(win_ctrl_btn_style(p, false)).on_press(Message::WindowToggleMaximize),
                 button(text("×").size(14)).padding([3, 11]).style(win_ctrl_btn_style(p, true)).on_press(Message::WindowCloseRequested(window::Id::unique())),
@@ -1550,9 +1568,251 @@ impl NetdApp {
             .spacing(6)
             .align_y(Alignment::Center),
         )
-        .padding([8, 14])
+        .padding([5, 14])
         .width(Length::Fill)
         .style(sidebar_style(p))
+        .into()
+    }
+
+    fn view_rail<'a>(&'a self, p: Palette) -> Element<'a, Message> {
+        let bold = bold_font();
+        let phase = self.diag.as_ref().map(|d| d.phase);
+        let sessions = self.diag.as_ref().map_or(0, |d| d.active_sessions);
+
+        let nav_item = |label: &'static str, page: Page, icon: Element<'a, Message>, badge: Option<String>| -> Element<'a, Message> {
+            let active = self.page == page;
+            let mut r = row![
+                icon,
+                text(label)
+                    .size(13.5)
+                    .font(if active { bold } else { Font::with_name("Microsoft YaHei UI") }),
+                Space::with_width(Length::Fill),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center);
+
+            if let Some(b) = badge {
+                r = r.push(
+                    container(text(b).size(10.5).font(Font::MONOSPACE))
+                        .padding([1, 7])
+                        .style(badge_style(
+                            if active { p.accent } else { p.surface_high },
+                            if active { p.accent_ink } else { p.text_muted },
+                        )),
+                );
+            }
+
+            button(r)
+                .padding([9, 12])
+                .width(Length::Fill)
+                .style(nav_button_style(p, active))
+                .on_press(Message::SwitchPage(page))
+                .into()
+        };
+
+        let icon_col = |page: Page| {
+            if self.page == page { p.accent } else { p.text_muted }
+        };
+
+        let (dot_col, status_txt) = match phase {
+            Some(Phase::Active) => (p.green, "TUN 已保护"),
+            Some(Phase::Idle) => (p.text_muted, "已就绪 · 待机"),
+            Some(Phase::Preparing) => (p.amber, "正在建立隧道"),
+            Some(Phase::Restoring) => (p.amber, "正在安全还原"),
+            None => (p.red, "守护服务离线"),
+        };
+
+        let mini_telemetry = container(
+            column![
+                row![
+                    text("●").size(9).color(dot_col),
+                    text(status_txt).size(12).font(bold).color(p.text),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+                row![
+                    text(format!("↓ {}/s", format_bytes(self.rx_speed as u64)))
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(p.green),
+                    Space::with_width(Length::Fill),
+                    text(format!("↑ {}/s", format_bytes(self.tx_speed as u64)))
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(p.accent),
+                ]
+                .align_y(Alignment::Center),
+            ]
+            .spacing(6),
+        )
+        .padding([10, 12])
+        .width(Length::Fill)
+        .style(recessed_style(p));
+
+        let theme_btn = button(
+            row![
+                if self.theme == AppTheme::Dark {
+                    icons::sun(14.0, p.text_secondary)
+                } else {
+                    icons::moon(14.0, p.text_secondary)
+                },
+                text(if self.theme == AppTheme::Dark { "切换浅色外观" } else { "切换深色外观" }).size(12),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([8, 12])
+        .width(Length::Fill)
+        .style(secondary_btn_style(p))
+        .on_press(Message::SetTheme(if self.theme == AppTheme::Dark {
+            AppTheme::Light
+        } else {
+            AppTheme::Dark
+        }));
+
+        container(
+            column![
+                nav_item("控制台", Page::Home, icons::home(15.5, icon_col(Page::Home)).into(), None),
+                nav_item(
+                    "节点库",
+                    Page::Nodes,
+                    icons::globe(15.5, icon_col(Page::Nodes)).into(),
+                    (!self.store.nodes.is_empty()).then(|| self.store.nodes.len().to_string()),
+                ),
+                nav_item(
+                    "实时活动",
+                    Page::Activity,
+                    icons::activity(15.5, icon_col(Page::Activity)).into(),
+                    (sessions > 0).then(|| sessions.to_string()),
+                ),
+                nav_item("偏好设置", Page::Settings, icons::settings(15.5, icon_col(Page::Settings)).into(), None),
+                Space::with_height(Length::Fill),
+                mini_telemetry,
+                theme_btn,
+            ]
+            .spacing(6),
+        )
+        .padding([14, 12])
+        .width(Length::Fixed(198.0))
+        .height(Length::Fill)
+        .style(sidebar_style(p))
+        .into()
+    }
+
+    fn view_command_palette(&self, p: Palette) -> Element<'_, Message> {
+        let bold = bold_font();
+        let q = self.cmd_query.trim().to_lowercase();
+
+        let mut list = column![].spacing(4);
+        let mut shown = 0usize;
+
+        for (title, tag, msg) in self.cmd_actions() {
+            if q.is_empty() || title.to_lowercase().contains(&q) || tag.to_lowercase().contains(&q) {
+                shown += 1;
+                list = list.push(
+                    button(
+                        row![
+                            text(title).size(13).color(p.text).width(Length::Fill),
+                            container(text(tag).size(10.5).color(p.text_muted))
+                                .padding([2, 8])
+                                .style(badge_style(p.surface_high, p.text_muted)),
+                        ]
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([8, 12])
+                    .width(Length::Fill)
+                    .style(node_row_btn_style(p, false))
+                    .on_press(msg),
+                );
+            }
+        }
+
+        let mut node_matches = 0usize;
+        for n in &self.store.nodes {
+            if node_matches >= 6 {
+                break;
+            }
+            let reg = detect_region(&n.name);
+            if q.is_empty()
+                || n.name.to_lowercase().contains(&q)
+                || reg.to_lowercase().contains(&q)
+                || n.host.to_lowercase().contains(&q)
+                || proto_label(&n.kind).to_lowercase().contains(&q)
+            {
+                node_matches += 1;
+                shown += 1;
+                let is_sel = self.store.active_id.as_deref() == Some(n.id.as_str());
+                let lat_txt = match self.latencies.get(&n.id) {
+                    Some(LatencyState::Ms(ms)) => format!("{ms} ms"),
+                    Some(LatencyState::Timeout) => "超时".to_owned(),
+                    None => proto_label(&n.kind).to_owned(),
+                };
+                list = list.push(
+                    button(
+                        row![
+                            container(text(reg).size(10.5))
+                                .padding([2, 7])
+                                .style(badge_style(p.accent_container, p.accent_on_container)),
+                            text(&n.name).size(13).font(if is_sel { bold } else { Font::with_name("Microsoft YaHei UI") }).color(p.text).width(Length::Fill),
+                            text(lat_txt).size(11.5).font(Font::MONOSPACE).color(p.text_muted),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([8, 12])
+                    .width(Length::Fill)
+                    .style(node_row_btn_style(p, is_sel))
+                    .on_press(Message::SwitchNode(n.id.clone())),
+                );
+            }
+        }
+
+        if shown == 0 {
+            list = list.push(
+                container(text("没有匹配的快捷指令或节点").size(12.5).color(p.text_muted))
+                    .padding(18)
+                    .center_x(Length::Fill),
+            );
+        }
+
+        let modal = container(
+            column![
+                row![
+                    icons::search(15.0, p.accent),
+                    text_input("输入节点名称、地区或指令…（Enter 执行，Esc 关闭）", &self.cmd_query)
+                        .id(self.cmd_input_id.clone())
+                        .on_input(Message::CmdQueryChanged)
+                        .on_submit(Message::CmdSubmit)
+                        .padding(8)
+                        .style(input_style(p))
+                        .width(Length::Fill),
+                    button(text("Esc").size(11).font(Font::MONOSPACE))
+                        .padding([5, 9])
+                        .style(secondary_btn_style(p))
+                        .on_press(Message::CloseCmdPalette),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                scrollable(list).height(Length::Fixed(290.0)),
+            ]
+            .spacing(12),
+        )
+        .padding(16)
+        .width(Length::Fixed(560.0))
+        .style(palette_modal_style(p));
+
+        mouse_area(
+            container(modal)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(iced::Padding { top: 64.0, right: 0.0, bottom: 0.0, left: 0.0 })
+                .center_x(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(iced::Background::Color(iced::Color::from_rgba(0.0, 0.0, 0.0, 0.52))),
+                    ..Default::default()
+                }),
+        )
+        .on_press(Message::CloseCmdPalette)
         .into()
     }
 
@@ -1569,126 +1829,164 @@ impl NetdApp {
             .iter()
             .find(|n| self.store.active_id.as_deref() == Some(n.id.as_str()));
 
-        let active_title = active_node.map_or_else(
-            || "尚未选择节点".to_owned(),
-            |n| format!("[{}] {}", detect_region(&n.name), n.name),
-        );
-        let active_region = active_node.map_or_else(|| "香港".to_owned(), |n| detect_region(&n.name).to_owned());
+        let mut col = column![].spacing(16).max_width(920);
 
-        // LEFT COLUMN (~58%): Active Node Header + Strategy Pill + Region Filter Chip + Real 10-Probe Latency List
-        let power_lbl = if is_busy { "处理中…" } else if is_active { "断开" } else { "开启隧道" };
-
-        let mut header_actions = row![
-            button(
-                row![
-                    icons::power(13.0, p.lime_ink),
-                    text(power_lbl).size(12).font(bold),
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center),
-            )
-            .padding([7, 15])
-            .style(power_seal_style(p, is_active, is_busy))
-            .on_press(Message::TogglePower),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-
+        // 1. Setup Banner (only shown if Wintun, Xray, or NetdService is missing)
         if needs_setup {
-            header_actions = row![
-                button(text(if self.busy_setup { "安装中…" } else { "初始化组件" }).size(11.5).font(bold))
-                    .padding([7, 12])
-                    .style(secondary_btn_style(p))
-                    .on_press_maybe((!self.busy_setup).then_some(Message::SetupAll)),
-                header_actions,
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
-        }
+            let mut pills = row![].spacing(6);
+            if !self.env_status.wintun_ready {
+                pills = pills.push(container(text("Wintun 缺失").size(11)).padding([2, 8]).style(badge_style(p.amber_container, p.amber)));
+            }
+            if !self.env_status.xray_ready {
+                pills = pills.push(container(text("Xray 缺失").size(11)).padding([2, 8]).style(badge_style(p.amber_container, p.amber)));
+            }
+            if phase.is_none() {
+                pills = pills.push(container(text("服务未启动").size(11)).padding([2, 8]).style(badge_style(p.red_container, p.red)));
+            }
 
-        // Strategy selector (inspired by Bowel's quick strategy bar: 自动最快 | 故障备用 | 固定节点)
-        let mut strategy_bar = row![
-            container(
+            let mut banner_left = column![
                 row![
-                    button(text(if self.busy_ping_all { "选优中…" } else { "自动最快" }).size(11.5))
-                        .padding([4, 10])
-                        .style(seg_btn_style(p, self.busy_ping_all))
-                        .on_press_maybe((!self.busy_ping_all && !self.store.nodes.is_empty()).then_some(Message::PingAll(true))),
-                    button(text("故障备用").size(11.5))
-                        .padding([4, 10])
-                        .style(seg_btn_style(p, self.store.routing.auto_failover))
-                        .on_press(Message::SetAutoFailover(true)),
-                    button(text("固定节点").size(11.5))
-                        .padding([4, 10])
-                        .style(seg_btn_style(p, !self.store.routing.auto_failover))
-                        .on_press(Message::SetAutoFailover(false)),
+                    icons::alert(15.0, p.amber),
+                    text("运行环境尚未就绪").size(14).font(bold).color(p.text),
+                    pills,
                 ]
-                .spacing(2),
-            )
-            .padding(3)
-            .style(segmented_wrap_style(p)),
-            Space::with_width(Length::Fill),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+                .spacing(8)
+                .align_y(Alignment::Center),
+                text("点击右侧按钮自动下载官方组件并启动 Windows 系统服务 NetdService（仅需单次 UAC 确认）。")
+                    .size(12)
+                    .color(p.text_secondary),
+            ]
+            .spacing(5)
+            .width(Length::Fill);
 
-        if let Some(ref reg) = self.home_region_filter {
-            strategy_bar = strategy_bar.push(
-                button(text(format!("地图筛选：{reg} ×")).size(11.5).color(p.lime))
-                    .padding([4, 10])
-                    .style(node_row_btn_style(p, true))
-                    .on_press(Message::ClearHomeRegionFilter),
-            );
-        } else {
-            strategy_bar = strategy_bar.push(
-                button(
+            if let Some(ref err) = self.setup_error {
+                banner_left = banner_left.push(text(err).size(11.5).color(p.red));
+            }
+
+            col = col.push(
+                container(
                     row![
-                        icons::refresh(12.0, p.text_secondary),
-                        text(if self.busy_ping_all { "测速中…" } else { "全部测速" }).size(11.5),
+                        banner_left,
+                        button(text(if self.busy_setup { "安装中…" } else { "一键安装并启动" }).size(12.5).font(bold))
+                            .padding([9, 16])
+                            .style(primary_btn_style(p))
+                            .on_press_maybe((!self.busy_setup).then_some(Message::SetupAll)),
                     ]
-                    .spacing(4)
+                    .spacing(16)
                     .align_y(Alignment::Center),
                 )
-                .padding([4, 10])
-                .style(secondary_btn_style(p))
-                .on_press_maybe((!self.busy_ping_all && !self.store.nodes.is_empty()).then_some(Message::PingAll(false))),
+                .padding([14, 18])
+                .width(Length::Fill)
+                .style(setup_banner_style(p)),
             );
         }
 
-        let mut left_head = column![
-            row![
-                column![
-                    text(if is_active { "当前主出口 · TUN 已接管" } else if phase.is_none() { "等待初始化服务" } else { "当前选中出口 · 待机" })
-                        .size(11.5)
-                        .color(p.text_muted),
-                    text(active_title).size(17.5).font(bold).color(p.text),
+        // 2. HERO CONNECTION CORE (Interactive GPU Luminous Orb + Status + Mode Switch)
+        let orb = canvas(PowerOrbCanvas {
+            active: is_active,
+            busy: is_busy,
+            offline: phase.is_none(),
+            pulse: self.pulse,
+            palette: p,
+            on_press: Message::TogglePower,
+        })
+        .width(116)
+        .height(116);
+
+        let hero_title = if is_busy {
+            "正在切换系统级隧道…"
+        } else if is_active {
+            "系统级隧道已保护"
+        } else if phase.is_none() {
+            "守护服务未运行"
+        } else {
+            "点击光环开启保护"
+        };
+
+        let sessions = self.diag.as_ref().map_or(0, |d| d.active_sessions);
+        let hero_sub = if is_active {
+            format!(
+                "Wintun TUN 接管中 · 已持续 {} · {sessions} 活跃会话",
+                format_uptime(self.diag.as_ref().map_or(0, |d| d.uptime_secs))
+            )
+        } else if phase.is_none() {
+            "请先完成上方运行组件初始化，或检查 Windows 服务 NetdService".to_owned()
+        } else {
+            "纯 Rust 原生内核 · 免 UAC 瞬时切换节点与分流规则".to_owned()
+        };
+
+        let active_chip: Element<'_, Message> = if let Some(n) = active_node {
+            let reg = detect_region(&n.name);
+            let lat = match self.latencies.get(&n.id) {
+                Some(LatencyState::Ms(ms)) => format!(" · {ms} ms"),
+                Some(LatencyState::Timeout) => " · 超时".to_owned(),
+                None => String::new(),
+            };
+            container(
+                row![
+                    text(reg).size(11).font(bold).color(p.accent),
+                    text(format!("{} ({}){lat}", n.name, proto_label(&n.kind))).size(12).color(p.text),
                 ]
-                .spacing(2)
-                .width(Length::Fill),
-                header_actions,
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([4, 11])
+            .style(badge_style(p.recessed, p.text))
+            .into()
+        } else {
+            container(text("尚未选择节点 · 请从下方或节点库导入").size(12).color(p.text_muted))
+                .padding([4, 11])
+                .style(badge_style(p.recessed, p.text_muted))
+                .into()
+        };
+
+        let mode_switch = container(
+            row![
+                button(text("规则分流").size(12.5).font(if self.store.routing.bypass_cn { bold } else { Font::with_name("Microsoft YaHei UI") }))
+                    .padding([7, 14])
+                    .style(seg_btn_style(p, self.store.routing.bypass_cn))
+                    .on_press(Message::SetBypassCn(true)),
+                button(text("全局代理").size(12.5).font(if !self.store.routing.bypass_cn { bold } else { Font::with_name("Microsoft YaHei UI") }))
+                    .padding([7, 14])
+                    .style(seg_btn_style(p, !self.store.routing.bypass_cn))
+                    .on_press(Message::SetBypassCn(false)),
             ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-            strategy_bar,
-        ]
-        .spacing(10);
+            .spacing(3),
+        )
+        .padding(4)
+        .style(segmented_wrap_style(p));
 
-        if let Some(ref err) = self.setup_error {
-            left_head = left_head.push(text(err).size(11.5).color(p.red));
-        }
+        col = col.push(
+            container(
+                row![
+                    orb,
+                    column![
+                        text(hero_title).size(21).font(bold).color(p.text),
+                        text(hero_sub).size(12.5).color(p.text_secondary),
+                        Space::with_height(4),
+                        active_chip,
+                    ]
+                    .spacing(4)
+                    .width(Length::Fill),
+                    column![
+                        mode_switch,
+                        text(if self.store.routing.bypass_cn { "国内与局域网直连" } else { "所有流量经代理出口" })
+                            .size(11)
+                            .color(p.text_muted),
+                    ]
+                    .spacing(6)
+                    .align_x(Alignment::End),
+                ]
+                .spacing(18)
+                .align_y(Alignment::Center),
+            )
+            .padding([16, 22])
+            .width(Length::Fill)
+            .style(hero_card_style(p, is_active)),
+        );
 
-        // Dense Scannable Node List with Real 10-Probe Rolling Latency Bars
-        let mut node_rows = column![].spacing(4);
-        let mut sorted_nodes: Vec<&NodeProfile> = self
-            .store
-            .nodes
-            .iter()
-            .filter(|n| {
-                self.home_region_filter
-                    .as_deref()
-                    .is_none_or(|reg| detect_region(&n.name) == reg)
-            })
-            .collect();
+        // 3. BALANCED TWO-COLUMN BENTO: Quick-Switch Nodes | Live Throughput & Exit Probe
+        let mut sorted_nodes: Vec<&NodeProfile> = self.store.nodes.iter().collect();
         sorted_nodes.sort_by_key(|n| {
             let is_act = if self.store.active_id.as_deref() == Some(n.id.as_str()) { 0u8 } else { 1u8 };
             let is_pin = if self.store.pinned_ids.iter().any(|pid| pid == &n.id) { 0u8 } else { 1u8 };
@@ -1700,42 +1998,34 @@ impl NetdApp {
             (is_act, is_pin, lat)
         });
 
+        let mut quick_list = column![].spacing(5);
         if sorted_nodes.is_empty() {
-            let empty_title = if let Some(ref reg) = self.home_region_filter {
-                format!("暂无「{reg}」地区节点")
-            } else {
-                "尚未导入节点".to_owned()
-            };
-            node_rows = node_rows.push(
+            quick_list = quick_list.push(
                 container(
                     column![
-                        text(empty_title).size(14).font(bold).color(p.text),
-                        text(if self.home_region_filter.is_some() {
-                            "点击地图上的“你”或按 Esc 清除筛选"
-                        } else {
-                            "点击下方按钮一键读取剪贴板订阅或管理全部节点"
-                        })
-                        .size(12)
-                        .color(p.text_muted),
+                        text("还没有导入代理节点").size(13.5).font(bold).color(p.text),
+                        text("支持 Clash YAML、VLESS / VMess / Trojan / SS，或直接拖入配置文件").size(11.5).color(p.text_muted),
                         row![
-                            if self.home_region_filter.is_some() {
-                                button(text("清除地区筛选").size(12)).padding([7, 14]).style(primary_btn_style(p)).on_press(Message::ClearHomeRegionFilter)
-                            } else {
-                                button(text("剪贴板导入").size(12)).padding([7, 14]).style(primary_btn_style(p)).on_press(Message::PasteImport)
-                            },
-                            button(text("前往节点页 →").size(12)).padding([7, 14]).style(secondary_btn_style(p)).on_press(Message::SwitchPage(Page::Nodes)),
+                            button(row![icons::clipboard(13.0, p.accent_ink), text("剪贴板导入").size(12).font(bold)].spacing(5).align_y(Alignment::Center))
+                                .padding([7, 14])
+                                .style(primary_btn_style(p))
+                                .on_press(Message::PasteImport),
+                            button(text("打开节点库").size(12))
+                                .padding([7, 13])
+                                .style(secondary_btn_style(p))
+                                .on_press(Message::SwitchPage(Page::Nodes)),
                         ]
                         .spacing(8),
                     ]
-                    .spacing(10)
+                    .spacing(9)
                     .align_x(Alignment::Center),
                 )
-                .padding(36)
+                .padding([22, 12])
                 .width(Length::Fill)
                 .center_x(Length::Fill),
             );
         } else {
-            for node in sorted_nodes {
+            for node in sorted_nodes.into_iter().take(4) {
                 let is_sel = self.store.active_id.as_deref() == Some(node.id.as_str());
                 let is_pin = self.store.pinned_ids.iter().any(|pid| pid == &node.id);
                 let reg = detect_region(&node.name);
@@ -1749,329 +2039,90 @@ impl NetdApp {
                     Some(LatencyState::Ms(ms)) if *ms < 260 => (format!("{ms} ms"), p.amber),
                     Some(LatencyState::Ms(ms)) => (format!("{ms} ms"), p.red),
                     Some(LatencyState::Timeout) => ("超时".to_owned(), p.red),
-                    None => ("—".to_owned(), p.text_muted),
+                    None => ("测速".to_owned(), p.text_muted),
                 };
 
-                let bars = canvas(LatencyBars {
-                    history,
-                    palette: p,
-                })
-                .width(58)
-                .height(14);
+                let bars = canvas(LatencyBars { history, palette: p }).width(54).height(13);
 
-                let row_el = row![
-                    container(text(reg).size(10.5).color(if is_sel { p.lime } else { p.text_secondary }))
-                        .padding([2, 7])
-                        .style(badge_style(
-                            if is_sel { iced::Color::from_rgba(p.lime.r, p.lime.g, p.lime.b, 0.14) } else { p.surface_high },
-                            if is_sel { p.lime } else { p.text_secondary },
-                        )),
-                    column![
-                        text(if is_pin { format!("★ {}", node.name) } else { node.name.clone() })
-                            .size(13)
-                            .font(if is_sel { bold } else { Font::with_name("Microsoft YaHei UI") })
-                            .color(p.text),
-                        text(format!("{} · {}:{}", proto_label(&node.kind), node.host, node.port))
-                            .size(11)
-                            .color(p.text_muted),
-                    ]
-                    .spacing(1)
-                    .width(Length::Fill),
-                    bars,
-                    button(text(ms_txt).size(12).font(Font::MONOSPACE).color(ms_col))
-                        .padding([2, 6])
-                        .style(win_ctrl_btn_style(p, false))
-                        .on_press(Message::PingNode(node.id.clone(), node.host.clone(), node.port)),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center);
-
-                node_rows = node_rows.push(
-                    button(row_el)
-                        .padding([8, 12])
-                        .width(Length::Fill)
-                        .style(node_row_btn_style(p, is_sel))
-                        .on_press(Message::SwitchNode(node.id.clone())),
+                quick_list = quick_list.push(
+                    button(
+                        row![
+                            container(text(reg).size(10.5))
+                                .padding([2, 7])
+                                .style(badge_style(
+                                    if is_sel { p.accent } else { p.surface_high },
+                                    if is_sel { p.accent_ink } else { p.text_secondary },
+                                )),
+                            text(if is_pin { format!("★ {}", node.name) } else { node.name.clone() })
+                                .size(12.5)
+                                .font(if is_sel { bold } else { Font::with_name("Microsoft YaHei UI") })
+                                .color(p.text)
+                                .width(Length::Fill),
+                            bars,
+                            button(text(ms_txt).size(11.5).font(Font::MONOSPACE).color(ms_col))
+                                .padding([2, 6])
+                                .style(win_ctrl_btn_style(p, false))
+                                .on_press(Message::PingNode(node.id.clone(), node.host.clone(), node.port)),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([8, 10])
+                    .width(Length::Fill)
+                    .style(node_row_btn_style(p, is_sel))
+                    .on_press(Message::SwitchNode(node.id.clone())),
                 );
             }
         }
 
-        let left_pane = container(
-            column![
-                container(left_head).padding([12, 18]).width(Length::Fill),
-                container(Space::with_height(1)).width(Length::Fill).style(divider_style(p)),
-                scrollable(container(node_rows).padding([8, 10]).width(Length::Fill)).height(Length::Fill),
-            ],
-        )
-        .width(Length::FillPortion(58))
-        .height(Length::Fill)
-        .style(bento_cell_style(p));
-
-        // RIGHT COLUMN (~42%): Interactive Dotted World Map + Throughput-Driven Flight Arcs
-        let mut regions: Vec<String> = self.store.nodes.iter().map(|n| detect_region(&n.name).to_owned()).collect();
-        regions.sort();
-        regions.dedup();
-
-        let map_canvas = canvas(RouteMapCanvas {
-            active: is_active,
-            active_region,
-            filtered_region: self.home_region_filter.clone(),
-            available_regions: regions,
-            throughput_bps: self.rx_speed + self.tx_speed,
-            pulse: self.pulse,
-            palette: p,
-            on_region_click: Message::HomeMapRegionClicked,
-        })
-        .width(Length::Fill)
-        .height(Length::Fill);
-
-        let right_pane = container(
+        let left_card = container(
             column![
                 row![
-                    text(if is_active {
-                        "实时路由航线 · 点击城市节点可筛选列表"
-                    } else {
-                        "全球航线图 · 点击城市节点可按地区筛选"
-                    })
-                    .size(11.5)
-                    .color(p.text_muted),
+                    text("快捷节点").size(14).font(bold).color(p.text),
                     Space::with_width(Length::Fill),
+                    button(text(format!("全部 ({}) →", self.store.nodes.len())).size(11.5).color(p.accent))
+                        .padding([2, 6])
+                        .style(win_ctrl_btn_style(p, false))
+                        .on_press(Message::SwitchPage(Page::Nodes)),
                 ]
                 .align_y(Alignment::Center),
-                map_canvas,
+                quick_list,
+                Space::with_height(Length::Fill),
+                row![
+                    button(row![icons::zap(12.5, p.accent_ink), text(if self.busy_ping_all { "选优中…" } else { "自动选最快" }).size(12).font(bold)].spacing(5).align_y(Alignment::Center))
+                        .padding([7, 13])
+                        .style(primary_btn_style(p))
+                        .on_press_maybe((!self.busy_ping_all && !self.store.nodes.is_empty()).then_some(Message::PingAll(true))),
+                    button(row![icons::refresh(12.5, p.text_secondary), text("全部测速").size(12)].spacing(5).align_y(Alignment::Center))
+                        .padding([7, 12])
+                        .style(secondary_btn_style(p))
+                        .on_press_maybe((!self.busy_ping_all && !self.store.nodes.is_empty()).then_some(Message::PingAll(false))),
+                ]
+                .spacing(8),
             ]
-            .spacing(6),
+            .spacing(12)
+            .height(Length::Fixed(246.0)),
         )
-        .padding([12, 14])
-        .width(Length::FillPortion(42))
-        .height(Length::Fill)
-        .style(recessed_style(p));
+        .padding(18)
+        .width(Length::FillPortion(5))
+        .style(card_style(p));
 
-        // SMOOTH INLINE EXPANDABLE BENTO DRAWER (animates smoothly 0 -> target_h, Esc to collapse)
-        let drawer_el: Option<Element<'_, Message>> = if self.drawer_progress > 0.02 && self.active_drawer_view != HomeDrawer::None {
-            let (title, target_h, inner): (&str, f32, Element<'_, Message>) = match self.active_drawer_view {
-                HomeDrawer::Speed => {
-                    let rx_peak = self.rx_history.iter().copied().fold(0.0f32, f32::max);
-                    let spark = canvas(TrafficSparkline {
-                        rx: self.rx_history.clone(),
-                        tx: self.tx_history.clone(),
-                        palette: p,
-                    })
-                    .width(Length::Fill)
-                    .height(Length::Fill);
-                    (
-                        "实时吞吐曲线（下行绿色 / 上行蓝色）",
-                        152.0,
-                        column![
-                            row![
-                                text(format!("当前下行 {}/s", format_bytes(self.rx_speed as u64))).size(12).color(p.green),
-                                text(format!("当前上行 {}/s", format_bytes(self.tx_speed as u64))).size(12).color(p.accent),
-                                text(format!("近期峰值 {}/s", format_bytes(rx_peak as u64))).size(12).color(p.text_muted),
-                            ]
-                            .spacing(16),
-                            container(spark).width(Length::Fill).height(Length::Fill).style(recessed_style(p)),
-                        ]
-                        .spacing(8)
-                        .height(Length::Fill)
-                        .into(),
-                    )
-                }
-                HomeDrawer::Mode => {
-                    let dns = self.store.routing.dns_server.as_deref().unwrap_or("1.1.1.1");
-                    (
-                        "分流模式与安全 DNS 快捷切换（免 UAC 实时生效）",
-                        112.0,
-                        row![
-                            column![
-                                text("代理模式").size(11.5).color(p.text_muted),
-                                row![
-                                    button(text("规则分流（绕过大陆）").size(12)).padding([6, 12]).style(seg_btn_style(p, self.store.routing.bypass_cn)).on_press(Message::SetBypassCn(true)),
-                                    button(text("全局代理").size(12)).padding([6, 12]).style(seg_btn_style(p, !self.store.routing.bypass_cn)).on_press(Message::SetBypassCn(false)),
-                                ]
-                                .spacing(6),
-                            ]
-                            .spacing(6),
-                            Space::with_width(24),
-                            column![
-                                text("隧道上游 DNS").size(11.5).color(p.text_muted),
-                                row![
-                                    button(text("Cloudflare 1.1.1.1").size(11.5)).padding([6, 11]).style(pill_btn_style(p, dns == "1.1.1.1")).on_press(Message::SetDnsServer("1.1.1.1".to_owned())),
-                                    button(text("Google 8.8.8.8").size(11.5)).padding([6, 11]).style(pill_btn_style(p, dns == "8.8.8.8")).on_press(Message::SetDnsServer("8.8.8.8".to_owned())),
-                                    button(text("Quad9 9.9.9.9").size(11.5)).padding([6, 11]).style(pill_btn_style(p, dns == "9.9.9.9")).on_press(Message::SetDnsServer("9.9.9.9".to_owned())),
-                                ]
-                                .spacing(6),
-                            ]
-                            .spacing(6),
-                        ]
-                        .align_y(Alignment::Center)
-                        .into(),
-                    )
-                }
-                HomeDrawer::Shield => (
-                    "Wintun 系统级接管与 WFP 安全防护",
-                    108.0,
-                    row![
-                        button(row![icons::shield(13.0, if self.store.routing.strict_dns { p.green } else { p.text_secondary }), text("防 DNS 泄漏 (WFP)").size(12)].spacing(6).align_y(Alignment::Center))
-                            .padding([7, 13])
-                            .style(toggle_pill_style(p, self.store.routing.strict_dns))
-                            .on_press(Message::ToggleStrictDns),
-                        button(row![icons::lock(13.0, if self.store.routing.exit_lock { p.green } else { p.text_secondary }), text("出口锁定 (Kill-Switch)").size(12)].spacing(6).align_y(Alignment::Center))
-                            .padding([7, 13])
-                            .style(toggle_pill_style(p, self.store.routing.exit_lock))
-                            .on_press(Message::ToggleExitLock),
-                        button(text("局域网直连").size(12))
-                            .padding([7, 13])
-                            .style(toggle_pill_style(p, self.store.routing.auto_bypass_lan))
-                            .on_press(Message::ToggleBypassLan),
-                        button(text("局域网共享代理").size(12))
-                            .padding([7, 13])
-                            .style(toggle_pill_style(p, self.store.routing.allow_lan))
-                            .on_press(Message::ToggleAllowLan),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center)
-                    .into(),
-                ),
-                HomeDrawer::Rules => {
-                    let has_ai = self.store.routing.proxy_domains.iter().any(|d| d == "domain:openai.com");
-                    let has_dev = self.store.routing.proxy_domains.iter().any(|d| d == "domain:github.com");
-                    let has_media = self.store.routing.proxy_domains.iter().any(|d| d == "domain:youtube.com");
-                    (
-                        "一键预设分流规则组（点击即刻热更新）",
-                        108.0,
-                        row![
-                            button(row![text("●").size(10).color(p.route_ai), text("AI 服务（OpenAI / Claude / Gemini）").size(12)].spacing(6).align_y(Alignment::Center))
-                                .padding([7, 12])
-                                .style(toggle_pill_style(p, has_ai))
-                                .on_press(Message::ApplyDomainPreset("ai")),
-                            button(row![text("●").size(10).color(p.route_dev), text("开发者（GitHub / crates / npm）").size(12)].spacing(6).align_y(Alignment::Center))
-                                .padding([7, 12])
-                                .style(toggle_pill_style(p, has_dev))
-                                .on_press(Message::ApplyDomainPreset("dev")),
-                            button(row![text("●").size(10).color(p.route_media), text("流媒体（YouTube / Netflix）").size(12)].spacing(6).align_y(Alignment::Center))
-                                .padding([7, 12])
-                                .style(toggle_pill_style(p, has_media))
-                                .on_press(Message::ApplyDomainPreset("media")),
-                            Space::with_width(Length::Fill),
-                            button(text("编辑自定义域名 →").size(11.5))
-                                .padding([6, 11])
-                                .style(secondary_btn_style(p))
-                                .on_press(Message::SwitchPage(Page::Settings)),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center)
-                        .into(),
-                    )
-                }
-                HomeDrawer::Exit => {
-                    let probe_line = match &self.exit_probe {
-                        Some(r) if r.reachable => format!(
-                            "出口 IP：{}   国家/地区：{}   延迟：{} ms",
-                            r.exit_ip.as_deref().unwrap_or("-"),
-                            r.country.as_deref().unwrap_or("-"),
-                            r.latency_ms.unwrap_or(0)
-                        ),
-                        Some(r) => format!("探测失败：{}", r.error.as_deref().unwrap_or("网络不可达")),
-                        None => "尚未检测，点击右侧按钮通过当前链路探测真实出口 IP".to_owned(),
-                    };
-                    let speed_line = match &self.speed_result {
-                        Some(s) if s.ok => format!("10MB 真实下行：{:.1} MB/s（耗时 {} ms）", s.mbps, s.elapsed_ms),
-                        Some(s) => format!("测速失败：{}", s.error.as_deref().unwrap_or("未知错误")),
-                        None => "点击 10MB 测速验证真实下载带宽".to_owned(),
-                    };
-                    (
-                        "真实出口验证与 10MB 吞吐测速",
-                        110.0,
-                        row![
-                            column![
-                                text(probe_line).size(12.5).color(p.text),
-                                text(speed_line).size(11.5).color(p.text_secondary),
-                            ]
-                            .spacing(5)
-                            .width(Length::Fill),
-                            button(row![icons::refresh(12.5, p.text), text(if self.busy_probe { "探测中…" } else { "检测真实出口" }).size(12)].spacing(5).align_y(Alignment::Center))
-                                .padding([7, 13])
-                                .style(secondary_btn_style(p))
-                                .on_press_maybe((!self.busy_probe).then_some(Message::ProbeExit)),
-                            button(row![icons::zap(12.5, p.lime_ink), text(if self.busy_speed { "测速中…" } else { "10MB 测速" }).size(12).font(bold)].spacing(5).align_y(Alignment::Center))
-                                .padding([7, 13])
-                                .style(primary_btn_style(p))
-                                .on_press_maybe((!self.busy_speed).then_some(Message::RunSpeedTest)),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center)
-                        .into(),
-                    )
-                }
-                HomeDrawer::Status => {
-                    let restarts = self.diag.as_ref().map_or(0, |d| d.sidecar_restarts);
-                    let sessions = self.diag.as_ref().map_or(0, |d| d.active_sessions);
-                    let up = format_uptime(self.diag.as_ref().map_or(0, |d| d.uptime_secs));
-                    (
-                        "运行态诊断与快捷入口",
-                        108.0,
-                        row![
-                            text(format!("已运行：{up}   ·   活跃会话：{sessions}   ·   内核重启：{restarts} 次"))
-                                .size(12.5)
-                                .color(p.text)
-                                .width(Length::Fill),
-                            button(text("查看实时连接与日志 →").size(12))
-                                .padding([7, 13])
-                                .style(secondary_btn_style(p))
-                                .on_press(Message::SwitchPage(Page::Activity)),
-                            button(text(if self.busy_health { "体检中…" } else { "四项网络体检" }).size(12).font(bold))
-                                .padding([7, 13])
-                                .style(primary_btn_style(p))
-                                .on_press_maybe((!self.busy_health).then_some(Message::RunHealthCheck)),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center)
-                        .into(),
-                    )
-                }
-                HomeDrawer::None => ("", 0.0, Space::new(0, 0).into()),
-            };
-
-            let anim_h = (target_h * self.drawer_progress).max(24.0);
-            Some(
-                container(
-                    column![
-                        row![
-                            text("●").size(9).color(p.lime),
-                            text(title).size(12).font(bold).color(p.text),
-                            Space::with_width(Length::Fill),
-                            button(text("Esc 收起").size(11).color(p.text_muted))
-                                .padding([2, 8])
-                                .style(win_ctrl_btn_style(p, false))
-                                .on_press(Message::EscapePressed),
-                        ]
-                        .spacing(6)
-                        .align_y(Alignment::Center),
-                        inner,
-                    ]
-                    .spacing(8)
-                    .height(Length::Fill),
-                )
-                .padding([10, 18])
-                .width(Length::Fill)
-                .height(Length::Fixed(anim_h))
-                .style(drawer_panel_style(p))
-                .into(),
-            )
-        } else {
-            None
-        };
-
-        // BOTTOM 2x3 INTERACTIVE BENTO GRID (clicking any cell smoothly opens its inline drawer!)
         let rx_total = self.diag.as_ref().map_or(0, |d| d.rx_bytes);
         let tx_total = self.diag.as_ref().map_or(0, |d| d.tx_bytes);
-        let sessions = self.diag.as_ref().map_or(0, |d| d.active_sessions);
+        let spark = canvas(TrafficSparkline {
+            rx: self.rx_history.clone(),
+            tx: self.tx_history.clone(),
+            palette: p,
+        })
+        .width(Length::Fill)
+        .height(Length::Fixed(108.0));
 
-        let exit_val = match (&self.exit_probe, &self.speed_result) {
+        let exit_summary = match (&self.exit_probe, &self.speed_result) {
             (Some(r), Some(s)) if r.reachable && s.ok => format!(
-                "{} ({}) · {:.1} MB/s",
+                "{} ({}) · {} ms · {:.1} MB/s",
                 r.exit_ip.as_deref().unwrap_or("-"),
                 r.country.as_deref().unwrap_or("-"),
+                r.latency_ms.unwrap_or(0),
                 s.mbps
             ),
             (Some(r), _) if r.reachable => format!(
@@ -2080,166 +2131,114 @@ impl NetdApp {
                 r.country.as_deref().unwrap_or("-"),
                 r.latency_ms.unwrap_or(0)
             ),
-            (_, Some(s)) if s.ok => format!("{:.1} MB/s", s.mbps),
-            _ => "点击展开检测与测速".to_owned(),
+            (_, Some(s)) if s.ok => format!("10MB 下行 {:.1} MB/s", s.mbps),
+            _ => "尚未验证真实出口".to_owned(),
         };
 
-        let shield_summary = match (self.store.routing.strict_dns, self.store.routing.exit_lock) {
-            (true, true) => "防DNS + 出口锁",
-            (true, false) => "防DNS 已开",
-            (false, true) => "出口锁 已开",
-            (false, false) => "点击配置防护",
-        };
-
-        let bottom_grid = column![
-            // Row 1: 模式 | 接管与防护 | 分流规则
-            row![
-                button(
+        let right_card = container(
+            column![
+                row![
                     column![
-                        text("模式  ▾").size(11.5).color(if self.home_drawer == HomeDrawer::Mode { p.lime } else { p.text_muted }),
-                        row![
-                            text(if self.store.routing.bypass_cn { "规则" } else { "全局" }).size(16.5).font(bold).color(p.text),
-                            text(if self.store.routing.bypass_cn { "绕过大陆 · DNS 快捷切" } else { "全部流量走隧道" }).size(11.5).color(p.text_muted),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
+                        text("实时下载").size(11).color(p.text_muted),
+                        text(format!("↓ {}/s", format_bytes(self.rx_speed as u64))).size(15.5).font(Font::MONOSPACE).color(p.green),
                     ]
-                    .spacing(4),
-                )
-                .padding([11, 18])
-                .width(Length::FillPortion(4))
-                .height(Length::Fill)
-                .style(bento_btn_style(p, self.home_drawer == HomeDrawer::Mode))
-                .on_press(Message::ToggleHomeDrawer(HomeDrawer::Mode)),
-                container(Space::with_width(1)).height(Length::Fill).style(divider_style(p)),
-                button(
+                    .spacing(2)
+                    .width(Length::Fill),
                     column![
-                        text("接管与防护  ▾").size(11.5).color(if self.home_drawer == HomeDrawer::Shield { p.lime } else { p.text_muted }),
-                        row![
-                            text("Wintun TUN").size(15).font(bold).color(p.text),
-                            text(shield_summary).size(11.5).color(p.green),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
+                        text("实时上传").size(11).color(p.text_muted),
+                        text(format!("↑ {}/s", format_bytes(self.tx_speed as u64))).size(15.5).font(Font::MONOSPACE).color(p.accent),
                     ]
-                    .spacing(4),
-                )
-                .padding([11, 18])
-                .width(Length::FillPortion(3))
-                .height(Length::Fill)
-                .style(bento_btn_style(p, self.home_drawer == HomeDrawer::Shield))
-                .on_press(Message::ToggleHomeDrawer(HomeDrawer::Shield)),
-                container(Space::with_width(1)).height(Length::Fill).style(divider_style(p)),
-                button(
+                    .spacing(2)
+                    .width(Length::Fill),
                     column![
-                        text("分流规则  ▾").size(11.5).color(if self.home_drawer == HomeDrawer::Rules { p.lime } else { p.text_muted }),
-                        row![
-                            text("●").size(10.5).color(p.route_ai),
-                            text("●").size(10.5).color(p.route_media),
-                            text("●").size(10.5).color(p.route_dev),
-                            text("●").size(10.5).color(p.route_other),
-                            text(format!("{} 条规则", self.store.routing.proxy_domains.len() + self.store.routing.direct_domains.len()))
-                                .size(13)
-                                .font(bold)
-                                .color(p.text),
-                        ]
-                        .spacing(5)
-                        .align_y(Alignment::Center),
+                        text("累计流量").size(11).color(p.text_muted),
+                        text(format_bytes(rx_total + tx_total)).size(14).font(Font::MONOSPACE).color(p.text),
                     ]
-                    .spacing(4),
-                )
-                .padding([11, 18])
-                .width(Length::FillPortion(3))
-                .height(Length::Fill)
-                .style(bento_btn_style(p, self.home_drawer == HomeDrawer::Rules))
-                .on_press(Message::ToggleHomeDrawer(HomeDrawer::Rules)),
+                    .spacing(2)
+                    .align_x(Alignment::End),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                container(spark).padding([6, 4]).width(Length::Fill).style(recessed_style(p)),
+                Space::with_height(Length::Fill),
+                row![
+                    text(exit_summary).size(12).font(Font::MONOSPACE).color(p.text_secondary).width(Length::Fill),
+                    button(row![icons::refresh(12.0, p.text_secondary), text(if self.busy_probe { "探测中" } else { "出口" }).size(11.5)].spacing(4).align_y(Alignment::Center))
+                        .padding([6, 11])
+                        .style(secondary_btn_style(p))
+                        .on_press_maybe((!self.busy_probe).then_some(Message::ProbeExit)),
+                    button(row![icons::zap(12.0, p.text_secondary), text(if self.busy_speed { "测速中" } else { "10MB 测速" }).size(11.5)].spacing(4).align_y(Alignment::Center))
+                        .padding([6, 11])
+                        .style(secondary_btn_style(p))
+                        .on_press_maybe((!self.busy_speed).then_some(Message::RunSpeedTest)),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
             ]
-            .height(62),
-            container(Space::with_height(1)).width(Length::Fill).style(divider_style(p)),
-            // Row 2: 此刻速度 | 真实出口 | 状态
-            row![
-                button(
-                    column![
-                        text("此刻速度 · 点击展开曲线  ▾").size(11.5).color(if self.home_drawer == HomeDrawer::Speed { p.lime } else { p.text_muted }),
-                        row![
-                            text(format!("↓ {}/s", format_bytes(self.rx_speed as u64))).size(15.5).font(bold).color(p.text),
-                            text(format!("↑ {}/s · 累计 {}", format_bytes(self.tx_speed as u64), format_bytes(rx_total + tx_total)))
-                                .size(11.5)
-                                .color(p.text_muted),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                    ]
-                    .spacing(4),
-                )
-                .padding([11, 18])
-                .width(Length::FillPortion(4))
-                .height(Length::Fill)
-                .style(bento_btn_style(p, self.home_drawer == HomeDrawer::Speed))
-                .on_press(Message::ToggleHomeDrawer(HomeDrawer::Speed)),
-                container(Space::with_width(1)).height(Length::Fill).style(divider_style(p)),
-                button(
-                    column![
-                        text("真实出口与测速  ▾").size(11.5).color(if self.home_drawer == HomeDrawer::Exit { p.lime } else { p.text_muted }),
-                        text(exit_val).size(13).font(bold).color(p.text),
-                    ]
-                    .spacing(4),
-                )
-                .padding([11, 18])
-                .width(Length::FillPortion(3))
-                .height(Length::Fill)
-                .style(bento_btn_style(p, self.home_drawer == HomeDrawer::Exit))
-                .on_press(Message::ToggleHomeDrawer(HomeDrawer::Exit)),
-                container(Space::with_width(1)).height(Length::Fill).style(divider_style(p)),
-                button(
-                    column![
-                        text("运行状态  ▾").size(11.5).color(if self.home_drawer == HomeDrawer::Status { p.lime } else { p.text_muted }),
-                        row![
-                            text(if is_active { "● 实时" } else { "○ 待机" })
-                                .size(14.5)
-                                .font(bold)
-                                .color(if is_active { p.green } else { p.text_secondary }),
-                            text(if is_active {
-                                format!("{} · {sessions} 会话", format_uptime(self.diag.as_ref().map_or(0, |d| d.uptime_secs)))
-                            } else {
-                                "点击诊断".to_owned()
-                            })
-                            .size(11.5)
-                            .color(p.text_muted),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                    ]
-                    .spacing(4),
-                )
-                .padding([11, 18])
-                .width(Length::FillPortion(3))
-                .height(Length::Fill)
-                .style(bento_btn_style(p, self.home_drawer == HomeDrawer::Status))
-                .on_press(Message::ToggleHomeDrawer(HomeDrawer::Status)),
-            ]
-            .height(62),
-        ];
+            .spacing(12)
+            .height(Length::Fixed(246.0)),
+        )
+        .padding(18)
+        .width(Length::FillPortion(5))
+        .style(card_style(p));
 
-        let mut root = column![
-            row![
-                left_pane,
-                container(Space::with_width(1)).height(Length::Fill).style(divider_style(p)),
-                right_pane,
-            ]
-            .height(Length::Fill),
-        ];
+        col = col.push(row![left_card, right_card].spacing(16));
 
-        if let Some(d) = drawer_el {
-            root = root.push(d);
-        } else {
-            root = root.push(container(Space::with_height(1)).width(Length::Fill).style(divider_style(p)));
-        }
+        // 4. QUICK-PROTECTION & DOMAIN PRESET DOCK (Instant zero-UAC tactile pills)
+        let has_ai = self.store.routing.proxy_domains.iter().any(|d| d == "domain:openai.com");
+        let has_dev = self.store.routing.proxy_domains.iter().any(|d| d == "domain:github.com");
+        let has_media = self.store.routing.proxy_domains.iter().any(|d| d == "domain:youtube.com");
 
-        root.push(bottom_grid)
+        col = col.push(
+            container(
+                column![
+                    row![
+                        text("安全防护与一键分流").size(13).font(bold).color(p.text),
+                        Space::with_width(Length::Fill),
+                        text("免 UAC 实时热更新").size(11).color(p.text_muted),
+                    ]
+                    .align_y(Alignment::Center),
+                    row![
+                        button(row![icons::shield(13.0, if self.store.routing.strict_dns { p.green } else { p.text_muted }), text("防 DNS 泄漏").size(12)].spacing(6).align_y(Alignment::Center))
+                            .padding([7, 13])
+                            .style(toggle_pill_style(p, self.store.routing.strict_dns))
+                            .on_press(Message::ToggleStrictDns),
+                        button(row![icons::lock(13.0, if self.store.routing.exit_lock { p.green } else { p.text_muted }), text("出口锁定").size(12)].spacing(6).align_y(Alignment::Center))
+                            .padding([7, 13])
+                            .style(toggle_pill_style(p, self.store.routing.exit_lock))
+                            .on_press(Message::ToggleExitLock),
+                        button(text("局域网直连").size(12))
+                            .padding([7, 13])
+                            .style(toggle_pill_style(p, self.store.routing.auto_bypass_lan))
+                            .on_press(Message::ToggleBypassLan),
+                        button(text("异常自动备用").size(12))
+                            .padding([7, 13])
+                            .style(toggle_pill_style(p, self.store.routing.auto_failover))
+                            .on_press(Message::ToggleAutoFailover),
+                        button(row![text("●").size(9).color(p.route_ai), text("AI 服务").size(12)].spacing(5).align_y(Alignment::Center))
+                            .padding([7, 12])
+                            .style(pill_btn_style(p, has_ai))
+                            .on_press(Message::ApplyDomainPreset("ai")),
+                        button(row![text("●").size(9).color(p.route_dev), text("开发者").size(12)].spacing(5).align_y(Alignment::Center))
+                            .padding([7, 12])
+                            .style(pill_btn_style(p, has_dev))
+                            .on_press(Message::ApplyDomainPreset("dev")),
+                        button(row![text("●").size(9).color(p.route_media), text("流媒体").size(12)].spacing(5).align_y(Alignment::Center))
+                            .padding([7, 12])
+                            .style(pill_btn_style(p, has_media))
+                            .on_press(Message::ApplyDomainPreset("media")),
+                    ]
+                    .spacing(8)
+                    .wrap(),
+                ]
+                .spacing(12),
+            )
+            .padding([15, 18])
             .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            .style(card_style(p)),
+        );
+
+        col.into()
     }
 
     fn view_nodes(&self, p: Palette) -> Element<'_, Message> {

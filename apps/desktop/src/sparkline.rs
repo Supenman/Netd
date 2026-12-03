@@ -28,7 +28,7 @@ impl<Message> canvas::Program<Message> for TrafficSparkline {
             return vec![frame.into_geometry()];
         }
 
-        // Refined subtle horizontal gridlines
+        // Subtle horizontal reference hairlines
         let grid_color = Color::from_rgba(
             self.palette.text.r,
             self.palette.text.g,
@@ -50,8 +50,18 @@ impl<Message> canvas::Program<Message> for TrafficSparkline {
 
         if peak > 0.5 {
             let max_val = peak.max(1024.0);
-            draw_smooth_series(&mut frame, &self.tx, max_val, w, h, self.palette.accent, 0.14);
+            draw_smooth_series(&mut frame, &self.tx, max_val, w, h, self.palette.accent, 0.13);
             draw_smooth_series(&mut frame, &self.rx, max_val, w, h, self.palette.green, 0.22);
+        } else {
+            // Calm idle baseline
+            let base_y = h - 8.0;
+            let base = Path::line(Point::new(0.0, base_y), Point::new(w, base_y));
+            frame.stroke(
+                &base,
+                Stroke::default()
+                    .with_color(Color::from_rgba(self.palette.accent.r, self.palette.accent.g, self.palette.accent.b, 0.16))
+                    .with_width(1.4),
+            );
         }
 
         vec![frame.into_geometry()]
@@ -71,7 +81,7 @@ fn draw_smooth_series(
         return;
     }
     let step = w / (data.len() - 1) as f32;
-    let pad_top = 14.0;
+    let pad_top = 12.0;
     let pad_bot = 6.0;
     let usable_h = (h - pad_top - pad_bot).max(1.0);
 
@@ -114,4 +124,10 @@ fn draw_smooth_series(
         }
     });
     frame.stroke(&stroke_path, Stroke::default().with_color(color).with_width(2.2));
+
+    // Glowing live endpoint dot
+    if let Some(&last) = pts.last() {
+        frame.fill(&Path::circle(last, 5.5), Color::from_rgba(color.r, color.g, color.b, 0.28));
+        frame.fill(&Path::circle(last, 2.8), color);
+    }
 }
