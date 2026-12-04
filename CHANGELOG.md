@@ -1,6 +1,86 @@
 # Changelog
 
-## v0.3.0 (Upcoming)
+## Unreleased
+
+- **Versioning**: All workspace crates now inherit a single `version` from `[workspace.package]` (previously stuck at `0.10.0` while the desktop app / installer were at `1.2.2`).
+- **Docs**: README and CHANGELOG brought up to date with v0.4.0 – v1.2.2.
+
+## v1.2.2 (2026-12-04)
+
+- Fixed a `SysProxyJournal` self-deadlock.
+- Added a standalone local core (HTTP `10809` + SOCKS5 `10808`) so System Proxy mode works without TUN.
+- Fixed a duplicated HK label on the world map.
+
+## v1.2.1 (2026-12-04)
+
+- Fixed config rendering: `dns_bypass_apps` and `bypass_cidrs` are now emitted before the `[sidecar]` TOML table (previously they were swallowed into it).
+- Portable setup now copies the bundled `hysteria2` sidecar.
+
+## v1.2.0 (2026-12-04)
+
+- **Engines**: Native Hysteria2 (MIT) engine with offline bundle.
+- **Routing**: Strategy selector, AdBlock, IP/CIDR rules, 6 scenario presets, custom `block_domains` blackhole, Direct mode, 1-click quick-routing from the Connections view, Rule-Set JSON import/export, WFP app/process bypass scanner.
+- **Parsers**: Sing-box, SIP008, WireGuard `.conf` and Surge.
+- **Desktop**: Manual node add & share URI, latency stats tooltip, clickable map, connection/log inspector, `Ctrl+1..4` tab shortcuts, close-to-tray option, "Logo B" physical-switch tray icons with checked takeover/routing menu.
+
+## v1.1.0 (2026-12-04)
+
+- Full subscription & node editing modals, HTTP and WireGuard protocols, CDN-unique node IDs, skipped-protocol report and purge-timeouts action.
+
+## v1.0.3 (2026-12-04, untagged)
+
+- Fixed lowercase `Phase` active check (power switch & timer), `NodeKind` protocol badge/filter; refined 10-bar signal meter.
+
+## v1.0.2 (2026-12-03)
+
+- In-app SHA-256-verified auto-update; fixed an `app.js` syntax freeze; unified "Scheme A" icon across taskbar/tray/header; native clipboard fallback.
+- Multi-subscription switcher with expiry & remove, hide-timeout filter, copy node address, persisted filter preferences.
+
+## v1.0.1 (2026-12-03)
+
+- Wintun / Xray / config status is now reported by the LocalSystem daemon (fixes false "missing" caused by `ProgramData` ACLs).
+- Power switch guarded until nodes are imported; PowerShell UAC setup; drag-and-drop YAML import.
+
+## v1.0.0 (2026-12-03)
+
+- Desktop migrated back to **Tauri v2** with the "Swiss Precision" UI (Braun/TE hardware switches, DirectWrite typography, SVG map).
+
+## v0.12.0 (2026-12-03)
+
+- "Swiss Precision" warm-alabaster UI, GPU hardware toggles, dotted map, 3-column node grid.
+
+## v0.11.0 (2026-12-03)
+
+- Seamless in-place upgrade, dynamic status tray icon, 3-tier service recovery, VLESS `xhttp` transport, node latency bars.
+- Release artifacts bundle official Wintun 0.14.1 and Xray-core v25.3.6 offline (installer & portable zip).
+- "Aether" redesign (Midnight Obsidian & Pearl themes, PowerOrb, command palette).
+
+## v0.10.0 (2026-12-03)
+
+- Fusion UI (Material 3 Expressive + Bento), dotted world map with flight arcs, interactive drawers, map filtering, real 10-probe latency bars.
+
+## v0.8.0 – v0.9.0 (2026-12-03)
+
+- Material 3 tonal-elevation redesign; fixed elevated-setup proxy and UTF-8 logs.
+- v0.8.1: fixed `install-service` self-copy bug; pure-Rust curl/tar setup.
+- v0.9.0: "Broadsheet" editorial UI with live route topology canvas.
+
+## v0.6.0 – v0.7.0 (2026-12-03)
+
+- Desktop temporarily rewritten in pure-Rust **Iced 0.13** (later reverted to Tauri v2 in v1.0.0); wgpu DX12 acceleration.
+- Auto-failover, WebDAV cloud sync, tray fastest-node switch, traffic-sorted connections, pinned favorites, custom DNS selector, HTTPUpgrade transport, network health check, LAN sharing, domain presets, 10 MiB speed test, git proxy helper, single-instance handover, backup restore.
+
+## v0.5.0 (2026-12-03)
+
+- Subscription-userinfo traffic/expiry parsing, real exit probe, single-UAC `setup_all_elevated`, dark/light theme, periodic subscription refresh, safe pre-uninstall cleanup.
+
+## v0.4.0 – v0.4.1 (2026-12-03)
+
+- Zero-UAC `Command::ApplyConfig` and node/routing switching over IPC; Clash YAML parser.
+- Sidebar daily-driver UI, rich tray controls, auto-connect, latency sorting, update banner.
+- v0.4.1: VLESS Reality, WS/gRPC transports, VMess URI; JS syntax CI gate.
+
+## v0.3.0 (2026-12-02)
 
 - **Profiles & Subscriptions (`crates/profiles`)**: Added pure-Rust URI (`socks5://`, `vless://`, `trojan://`, `ss://`), Base64, and `https://` subscription import, TCP latency ping, `RouteMode::BypassCn` / `Global` Xray routing rule generation, and automatic `extra_bypass_ips`.
 - **Live Connections**: Added 64-entry connection tracker in `forwarder.rs`, `Command::Connections`, `netd-cli connections`, MCP `netd_connections`, and desktop Connections tab.
