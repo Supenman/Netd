@@ -86,17 +86,22 @@
     return "其他";
   }
 
+  function isPhaseActive(phase) {
+    return String(phase || "").toLowerCase() === "active";
+  }
+
   function protoInfo(kind) {
     if (!kind) return { key: "other", label: "NODE" };
-    const k = typeof kind === "string" ? kind : Object.keys(kind)[0];
-    const map = {
-      Vless: { key: "vless", label: "VLESS" },
-      Vmess: { key: "vmess", label: "VMess" },
-      Trojan: { key: "trojan", label: "Trojan" },
-      Shadowsocks: { key: "shadowsocks", label: "SS" },
-      Socks5: { key: "socks5", label: "SOCKS5" },
-    };
-    return map[k] || { key: k.toLowerCase(), label: k.toUpperCase() };
+    const raw = typeof kind === "string" ? kind : (kind.protocol || Object.keys(kind).at(0) || "");
+    const k = String(raw).toLowerCase();
+    const map = new Map([
+      ["vless", { key: "vless", label: "VLESS" }],
+      ["vmess", { key: "vmess", label: "VMess" }],
+      ["trojan", { key: "trojan", label: "Trojan" }],
+      ["shadowsocks", { key: "shadowsocks", label: "SS" }],
+      ["socks5", { key: "socks5", label: "SOCKS5" }],
+    ]);
+    return map.get(k) || { key: k || "other", label: (k || "node").toUpperCase() };
   }
 
   function setSwitch(el, on) {
@@ -105,13 +110,39 @@
 
   function buildSigBarsHTML(nodeId) {
     const hist = state.latHistory[nodeId] || [];
-    const offset = Math.max(0, 10 - hist.length);
+    const latest = state.latencies[nodeId];
     let html = '<span class="sig-bars">';
+    if (hist.length === 0) {
+      for (let i = 0; i < 10; i++) html += '<i class="sig-bar"></i>';
+      return html + "</span>";
+    }
+    if (hist.length < 3) {
+      let lit = 0;
+      let cls = "";
+      if (typeof latest === "number") {
+        if (latest < 90) { lit = 9; cls = "jade"; }
+        else if (latest < 160) { lit = 7; cls = "jade"; }
+        else if (latest < 260) { lit = 5; cls = "amber"; }
+        else { lit = 3; cls = "orange"; }
+      } else {
+        lit = 1; cls = "orange";
+      }
+      for (let i = 0; i < 10; i++) {
+        if (i < lit) {
+          const isPeak = (i === lit - 1 && cls === "jade");
+          html += `<i class="sig-bar filled${isPeak ? " jade" : cls === "jade" ? "" : " " + cls}"></i>`;
+        } else {
+          html += '<i class="sig-bar"></i>';
+        }
+      }
+      return html + "</span>";
+    }
+    const offset = Math.max(0, 10 - hist.length);
     for (let i = 0; i < 10; i++) {
       if (i < offset) {
         html += '<i class="sig-bar"></i>';
       } else {
-        const ms = hist[i - offset];
+        const ms = hist.at(i - offset);
         if (ms == null) html += '<i class="sig-bar filled orange"></i>';
         else if (ms < 130) html += `<i class="sig-bar filled${i === 9 ? " jade" : ""}"></i>`;
         else if (ms < 260) html += '<i class="sig-bar filled amber"></i>';
@@ -192,7 +223,7 @@
 
   function renderHome() {
     const phase = state.diag?.phase || null;
-    const active = phase === "Active";
+    const active = isPhaseActive(phase);
     const needsSetup = !state.env.wintun_ready || !state.env.xray_ready || !phase;
     $("setup-banner").classList.toggle("hidden", !needsSetup);
     $("pill-miss-wintun").classList.toggle("hidden", state.env.wintun_ready);
@@ -201,7 +232,11 @@
 
     setSwitch($("hero-power-switch"), active);
     $("hero-title").textContent = state.busyPower ? "正在切换隧道" : active ? "隧道已连接" : phase ? "隧道未连接" : "服务未运行";
-    $("hero-sub").textContent = active ? "Wintun TUN · 已保护" : phase ? "点击左侧开关开启保护" : "请先初始化运行组件";
+    $("hero-sub").textContent = active
+      ? (state.diag?.last_error ? `已保护 · 提示：${state.diag.last_error}` : "Wintun TUN · 已保护")
+      : phase
+        ? (state.diag?.last_error ? `待机 · ${state.diag.last_error}` : "点击左侧开关开启保护")
+        : "请先初始化运行组件";
     $("hero-timer").textContent = active ? fmtUptime(state.diag.uptime_secs) : "00:00:00";
 
     const mapCard = document.querySelector(".hero-map-card");
@@ -504,7 +539,7 @@
   async function doTogglePower() {
     if (state.busyPower) return;
     if (!state.diag) { toast("守护服务离线，请先点击右上角「一键安装并启动」", true); return; }
-    const wasActive = state.diag.phase === "Active";
+    const wasActive = isPhaseActive(state.diag.phase);
     if (!wasActive && (!state.store.nodes.length || !state.store.active_id)) {
       toast("请先在「节点」页导入并选择一个节点，再开启隧道", true);
       switchPage("nodes");
@@ -698,7 +733,7 @@
   function closeCmd() { $("cmd-backdrop").classList.add("hidden"); }
 
   function cmdEntries() {
-    const active = state.diag?.phase === "Active";
+    const active = isPhaseActive(state.diag?.phase);
     const actions = [
       { title: active ? "断开系统级 TUN 隧道" : "开启系统级 TUN 隧道", tag: "电源", run: doTogglePower },
       { title: "切换为：规则分流（绕过大陆）", tag: "模式", run: () => doApplyRouting({ bypass_cn: true }) },
@@ -747,7 +782,7 @@
       state.rxHist.push(state.rxSpeed);
       if (state.rxHist.length > 40) state.rxHist.shift();
       const triggerFailover = state.store.routing.auto_failover
-        && d.phase === "Active"
+        && isPhaseActive(d.phase)
         && (d.sidecar_restarts || 0) >= state.lastSidecarRestarts + 2
         && (state.store.nodes || []).length > 1
         && !state.busyPing;
