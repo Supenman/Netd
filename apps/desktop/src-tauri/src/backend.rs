@@ -230,7 +230,12 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
         exit_lock: routing.exit_lock,
         auto_bypass_lan: routing.auto_bypass_lan,
         allow_lan: routing.allow_lan,
-        route_mode: if routing.bypass_cn { RouteMode::BypassCn } else { RouteMode::Global },
+        route_mode: match routing.routing_mode.as_str() {
+            "direct" => RouteMode::Direct,
+            "global" => RouteMode::Global,
+            "rule" => RouteMode::BypassCn,
+            _ => if routing.bypass_cn { RouteMode::BypassCn } else { RouteMode::Global },
+        },
         direct_domains: routing.direct_domains,
         proxy_domains: routing.proxy_domains,
         block_domains: routing.block_domains.clone(),
@@ -564,6 +569,51 @@ pub fn setup_all_elevated() -> Result<String, String> {
     // Give NetdService a brief moment to start, then verify via LocalSystem daemon diagnostics
     std::thread::sleep(Duration::from_millis(600));
     Ok("Wintun、Xray 与 NetdService 已部署完成！".to_owned())
+}
+
+
+pub async fn apply_takeover_mode(mode: &str) -> Result<String, String> {
+    let mut store = load_profiles().unwrap_or_default();
+    match mode {
+        "off" => {
+            if let Ok(d) = fetch_diagnostics().await {
+                if d.phase == Phase::Active {
+                    let _ = netd_stop().await;
+                }
+            }
+            let _ = tokio::task::spawn_blocking(sysproxy_disable).await;
+            store.routing.takeover_mode = "off".to_owned();
+            let _ = save_routing_prefs(store.routing);
+            Ok("已切换为未接管（待机）".to_owned())
+        }
+        "sysproxy" => {
+            if let Ok(d) = fetch_diagnostics().await {
+                if d.phase == Phase::Active {
+                    let _ = netd_stop().await;
+                }
+            }
+            tokio::task::spawn_blocking(|| sysproxy_enable("127.0.0.1:10808".to_owned()))
+                .await
+                .map_err(|e| e.to_string())??;
+            store.routing.takeover_mode = "sysproxy".to_owned();
+            let _ = save_routing_prefs(store.routing);
+            Ok("已切换为系统代理接管（WinINet）".to_owned())
+        }
+        "tun" => {
+            let _ = tokio::task::spawn_blocking(sysproxy_disable).await;
+            if let Some(ref active_id) = store.active_id {
+                let env = environment_status();
+                if !env.config_ready {
+                    let _ = switch_node_now(active_id.clone(), store.routing.clone()).await;
+                }
+            }
+            netd_start().await?;
+            store.routing.takeover_mode = "tun".to_owned();
+            let _ = save_routing_prefs(store.routing);
+            Ok("已切换为 TUN 虚拟网卡接管".to_owned())
+        }
+        other => Err(format!("未知接管模式: {other}")),
+    }
 }
 
 pub fn sysproxy_status() -> Result<SysProxyStatus, String> {

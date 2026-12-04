@@ -8,7 +8,8 @@ use netd_profiles::{
 use netd_protocol::{ConnectionEntry, Diagnostics, LogEntry, Phase};
 use serde::Serialize;
 use tauri::image::Image;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::Emitter;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, WindowEvent};
 
@@ -35,33 +36,73 @@ fn make_window_icon() -> Image<'static> {
     Image::new_owned(RAW48.to_vec(), 48, 48)
 }
 
+struct TrayMenuHandles {
+    status_hdr: MenuItem<tauri::Wry>,
+    take_off: CheckMenuItem<tauri::Wry>,
+    take_sysproxy: CheckMenuItem<tauri::Wry>,
+    take_tun: CheckMenuItem<tauri::Wry>,
+    mode_rule: CheckMenuItem<tauri::Wry>,
+    mode_global: CheckMenuItem<tauri::Wry>,
+    mode_direct: CheckMenuItem<tauri::Wry>,
+}
+
 fn make_tray_rgba(state: &str) -> Image<'static> {
-    const RAW32: &[u8] = include_bytes!("../icons/icon32.rgba");
-    let mut rgba = RAW32.to_vec();
-    // Overlay a crisp bottom-right live status badge dot on top of the brand icon
-    let dot_col = match state {
-        "active" => [16u8, 185, 129],  // Signal Jade
-        "offline" => [255u8, 79, 23],  // International Orange
-        _ => [130u8, 136, 148],        // Calm Slate
+    const TRAY_ON: &[u8] = include_bytes!("../icons/tray_on.rgba");
+    const TRAY_OFF: &[u8] = include_bytes!("../icons/tray_off.rgba");
+    const TRAY_ERR: &[u8] = include_bytes!("../icons/tray_err.rgba");
+    let raw = match state {
+        "active" => TRAY_ON,
+        "offline" => TRAY_ERR,
+        _ => TRAY_OFF,
     };
-    let cx = 25.5f32;
-    let cy = 25.5f32;
-    for y in 18..32usize {
-        for x in 18..32usize {
-            let dx = x as f32 - cx;
-            let dy = y as f32 - cy;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let idx = (y * 32 + x) * 4;
-            if dist <= 5.8 {
-                let is_ring = dist > 4.2;
-                rgba[idx] = if is_ring { 251 } else { dot_col[0] };
-                rgba[idx + 1] = if is_ring { 250 } else { dot_col[1] };
-                rgba[idx + 2] = if is_ring { 247 } else { dot_col[2] };
-                rgba[idx + 3] = 255;
-            }
-        }
+    Image::new_owned(raw.to_vec(), 32, 32)
+}
+
+fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
+    let tun_on = diag_opt.is_some_and(|d| d.phase == Phase::Active);
+    let sp_on = backend::sysproxy_status().ok().is_some_and(|s| s.journal_active);
+    let store = backend::load_profiles().unwrap_or_default();
+    let rmode = match store.routing.routing_mode.as_str() {
+        "direct" => "direct",
+        "global" => "global",
+        "rule" => "rule",
+        _ => if store.routing.bypass_cn { "rule" } else { "global" },
+    };
+    let visual = if diag_opt.is_none() && !sp_on {
+        "offline"
+    } else if tun_on || sp_on {
+        "active"
+    } else {
+        "idle"
+    };
+    let take_lbl = if tun_on {
+        "TUN 虚拟网卡"
+    } else if sp_on {
+        "系统代理"
+    } else if diag_opt.is_none() {
+        "服务离线"
+    } else {
+        "未接管"
+    };
+    let mode_lbl = match rmode {
+        "global" => "全局模式",
+        "direct" => "直连模式",
+        _ => "规则模式",
+    };
+
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let _ = tray.set_icon(Some(make_tray_rgba(visual)));
+        let _ = tray.set_tooltip(Some(format!("Netd · {take_lbl} · {mode_lbl}")));
     }
-    Image::new_owned(rgba, 32, 32)
+    if let Some(h) = app.try_state::<TrayMenuHandles>() {
+        let _ = h.status_hdr.set_text(format!("状态：{take_lbl} · {mode_lbl}"));
+        let _ = h.take_off.set_checked(!tun_on && !sp_on);
+        let _ = h.take_sysproxy.set_checked(!tun_on && sp_on);
+        let _ = h.take_tun.set_checked(tun_on);
+        let _ = h.mode_rule.set_checked(rmode == "rule");
+        let _ = h.mode_global.set_checked(rmode == "global");
+        let _ = h.mode_direct.set_checked(rmode == "direct");
+    }
 }
 
 #[tauri::command]
@@ -124,21 +165,16 @@ async fn get_bootstrap() -> Result<AppBootstrap, String> {
 #[tauri::command]
 async fn get_diagnostics(app: AppHandle) -> Result<Diagnostics, String> {
     let res = backend::fetch_diagnostics().await;
-    let state = match &res {
-        Ok(d) if d.phase == Phase::Active => "active",
-        Ok(_) => "idle",
-        Err(_) => "offline",
-    };
-    if let Some(tray) = app.tray_by_id("main-tray") {
-        let _ = tray.set_icon(Some(make_tray_rgba(state)));
-        let tip = match &res {
-            Ok(d) if d.phase == Phase::Active => "Netd · TUN 隧道已保护",
-            Ok(_) => "Netd · 已就绪待机",
-            Err(_) => "Netd · 守护服务离线",
-        };
-        let _ = tray.set_tooltip(Some(tip));
-    }
+    sync_tray_state(&app, res.as_ref().ok());
     res
+}
+
+#[tauri::command]
+async fn set_takeover_mode(app: AppHandle, mode: String) -> Result<String, String> {
+    let msg = backend::apply_takeover_mode(&mode).await?;
+    let diag = backend::fetch_diagnostics().await.ok();
+    sync_tray_state(&app, diag.as_ref());
+    Ok(msg)
 }
 
 #[tauri::command]
@@ -486,49 +522,83 @@ fn main() {
                 backend::maybe_auto_connect_on_startup().await;
             });
 
-            // Native System Tray with full quick controls & dynamic status icon
-            let show = MenuItem::with_id(app, "show", "打开 Netd 主界面", true, None::<&str>)?;
+            // Upgraded Bowel-inspired Tray Menu: Status + Checked Takeover Modes + Checked 3-Mode Routing
+            let status_hdr = MenuItem::with_id(app, "status_hdr", "状态：待机 · 规则模式", false, None::<&str>)?;
+            let sep0 = PredefinedMenuItem::separator(app)?;
+            let take_off = CheckMenuItem::with_id(app, "take_off", "未接管（待机）", true, true, None::<&str>)?;
+            let take_sysproxy = CheckMenuItem::with_id(app, "take_sysproxy", "系统代理（WinINet）", true, false, None::<&str>)?;
+            let take_tun = CheckMenuItem::with_id(app, "take_tun", "TUN 虚拟网卡", true, false, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
-            let toggle = MenuItem::with_id(app, "toggle", "开启 / 断开 TUN 隧道", true, None::<&str>)?;
-            let mode_cn = MenuItem::with_id(app, "mode_cn", "模式：规则分流（绕过大陆）", true, None::<&str>)?;
-            let mode_global = MenuItem::with_id(app, "mode_global", "模式：全局代理", true, None::<&str>)?;
-            let fastest = MenuItem::with_id(app, "fastest", "自动测速并切最快节点", true, None::<&str>)?;
+            let mode_rule = CheckMenuItem::with_id(app, "mode_rule", "规则模式", true, true, None::<&str>)?;
+            let mode_global = CheckMenuItem::with_id(app, "mode_global", "全局模式", true, false, None::<&str>)?;
+            let mode_direct = CheckMenuItem::with_id(app, "mode_direct", "直连模式", true, false, None::<&str>)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
+            let fastest = MenuItem::with_id(app, "fastest", "自动测速并切最快节点", true, None::<&str>)?;
+            let show = MenuItem::with_id(app, "show", "打开 Netd 主界面", true, None::<&str>)?;
+            let open_settings = MenuItem::with_id(app, "open_settings", "打开设置", true, None::<&str>)?;
+            let sep3 = PredefinedMenuItem::separator(app)?;
             let quit = MenuItem::with_id(app, "quit", "退出 Netd", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &sep1, &toggle, &mode_cn, &mode_global, &fastest, &sep2, &quit])?;
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &status_hdr, &sep0,
+                    &take_off, &take_sysproxy, &take_tun, &sep1,
+                    &mode_rule, &mode_global, &mode_direct, &sep2,
+                    &fastest, &show, &open_settings, &sep3, &quit,
+                ],
+            )?;
+            app.manage(TrayMenuHandles {
+                status_hdr,
+                take_off,
+                take_sysproxy,
+                take_tun,
+                mode_rule,
+                mode_global,
+                mode_direct,
+            });
 
             TrayIconBuilder::with_id("main-tray")
                 .icon(make_tray_rgba("idle"))
-                .tooltip("Netd — 瑞士精密系统级 TUN 代理")
+                .tooltip("Netd — 瑞士精密系统级代理")
                 .menu(&menu)
                 .on_menu_event(|app, ev| match ev.id().as_ref() {
                     "show" => show_main_window(app),
-                    "toggle" => {
-                        tauri::async_runtime::spawn(async {
-                            if let Ok(d) = backend::fetch_diagnostics().await {
-                                if d.phase == Phase::Active {
-                                    let _ = backend::netd_stop().await;
-                                } else {
-                                    let _ = backend::netd_start().await;
-                                }
-                            }
+                    "open_settings" => {
+                        show_main_window(app);
+                        let _ = app.emit("netd://open-settings", ());
+                    }
+                    "take_off" | "take_sysproxy" | "take_tun" => {
+                        let target = ev.id().as_ref().strip_prefix("take_").unwrap_or("off").to_owned();
+                        let h = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = backend::apply_takeover_mode(&target).await;
+                            let diag = backend::fetch_diagnostics().await.ok();
+                            sync_tray_state(&h, diag.as_ref());
+                            let _ = h.emit("netd://sync", ());
                         });
                     }
-                    "mode_cn" | "mode_global" => {
-                        let bypass = ev.id().as_ref() == "mode_cn";
+                    "mode_rule" | "mode_global" | "mode_direct" => {
+                        let rmode = ev.id().as_ref().strip_prefix("mode_").unwrap_or("rule").to_owned();
+                        let h = app.clone();
                         tauri::async_runtime::spawn(async move {
                             if let Ok(mut store) = backend::load_profiles() {
-                                store.routing.bypass_cn = bypass;
+                                store.routing.routing_mode = rmode.clone();
+                                store.routing.bypass_cn = rmode == "rule";
                                 let _ = backend::apply_routing_now(store.routing).await;
                             }
+                            let diag = backend::fetch_diagnostics().await.ok();
+                            sync_tray_state(&h, diag.as_ref());
+                            let _ = h.emit("netd://sync", ());
                         });
                     }
                     "fastest" => {
-                        tauri::async_runtime::spawn(async {
+                        let h = app.clone();
+                        tauri::async_runtime::spawn(async move {
                             if let Ok(store) = backend::load_profiles() {
                                 let res = backend::ping_all(store.nodes).await;
                                 if let Some(best) = res.into_iter().find(|r| r.latency_ms.is_some()) {
                                     let _ = backend::switch_node_now(best.id, store.routing).await;
+                                    let _ = h.emit("netd://sync", ());
                                 }
                             }
                         });
@@ -570,6 +640,7 @@ fn main() {
             get_connections,
             get_logs,
             toggle_power,
+            set_takeover_mode,
             apply_routing,
             save_routing,
             switch_node,

@@ -76,6 +76,13 @@
                 <span class="hero-status-sub" id="hero-sub">点击左侧开关开启保护</span>
                 <span class="hero-timer mono" id="hero-timer">00:00:00</span>
               </div>
+              <div class="hero-takeover-row">
+                <span class="takeover-lbl">接管方式</span>
+                <div class="seg-group raised-active sm-seg" id="home-takeover-seg">
+                  <button class="seg-btn active" data-take="tun">TUN 网卡</button>
+                  <button class="seg-btn" data-take="sysproxy">系统代理</button>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -184,10 +191,12 @@
             </div>
             <div class="hairline"></div>
             <div class="hw-row">
-              <span class="hw-label">规则分流</span>
-              <button class="hw-switch sm" id="sw-home-rules" role="switch" aria-checked="true">
-                <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
-              </button>
+              <span class="hw-label">分流</span>
+              <div class="seg-group raised-active sm-seg" id="home-rmode-seg">
+                <button class="seg-btn active" data-rmode="rule">规则</button>
+                <button class="seg-btn" data-rmode="global">全局</button>
+                <button class="seg-btn" data-rmode="direct">直连</button>
+              </div>
             </div>
             <div class="switches-foot">
               <span id="home-mode-hint">绕过大陆 · 自动内网</span>

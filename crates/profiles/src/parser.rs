@@ -131,7 +131,22 @@ pub fn parse_subscription_with_report(input: &str) -> io::Result<(Vec<NodeProfil
     }
     let mut skipped = Vec::new();
     let mut nodes = Vec::new();
-    if trimmed.contains("proxies:") {
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        let (json_nodes, json_skipped) = parse_json_subscription_with_report(trimmed);
+        nodes.extend(json_nodes);
+        skipped.extend(json_skipped);
+    }
+    if nodes.is_empty() && trimmed.contains("[Interface]") && trimmed.contains("[Peer]") {
+        if let Some(wg_node) = parse_wireguard_conf(trimmed) {
+            nodes.push(wg_node);
+        }
+    }
+    if nodes.is_empty() && trimmed.contains("[Proxy]") {
+        let (surge_nodes, surge_skipped) = parse_surge_proxy_section(trimmed);
+        nodes.extend(surge_nodes);
+        skipped.extend(surge_skipped);
+    }
+    if nodes.is_empty() && trimmed.contains("proxies:") {
         let (yaml_nodes, yaml_skipped) = parse_clash_yaml_proxies_with_report(trimmed);
         nodes.extend(yaml_nodes);
         skipped.extend(yaml_skipped);
@@ -168,7 +183,7 @@ pub fn parse_subscription_with_report(input: &str) -> io::Result<(Vec<NodeProfil
     skipped.dedup();
     if nodes.is_empty() {
         let msg = if skipped.is_empty() {
-            "未识别到可导入的代理节点（支持 Clash YAML / Base64 / VLESS / VMess / Trojan / SS / HTTP / WireGuard / SOCKS5）".to_owned()
+            "未识别到可导入的代理节点（支持 Clash YAML / Sing-box JSON / SIP008 / Surge / WireGuard .conf / Base64 / URI）".to_owned()
         } else {
             format!("未找到 Xray 可用节点（检测到暂不支持协议：{}）", skipped.join(", "))
         };
@@ -241,6 +256,7 @@ pub fn parse_node_uri(uri: &str) -> io::Result<NodeProfile> {
         "http" => parse_http(body, fragment, false),
         "https" => parse_http(body, fragment, true),
         "hysteria2" | "hy2" => parse_hysteria2(body, fragment),
+        "wireguard" | "wg" => parse_wireguard_uri(body, fragment),
         _ => Err(io::Error::new(
             ErrorKind::Unsupported,
             format!("unsupported proxy scheme: {scheme}"),
@@ -283,6 +299,428 @@ fn parse_hysteria2(body: &str, fragment: String) -> io::Result<NodeProfile> {
             allow_insecure,
         },
     })
+}
+
+
+fn parse_wireguard_uri(body: &str, fragment: String) -> io::Result<NodeProfile> {
+    let (before_q, query) = body.split_once('?').unwrap_or((body, ""));
+    let (priv_raw, host_port) = before_q.split_once('@').ok_or_else(|| {
+        io::Error::new(ErrorKind::InvalidInput, "wireguard URI missing private key")
+    })?;
+    let (host, port) = split_host_port(host_port)?;
+    let q = parse_query_params(query);
+    let private_key = percent_decode(priv_raw);
+    let public_key = q
+        .get("publickey")
+        .or_else(|| q.get("public_key"))
+        .or_else(|| q.get("peer_public_key"))
+        .cloned()
+        .unwrap_or_default();
+    if private_key.is_empty() || public_key.is_empty() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "wireguard URI missing privateKey or publicKey",
+        ));
+    }
+    let address = q
+        .get("address")
+        .or_else(|| q.get("ip"))
+        .cloned()
+        .unwrap_or_else(|| "10.0.0.2/32".to_owned());
+    let mtu = q.get("mtu").and_then(|s| s.parse::<u16>().ok());
+    let reserved = q.get("reserved").map(|r| {
+        r.split(',')
+            .filter_map(|n| n.trim().parse::<u8>().ok())
+            .collect::<Vec<u8>>()
+    });
+    let name = if fragment.is_empty() {
+        format!("WG-{host}:{port}")
+    } else {
+        fragment
+    };
+    Ok(NodeProfile {
+        id: make_id_unique("wg", &host, port, &name),
+        name,
+        host,
+        port,
+        source_id: None,
+        kind: NodeKind::WireGuard {
+            secret_key: private_key,
+            public_key,
+            local_address: Some(address),
+            mtu,
+            reserved,
+        },
+    })
+}
+
+fn parse_wireguard_conf(text: &str) -> Option<NodeProfile> {
+    let mut section = "";
+    let mut private_key = String::new();
+    let mut public_key = String::new();
+    let mut address = String::from("10.0.0.2/32");
+    let mut endpoint = String::new();
+    let mut mtu: Option<u16> = None;
+
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = &line[1..line.len() - 1];
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if section.eq_ignore_ascii_case("Interface") {
+                match key.as_str() {
+                    "privatekey" => private_key = val.to_owned(),
+                    "address" => {
+                        if let Some(first) = val.split(',').next() {
+                            address = first.trim().to_owned();
+                        }
+                    }
+                    "mtu" => mtu = val.parse::<u16>().ok(),
+                    _ => {}
+                }
+            } else if section.eq_ignore_ascii_case("Peer") {
+                match key.as_str() {
+                    "publickey" => public_key = val.to_owned(),
+                    "endpoint" => endpoint = val.to_owned(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    if private_key.is_empty() || public_key.is_empty() || endpoint.is_empty() {
+        return None;
+    }
+    let (host, port) = split_host_port(&endpoint).ok()?;
+    let name = format!("WireGuard-{host}");
+    Some(NodeProfile {
+        id: make_id_unique("wg", &host, port, &name),
+        name,
+        host,
+        port,
+        source_id: None,
+        kind: NodeKind::WireGuard {
+            secret_key: private_key,
+            public_key,
+            local_address: Some(address),
+            mtu,
+            reserved: None,
+        },
+    })
+}
+
+fn parse_json_subscription_with_report(text: &str) -> (Vec<NodeProfile>, Vec<String>) {
+    let mut nodes = Vec::new();
+    let mut skipped = Vec::new();
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(text) else {
+        return (nodes, skipped);
+    };
+
+    // 1. SIP008 Shadowsocks JSON: { "servers": [ ... ] }
+    if let Some(servers) = val.get("servers").and_then(|v| v.as_array()) {
+        for s in servers {
+            let host = s.get("server").and_then(|v| v.as_str()).unwrap_or("").trim().to_owned();
+            let port = s.get("server_port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+            let method = s.get("method").and_then(|v| v.as_str()).unwrap_or("").trim().to_owned();
+            let password = s.get("password").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+            if host.is_empty() || port == 0 || method.is_empty() {
+                continue;
+            }
+            let name = s
+                .get("remarks")
+                .and_then(|v| v.as_str())
+                .filter(|r| !r.trim().is_empty())
+                .map(|r| r.trim().to_owned())
+                .unwrap_or_else(|| format!("{host}:{port}"));
+            nodes.push(NodeProfile {
+                id: make_id_unique("ss", &host, port, &name),
+                name,
+                host,
+                port,
+                source_id: None,
+                kind: NodeKind::Shadowsocks { method, password },
+            });
+        }
+        return (nodes, skipped);
+    }
+
+    // 2. Sing-box JSON: { "outbounds": [ ... ] }
+    if let Some(outbounds) = val.get("outbounds").and_then(|v| v.as_array()) {
+        for o in outbounds {
+            let ty = o.get("type").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+            if matches!(ty.as_str(), "direct" | "block" | "dns" | "selector" | "urltest" | "") {
+                continue;
+            }
+            let tag = o.get("tag").and_then(|v| v.as_str()).unwrap_or("").trim().to_owned();
+            let host = o.get("server").and_then(|v| v.as_str()).unwrap_or("").trim().to_owned();
+            let port = o.get("server_port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+            if host.is_empty() || port == 0 {
+                continue;
+            }
+            let name = if tag.is_empty() { format!("{host}:{port}") } else { tag };
+            let tls = o.get("tls");
+            let tls_on = tls.and_then(|t| t.get("enabled")).and_then(|v| v.as_bool()).unwrap_or(false);
+            let sni = tls.and_then(|t| t.get("server_name")).and_then(|v| v.as_str()).map(str::to_owned);
+            let insecure = tls.and_then(|t| t.get("insecure")).and_then(|v| v.as_bool()).unwrap_or(false);
+            let fp = tls.and_then(|t| t.get("utls")).and_then(|u| u.get("fingerprint")).and_then(|v| v.as_str()).map(str::to_owned);
+            let reality = tls.and_then(|t| t.get("reality"));
+            let reality_on = reality.and_then(|r| r.get("enabled")).and_then(|v| v.as_bool()).unwrap_or(false);
+            let pbk = reality.and_then(|r| r.get("public_key")).and_then(|v| v.as_str()).map(str::to_owned);
+            let sid = reality.and_then(|r| r.get("short_id")).and_then(|v| v.as_str()).map(str::to_owned);
+            let security = if reality_on {
+                Some("reality".to_owned())
+            } else if tls_on {
+                Some("tls".to_owned())
+            } else {
+                None
+            };
+            let tr = o.get("transport");
+            let net = tr.and_then(|t| t.get("type")).and_then(|v| v.as_str()).map(str::to_owned);
+            let ws_path = tr.and_then(|t| t.get("path")).and_then(|v| v.as_str()).map(str::to_owned);
+            let ws_host = tr
+                .and_then(|t| t.get("headers"))
+                .and_then(|h| h.get("Host"))
+                .and_then(|v| v.as_str())
+                .or_else(|| tr.and_then(|t| t.get("host")).and_then(|v| v.as_str()))
+                .map(str::to_owned);
+            let grpc_sn = tr.and_then(|t| t.get("service_name")).and_then(|v| v.as_str()).map(str::to_owned);
+
+            let kind = match ty.as_str() {
+                "vless" => {
+                    let uuid = o.get("uuid").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                    if uuid.is_empty() { continue; }
+                    let flow = o.get("flow").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_owned);
+                    NodeKind::Vless {
+                        uuid,
+                        flow,
+                        security,
+                        sni,
+                        network: net,
+                        public_key: pbk,
+                        short_id: sid,
+                        fingerprint: fp,
+                        spider_x: None,
+                        ws_path,
+                        ws_host,
+                        grpc_service_name: grpc_sn,
+                        allow_insecure: insecure,
+                    }
+                }
+                "vmess" => {
+                    let uuid = o.get("uuid").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                    if uuid.is_empty() { continue; }
+                    let cipher = o.get("security").and_then(|v| v.as_str()).unwrap_or("auto").to_owned();
+                    let alter_id = o.get("alter_id").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+                    NodeKind::Vmess {
+                        uuid,
+                        alter_id,
+                        cipher: Some(cipher),
+                        security,
+                        sni,
+                        fingerprint: fp,
+                        network: net,
+                        ws_path,
+                        ws_host,
+                        grpc_service_name: grpc_sn,
+                        allow_insecure: insecure,
+                    }
+                }
+                "trojan" => {
+                    let password = o.get("password").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                    if password.is_empty() { continue; }
+                    NodeKind::Trojan {
+                        password,
+                        sni,
+                        fingerprint: fp,
+                        network: net,
+                        ws_path,
+                        ws_host,
+                        grpc_service_name: grpc_sn,
+                        allow_insecure: insecure,
+                    }
+                }
+                "shadowsocks" => {
+                    let method = o.get("method").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                    let password = o.get("password").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                    if method.is_empty() { continue; }
+                    NodeKind::Shadowsocks { method, password }
+                }
+                "hysteria2" => {
+                    let password = o.get("password").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                    if password.is_empty() { continue; }
+                    let obfs = o.get("obfs").and_then(|ob| ob.get("type")).and_then(|v| v.as_str()).map(str::to_owned);
+                    let obfs_password = o.get("obfs").and_then(|ob| ob.get("password")).and_then(|v| v.as_str()).map(str::to_owned);
+                    NodeKind::Hysteria2 {
+                        password,
+                        sni,
+                        obfs,
+                        obfs_password,
+                        allow_insecure: insecure,
+                    }
+                }
+                "wireguard" => {
+                    let private_key = o.get("private_key").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                    let public_key = o.get("peer_public_key").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                    if private_key.is_empty() || public_key.is_empty() { continue; }
+                    let address = o
+                        .get("local_address")
+                        .and_then(|a| a.as_array())
+                        .and_then(|arr| arr.first())
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("10.0.0.2/32")
+                        .to_owned();
+                    let mtu = o.get("mtu").and_then(|v| v.as_u64()).map(|m| m as u16);
+                    NodeKind::WireGuard { secret_key: private_key, public_key, local_address: Some(address), mtu, reserved: None }
+                }
+                "socks" => NodeKind::Socks5 {
+                    username: o.get("username").and_then(|v| v.as_str()).map(str::to_owned),
+                    password: o.get("password").and_then(|v| v.as_str()).map(str::to_owned),
+                },
+                "http" => NodeKind::Http {
+                    username: o.get("username").and_then(|v| v.as_str()).map(str::to_owned),
+                    password: o.get("password").and_then(|v| v.as_str()).map(str::to_owned),
+                    tls: tls_on,
+                    sni,
+                    allow_insecure: insecure,
+                },
+                other => {
+                    if !skipped.iter().any(|x| x == other) {
+                        skipped.push(other.to_owned());
+                    }
+                    continue;
+                }
+            };
+            nodes.push(NodeProfile {
+                id: make_id_unique(&ty, &host, port, &name),
+                name,
+                host,
+                port,
+                source_id: None,
+                kind,
+            });
+        }
+    }
+    (nodes, skipped)
+}
+
+fn parse_surge_proxy_section(text: &str) -> (Vec<NodeProfile>, Vec<String>) {
+    let mut nodes = Vec::new();
+    let mut skipped = Vec::new();
+    let mut in_proxy = false;
+
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_proxy = line.eq_ignore_ascii_case("[Proxy]");
+            continue;
+        }
+        if !in_proxy {
+            continue;
+        }
+        let Some((name_raw, spec)) = line.split_once('=') else { continue };
+        let name = name_raw.trim().to_owned();
+        let parts: Vec<&str> = spec.split(',').map(str::trim).collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let ty = parts[0].to_ascii_lowercase();
+        let host = parts[1].to_owned();
+        let Ok(port) = parts[2].parse::<u16>() else { continue };
+        let mut kv = std::collections::HashMap::<String, String>::new();
+        for p in &parts[3..] {
+            if let Some((k, v)) = p.split_once('=') {
+                kv.insert(k.trim().to_ascii_lowercase(), v.trim().trim_matches('"').to_owned());
+            }
+        }
+        let sni = kv.get("sni").cloned();
+        let insecure = kv.get("skip-cert-verify").is_some_and(|v| v == "true");
+        let kind = match ty.as_str() {
+            "ss" | "shadowsocks" => {
+                let method = kv.get("encrypt-method").cloned().unwrap_or_default();
+                let password = kv.get("password").cloned().unwrap_or_default();
+                if method.is_empty() { continue; }
+                NodeKind::Shadowsocks { method, password }
+            }
+            "trojan" => {
+                let password = kv.get("password").cloned().unwrap_or_default();
+                if password.is_empty() { continue; }
+                NodeKind::Trojan {
+                    password,
+                    sni,
+                    fingerprint: None,
+                    network: kv.get("ws").filter(|v| *v == "true").map(|_| "ws".to_owned()),
+                    ws_path: kv.get("ws-path").cloned(),
+                    ws_host: None,
+                    grpc_service_name: None,
+                    allow_insecure: insecure,
+                }
+            }
+            "vmess" => {
+                let uuid = kv.get("username").cloned().unwrap_or_default();
+                if uuid.is_empty() { continue; }
+                NodeKind::Vmess {
+                    uuid,
+                    alter_id: 0,
+                    cipher: Some("auto".to_owned()),
+                    security: kv.get("tls").filter(|v| *v == "true").map(|_| "tls".to_owned()),
+                    sni,
+                    fingerprint: None,
+                    network: kv.get("ws").filter(|v| *v == "true").map(|_| "ws".to_owned()),
+                    ws_path: kv.get("ws-path").cloned(),
+                    ws_host: None,
+                    grpc_service_name: None,
+                    allow_insecure: insecure,
+                }
+            }
+            "hysteria2" => {
+                let password = kv.get("password").cloned().unwrap_or_default();
+                if password.is_empty() { continue; }
+                NodeKind::Hysteria2 {
+                    password,
+                    sni,
+                    obfs: None,
+                    obfs_password: None,
+                    allow_insecure: insecure,
+                }
+            }
+            "socks5" | "socks5-tls" => NodeKind::Socks5 {
+                username: kv.get("username").cloned(),
+                password: kv.get("password").cloned(),
+            },
+            "http" | "https" => NodeKind::Http {
+                username: kv.get("username").cloned(),
+                password: kv.get("password").cloned(),
+                tls: ty == "https",
+                sni,
+                allow_insecure: insecure,
+            },
+            "direct" | "reject" => continue,
+            other => {
+                if !skipped.iter().any(|x| x == other) {
+                    skipped.push(other.to_owned());
+                }
+                continue;
+            }
+        };
+        nodes.push(NodeProfile {
+            id: make_id_unique(&ty, &host, port, &name),
+            name,
+            host,
+            port,
+            source_id: None,
+            kind,
+        });
+    }
+    (nodes, skipped)
 }
 
 fn parse_socks5(body: &str, fragment: String) -> io::Result<NodeProfile> {

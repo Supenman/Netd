@@ -74,6 +74,10 @@ pub struct RoutingPreferences {
     pub bypass_apps: Vec<String>,
     #[serde(default)]
     pub bypass_cidrs: Vec<String>,
+    #[serde(default)]
+    pub routing_mode: String,
+    #[serde(default)]
+    pub takeover_mode: String,
 }
 
 const fn default_true() -> bool {
@@ -102,6 +106,8 @@ impl Default for RoutingPreferences {
             node_strategy: None,
             bypass_apps: Vec::new(),
             bypass_cidrs: Vec::new(),
+            routing_mode: "rule".to_owned(),
+            takeover_mode: "tun".to_owned(),
         }
     }
 }
@@ -124,6 +130,7 @@ pub enum RouteMode {
     #[default]
     Global,
     BypassCn,
+    Direct,
 }
 
 #[derive(Debug, Clone)]
@@ -884,7 +891,14 @@ fn build_xray_config(node: &NodeProfile, opts: &RenderOptions) -> serde_json::Va
             "outboundTag": "direct"
         }));
     }
-    if opts.route_mode == RouteMode::BypassCn {
+    if opts.route_mode == RouteMode::Direct {
+        rules.clear();
+        rules.push(json!({
+            "type": "field",
+            "port": "0-65535",
+            "outboundTag": "direct"
+        }));
+    } else if opts.route_mode == RouteMode::BypassCn {
         rules.push(json!({
             "type": "field",
             "domain": ["geosite:cn"],
@@ -1502,5 +1516,63 @@ proxies:
         assert_eq!(j["auth"], "secret123");
         assert_eq!(j["obfs"]["type"], "salamander");
         assert!(hy.to_share_uri().unwrap().starts_with("hysteria2://secret123@"));
+
+        // Direct mode emits catch-all direct rule
+        let vless = parse_node_uri("vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls#V").unwrap();
+        let dir_opts = RenderOptions { route_mode: RouteMode::Direct, ..RenderOptions::default() };
+        let dir_out = render_node_configs(&vless, &dir_opts).unwrap();
+        let xj: serde_json::Value = serde_json::from_str(dir_out.xray_json.as_deref().unwrap()).unwrap();
+        assert_eq!(xj["routing"]["rules"][0]["outboundTag"], "direct");
+        assert_eq!(xj["routing"]["rules"][0]["port"], "0-65535");
+    }
+
+    #[test]
+    fn parses_singbox_sip008_wireguard_conf_and_surge_formats() {
+        // 1. Sing-box JSON
+        let sb = r#"{"outbounds":[
+            {"type":"vless","tag":"SB-HK","server":"hk.sb.example","server_port":443,"uuid":"11111111-2222-3333-4444-555555555555","tls":{"enabled":true,"server_name":"hk.sb.example"},"transport":{"type":"ws","path":"/ws"}},
+            {"type":"hysteria2","tag":"SB-HY2","server":"jp.sb.example","server_port":8443,"password":"pw","tls":{"server_name":"jp.sb.example"}},
+            {"type":"direct","tag":"direct"}
+        ]}"#;
+        let (sb_nodes, _) = parse_subscription_with_report(sb).unwrap();
+        assert_eq!(sb_nodes.len(), 2);
+        assert_eq!(sb_nodes[0].name, "SB-HK");
+        assert_eq!(sb_nodes[1].name, "SB-HY2");
+
+        // 2. SIP008 Shadowsocks JSON
+        let sip = r#"{"version":1,"servers":[{"remarks":"SIP-SG","server":"sg.sip.example","server_port":8388,"password":"secret","method":"aes-256-gcm"}]}"#;
+        let (sip_nodes, _) = parse_subscription_with_report(sip).unwrap();
+        assert_eq!(sip_nodes.len(), 1);
+        assert_eq!(sip_nodes[0].name, "SIP-SG");
+
+        // 3. WireGuard .conf
+        let wg_conf = "[Interface]
+PrivateKey = privkey123
+Address = 10.0.0.2/32
+MTU = 1380
+
+[Peer]
+PublicKey = pubkey456
+Endpoint = wg.example.com:51820
+";
+        let (wg_nodes, _) = parse_subscription_with_report(wg_conf).unwrap();
+        assert_eq!(wg_nodes.len(), 1);
+        assert_eq!(wg_nodes[0].host, "wg.example.com");
+        assert_eq!(wg_nodes[0].port, 51820);
+
+        // 4. Surge [Proxy]
+        let surge = "[Proxy]
+Surge-HK = trojan, hk.surge.example, 443, password=tpass, sni=hk.surge.example
+Surge-SS = ss, jp.surge.example, 8388, encrypt-method=chacha20-ietf-poly1305, password=spass
+";
+        let (surge_nodes, _) = parse_subscription_with_report(surge).unwrap();
+        assert_eq!(surge_nodes.len(), 2);
+        assert_eq!(surge_nodes[0].name, "Surge-HK");
+        assert_eq!(surge_nodes[1].name, "Surge-SS");
+
+        // 5. wireguard:// URI
+        let wg_uri = parse_node_uri("wireguard://priv123@wg2.example.com:51820?publickey=pub456&address=172.16.0.2/32&mtu=1280#WG-JP").unwrap();
+        assert_eq!(wg_uri.name, "WG-JP");
+        assert_eq!(wg_uri.port, 51820);
     }
 }

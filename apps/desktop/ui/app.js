@@ -253,13 +253,29 @@
     $("pill-miss-xray").classList.toggle("hidden", state.env.xray_ready);
     $("pill-miss-svc").classList.toggle("hidden", !!phase);
 
-    setSwitch($("hero-power-switch"), active);
-    $("hero-title").textContent = state.busyPower ? "正在切换隧道" : active ? "隧道已连接" : phase ? "隧道未连接" : "服务未运行";
+    const spActive = !!state.sysproxy?.journal_active;
+    const engaged = active || spActive;
+    const prefTake = (state.store.routing?.takeover_mode === "sysproxy" || (!active && spActive)) ? "sysproxy" : "tun";
+    setSwitch($("hero-power-switch"), engaged);
+    $("hero-title").textContent = state.busyPower
+      ? "正在切换接管"
+      : active
+        ? "TUN 已连接"
+        : spActive
+          ? "系统代理已开启"
+          : phase
+            ? "未接管 · 待机"
+            : "服务未运行";
     $("hero-sub").textContent = active
-      ? (state.diag?.last_error ? `已保护 · 提示：${state.diag.last_error}` : "Wintun TUN · 已保护")
-      : phase
-        ? (state.diag?.last_error ? `待机 · ${state.diag.last_error}` : "点击左侧开关开启保护")
-        : "请先初始化运行组件";
+      ? (state.diag?.last_error ? `已保护 · 提示：${state.diag.last_error}` : "Wintun TUN · 全系统接管")
+      : spActive
+        ? `WinINet 系统代理 · ${state.sysproxy?.server || "127.0.0.1:10808"}`
+        : phase
+          ? (state.diag?.last_error ? `待机 · ${state.diag.last_error}` : "点击左侧开关开启保护")
+          : "请先初始化运行组件";
+    $("home-takeover-seg")?.querySelectorAll("[data-take]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.take === prefTake);
+    });
     $("hero-timer").textContent = active ? fmtUptime(state.diag.uptime_secs) : "00:00:00";
 
     const mapCard = document.querySelector(".hero-map-card");
@@ -310,8 +326,11 @@
     const r = state.store.routing || {};
     setSwitch($("sw-home-dns"), !!r.strict_dns);
     setSwitch($("sw-home-lock"), !!r.exit_lock);
-    setSwitch($("sw-home-rules"), !!r.bypass_cn);
-    $("home-mode-hint").textContent = r.bypass_cn ? "绕过大陆 · 自动内网" : "全局代理模式";
+    const rmode = r.routing_mode || (r.bypass_cn ? "rule" : "global");
+    $("home-rmode-seg")?.querySelectorAll("[data-rmode]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.rmode === rmode);
+    });
+    $("home-mode-hint").textContent = rmode === "direct" ? "全部流量直连（不走代理）" : rmode === "global" ? "全部流量走代理出口" : "绕过大陆 · 自动内网";
     const curStrat = r.node_strategy || (r.auto_failover ? "failover" : "fixed");
     $("home-strategy-seg")?.querySelectorAll(".mseg-btn").forEach((b) => b.classList.toggle("active", b.dataset.strat === curStrat));
 
@@ -620,12 +639,11 @@
   }
 
   // Actions
-  async function doTogglePower() {
+  async function doSetTakeover(mode) {
     if (state.busyPower) return;
-    if (!state.diag) { toast("守护服务离线，请先点击右上角「一键安装并启动」", true); return; }
-    const wasActive = isPhaseActive(state.diag.phase);
-    if (!wasActive && (!state.store.nodes.length || !state.store.active_id)) {
-      toast("请先在「节点」页导入并选择一个节点，再开启隧道", true);
+    if (mode === "tun" && !state.diag) { toast("守护服务离线，请先点击右上角「一键安装并启动」", true); return; }
+    if (mode !== "off" && (!state.store.nodes.length || !state.store.active_id)) {
+      toast("请先在「节点」页导入并选择一个节点，再开启接管", true);
       switchPage("nodes");
       $("import-drawer").classList.remove("hidden");
       return;
@@ -633,15 +651,27 @@
     state.busyPower = true;
     renderHome();
     try {
-      if (!wasActive && !state.env.config_ready && state.store.active_id) {
+      if (mode !== "off" && !state.env.config_ready && state.store.active_id) {
         state.store = await invoke("switch_node", { id: state.store.active_id, routing: state.store.routing });
       }
-      await invoke("toggle_power", { active: wasActive });
-      toast(wasActive ? "隧道已断开，系统路由已还原" : "系统级 TUN 隧道已启动");
+      const msg = await invoke("set_takeover_mode", { mode });
+      toast(msg);
+      await bootstrap();
       await pollDiag();
     } catch (e) { toast(String(e), true); }
     state.busyPower = false;
     renderHome();
+  }
+
+  async function doTogglePower() {
+    const tunOn = isPhaseActive(state.diag?.phase);
+    const spOn = !!state.sysproxy?.journal_active;
+    if (tunOn || spOn) {
+      await doSetTakeover("off");
+    } else {
+      const pref = state.store.routing?.takeover_mode === "sysproxy" ? "sysproxy" : "tun";
+      await doSetTakeover(pref);
+    }
   }
 
   async function doApplyRouting(patch) {
@@ -822,8 +852,11 @@
     const active = isPhaseActive(state.diag?.phase);
     const actions = [
       { title: active ? "断开系统级 TUN 隧道" : "开启系统级 TUN 隧道", tag: "电源", run: doTogglePower },
-      { title: "切换为：规则分流（绕过大陆）", tag: "模式", run: () => doApplyRouting({ bypass_cn: true }) },
-      { title: "切换为：全局代理", tag: "模式", run: () => doApplyRouting({ bypass_cn: false }) },
+      { title: "切换接管：TUN 虚拟网卡", tag: "接管", run: () => doSetTakeover("tun") },
+      { title: "切换接管：系统代理（WinINet）", tag: "接管", run: () => doSetTakeover("sysproxy") },
+      { title: "切换为：规则模式（绕过大陆）", tag: "分流", run: () => doApplyRouting({ routing_mode: "rule", bypass_cn: true }) },
+      { title: "切换为：全局模式", tag: "分流", run: () => doApplyRouting({ routing_mode: "global", bypass_cn: false }) },
+      { title: "切换为：直连模式", tag: "分流", run: () => doApplyRouting({ routing_mode: "direct", bypass_cn: false }) },
       { title: "自动测速并切换到最快节点", tag: "测速", run: () => doPingAll(true) },
       { title: "检测真实出口 IP 与延迟", tag: "出口", run: doProbeExit },
       { title: "执行 10MB 真实下行测速", tag: "测速", run: doSpeedTest },
@@ -991,7 +1024,25 @@
   $("btn-home-ping").addEventListener("click", () => doPingAll(false));
   $("sw-home-dns").addEventListener("click", () => doApplyRouting({ strict_dns: !state.store.routing.strict_dns }));
   $("sw-home-lock").addEventListener("click", () => doApplyRouting({ exit_lock: !state.store.routing.exit_lock }));
-  $("sw-home-rules").addEventListener("click", () => doApplyRouting({ bypass_cn: !state.store.routing.bypass_cn }));
+  $("home-rmode-seg")?.querySelectorAll("[data-rmode]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const m = b.dataset.rmode;
+      doApplyRouting({ routing_mode: m, bypass_cn: m === "rule" });
+    });
+  });
+  $("home-takeover-seg")?.querySelectorAll("[data-take]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const target = b.dataset.take;
+      const engaged = isPhaseActive(state.diag?.phase) || !!state.sysproxy?.journal_active;
+      if (engaged) {
+        doSetTakeover(target);
+      } else {
+        doSaveRouting({ takeover_mode: target }, target === "sysproxy" ? "已设为系统代理模式（拨动开关生效）" : "已设为 TUN 网卡模式（拨动开关生效）");
+      }
+    });
+  });
+  window.__TAURI__?.event?.listen?.("netd://sync", () => { bootstrap().then(pollDiag); });
+  window.__TAURI__?.event?.listen?.("netd://open-settings", () => { switchPage("settings"); });
 
   $("node-search").addEventListener("input", renderNodes);
   $("btn-nodes-fastest").addEventListener("click", () => doPingAll(true));
