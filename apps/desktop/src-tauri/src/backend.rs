@@ -783,9 +783,13 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
     if let Some(sidecar_dir) = exe_path.parent() {
         cmd.current_dir(sidecar_dir);
     }
+    let stderr_path = local_dir.join("core.stderr.log");
+    let stderr_stdio = fs::File::create(&stderr_path)
+        .map(std::process::Stdio::from)
+        .unwrap_or_else(|_| std::process::Stdio::null());
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stderr(stderr_stdio);
 
     let mut child = cmd.spawn().map_err(|e| format!("启动本地代理内核失败: {e}"))?;
     #[cfg(windows)]
@@ -802,14 +806,36 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
     #[cfg(not(windows))]
     let job: Option<netd_sidecar::JobObject> = None;
 
+    let read_core_err = || -> String {
+        fs::read(&stderr_path)
+            .ok()
+            .map(|b| {
+                let start = b.len().saturating_sub(400);
+                String::from_utf8_lossy(&b[start..])
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .rev()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            })
+            .unwrap_or_default()
+    };
+
     // 3. Verify the local core stays alive and binds the HTTP proxy port (up to 2s).
     let probe_addr = std::net::SocketAddr::from(([127, 0, 0, 1], http_port));
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     let mut ready = false;
     while std::time::Instant::now() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
+            let detail = read_core_err();
+            let extra = if detail.is_empty() { String::new() } else { format!("：{detail}") };
             return Err(format!(
-                "本地代理内核启动后立即退出（退出码 {:?}），请检查节点配置或端口 {http_port} 是否被占用",
+                "本地代理内核启动后立即退出（退出码 {:?}）{extra}",
                 status.code()
             ));
         }
@@ -822,7 +848,9 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
     if !ready {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(format!("本地代理内核未能监听 127.0.0.1:{http_port}，请检查端口占用或内核配置"));
+        let detail = read_core_err();
+        let extra = if detail.is_empty() { String::new() } else { format!("：{detail}") };
+        return Err(format!("本地代理内核未能监听 127.0.0.1:{http_port}{extra}"));
     }
 
     *guard = Some(LocalCoreHandle { child, _job: job });

@@ -26,7 +26,12 @@ impl Control {
             driver: None,
             last_error: None,
         };
-        control.recover().await?;
+        if let Err(error) = control.recover().await {
+            log::error!(
+                "initial journal recovery failed (IPC remains online for manual recovery): {error}"
+            );
+            control.last_error = Some(format!("initial recovery pending: {error}"));
+        }
         Ok(control)
     }
 
@@ -179,6 +184,19 @@ impl Control {
                 .parent()
                 .ok_or_else(|| io::Error::other("Netd configuration has no parent directory"))?
                 .to_path_buf();
+            match self.network.underlay_interface_alias(None) {
+                Ok(alias) => {
+                    let xray_cfg = protected_dir.join("sidecars").join("xray.local.json");
+                    if let Err(err) =
+                        crate::sidecar_manager::inject_xray_outbound_interface(&xray_cfg, &alias)
+                    {
+                        log::warn!("failed to bind Xray outbounds to underlay `{alias}`: {err}");
+                    }
+                }
+                Err(err) => {
+                    log::warn!("could not detect underlay interface alias before sidecar start: {err}");
+                }
+            }
             Box::new(ManagedSidecarDriver::start(protected_dir, sidecar_cfg)?)
         } else {
             Box::new(ExternalSocks5Driver)
@@ -190,6 +208,16 @@ impl Control {
             Err(error) => {
                 if let Some(driver) = self.driver.take() {
                     driver.stop();
+                }
+                if has_sidecar {
+                    if let Some(dir) = self.config.parent() {
+                        let tail = crate::sidecar_manager::read_stderr_tail(
+                            &dir.join("sidecars").join("sidecar.stderr.log"),
+                        );
+                        if !tail.is_empty() {
+                            return Err(io::Error::other(format!("{error} (sidecar: {tail})")));
+                        }
+                    }
                 }
                 return Err(error);
             }

@@ -370,6 +370,42 @@ pub fn interface_guid(luid: NET_LUID_LH) -> io::Result<String> {
     Ok(format!("{value:032x}"))
 }
 
+pub fn interface_alias(luid: NET_LUID_LH) -> io::Result<String> {
+    let mut buf = [0u16; 257];
+    // SAFETY: buf is writable storage for the NUL-terminated UTF-16 interface alias.
+    check(unsafe { ConvertInterfaceLuidToAlias(&luid, buf.as_mut_ptr(), buf.len()) })?;
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Ok(String::from_utf16_lossy(&buf[..len]))
+}
+
+pub fn interface_index_by_guid(interface: &str) -> io::Result<u32> {
+    let iface_luid = luid(interface)?;
+    let mut index = 0u32;
+    // SAFETY: iface_luid is valid and index is writable.
+    check(unsafe { ConvertInterfaceLuidToIndex(&iface_luid, &mut index) })?;
+    Ok(index)
+}
+
+pub fn underlay_interface_guid(tunnel: Option<&str>) -> io::Result<String> {
+    let v4_probe: IpAddr = "1.1.1.1".parse().unwrap();
+    if let Ok(route) = bypass_route(v4_probe, tunnel, &[]) {
+        return Ok(route.interface);
+    }
+    let v6_probe: IpAddr = "2606:4700:4700::1111".parse().unwrap();
+    Ok(bypass_route(v6_probe, tunnel, &[])?.interface)
+}
+
+pub fn underlay_interface_alias(tunnel: Option<&str>) -> io::Result<String> {
+    let guid = underlay_interface_guid(tunnel)?;
+    let iface_luid = luid(&guid)?;
+    interface_alias(iface_luid)
+}
+
+pub fn underlay_interface_index(tunnel: Option<&str>) -> io::Result<u32> {
+    let guid = underlay_interface_guid(tunnel)?;
+    interface_index_by_guid(&guid)
+}
+
 fn interface_row(luid: NET_LUID_LH, family: ADDRESS_FAMILY) -> io::Result<MIB_IPINTERFACE_ROW> {
     let mut row = MIB_IPINTERFACE_ROW {
         Family: family,

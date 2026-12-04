@@ -92,32 +92,44 @@ pub struct SidecarSupervisor {
     config: SidecarConfig,
     manifest_name: String,
     process: SidecarProcess,
+    stderr_log: PathBuf,
     restart_times: VecDeque<Instant>,
+    next_restart_at: Option<Instant>,
     total_restarts: u32,
 }
 
 impl SidecarSupervisor {
     pub fn start(protected_dir: PathBuf, config: SidecarConfig) -> io::Result<Self> {
         config.validate()?;
-        let (manifest_name, process) = spawn_verified(&protected_dir, &config)?;
+        let stderr_log = protected_dir.join("sidecars").join("sidecar.stderr.log");
+        let (manifest_name, process) = spawn_verified(&protected_dir, &config, &stderr_log)?;
         Ok(Self {
             protected_dir,
             config,
             manifest_name,
             process,
+            stderr_log,
             restart_times: VecDeque::new(),
+            next_restart_at: None,
             total_restarts: 0,
         })
     }
 
     /// Checks whether the sidecar is still alive. If it exited unexpectedly,
-    /// re-verifies its SHA-256 and restarts it within the configured budget
-    /// without disturbing the active Wintun tunnel.
+    /// captures its stderr tail, applies exponential backoff, re-verifies its
+    /// SHA-256 and restarts it within the configured budget without disturbing
+    /// the active Wintun tunnel.
     pub fn maintain(&mut self) -> io::Result<()> {
         if self.process.is_running()? {
+            self.next_restart_at = None;
             return Ok(());
         }
         let now = Instant::now();
+        if let Some(due) = self.next_restart_at {
+            if now < due {
+                return Ok(());
+            }
+        }
         while self
             .restart_times
             .front()
@@ -125,21 +137,40 @@ impl SidecarSupervisor {
         {
             self.restart_times.pop_front();
         }
-        if self.restart_times.len() as u32 >= self.config.max_restarts {
+        let recent_count = self.restart_times.len() as u32;
+        if recent_count >= self.config.max_restarts {
+            let tail = read_stderr_tail(&self.stderr_log);
+            let detail = if tail.is_empty() {
+                String::new()
+            } else {
+                format!(": {tail}")
+            };
             return Err(io::Error::other(format!(
-                "sidecar exceeded {} restarts within 60s",
+                "sidecar exceeded {} restarts within 60s{detail}",
                 self.config.max_restarts
             )));
         }
-        log::warn!(
-            "sidecar process {} exited unexpectedly; restarting in place",
-            self.process.pid()
-        );
-        let (manifest_name, process) = spawn_verified(&self.protected_dir, &self.config)?;
+        let tail = read_stderr_tail(&self.stderr_log);
+        if tail.is_empty() {
+            log::warn!(
+                "sidecar process {} exited unexpectedly; restarting in place",
+                self.process.pid()
+            );
+        } else {
+            log::error!(
+                "sidecar process {} exited unexpectedly (stderr: {tail}); restarting in place",
+                self.process.pid()
+            );
+        }
+        let _ = self.process.terminate();
+        let (manifest_name, process) =
+            spawn_verified(&self.protected_dir, &self.config, &self.stderr_log)?;
         self.manifest_name = manifest_name;
         self.process = process;
         self.restart_times.push_back(now);
         self.total_restarts = self.total_restarts.saturating_add(1);
+        let backoff_secs = 1u64 << recent_count.min(4);
+        self.next_restart_at = Some(now + Duration::from_secs(backoff_secs));
         Ok(())
     }
 
@@ -156,9 +187,80 @@ impl SidecarSupervisor {
     }
 }
 
+pub fn read_stderr_tail(path: &Path) -> String {
+    let Ok(bytes) = std::fs::read(path) else {
+        return String::new();
+    };
+    let start = bytes.len().saturating_sub(512);
+    String::from_utf8_lossy(&bytes[start..])
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .rev()
+        .take(3)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+/// Injects `streamSettings.sockopt.interface = <iface_alias>` into all non-blackhole
+/// outbounds of an Xray JSON config so outbound connections (including `freedom` direct
+/// rules) bind to the physical underlay interface via `IP_UNICAST_IF` / `IPV6_UNICAST_IF`
+/// and never loop back into the Wintun `/1` routes.
+pub fn inject_xray_outbound_interface(cfg_path: &Path, iface_alias: &str) -> io::Result<bool> {
+    let trimmed = iface_alias.trim();
+    if trimmed.is_empty() || !cfg_path.exists() {
+        return Ok(false);
+    }
+    let raw = std::fs::read_to_string(cfg_path)?;
+    let mut doc: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    };
+    let Some(outbounds) = doc.get_mut("outbounds").and_then(serde_json::Value::as_array_mut) else {
+        // Non-Xray sidecar configs (e.g. Hysteria2) have no `outbounds` array.
+        return Ok(false);
+    };
+    let mut modified = false;
+    for ob in outbounds {
+        let Some(map) = ob.as_object_mut() else {
+            continue;
+        };
+        if map
+            .get("protocol")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|p| p.eq_ignore_ascii_case("blackhole"))
+        {
+            continue;
+        }
+        let stream = map
+            .entry("streamSettings")
+            .or_insert_with(|| serde_json::json!({}));
+        if let Some(stream_obj) = stream.as_object_mut() {
+            let sockopt = stream_obj
+                .entry("sockopt")
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(sockopt_obj) = sockopt.as_object_mut() {
+                sockopt_obj.insert("interface".to_owned(), serde_json::json!(trimmed));
+                modified = true;
+            }
+        }
+    }
+    if modified {
+        let rendered = serde_json::to_string_pretty(&doc).map_err(io::Error::other)?;
+        let tmp = cfg_path.with_extension("json.ifbind.tmp");
+        std::fs::write(&tmp, rendered)?;
+        std::fs::rename(&tmp, cfg_path)?;
+    }
+    Ok(modified)
+}
+
 fn spawn_verified(
     protected_dir: &Path,
     config: &SidecarConfig,
+    stderr_log: &Path,
 ) -> io::Result<(String, SidecarProcess)> {
     let manifest_path = protected_dir.join(&config.manifest);
     let manifest = SidecarManifest::read(&manifest_path)?;
@@ -173,6 +275,7 @@ fn spawn_verified(
         &SpawnConfig {
             args: config.args.clone(),
             working_dir,
+            stderr_log: Some(stderr_log.to_path_buf()),
         },
     )?;
     Ok((manifest.name, process))
@@ -181,6 +284,7 @@ fn spawn_verified(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
 
     #[test]
     fn rejects_manifest_traversal_and_invalid_bypass_ips() {
@@ -242,5 +346,29 @@ mod tests {
             max_restarts: 5,
         };
         assert!(valid_ipc.validate_for_ipc(Path::new(r"C:\ProgramData\Netd")).is_ok());
+    }
+
+    #[test]
+    fn injects_physical_interface_into_xray_outbounds_skipping_blackhole() {
+        let dir = tempdir().unwrap();
+        let cfg = dir.path().join("xray.local.json");
+        std::fs::write(
+            &cfg,
+            r#"{
+              "outbounds": [
+                { "tag": "proxy", "protocol": "vless", "streamSettings": { "network": "tcp" } },
+                { "tag": "direct", "protocol": "freedom" },
+                { "tag": "block", "protocol": "blackhole" }
+              ]
+            }"#,
+        )
+        .unwrap();
+        assert!(inject_xray_outbound_interface(&cfg, "Wi-Fi").unwrap());
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(parsed["outbounds"][0]["streamSettings"]["sockopt"]["interface"], "Wi-Fi");
+        assert_eq!(parsed["outbounds"][0]["streamSettings"]["network"], "tcp");
+        assert_eq!(parsed["outbounds"][1]["streamSettings"]["sockopt"]["interface"], "Wi-Fi");
+        assert!(parsed["outbounds"][2].get("streamSettings").is_none());
     }
 }

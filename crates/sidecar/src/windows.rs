@@ -6,12 +6,16 @@ use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::{
-    Foundation::{HANDLE, WAIT_FAILED, WAIT_TIMEOUT},
+    Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_TIMEOUT},
     Security::{
         CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE,
-        SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
-        TOKEN_ADJUST_PRIVILEGES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL,
-        TOKEN_QUERY, TokenIntegrityLevel, WinLowLabelSid,
+        SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SetTokenInformation,
+        TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+        TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel, WinLowLabelSid,
+    },
+    Storage::FileSystem::{
+        CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
     },
     System::{
         JobObjects::{
@@ -22,8 +26,8 @@ use windows_sys::Win32::{
         SystemServices::SE_GROUP_INTEGRITY,
         Threading::{
             CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessAsUserW, GetCurrentProcess,
-            OpenProcessToken, PROCESS_INFORMATION, ResumeThread, STARTUPINFOW, TerminateProcess,
-            WaitForSingleObject,
+            OpenProcessToken, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
+            STARTUPINFOW, TerminateProcess, WaitForSingleObject,
         },
     },
 };
@@ -33,6 +37,7 @@ use crate::VerifiedBinary;
 pub struct SpawnConfig {
     pub args: Vec<String>,
     pub working_dir: PathBuf,
+    pub stderr_log: Option<PathBuf>,
 }
 
 /// Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
@@ -105,13 +110,27 @@ impl SidecarProcess {
         let mut cmd_line = build_command_line(&binary.path, &config.args);
         let work_dir = wide(config.working_dir.as_os_str());
 
-        let startup = STARTUPINFOW {
+        let stderr_handle = match config.stderr_log.as_deref() {
+            Some(path) => open_inheritable_log(path).ok(),
+            None => None,
+        };
+
+        let mut startup = STARTUPINFOW {
             cb: size_of::<STARTUPINFOW>() as u32,
             ..Default::default()
         };
+        let inherit_handles = if let Some(ref h) = stderr_handle {
+            startup.dwFlags = STARTF_USESTDHANDLES;
+            startup.hStdInput = INVALID_HANDLE_VALUE;
+            startup.hStdOutput = h.as_raw_handle();
+            startup.hStdError = h.as_raw_handle();
+            1
+        } else {
+            0
+        };
         let mut proc_info = PROCESS_INFORMATION::default();
 
-        // SAFETY: all wide strings are NUL-terminated and remain alive across the call.
+        // SAFETY: all wide strings and optional inherited handles remain alive across the call.
         let ok = unsafe {
             CreateProcessAsUserW(
                 token.as_raw_handle(),
@@ -119,7 +138,7 @@ impl SidecarProcess {
                 cmd_line.as_mut_ptr(),
                 null(),
                 null(),
-                0,
+                inherit_handles,
                 CREATE_SUSPENDED | CREATE_NO_WINDOW,
                 null(),
                 work_dir.as_ptr(),
@@ -127,6 +146,7 @@ impl SidecarProcess {
                 &mut proc_info,
             )
         };
+        drop(stderr_handle);
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -170,8 +190,38 @@ impl SidecarProcess {
     }
 
     pub fn terminate(&self) -> io::Result<()> {
-        self.job.terminate(0)
+        let res = self.job.terminate(0);
+        // Wait briefly so the OS tears down sockets/ports before any immediate respawn.
+        // SAFETY: process handle is valid.
+        unsafe { WaitForSingleObject(self.process.as_raw_handle(), 1500) };
+        res
     }
+}
+
+fn open_inheritable_log(path: &std::path::Path) -> io::Result<OwnedHandle> {
+    let wpath = wide(path.as_os_str());
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: null_mut(),
+        bInheritHandle: 1,
+    };
+    // SAFETY: wpath is NUL-terminated and sa is properly initialized.
+    let raw = unsafe {
+        CreateFileW(
+            wpath.as_ptr(),
+            FILE_GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            &sa,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: CreateFileW returned a valid newly opened file handle.
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
 }
 
 impl Drop for SidecarProcess {

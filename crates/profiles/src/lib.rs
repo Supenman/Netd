@@ -650,6 +650,10 @@ pub fn render_node_configs_with_nodes(
                     });
                 }
             }
+            let acl_inline = build_hysteria2_acl(opts);
+            if !acl_inline.is_empty() {
+                hy["acl"] = json!({ "inline": acl_inline });
+            }
             let hy_json = serde_json::to_string_pretty(&hy).map_err(io::Error::other)?;
             let mut toml = format!(
                 "upstream = \"127.0.0.1:{}\"\ndns_server = \"{}\"\nstrict_dns = {}\nexit_lock = {}\nauto_bypass_lan = {}\n",
@@ -679,6 +683,122 @@ pub fn render_node_configs_with_nodes(
             })
         }
     }
+}
+
+fn format_hy2_domain_matcher(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with("geosite:") || s.starts_with("regexp:") || s.starts_with("keyword:") {
+        return None;
+    }
+    if let Some(full) = s.strip_prefix("full:") {
+        Some(full.trim().to_owned())
+    } else if let Some(dom) = s.strip_prefix("domain:") {
+        Some(format!("suffix:{}", dom.trim()))
+    } else {
+        Some(format!("suffix:{s}"))
+    }
+}
+
+fn build_hysteria2_acl(opts: &RenderOptions) -> Vec<String> {
+    let mut lines = Vec::new();
+    if opts.route_mode == RouteMode::Direct {
+        // Exit-locked groups still route through Hysteria2 or reject even in Direct mode.
+        for g in &opts.route_groups {
+            if !g.enabled || !g.exit_lock {
+                continue;
+            }
+            let act = match g.action {
+                GroupAction::Block => "reject",
+                GroupAction::Direct => "direct",
+                _ => "proxy",
+            };
+            for d in &g.domains {
+                if let Some(m) = format_hy2_domain_matcher(d) {
+                    lines.push(format!("{act}({m})"));
+                }
+            }
+            for ip in &g.ips {
+                let ip = ip.trim();
+                if !ip.is_empty() {
+                    lines.push(format!("{act}({ip})"));
+                }
+            }
+        }
+        lines.push("direct(all)".to_owned());
+        return lines;
+    }
+
+    for ip in &opts.block_ips {
+        if !ip.trim().is_empty() {
+            lines.push(format!("reject({})", ip.trim()));
+        }
+    }
+    for d in &opts.block_domains {
+        if let Some(m) = format_hy2_domain_matcher(d) {
+            lines.push(format!("reject({m})"));
+        }
+    }
+    for ip in &opts.proxy_ips {
+        if !ip.trim().is_empty() {
+            lines.push(format!("proxy({})", ip.trim()));
+        }
+    }
+    for d in &opts.proxy_domains {
+        if let Some(m) = format_hy2_domain_matcher(d) {
+            lines.push(format!("proxy({m})"));
+        }
+    }
+    for ip in &opts.direct_ips {
+        if !ip.trim().is_empty() {
+            lines.push(format!("direct({})", ip.trim()));
+        }
+    }
+    for d in &opts.direct_domains {
+        if let Some(m) = format_hy2_domain_matcher(d) {
+            lines.push(format!("direct({m})"));
+        }
+    }
+    for g in &opts.route_groups {
+        if !g.enabled {
+            continue;
+        }
+        let act = match g.action {
+            GroupAction::Block => "reject",
+            GroupAction::Direct => "direct",
+            _ => "proxy",
+        };
+        for d in &g.domains {
+            if let Some(m) = format_hy2_domain_matcher(d) {
+                lines.push(format!("{act}({m})"));
+            }
+        }
+        for ip in &g.ips {
+            if !ip.trim().is_empty() {
+                lines.push(format!("{act}({})", ip.trim()));
+            }
+        }
+    }
+    // Always keep LAN / private / Tailscale developer networks direct.
+    for cidr in [
+        "127.0.0.0/8",
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "::1/128",
+        "fc00::/7",
+        "fe80::/10",
+    ] {
+        lines.push(format!("direct({cidr})"));
+    }
+    for suffix in ["local", "lan", "localhost", "internal", "ts.net"] {
+        lines.push(format!("direct(suffix:{suffix})"));
+    }
+    if opts.route_mode == RouteMode::BypassCn {
+        lines.push("direct(suffix:cn)".to_owned());
+    }
+    lines
 }
 
 fn resolve_host_bypass_ips(host: &str, port: u16) -> Vec<IpAddr> {
@@ -1568,24 +1688,61 @@ impl WebDavConfig {
     }
 }
 
+fn curl_quote_config_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' | '\n' => {}
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn webdav_staging_dir() -> io::Result<PathBuf> {
+    let base = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir);
+    let dir = base.join("Netd").join("tmp");
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
 pub fn webdav_upload_json(cfg: &WebDavConfig, json_body: &str) -> io::Result<String> {
+    use std::io::Write;
+    use std::process::Stdio;
+
     let remote = cfg.remote_backup_url()?;
-    let tmp_dir = env::temp_dir();
-    let tmp_file = tmp_dir.join(format!("netd-webdav-upload-{}.json", std::process::id()));
+    let tmp_dir = webdav_staging_dir()?;
+    let tmp_file = tmp_dir.join(format!("webdav-upload-{}.json", std::process::id()));
     fs::write(&tmp_file, json_body)?;
     let auth = format!("{}:{}", cfg.username.trim(), cfg.password);
-    let output = hidden_command("curl.exe")
+    let curl_cfg = format!("user = {}\n", curl_quote_config_value(&auth));
+    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let mut child = hidden_command(curl)
         .args([
             "-fsSL",
             "--max-time",
             "15",
-            "-u",
-            &auth,
+            "-K",
+            "-",
             "-T",
             &tmp_file.to_string_lossy(),
+            "--",
             &remote,
         ])
-        .output();
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(curl_cfg.as_bytes());
+    }
+    let output = child.wait_with_output();
     let _ = fs::remove_file(&tmp_file);
     let out = output?;
     if !out.status.success() {
@@ -1598,11 +1755,23 @@ pub fn webdav_upload_json(cfg: &WebDavConfig, json_body: &str) -> io::Result<Str
 }
 
 pub fn webdav_download_json(cfg: &WebDavConfig) -> io::Result<String> {
+    use std::io::Write;
+    use std::process::Stdio;
+
     let remote = cfg.remote_backup_url()?;
     let auth = format!("{}:{}", cfg.username.trim(), cfg.password);
-    let out = hidden_command("curl.exe")
-        .args(["-fsSL", "--max-time", "15", "-u", &auth, &remote])
-        .output()?;
+    let curl_cfg = format!("user = {}\n", curl_quote_config_value(&auth));
+    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let mut child = hidden_command(curl)
+        .args(["-fsSL", "--max-time", "15", "-K", "-", "--", &remote])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(curl_cfg.as_bytes());
+    }
+    let out = child.wait_with_output()?;
     if !out.status.success() {
         return Err(io::Error::other(format!(
             "WebDAV 下载失败: {}",

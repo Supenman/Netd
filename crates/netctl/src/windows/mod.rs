@@ -171,6 +171,14 @@ impl WindowsNetwork {
         Ok(ip::bypass_route(destination, None, &[])?.interface)
     }
 
+    pub fn underlay_interface_alias(&self, tunnel: Option<&str>) -> io::Result<String> {
+        ip::underlay_interface_alias(tunnel)
+    }
+
+    pub fn underlay_interface_index(&self, tunnel: Option<&str>) -> io::Result<u32> {
+        ip::underlay_interface_index(tunnel)
+    }
+
     pub fn apply_route(
         &mut self,
         journal: &mut Journal,
