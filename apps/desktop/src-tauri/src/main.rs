@@ -3,7 +3,7 @@
 mod backend;
 
 use netd_profiles::{
-    ExitProbeResult, PingResult, ProfileStore, RoutingPreferences, SpeedTestResult, WebDavConfig,
+    ExitProbeResult, NodeProfile, PingResult, ProfileStore, RoutingPreferences, SpeedTestResult, WebDavConfig,
 };
 use netd_protocol::{ConnectionEntry, Diagnostics, LogEntry, Phase};
 use serde::Serialize;
@@ -220,6 +220,46 @@ async fn import_text(text: String) -> Result<ProfileStore, String> {
 #[tauri::command]
 async fn remove_subscription(id: String) -> Result<ProfileStore, String> {
     tokio::task::spawn_blocking(move || backend::remove_subscription(id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn update_subscription(id: String, name: String, url: String) -> Result<ProfileStore, String> {
+    tokio::task::spawn_blocking(move || backend::update_subscription(id, name, url))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn refresh_one_subscription(id: String) -> Result<backend::ImportOutcome, String> {
+    tokio::task::spawn_blocking(move || backend::refresh_one_subscription(id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn import_url_report(url: String) -> Result<backend::ImportOutcome, String> {
+    tokio::task::spawn_blocking(move || backend::import_url_report(url))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn import_text_report(text: String) -> Result<backend::ImportOutcome, String> {
+    tokio::task::spawn_blocking(move || backend::import_text_report(text))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn update_node(node: NodeProfile, routing: RoutingPreferences) -> Result<ProfileStore, String> {
+    backend::update_node_now(node, routing).await
+}
+
+#[tauri::command]
+async fn remove_nodes_bulk(ids: Vec<String>) -> Result<ProfileStore, String> {
+    tokio::task::spawn_blocking(move || backend::remove_nodes_bulk(ids))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -515,6 +555,12 @@ fn main() {
             import_url,
             import_text,
             remove_subscription,
+            update_subscription,
+            refresh_one_subscription,
+            import_url_report,
+            import_text_report,
+            update_node,
+            remove_nodes_bulk,
             refresh_subs,
             probe_exit,
             run_speed_test,

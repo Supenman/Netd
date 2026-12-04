@@ -75,6 +75,28 @@ pub enum NodeKind {
         method: String,
         password: String,
     },
+    Http {
+        #[serde(default)]
+        username: Option<String>,
+        #[serde(default)]
+        password: Option<String>,
+        #[serde(default)]
+        tls: bool,
+        #[serde(default)]
+        sni: Option<String>,
+        #[serde(default)]
+        allow_insecure: bool,
+    },
+    WireGuard {
+        secret_key: String,
+        public_key: String,
+        #[serde(default)]
+        local_address: Option<String>,
+        #[serde(default)]
+        mtu: Option<u16>,
+        #[serde(default)]
+        reserved: Option<Vec<u8>>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -91,6 +113,59 @@ pub struct NodeProfile {
 
 /// Parses either a newline-separated list of proxy URIs or a Base64-encoded
 /// subscription payload into structured `NodeProfile` entries.
+pub fn parse_subscription_with_report(input: &str) -> io::Result<(Vec<NodeProfile>, Vec<String>)> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "subscription text is empty"));
+    }
+    let mut skipped = Vec::new();
+    let mut nodes = Vec::new();
+    if trimmed.contains("proxies:") {
+        let (yaml_nodes, yaml_skipped) = parse_clash_yaml_proxies_with_report(trimmed);
+        nodes.extend(yaml_nodes);
+        skipped.extend(yaml_skipped);
+    }
+    if nodes.is_empty() {
+        let decoded = decode_base64_utf8(trimmed).unwrap_or_else(|_| trimmed.to_owned());
+        if decoded.contains("proxies:") {
+            let (yaml_nodes, yaml_skipped) = parse_clash_yaml_proxies_with_report(&decoded);
+            nodes.extend(yaml_nodes);
+            skipped.extend(yaml_skipped);
+        }
+        if nodes.is_empty() {
+            for line in decoded.lines() {
+                let l = line.trim();
+                if l.is_empty() || l.starts_with('#') {
+                    continue;
+                }
+                if let Some((scheme, _)) = l.split_once("://") {
+                    let s = scheme.to_ascii_lowercase();
+                    if matches!(s.as_str(), "hysteria2" | "hy2" | "hysteria" | "tuic" | "anytls") {
+                        if !skipped.iter().any(|x| x == &s) {
+                            skipped.push(s);
+                        }
+                        continue;
+                    }
+                }
+                if let Ok(n) = parse_node_uri(l) {
+                    nodes.push(n);
+                }
+            }
+        }
+    }
+    skipped.sort();
+    skipped.dedup();
+    if nodes.is_empty() {
+        let msg = if skipped.is_empty() {
+            "未识别到可导入的代理节点（支持 Clash YAML / Base64 / VLESS / VMess / Trojan / SS / HTTP / WireGuard / SOCKS5）".to_owned()
+        } else {
+            format!("未找到 Xray 可用节点（检测到暂不支持协议：{}）", skipped.join(", "))
+        };
+        return Err(io::Error::new(ErrorKind::InvalidData, msg));
+    }
+    Ok((nodes, skipped))
+}
+
 pub fn parse_subscription_text(input: &str) -> io::Result<Vec<NodeProfile>> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -152,6 +227,8 @@ pub fn parse_node_uri(uri: &str) -> io::Result<NodeProfile> {
         "vmess" => parse_vmess(body, fragment),
         "trojan" => parse_trojan(body, fragment),
         "ss" => parse_shadowsocks(body, fragment),
+        "http" => parse_http(body, fragment, false),
+        "https" => parse_http(body, fragment, true),
         _ => Err(io::Error::new(
             ErrorKind::Unsupported,
             format!("unsupported proxy scheme: {scheme}"),
@@ -187,6 +264,36 @@ fn is_truthy(val: Option<&String>) -> bool {
     val.is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
+fn parse_http(body: &str, fragment: String, tls: bool) -> io::Result<NodeProfile> {
+    let (auth, host_port) = match body.rsplit_once('@') {
+        Some((a, hp)) => (Some(a), hp),
+        None => (None, body),
+    };
+    let (host, port) = split_host_port(host_port.split('/').next().unwrap_or(host_port))?;
+    let (username, password) = match auth {
+        Some(a) => match a.split_once(':') {
+            Some((u, p)) => (Some(percent_decode(u)), Some(percent_decode(p))),
+            None => (Some(percent_decode(a)), None),
+        },
+        None => (None, None),
+    };
+    let name = if fragment.is_empty() { format!("{host}:{port}") } else { fragment };
+    Ok(NodeProfile {
+        id: make_id_unique("http", &host, port, &name),
+        name,
+        host: host.clone(),
+        port,
+        source_id: None,
+        kind: NodeKind::Http {
+            username,
+            password,
+            tls,
+            sni: if tls { Some(host) } else { None },
+            allow_insecure: false,
+        },
+    })
+}
+
 fn parse_vless(body: &str, fragment: String) -> io::Result<NodeProfile> {
     let (main, query) = split_query(body);
     let (uuid, hostport) = main
@@ -207,7 +314,7 @@ fn parse_vless(body: &str, fragment: String) -> io::Result<NodeProfile> {
         }
     });
     Ok(NodeProfile {
-        id: make_id("vless", &host, port),
+        id: make_id_unique("vless", &host, port, &name),
         name,
         host,
         port,
@@ -268,7 +375,7 @@ fn parse_vmess(body: &str, fragment: String) -> io::Result<NodeProfile> {
     let ws_path = if network.as_deref() == Some("ws") { path_val } else { None };
     let name = fallback_name(get_str("ps").unwrap_or(fragment), &host, port);
     Ok(NodeProfile {
-        id: make_id("vmess", &host, port),
+        id: make_id_unique("vmess", &host, port, &name),
         name,
         host,
         port,
@@ -301,7 +408,7 @@ fn parse_trojan(body: &str, fragment: String) -> io::Result<NodeProfile> {
     let params = parse_query_params(query);
     let name = fallback_name(fragment, &host, port);
     Ok(NodeProfile {
-        id: make_id("trojan", &host, port),
+        id: make_id_unique("trojan", &host, port, &name),
         name,
         host,
         port,
@@ -340,7 +447,7 @@ fn parse_shadowsocks(body: &str, fragment: String) -> io::Result<NodeProfile> {
     let (host, port) = split_host_port(&hostport)?;
     let name = fallback_name(fragment, &host, port);
     Ok(NodeProfile {
-        id: make_id("ss", &host, port),
+        id: make_id_unique("ss", &host, port, &name),
         name,
         host,
         port,
@@ -409,6 +516,15 @@ fn fallback_name(fragment: String, host: &str, port: u16) -> String {
     } else {
         fragment.trim().to_owned()
     }
+}
+
+fn make_id_unique(protocol: &str, host: &str, port: u16, discriminator: &str) -> String {
+    let mut h: u32 = 2166136261;
+    for b in discriminator.as_bytes() {
+        h ^= u32::from(*b);
+        h = h.wrapping_mul(16777619);
+    }
+    format!("{}-{}-{}-{:08x}", protocol, host.replace(':', "_"), port, h)
 }
 
 fn make_id(prefix: &str, host: &str, port: u16) -> String {
@@ -500,15 +616,26 @@ fn looks_like_clash_yaml(text: &str) -> bool {
 /// Lightweight parser for standard Clash / mihomo YAML `proxies:` blocks
 /// (supports both flow-style `- {name: ..., type: ss, ...}` and block-style items).
 fn parse_clash_yaml_proxies(text: &str) -> Vec<NodeProfile> {
+    parse_clash_yaml_proxies_with_report(text).0
+}
+
+fn parse_clash_yaml_proxies_with_report(text: &str) -> (Vec<NodeProfile>, Vec<String>) {
     let mut in_proxies = false;
     let mut nodes = Vec::new();
+    let mut skipped = Vec::new();
     let mut current: Option<std::collections::HashMap<String, String>> = None;
 
     let flush = |cur: &mut Option<std::collections::HashMap<String, String>>,
-                 out: &mut Vec<NodeProfile>| {
+                 out: &mut Vec<NodeProfile>,
+                 skip: &mut Vec<String>| {
         if let Some(map) = cur.take() {
             if let Some(node) = map_to_node(&map) {
                 out.push(node);
+            } else if let Some(t) = map.get("type") {
+                let tl = t.to_ascii_lowercase();
+                if !tl.is_empty() && !skip.iter().any(|x| x == &tl) {
+                    skip.push(tl);
+                }
             }
         }
     };
@@ -523,7 +650,7 @@ fn parse_clash_yaml_proxies(text: &str) -> Vec<NodeProfile> {
                 in_proxies = true;
                 continue;
             } else if in_proxies {
-                flush(&mut current, &mut nodes);
+                flush(&mut current, &mut nodes, &mut skipped);
                 break;
             }
         }
@@ -532,13 +659,18 @@ fn parse_clash_yaml_proxies(text: &str) -> Vec<NodeProfile> {
         }
 
         if let Some(rest) = trimmed.strip_prefix("- ") {
-            flush(&mut current, &mut nodes);
+            flush(&mut current, &mut nodes, &mut skipped);
             let rest = rest.trim();
             if rest.starts_with('{') && rest.ends_with('}') {
                 let inner = &rest[1..rest.len() - 1];
                 let map = parse_flow_map(inner);
                 if let Some(node) = map_to_node(&map) {
                     nodes.push(node);
+                } else if let Some(t) = map.get("type") {
+                    let tl = t.to_ascii_lowercase();
+                    if !tl.is_empty() && !skipped.iter().any(|x| x == &tl) {
+                        skipped.push(tl);
+                    }
                 }
             } else {
                 let mut map = std::collections::HashMap::new();
@@ -551,8 +683,8 @@ fn parse_clash_yaml_proxies(text: &str) -> Vec<NodeProfile> {
             insert_kv_or_nested(map, trimmed);
         }
     }
-    flush(&mut current, &mut nodes);
-    nodes
+    flush(&mut current, &mut nodes, &mut skipped);
+    (nodes, skipped)
 }
 
 fn parse_flow_map(inner: &str) -> std::collections::HashMap<String, String> {
@@ -630,9 +762,28 @@ fn map_to_node(map: &std::collections::HashMap<String, String>) -> Option<NodePr
             username: map.get("username").cloned(),
             password: map.get("password").cloned(),
         },
-        "ss" => NodeKind::Shadowsocks {
+        "ss" | "shadowsocks" => NodeKind::Shadowsocks {
             method: map.get("cipher")?.clone(),
             password: map.get("password")?.clone(),
+        },
+        "http" | "https" => NodeKind::Http {
+            username: map.get("username").cloned(),
+            password: map.get("password").cloned(),
+            tls: kind_str == "https" || is_truthy(map.get("tls")),
+            sni: map.get("sni").or_else(|| map.get("servername")).cloned(),
+            allow_insecure: is_truthy(map.get("skip-cert-verify")),
+        },
+        "wireguard" | "wg" => NodeKind::WireGuard {
+            secret_key: map.get("private-key")?.clone(),
+            public_key: map.get("public-key")?.clone(),
+            local_address: map.get("ip").cloned(),
+            mtu: map.get("mtu").and_then(|v| v.parse().ok()),
+            reserved: map.get("reserved").map(|s| {
+                s.trim_matches(|c| c == '[' || c == ']')
+                    .split(',')
+                    .filter_map(|x| x.trim().parse::<u8>().ok())
+                    .collect()
+            }),
         },
         "trojan" => NodeKind::Trojan {
             password: map.get("password")?.clone(),
@@ -689,7 +840,7 @@ fn map_to_node(map: &std::collections::HashMap<String, String>) -> Option<NodePr
         _ => return None,
     };
     Some(NodeProfile {
-        id: make_id(&kind_str, &host, port),
+        id: make_id_unique(&kind_str, &host, port, &name),
         name,
         host,
         port,

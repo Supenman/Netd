@@ -833,3 +833,16 @@ html, body {
 }
 .cmd-item:hover { background: var(--surface-high); }
 .cmd-tag { font-size: 11px; padding: 2px 8px; border-radius: 99px; background: var(--recessed); color: var(--text-muted); }
+
+.edit-modal { width: 580px; max-height: 82vh; display: flex; flex-direction: column; }
+.modal-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 18px; border-bottom: 1px solid var(--hairline); }
+.modal-head h3 { font-size: 15px; font-weight: 700; }
+.modal-body { padding: 16px 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+.modal-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 6px; padding-top: 12px; border-top: 1px solid var(--hairline); }
+.field-row { display: flex; flex-direction: column; gap: 5px; flex: 1; }
+.field-row label { font-size: 12px; font-weight: 600; color: var(--text-sec); }
+.field-row input { height: 34px; border-radius: 10px; border: 1px solid var(--hairline); background: var(--recessed); color: var(--text); padding: 0 12px; font-size: 12.5px; outline: none; }
+.field-row input:focus { border-color: var(--jade); }
+.field-2col { display: flex; gap: 10px; }
+.sub-edit-card { padding: 12px 14px; border-radius: 12px; background: var(--bg); border: 1px solid var(--hairline); display: flex; flex-direction: column; gap: 8px; }
+.sub-edit-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }

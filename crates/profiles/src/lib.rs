@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::net::TcpStream;
 
-pub use parser::{NodeKind, NodeProfile, parse_node_uri, parse_subscription_text};
+pub use parser::{NodeKind, NodeProfile, parse_node_uri, parse_subscription_text, parse_subscription_with_report};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 pub struct SubscriptionTraffic {
@@ -280,6 +280,50 @@ impl ProfileStore {
         self.subscriptions.len() != before
     }
 
+    pub fn update_subscription(&mut self, id: &str, name: &str, url: &str) -> io::Result<SubscriptionSource> {
+        let trimmed_url = url.trim();
+        if !(trimmed_url.starts_with("https://") || trimmed_url.starts_with("http://")) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "订阅链接必须以 https:// 或 http:// 开头",
+            ));
+        }
+        let sub = self
+            .subscriptions
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "未找到该订阅源"))?;
+        if !name.trim().is_empty() {
+            sub.name = name.trim().to_owned();
+        }
+        sub.url = trimmed_url.to_owned();
+        Ok(sub.clone())
+    }
+
+    pub fn update_node(&mut self, updated: NodeProfile) -> io::Result<()> {
+        let target = self
+            .nodes
+            .iter_mut()
+            .find(|n| n.id == updated.id)
+            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "未找到该节点"))?;
+        *target = updated;
+        Ok(())
+    }
+
+    pub fn remove_nodes_by_ids(&mut self, ids: &[String]) -> usize {
+        let before = self.nodes.len();
+        self.nodes.retain(|n| !ids.iter().any(|id| id == &n.id));
+        self.pinned_ids.retain(|p| !ids.iter().any(|id| id == p));
+        if self
+            .active_id
+            .as_deref()
+            .is_some_and(|aid| !self.nodes.iter().any(|n| n.id == aid))
+        {
+            self.active_id = self.nodes.first().map(|n| n.id.clone());
+        }
+        before.saturating_sub(self.nodes.len())
+    }
+
     pub fn export_json_pretty(&self) -> io::Result<String> {
         serde_json::to_string_pretty(self).map_err(io::Error::other)
     }
@@ -366,7 +410,9 @@ pub fn render_node_configs(node: &NodeProfile, opts: &RenderOptions) -> io::Resu
                 xray_json: None,
             })
         }
-        NodeKind::Vless { .. } | NodeKind::Vmess { .. } | NodeKind::Trojan { .. } | NodeKind::Shadowsocks { .. } => {
+        NodeKind::Vless { .. } | NodeKind::Vmess { .. } | NodeKind::Trojan { .. } | NodeKind::Shadowsocks { .. }
+        | NodeKind::Http { .. }
+        | NodeKind::WireGuard { .. } => {
             let xray_json = serde_json::to_string_pretty(&build_xray_config(node, opts))
                 .map_err(io::Error::other)?;
             let mut toml = format!(
@@ -582,6 +628,46 @@ fn build_xray_config(node: &NodeProfile, opts: &RenderOptions) -> serde_json::Va
                 "servers": [{ "address": node.host, "port": node.port, "method": method, "password": password }]
             }
         }),
+        NodeKind::Http { username, password, tls, sni, allow_insecure } => {
+            let mut srv = json!({ "address": node.host, "port": node.port });
+            if let Some(u) = username {
+                srv["users"] = json!([{ "user": u, "pass": password.as_deref().unwrap_or("") }]);
+            }
+            let mut out = json!({
+                "tag": "proxy",
+                "protocol": "http",
+                "settings": { "servers": [srv] }
+            });
+            if *tls {
+                out["streamSettings"] = build_stream_settings(
+                    &node.host, Some("tcp"), Some("tls"), sni.as_deref(),
+                    None, None, None, None, None, None, None, *allow_insecure,
+                );
+            }
+            out
+        }
+        NodeKind::WireGuard { secret_key, public_key, local_address, mtu, reserved } => {
+            let addr = local_address.as_deref().unwrap_or("172.16.0.2/32");
+            let mut settings = json!({
+                "secretKey": secret_key,
+                "address": [addr],
+                "peers": [{
+                    "publicKey": public_key,
+                    "endpoint": format!("{}:{}", node.host, node.port)
+                }],
+                "mtu": mtu.unwrap_or(1420)
+            });
+            if let Some(r) = reserved {
+                if !r.is_empty() {
+                    settings["reserved"] = json!(r);
+                }
+            }
+            json!({
+                "tag": "proxy",
+                "protocol": "wireguard",
+                "settings": settings
+            })
+        }
         NodeKind::Socks5 { .. } => unreachable!(),
     };
 
@@ -1143,5 +1229,30 @@ mod tests {
         assert_eq!(stream["network"], "xhttp");
         assert_eq!(stream["xhttpSettings"]["path"], "/xh");
         assert_eq!(stream["xhttpSettings"]["host"], "cdn.example.com");
+    }
+
+    #[test]
+    fn parses_http_wireguard_cdn_duplicates_and_reports_skipped() {
+        let yaml = r#"
+proxies:
+  - { name: "CDN-HK", type: vless, server: cdn.example.com, port: 443, uuid: "11111111-1111-1111-1111-111111111111", tls: true }
+  - { name: "CDN-JP", type: vless, server: cdn.example.com, port: 443, uuid: "22222222-2222-2222-2222-222222222222", tls: true }
+  - { name: "WG-01", type: wireguard, server: 198.51.100.8, port: 51820, private-key: "priv", public-key: "pub", ip: "10.0.0.2/32" }
+  - { name: "HTTP-01", type: http, server: 198.51.100.9, port: 8080, username: "u", password: "p" }
+  - { name: "HY2-Skip", type: hysteria2, server: 198.51.100.10, port: 443, password: "pw" }
+"#;
+        let (nodes, skipped) = parse_subscription_with_report(yaml).unwrap();
+        assert_eq!(nodes.len(), 4);
+        assert_ne!(nodes[0].id, nodes[1].id);
+        assert_eq!(skipped, vec!["hysteria2"]);
+
+        let wg_cfg = render_node_configs(&nodes[2], &RenderOptions::default()).unwrap();
+        assert!(wg_cfg.xray_json.unwrap().contains("\"wireguard\""));
+
+        let mut store = ProfileStore::default();
+        let sub = store.upsert_subscription("Old", "https://a.example.com/sub").unwrap();
+        let updated = store.update_subscription(&sub.id, "主力机场", "https://b.example.com/sub").unwrap();
+        assert_eq!(updated.name, "主力机场");
+        assert_eq!(updated.url, "https://b.example.com/sub");
     }
 }

@@ -203,6 +203,7 @@
           <div class="toolbar-spacer"></div>
           <button class="btn-jade" id="btn-nodes-fastest">自动选最快</button>
           <button class="btn-soft" id="btn-nodes-ping">全部测速</button>
+          <button class="btn-soft" id="btn-manage-subs">管理订阅</button>
           <button class="btn-soft" id="btn-toggle-import">导入订阅</button>
         </div>
 
@@ -475,6 +476,45 @@
 
     <!-- Subtle Floating Toast -->
     <div class="toast hidden" id="toast"><span class="toast-dot"></span><span id="toast-msg"></span></div>
+
+    <!-- Subscription Manager Modal (Rename / Edit URL / Refresh One / Copy / Delete) -->
+    <div class="cmd-backdrop hidden" id="sub-modal-backdrop">
+      <div class="cmd-modal edit-modal" id="sub-modal">
+        <div class="modal-head">
+          <h3>订阅源管理</h3>
+          <button class="btn-soft sm" id="btn-sub-modal-close">关闭</button>
+        </div>
+        <div class="modal-body" id="sub-modal-list"></div>
+      </div>
+    </div>
+
+    <!-- Node Editor Modal -->
+    <div class="cmd-backdrop hidden" id="node-modal-backdrop">
+      <div class="cmd-modal edit-modal" id="node-modal">
+        <div class="modal-head">
+          <h3 id="node-modal-title">编辑节点</h3>
+          <button class="btn-soft sm" id="btn-node-modal-close">取消</button>
+        </div>
+        <div class="modal-body">
+          <div class="field-row"><label>节点名称</label><input type="text" id="ed-node-name" /></div>
+          <div class="field-2col">
+            <div class="field-row"><label>服务器地址</label><input type="text" id="ed-node-host" class="mono" /></div>
+            <div class="field-row" style="max-width:120px"><label>端口</label><input type="number" id="ed-node-port" class="mono" min="1" max="65535" /></div>
+          </div>
+          <div class="field-row" id="ed-sni-wrap"><label>SNI / 伪装域名</label><input type="text" id="ed-node-sni" class="mono" placeholder="留空则默认使用服务器地址" /></div>
+          <div class="hw-row" id="ed-insecure-wrap">
+            <span class="hw-label" style="font-size:13px">跳过 TLS 证书校验 (allowInsecure)</span>
+            <button class="hw-switch sm" id="ed-node-insecure" role="switch" aria-checked="false">
+              <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
+            </button>
+          </div>
+          <div class="modal-foot">
+            <span class="hw-desc" id="ed-node-proto-info"></span>
+            <button class="btn-jade" id="btn-node-save">保存并生效</button>
+          </div>
+        </div>
+      </div>
+    </div>
 
     <!-- Raycast-Style Ctrl+K Command Palette -->
     <div class="cmd-backdrop hidden" id="cmd-backdrop">

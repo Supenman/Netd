@@ -99,6 +99,8 @@
       ["vmess", { key: "vmess", label: "VMess" }],
       ["trojan", { key: "trojan", label: "Trojan" }],
       ["shadowsocks", { key: "shadowsocks", label: "SS" }],
+      ["http", { key: "http", label: "HTTP" }],
+      ["wireguard", { key: "wireguard", label: "WireGuard" }],
       ["socks5", { key: "socks5", label: "SOCKS5" }],
     ]);
     return map.get(k) || { key: k || "other", label: (k || "node").toUpperCase() };
@@ -364,15 +366,25 @@
     }
 
     const pp = $("proto-pills");
-    const protos = [["all", "全部协议"], ["vless", "VLESS"], ["vmess", "VMess"], ["trojan", "Trojan"], ["shadowsocks", "SS"]];
+    const protos = [["all", "全部协议"], ["vless", "VLESS"], ["vmess", "VMess"], ["trojan", "Trojan"], ["shadowsocks", "SS"], ["wireguard", "WireGuard"], ["http", "HTTP"]];
     pp.innerHTML = protos.map(([k, l]) => `<button class="pill-chip ${state.protoFilter === k ? "active" : ""}" data-proto="${k}">${l}</button>`).join("") +
       `<button class="pill-chip ${state.sortLatency ? "active" : ""}" id="chip-sort-lat">按延迟排序</button>` +
       `<button class="pill-chip ${state.onlyPinned ? "active" : ""}" id="chip-only-pin">★ 仅收藏</button>` +
-      `<button class="pill-chip ${state.hideTimeout ? "active" : ""}" id="chip-hide-to">隐藏超时</button>`;
+      `<button class="pill-chip ${state.hideTimeout ? "active" : ""}" id="chip-hide-to">隐藏超时</button>` +
+      `<button class="pill-chip" id="chip-purge-to" title="一键移除已测速超时的节点">清理超时</button>`;
     pp.querySelectorAll("[data-proto]").forEach((b) => b.addEventListener("click", () => { state.protoFilter = b.dataset.proto; renderNodes(); }));
     $("chip-sort-lat").addEventListener("click", () => { state.sortLatency = !state.sortLatency; localStorage.setItem("netd.sortLatency", state.sortLatency ? "1" : "0"); renderNodes(); });
     $("chip-only-pin").addEventListener("click", () => { state.onlyPinned = !state.onlyPinned; renderNodes(); });
     $("chip-hide-to").addEventListener("click", () => { state.hideTimeout = !state.hideTimeout; localStorage.setItem("netd.hideTimeout", state.hideTimeout ? "1" : "0"); renderNodes(); });
+    $("chip-purge-to").addEventListener("click", async () => {
+      const deadIds = (state.store.nodes || []).filter((n) => state.latencies[n.id] === "timeout").map((n) => n.id);
+      if (!deadIds.length) { toast("当前没有已测超时的节点"); return; }
+      try {
+        state.store = await invoke("remove_nodes_bulk", { ids: deadIds });
+        toast(`已清理 ${deadIds.length} 个超时节点`);
+        renderAll();
+      } catch (err) { toast(String(err), true); }
+    });
 
     const q = ($("node-search").value || "").trim().toLowerCase();
     const pins = new Set(state.store.pinned_ids || []);
@@ -413,6 +425,7 @@
         <div class="node-card-mid">
           <span class="proto-pill">${pi.label}</span>
           <div>
+          <button class="copy-node-btn" data-edit="${n.id}" title="编辑节点">编辑</button>
             <button class="copy-btn" data-copy="${escapeHtml(n.host)}:${n.port}" title="复制服务器地址">复制</button>
             <button class="del-btn" data-del="${n.id}" title="删除节点">×</button>
           </div>
@@ -433,6 +446,10 @@
     grid.querySelectorAll("[data-copy]").forEach((b) => b.addEventListener("click", async (e) => {
       e.stopPropagation();
       try { await navigator.clipboard.writeText(b.dataset.copy); toast(`已复制地址：${b.dataset.copy}`); } catch {}
+    }));
+    grid.querySelectorAll("[data-edit]").forEach((b) => b.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openNodeEditor(b.dataset.edit);
     }));
     grid.querySelectorAll("[data-del]").forEach((b) => b.addEventListener("click", async (e) => {
       e.stopPropagation();
@@ -626,14 +643,16 @@
       }
       const txt = (raw || "").trim();
       if (!txt) { toast("剪贴板为空", true); return; }
+      let outcome;
       if (/^https?:\/\//i.test(txt) && !txt.includes("\n")) {
         toast("正在拉取剪贴板订阅链接…");
-        state.store = await invoke("import_url", { url: txt });
+        outcome = await invoke("import_url_report", { url: txt });
       } else {
-        state.store = await invoke("import_text", { text: txt });
+        outcome = await invoke("import_text_report", { text: txt });
       }
+      state.store = outcome.store;
       await ensureActiveNodeAfterImport();
-      toast(`导入成功，共 ${state.store.nodes.length} 个节点`);
+      toast(formatImportToast(outcome));
       $("import-drawer").classList.add("hidden");
       renderAll();
     } catch (e) { toast(String(e), true); }
@@ -874,7 +893,7 @@
     if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "c") { e.preventDefault(); doTogglePower(); }
     else if (e.ctrlKey && e.key.toLowerCase() === "k") { e.preventDefault(); openCmd(); }
     else if (e.ctrlKey && e.key.toLowerCase() === "f") { e.preventDefault(); switchPage("nodes"); $("node-search").focus(); }
-    else if (e.key === "Escape") closeCmd();
+    else if (e.key === "Escape") { closeCmd(); closeSubModal(); closeNodeEditor(); }
   });
 
   $("hero-power-switch").addEventListener("click", doTogglePower);
@@ -897,12 +916,12 @@
     const url = $("input-sub-url").value.trim();
     if (!url) return;
     toast("正在拉取订阅…");
-    try { state.store = await invoke("import_url", { url }); await ensureActiveNodeAfterImport(); $("input-sub-url").value = ""; $("import-drawer").classList.add("hidden"); toast(`导入成功，共 ${state.store.nodes.length} 个节点`); renderAll(); } catch (e) { toast(String(e), true); }
+    try { const out = await invoke("import_url_report", { url }); state.store = out.store; await ensureActiveNodeAfterImport(); $("input-sub-url").value = ""; $("import-drawer").classList.add("hidden"); toast(formatImportToast(out)); renderAll(); } catch (e) { toast(String(e), true); }
   });
   $("btn-import-text").addEventListener("click", async () => {
     const text = $("input-sub-text").value.trim();
     if (!text) return;
-    try { state.store = await invoke("import_text", { text }); await ensureActiveNodeAfterImport(); $("input-sub-text").value = ""; $("import-drawer").classList.add("hidden"); toast(`导入成功，共 ${state.store.nodes.length} 个节点`); renderAll(); } catch (e) { toast(String(e), true); }
+    try { const out = await invoke("import_text_report", { text }); state.store = out.store; await ensureActiveNodeAfterImport(); $("input-sub-text").value = ""; $("import-drawer").classList.add("hidden"); toast(formatImportToast(out)); renderAll(); } catch (e) { toast(String(e), true); }
   });
   $("btn-clear-nodes").addEventListener("click", async () => {
     if (!state.confirmClear) { state.confirmClear = true; $("btn-clear-nodes").textContent = "确认清空?"; setTimeout(() => { state.confirmClear = false; $("btn-clear-nodes").textContent = "清空节点"; }, 4000); return; }
@@ -1042,6 +1061,147 @@
       await ensureActiveNodeAfterImport();
       toast(`已从拖入文件导入 ${state.store.nodes.length} 个节点`);
       switchPage("nodes");
+      renderAll();
+    } catch (err) { toast(String(err), true); }
+  });
+
+
+  function formatImportToast(out) {
+    const base = `导入 ${out.imported_count} 个节点（共 ${out.store.nodes.length} 个）`;
+    if (out.skipped_protocols && out.skipped_protocols.length) {
+      return `${base} · 跳过暂不支持协议：${out.skipped_protocols.join(", ")}`;
+    }
+    return base;
+  }
+
+  function openSubModal() {
+    renderSubModalList();
+    $("sub-modal-backdrop").classList.remove("hidden");
+  }
+  function closeSubModal() { $("sub-modal-backdrop").classList.add("hidden"); }
+
+  function renderSubModalList() {
+    const subs = state.store.subscriptions || [];
+    const box = $("sub-modal-list");
+    if (!subs.length) {
+      box.innerHTML = '<div class="empty-box">暂无已保存的订阅源 · 请先点击「导入订阅」添加订阅链接</div>';
+      return;
+    }
+    box.innerHTML = subs.map((s) => {
+      const cnt = (state.store.nodes || []).filter((n) => n.source_id === s.id).length;
+      const used = s.traffic ? (s.traffic.upload + s.traffic.download) : 0;
+      const total = s.traffic ? s.traffic.total : 0;
+      const exp = s.traffic?.expire ? ` · 到期 ${new Date(s.traffic.expire * 1000).toLocaleDateString()}` : "";
+      const meta = total > 0 ? `${cnt} 节点 · 已用 ${fmtBytes(used)} / ${fmtBytes(total)}${exp}` : `${cnt} 节点${exp}`;
+      return `<div class="sub-edit-card" data-sub-card="${s.id}">
+        <div class="field-2col">
+          <div class="field-row" style="max-width:180px"><label>订阅名称</label><input type="text" class="sub-ed-name" value="${escapeHtml(s.name)}" /></div>
+          <div class="field-row"><label>订阅链接 (URL)</label><input type="text" class="sub-ed-url mono" value="${escapeHtml(s.url)}" /></div>
+        </div>
+        <div class="sub-edit-actions">
+          <span class="hw-desc">${escapeHtml(meta)}</span>
+          <div class="pill-group">
+            <button class="btn-jade sm sub-act-save">保存</button>
+            <button class="btn-soft sm sub-act-refresh">单独刷新</button>
+            <button class="btn-soft sm sub-act-copy">复制链接</button>
+            <button class="btn-danger sm sub-act-del">删除</button>
+          </div>
+        </div>
+      </div>`;
+    }).join("");
+
+    box.querySelectorAll(".sub-edit-card").forEach((card) => {
+      const id = card.dataset.subCard;
+      card.querySelector(".sub-act-save").addEventListener("click", async () => {
+        const name = card.querySelector(".sub-ed-name").value.trim();
+        const url = card.querySelector(".sub-ed-url").value.trim();
+        try {
+          state.store = await invoke("update_subscription", { id, name, url });
+          toast("订阅信息已保存");
+          renderAll();
+          renderSubModalList();
+        } catch (err) { toast(String(err), true); }
+      });
+      card.querySelector(".sub-act-refresh").addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true; btn.textContent = "刷新中…";
+        try {
+          const out = await invoke("refresh_one_subscription", { id });
+          state.store = out.store;
+          toast(formatImportToast(out));
+          renderAll();
+          renderSubModalList();
+        } catch (err) { toast(String(err), true); btn.disabled = false; btn.textContent = "单独刷新"; }
+      });
+      card.querySelector(".sub-act-copy").addEventListener("click", async () => {
+        const url = card.querySelector(".sub-ed-url").value.trim();
+        try { await navigator.clipboard.writeText(url); toast("已复制订阅链接"); } catch (err) { toast(String(err), true); }
+      });
+      card.querySelector(".sub-act-del").addEventListener("click", async () => {
+        try {
+          state.store = await invoke("remove_subscription", { id });
+          if (state.subFilter === id) state.subFilter = "all";
+          toast("已删除该订阅源");
+          renderAll();
+          renderSubModalList();
+        } catch (err) { toast(String(err), true); }
+      });
+    });
+  }
+
+  let editingNode = null;
+  function openNodeEditor(nodeId) {
+    const n = (state.store.nodes || []).find((x) => x.id === nodeId);
+    if (!n) return;
+    editingNode = JSON.parse(JSON.stringify(n));
+    $("node-modal-title").textContent = `编辑节点 · ${protoInfo(n.kind).label}`;
+    $("ed-node-name").value = n.name || "";
+    $("ed-node-host").value = n.host || "";
+    $("ed-node-port").value = n.port || 443;
+    const hasSni = n.kind && typeof n.kind === "object" && ("sni" in n.kind);
+    const hasInsecure = n.kind && typeof n.kind === "object" && ("allow_insecure" in n.kind);
+    $("ed-sni-wrap").classList.toggle("hidden", !hasSni);
+    $("ed-insecure-wrap").classList.toggle("hidden", !hasInsecure);
+    if (hasSni) $("ed-node-sni").value = n.kind.sni || "";
+    if (hasInsecure) setSwitch($("ed-node-insecure"), !!n.kind.allow_insecure);
+    const net = (n.kind && n.kind.network) ? ` · 传输 ${n.kind.network}` : "";
+    $("ed-node-proto-info").textContent = `协议 ${protoInfo(n.kind).label}${net}`;
+    $("node-modal-backdrop").classList.remove("hidden");
+  }
+  function closeNodeEditor() { $("node-modal-backdrop").classList.add("hidden"); editingNode = null; }
+
+  $("btn-manage-subs").addEventListener("click", openSubModal);
+  $("btn-sub-modal-close").addEventListener("click", closeSubModal);
+  $("sub-modal-backdrop").addEventListener("click", (e) => { if (e.target === $("sub-modal-backdrop")) closeSubModal(); });
+
+  $("btn-node-modal-close").addEventListener("click", closeNodeEditor);
+  $("node-modal-backdrop").addEventListener("click", (e) => { if (e.target === $("node-modal-backdrop")) closeNodeEditor(); });
+  $("ed-node-insecure").addEventListener("click", () => {
+    const cur = $("ed-node-insecure").getAttribute("aria-checked") === "true";
+    setSwitch($("ed-node-insecure"), !cur);
+  });
+  $("btn-node-save").addEventListener("click", async () => {
+    if (!editingNode) return;
+    const name = $("ed-node-name").value.trim();
+    const host = $("ed-node-host").value.trim();
+    const port = Number($("ed-node-port").value);
+    if (!name || !host || !(port >= 1 && port <= 65535)) { toast("请填写有效的节点名称、地址和端口", true); return; }
+    editingNode.name = name;
+    editingNode.host = host;
+    editingNode.port = port;
+    if (editingNode.kind && typeof editingNode.kind === "object") {
+      if ("sni" in editingNode.kind) {
+        const sni = $("ed-node-sni").value.trim();
+        editingNode.kind.sni = sni || null;
+      }
+      if ("allow_insecure" in editingNode.kind) {
+        editingNode.kind.allow_insecure = $("ed-node-insecure").getAttribute("aria-checked") === "true";
+      }
+    }
+    try {
+      state.store = await invoke("update_node", { node: editingNode, routing: state.store.routing });
+      toast("节点已保存（若为当前节点已免 UAC 热生效）");
+      closeNodeEditor();
       renderAll();
     } catch (err) { toast(String(err), true); }
   });

@@ -3,7 +3,7 @@
 ; Supports seamless in-place upgrade without file-in-use restart prompts.
 
 #define MyAppName "Netd"
-#define MyAppVersion "1.0.3"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "Netd Contributors"
 #define MyAppURL "https://github.com/Supenman/Netd"
 #define ReleaseDir "..\..\target\x86_64-pc-windows-msvc\release"

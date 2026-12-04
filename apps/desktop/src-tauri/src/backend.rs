@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use netd_profiles::{
     ExitProbeResult, NodeKind, NodeProfile, PingResult, ProfileStore, RenderOptions, RouteMode,
+    parse_subscription_with_report,
     RoutingPreferences, SpeedTestResult, WebDavConfig, default_store_path, default_webdav_config_path, webdav_download_json, webdav_upload_json, fetch_subscription_with_meta,
     hidden_command, measure_download_speed, ping_all_nodes, probe_exit_connectivity,
     render_node_configs, tcp_ping_ms,
@@ -858,6 +859,8 @@ pub fn proto_label(kind: &NodeKind) -> &'static str {
         NodeKind::Vmess { .. } => "VMess",
         NodeKind::Trojan { .. } => "Trojan",
         NodeKind::Shadowsocks { .. } => "SS",
+        NodeKind::Http { .. } => "HTTP",
+        NodeKind::WireGuard { .. } => "WireGuard",
         NodeKind::Socks5 { .. } => "SOCKS5",
     }
 }
@@ -868,6 +871,8 @@ pub fn proto_key(kind: &NodeKind) -> &'static str {
         NodeKind::Vmess { .. } => "vmess",
         NodeKind::Trojan { .. } => "trojan",
         NodeKind::Shadowsocks { .. } => "shadowsocks",
+        NodeKind::Http { .. } => "http",
+        NodeKind::WireGuard { .. } => "wireguard",
         NodeKind::Socks5 { .. } => "socks5",
     }
 }
@@ -1068,4 +1073,124 @@ pub fn load_settings_snapshot() -> SettingsSnapshot {
         autostart: autostart_status(),
         git_proxy: git_proxy_status(),
     }
+}
+
+fn upsert_nodes_into(store: &mut ProfileStore, nodes: Vec<NodeProfile>) {
+    for node in nodes {
+        if let Some(existing) = store.nodes.iter_mut().find(|n| n.id == node.id) {
+            *existing = node;
+        } else {
+            store.nodes.push(node);
+        }
+    }
+    if store.active_id.is_none() {
+        store.active_id = store.nodes.first().map(|n| n.id.clone());
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ImportOutcome {
+    pub store: ProfileStore,
+    pub imported_count: usize,
+    pub skipped_protocols: Vec<String>,
+}
+
+pub fn import_text_report(text: String) -> Result<ImportOutcome, String> {
+    let (nodes, skipped) = parse_subscription_with_report(&text).map_err(|e| e.to_string())?;
+    let imported_count = nodes.len();
+    let path = default_store_path().map_err(|e| e.to_string())?;
+    let mut store = ProfileStore::load(&path).unwrap_or_default();
+    upsert_nodes_into(&mut store, nodes);
+    store.save(&path).map_err(|e| e.to_string())?;
+    Ok(ImportOutcome {
+        store,
+        imported_count,
+        skipped_protocols: skipped,
+    })
+}
+
+pub fn import_url_report(url: String) -> Result<ImportOutcome, String> {
+    let fetched = fetch_subscription_with_meta(&url).map_err(|e| e.to_string())?;
+    let (mut nodes, skipped) =
+        parse_subscription_with_report(&fetched.body).map_err(|e| e.to_string())?;
+    let imported_count = nodes.len();
+    let path = default_store_path().map_err(|e| e.to_string())?;
+    let mut store = ProfileStore::load(&path).unwrap_or_default();
+    let sub = store
+        .upsert_subscription_meta("", &url, fetched.traffic)
+        .map_err(|e| e.to_string())?;
+    for n in &mut nodes {
+        n.source_id = Some(sub.id.clone());
+    }
+    store.nodes.retain(|n| n.source_id.as_deref() != Some(sub.id.as_str()));
+    upsert_nodes_into(&mut store, nodes);
+    store.save(&path).map_err(|e| e.to_string())?;
+    Ok(ImportOutcome {
+        store,
+        imported_count,
+        skipped_protocols: skipped,
+    })
+}
+
+pub fn update_subscription(id: String, name: String, url: String) -> Result<ProfileStore, String> {
+    let path = default_store_path().map_err(|e| e.to_string())?;
+    let mut store = ProfileStore::load(&path).map_err(|e| e.to_string())?;
+    store.update_subscription(&id, &name, &url).map_err(|e| e.to_string())?;
+    store.save(&path).map_err(|e| e.to_string())?;
+    Ok(store)
+}
+
+pub fn refresh_one_subscription(id: String) -> Result<ImportOutcome, String> {
+    let path = default_store_path().map_err(|e| e.to_string())?;
+    let mut store = ProfileStore::load(&path).map_err(|e| e.to_string())?;
+    let sub = store
+        .subscriptions
+        .iter()
+        .find(|s| s.id == id)
+        .cloned()
+        .ok_or_else(|| "未找到该订阅源".to_owned())?;
+    let fetched = fetch_subscription_with_meta(&sub.url).map_err(|e| e.to_string())?;
+    let (mut nodes, skipped) =
+        parse_subscription_with_report(&fetched.body).map_err(|e| e.to_string())?;
+    let imported_count = nodes.len();
+    let _ = store.upsert_subscription_meta(&sub.name, &sub.url, fetched.traffic);
+    for n in &mut nodes {
+        n.source_id = Some(sub.id.clone());
+    }
+    store.nodes.retain(|n| n.source_id.as_deref() != Some(sub.id.as_str()));
+    upsert_nodes_into(&mut store, nodes);
+    store.save(&path).map_err(|e| e.to_string())?;
+    Ok(ImportOutcome {
+        store,
+        imported_count,
+        skipped_protocols: skipped,
+    })
+}
+
+pub async fn update_node_now(node: NodeProfile, routing: RoutingPreferences) -> Result<ProfileStore, String> {
+    let node_id = node.id.clone();
+    let (store, is_active) = tokio::task::spawn_blocking(move || -> Result<(ProfileStore, bool), String> {
+        let path = default_store_path().map_err(|e| e.to_string())?;
+        let mut store = ProfileStore::load(&path).map_err(|e| e.to_string())?;
+        store.update_node(node).map_err(|e| e.to_string())?;
+        let is_active = store.active_id.as_deref() == Some(node_id.as_str());
+        store.save(&path).map_err(|e| e.to_string())?;
+        Ok((store, is_active))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    if is_active {
+        if let Some(aid) = store.active_id.clone() {
+            return switch_node_now(aid, routing).await;
+        }
+    }
+    Ok(store)
+}
+
+pub fn remove_nodes_bulk(ids: Vec<String>) -> Result<ProfileStore, String> {
+    let path = default_store_path().map_err(|e| e.to_string())?;
+    let mut store = ProfileStore::load(&path).map_err(|e| e.to_string())?;
+    store.remove_nodes_by_ids(&ids);
+    store.save(&path).map_err(|e| e.to_string())?;
+    Ok(store)
 }
