@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::Command as StdCommand;
-use std::sync::mpsc;
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 use netd_profiles::{
@@ -253,16 +253,29 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
             let _ = fs::write(dir.join("xray.draft.json"), xray_json);
         }
     }
+    if is_local_core_running() {
+        let store_clone = store.clone();
+        tokio::task::spawn_blocking(move || start_local_core_for_store(&store_clone))
+            .await
+            .map_err(|e| e.to_string())??;
+    }
     match send_command(Command::ApplyConfig {
         netd_toml: rendered.netd_toml,
         xray_json: rendered.xray_json,
         restart_if_active: true,
     })
-    .await?
+    .await
     {
-        Response::Ok { .. } | Response::Diagnostics { .. } => Ok(store),
-        Response::Error { message } => Err(message),
-        _ => Err("热切换返回异常响应".to_owned()),
+        Ok(Response::Ok { .. } | Response::Diagnostics { .. }) => Ok(store),
+        Ok(Response::Error { message }) => {
+            if is_local_core_running() { Ok(store) } else { Err(message) }
+        }
+        Ok(_) => {
+            if is_local_core_running() { Ok(store) } else { Err("热切换返回异常响应".to_owned()) }
+        }
+        Err(e) => {
+            if is_local_core_running() { Ok(store) } else { Err(e) }
+        }
     }
 }
 
@@ -572,10 +585,137 @@ pub fn setup_all_elevated() -> Result<String, String> {
 }
 
 
+
+static LOCAL_CORE_CHILD: OnceLock<Mutex<Option<std::process::Child>>> = OnceLock::new();
+
+fn local_core_slot() -> &'static Mutex<Option<std::process::Child>> {
+    LOCAL_CORE_CHILD.get_or_init(|| Mutex::new(None))
+}
+
+pub fn stop_local_core() {
+    if let Ok(mut guard) = local_core_slot().lock() {
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+pub fn is_local_core_running() -> bool {
+    if let Ok(mut guard) = local_core_slot().lock() {
+        if let Some(ref mut child) = *guard {
+            if child.try_wait().ok().flatten().is_none() {
+                return true;
+            }
+            *guard = None;
+        }
+    }
+    false
+}
+
+fn find_sidecar_exe(filename: &str) -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let p = dir.join("sidecars").join(filename);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let pd = PathBuf::from(r"C:\ProgramData\Netd\sidecars").join(filename);
+    if pd.is_file() {
+        return Some(pd);
+    }
+    let pf = PathBuf::from(r"C:\Program Files\Netd\sidecars").join(filename);
+    if pf.is_file() {
+        return Some(pf);
+    }
+    None
+}
+
+pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
+    stop_local_core();
+    let active_id = store
+        .active_id
+        .as_deref()
+        .ok_or_else(|| "请先选择一个节点".to_owned())?;
+    let node = store
+        .nodes
+        .iter()
+        .find(|n| n.id == active_id)
+        .ok_or_else(|| "当前选中节点不存在".to_owned())?;
+
+    let is_hy2 = matches!(node.kind, NodeKind::Hysteria2 { .. });
+    let exe_name = if is_hy2 { "hysteria-windows-amd64.exe" } else { "xray.exe" };
+    let exe_path = find_sidecar_exe(exe_name)
+        .ok_or_else(|| format!("未找到内置代理内核 {exe_name}，请使用安装包安装或检查 sidecars 目录"))?;
+
+    let local_dir = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Netd")
+        .join("local-core");
+    fs::create_dir_all(&local_dir).map_err(|e| format!("创建本地内核目录失败: {e}"))?;
+
+    let cfg_path = local_dir.join(if is_hy2 { "hysteria.local.json" } else { "xray.local.json" });
+    let routing = &store.routing;
+    let opts = RenderOptions {
+        dns_server: routing.dns_server.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "1.1.1.1".to_owned()),
+        strict_dns: routing.strict_dns,
+        exit_lock: routing.exit_lock,
+        auto_bypass_lan: routing.auto_bypass_lan,
+        allow_lan: routing.allow_lan,
+        route_mode: match routing.routing_mode.as_str() {
+            "direct" => RouteMode::Direct,
+            "global" => RouteMode::Global,
+            "rule" => RouteMode::BypassCn,
+            _ => if routing.bypass_cn { RouteMode::BypassCn } else { RouteMode::Global },
+        },
+        direct_domains: routing.direct_domains.clone(),
+        proxy_domains: routing.proxy_domains.clone(),
+        block_domains: routing.block_domains.clone(),
+        block_ads: routing.block_ads,
+        direct_ips: routing.direct_ips.clone(),
+        proxy_ips: routing.proxy_ips.clone(),
+        bypass_apps: routing.bypass_apps.clone(),
+        bypass_cidrs: routing.bypass_cidrs.clone(),
+        xray_config_path: cfg_path.to_string_lossy().into_owned(),
+        ..RenderOptions::default()
+    };
+    let generated = render_node_configs(node, &opts)
+        .map_err(|e| format!("生成代理配置失败: {e}"))?;
+    let cfg_json = generated
+        .xray_json
+        .ok_or_else(|| "当前节点协议暂不支持系统代理直出，请改用 TUN 模式".to_owned())?;
+    fs::write(&cfg_path, cfg_json).map_err(|e| format!("写入本地内核配置失败: {e}"))?;
+
+    let mut cmd = hidden_command(&exe_path.to_string_lossy());
+    if is_hy2 {
+        cmd.args(["client", "-c", &cfg_path.to_string_lossy()]);
+    } else {
+        cmd.args(["run", "-c", &cfg_path.to_string_lossy()]);
+    }
+    if let Some(sidecar_dir) = exe_path.parent() {
+        cmd.current_dir(sidecar_dir);
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    let child = cmd.spawn().map_err(|e| format!("启动本地代理内核失败: {e}"))?;
+    if let Ok(mut guard) = local_core_slot().lock() {
+        *guard = Some(child);
+    }
+    // Brief wait so port 10809 binds before WinINet points to it
+    std::thread::sleep(Duration::from_millis(220));
+    Ok(())
+}
+
 pub async fn apply_takeover_mode(mode: &str) -> Result<String, String> {
     let mut store = load_profiles().unwrap_or_default();
     match mode {
         "off" => {
+            stop_local_core();
             if let Ok(d) = fetch_diagnostics().await {
                 if d.phase == Phase::Active {
                     let _ = netd_stop().await;
@@ -584,7 +724,7 @@ pub async fn apply_takeover_mode(mode: &str) -> Result<String, String> {
             let _ = tokio::task::spawn_blocking(sysproxy_disable).await;
             store.routing.takeover_mode = "off".to_owned();
             let _ = save_routing_prefs(store.routing);
-            Ok("已切换为未接管（待机）".to_owned())
+            Ok("已断开接管，系统网络已还原".to_owned())
         }
         "sysproxy" => {
             if let Ok(d) = fetch_diagnostics().await {
@@ -592,25 +732,28 @@ pub async fn apply_takeover_mode(mode: &str) -> Result<String, String> {
                     let _ = netd_stop().await;
                 }
             }
-            tokio::task::spawn_blocking(|| sysproxy_enable("127.0.0.1:10808".to_owned()))
-                .await
-                .map_err(|e| e.to_string())??;
+            let store_for_core = store.clone();
+            tokio::task::spawn_blocking(move || {
+                start_local_core_for_store(&store_for_core)?;
+                sysproxy_enable("127.0.0.1:10809".to_owned())?;
+                Ok::<(), String>(())
+            })
+            .await
+            .map_err(|e| e.to_string())??;
             store.routing.takeover_mode = "sysproxy".to_owned();
             let _ = save_routing_prefs(store.routing);
-            Ok("已切换为系统代理接管（WinINet）".to_owned())
+            Ok("已开启系统代理（127.0.0.1:10809 · 浏览器即时生效）".to_owned())
         }
         "tun" => {
+            stop_local_core();
             let _ = tokio::task::spawn_blocking(sysproxy_disable).await;
             if let Some(ref active_id) = store.active_id {
-                let env = environment_status();
-                if !env.config_ready {
-                    let _ = switch_node_now(active_id.clone(), store.routing.clone()).await;
-                }
+                let _ = switch_node_now(active_id.clone(), store.routing.clone()).await;
             }
             netd_start().await?;
             store.routing.takeover_mode = "tun".to_owned();
             let _ = save_routing_prefs(store.routing);
-            Ok("已切换为 TUN 虚拟网卡接管".to_owned())
+            Ok("已开启 TUN 虚拟网卡全系统接管".to_owned())
         }
         other => Err(format!("未知接管模式: {other}")),
     }
@@ -635,33 +778,37 @@ pub fn sysproxy_enable(server: String) -> Result<SysProxyStatus, String> {
     if trimmed.is_empty() {
         return Err("代理地址不能为空".to_owned());
     }
-    let mut backend = WindowsSysProxy::new();
-    let mut journal = SysProxyJournal::open(
-        default_journal_path().map_err(|e| format!("解析代理日志失败: {e}"))?,
-    )
-    .map_err(|e| format!("打开代理日志失败: {e}"))?;
-    journal
-        .apply(
-            &mut backend,
-            ProxyState {
-                enabled: true,
-                server: Some(trimmed.to_owned()),
-                bypass: Some(DEFAULT_BYPASS.to_owned()),
-            },
+    {
+        let mut backend = WindowsSysProxy::new();
+        let mut journal = SysProxyJournal::open(
+            default_journal_path().map_err(|e| format!("解析代理日志失败: {e}"))?,
         )
-        .map_err(|e| format!("启用系统代理失败: {e}"))?;
+        .map_err(|e| format!("打开代理日志失败: {e}"))?;
+        journal
+            .apply(
+                &mut backend,
+                ProxyState {
+                    enabled: true,
+                    server: Some(trimmed.to_owned()),
+                    bypass: Some(DEFAULT_BYPASS.to_owned()),
+                },
+            )
+            .map_err(|e| format!("启用系统代理失败: {e}"))?;
+    }
     sysproxy_status()
 }
 
 pub fn sysproxy_disable() -> Result<SysProxyStatus, String> {
-    let mut backend = WindowsSysProxy::new();
-    let mut journal = SysProxyJournal::open(
-        default_journal_path().map_err(|e| format!("解析代理日志失败: {e}"))?,
-    )
-    .map_err(|e| format!("打开代理日志失败: {e}"))?;
-    journal
-        .restore(&mut backend)
-        .map_err(|e| format!("还原系统代理失败: {e}"))?;
+    {
+        let mut backend = WindowsSysProxy::new();
+        let mut journal = SysProxyJournal::open(
+            default_journal_path().map_err(|e| format!("解析代理日志失败: {e}"))?,
+        )
+        .map_err(|e| format!("打开代理日志失败: {e}"))?;
+        journal
+            .restore(&mut backend)
+            .map_err(|e| format!("还原系统代理失败: {e}"))?;
+    }
     sysproxy_status()
 }
 

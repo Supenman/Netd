@@ -269,7 +269,7 @@
     $("hero-sub").textContent = active
       ? (state.diag?.last_error ? `已保护 · 提示：${state.diag.last_error}` : "Wintun TUN · 全系统接管")
       : spActive
-        ? `WinINet 系统代理 · ${state.sysproxy?.server || "127.0.0.1:10808"}`
+        ? `WinINet 系统代理 · ${state.sysproxy?.server || "127.0.0.1:10809"}`
         : phase
           ? (state.diag?.last_error ? `待机 · ${state.diag.last_error}` : "点击左侧开关开启保护")
           : "请先初始化运行组件";
@@ -304,6 +304,9 @@
     $("map-dst-lbl").setAttribute("y", tgt.y + 4);
     $("map-dst-lbl").setAttribute("text-anchor", tgt.x > 380 ? "end" : "start");
     $("map-dst-lbl").textContent = tgt.lbl;
+    const isHk = reg === "香港";
+    $("map-hk-static")?.classList.toggle("hidden", isHk);
+    $("map-arc-hk")?.classList.toggle("hidden", isHk);
 
     const rxP = fmtBytesParts(state.rxSpeed);
     const txP = fmtBytesParts(state.txSpeed);
@@ -669,7 +672,7 @@
     if (tunOn || spOn) {
       await doSetTakeover("off");
     } else {
-      const pref = state.store.routing?.takeover_mode === "sysproxy" ? "sysproxy" : "tun";
+      const pref = state.store.routing?.takeover_mode === "tun" ? "tun" : "sysproxy";
       await doSetTakeover(pref);
     }
   }

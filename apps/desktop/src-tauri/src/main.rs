@@ -131,7 +131,8 @@ fn win_hide(window: tauri::WebviewWindow) -> Result<(), String> {
 
 #[tauri::command]
 fn win_quit(app: AppHandle) {
-    backend::restore_sysproxy_if_active();
+    backend::stop_local_core();
+                        backend::restore_sysproxy_if_active();
     app.exit(0);
 }
 
@@ -490,7 +491,8 @@ fn main() {
         return;
     };
 
-    backend::restore_sysproxy_if_active();
+    backend::stop_local_core();
+                        backend::restore_sysproxy_if_active();
     backend::spawn_background_subscription_updater();
 
     let minimized = std::env::args().any(|a| a == "--minimized");
@@ -604,6 +606,7 @@ fn main() {
                         });
                     }
                     "quit" => {
+                        backend::stop_local_core();
                         backend::restore_sysproxy_if_active();
                         app.exit(0);
                     }

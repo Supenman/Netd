@@ -77,10 +77,10 @@
                 <span class="hero-timer mono" id="hero-timer">00:00:00</span>
               </div>
               <div class="hero-takeover-row">
-                <span class="takeover-lbl">接管方式</span>
+                <span class="takeover-lbl">流量接管</span>
                 <div class="seg-group raised-active sm-seg" id="home-takeover-seg">
-                  <button class="seg-btn active" data-take="tun">TUN 网卡</button>
-                  <button class="seg-btn" data-take="sysproxy">系统代理</button>
+                  <button class="seg-btn active" data-take="sysproxy" title="浏览器与日常应用即开即用，免 UAC">系统代理</button>
+                  <button class="seg-btn" data-take="tun" title="不认系统代理的应用（终端/游戏/Docker）要开它">TUN 网卡</button>
                 </div>
               </div>
             </div>
@@ -103,8 +103,10 @@
               </circle>
               <circle cx="248" cy="84" r="4" fill="#FF4F17" />
               <text x="238" y="88" text-anchor="end" class="map-lbl">上海</text>
-              <circle cx="224" cy="126" r="3.6" fill="#FF4F17" opacity="0.82" />
-              <text x="224" y="142" text-anchor="middle" class="map-lbl">香港</text>
+              <g id="map-hk-static">
+                <circle cx="224" cy="126" r="3.6" fill="#FF4F17" opacity="0.82" />
+                <text x="224" y="142" text-anchor="middle" class="map-lbl">香港</text>
+              </g>
               <circle id="map-dst-dot" cx="338" cy="72" r="4.2" fill="#10B981" />
               <text id="map-dst-lbl" x="348" y="76" class="map-lbl">东京</text>
               <!-- Swiss corner marks -->
@@ -412,7 +414,7 @@
                 <div class="hw-label">WinINet 系统代理与 UWP 兼容</div>
                 <div class="hw-desc" id="sysproxy-desc">未接管当前用户系统代理</div>
               </div>
-              <input type="text" class="mini-input mono" id="input-sysproxy" value="127.0.0.1:10808" />
+              <input type="text" class="mini-input mono" id="input-sysproxy" value="127.0.0.1:10809" />
               <button class="btn-jade sm" id="btn-sp-on">接管</button>
               <button class="btn-soft sm" id="btn-sp-off">还原</button>
               <button class="btn-soft sm" id="btn-uwp">UWP 豁免</button>

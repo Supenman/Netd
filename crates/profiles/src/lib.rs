@@ -558,6 +558,9 @@ pub fn render_node_configs(node: &NodeProfile, opts: &RenderOptions) -> io::Resu
                 },
                 "socks5": {
                     "listen": format!("{}:{}", if opts.allow_lan { "0.0.0.0" } else { "127.0.0.1" }, opts.sidecar_socks_port),
+                },
+                "http": {
+                    "listen": format!("{}:{}", if opts.allow_lan { "0.0.0.0" } else { "127.0.0.1" }, opts.sidecar_socks_port + 1),
                 }
             });
             if let Some(o) = obfs {
@@ -920,12 +923,20 @@ fn build_xray_config(node: &NodeProfile, opts: &RenderOptions) -> serde_json::Va
 
     json!({
         "log": { "loglevel": "warning" },
-        "inbounds": [{
-            "listen": if opts.allow_lan { "0.0.0.0" } else { "127.0.0.1" },
-            "port": opts.sidecar_socks_port,
-            "protocol": "socks",
-            "settings": { "auth": "noauth", "udp": true, "ip": "127.0.0.1" }
-        }],
+        "inbounds": [
+            {
+                "listen": if opts.allow_lan { "0.0.0.0" } else { "127.0.0.1" },
+                "port": opts.sidecar_socks_port,
+                "protocol": "socks",
+                "settings": { "auth": "noauth", "udp": true, "ip": "127.0.0.1" }
+            },
+            {
+                "listen": if opts.allow_lan { "0.0.0.0" } else { "127.0.0.1" },
+                "port": opts.sidecar_socks_port + 1,
+                "protocol": "http",
+                "settings": { "allowTransparent": false }
+            }
+        ],
         "outbounds": [
             outbound,
             { "tag": "direct", "protocol": "freedom" },
