@@ -9,10 +9,11 @@ use std::time::Duration;
 
 use netd_profiles::{
     ExitProbeResult, NodeKind, NodeProfile, PingResult, ProfileStore, RenderOptions, RouteMode,
-    parse_subscription_with_report,
-    RoutingPreferences, SpeedTestResult, WebDavConfig, default_store_path, default_webdav_config_path, webdav_download_json, webdav_upload_json, fetch_subscription_with_meta,
-    hidden_command, measure_download_speed, ping_all_nodes, probe_exit_connectivity,
-    render_node_configs, tcp_ping_ms,
+    RouteTestResult, RoutingPreferences, SpeedTestResult, WebDavConfig, default_store_path,
+    default_webdav_config_path, fetch_subscription_with_meta, hidden_command,
+    measure_download_speed, parse_subscription_with_report, ping_all_nodes,
+    probe_exit_connectivity, render_node_configs_with_nodes, tcp_ping_ms, test_route_target,
+    webdav_download_json, webdav_upload_json,
 };
 use netd_protocol::{
     Command, ConnectionEntry, Diagnostics, LogEntry, PIPE_PATH, Phase, Request, Response, request,
@@ -245,9 +246,11 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
         proxy_ips: routing.proxy_ips,
         bypass_apps: routing.bypass_apps,
         bypass_cidrs: routing.bypass_cidrs,
+        route_groups: routing.route_groups,
         ..RenderOptions::default()
     };
-    let rendered = render_node_configs(&node, &opts).map_err(|e| format!("渲染节点配置失败: {e}"))?;
+    let rendered = render_node_configs_with_nodes(&node, &store.nodes, &opts)
+        .map_err(|e| format!("渲染节点配置失败: {e}"))?;
     if let Some(dir) = path.parent() {
         let _ = fs::write(dir.join("netd.draft.toml"), &rendered.netd_toml);
         if let Some(ref xray_json) = rendered.xray_json {
@@ -299,6 +302,20 @@ pub async fn apply_routing_now(routing: RoutingPreferences) -> Result<ProfileSto
         return switch_node_now(active_id, routing).await;
     }
     Ok(store)
+}
+
+pub fn test_route_sync(target: String) -> Result<RouteTestResult, String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("请输入域名、URL 或 IP 地址".to_owned());
+    }
+    let store = load_profiles()?;
+    Ok(test_route_target(
+        trimmed,
+        &store.routing,
+        &store.nodes,
+        store.active_id.as_deref(),
+    ))
 }
 
 pub async fn maybe_auto_connect_on_startup() {
@@ -736,10 +753,11 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         proxy_ips: routing.proxy_ips.clone(),
         bypass_apps: routing.bypass_apps.clone(),
         bypass_cidrs: routing.bypass_cidrs.clone(),
+        route_groups: routing.route_groups.clone(),
         xray_config_path: cfg_path.to_string_lossy().into_owned(),
         ..RenderOptions::default()
     };
-    let generated = render_node_configs(node, &opts)
+    let generated = render_node_configs_with_nodes(node, &store.nodes, &opts)
         .map_err(|e| format!("生成代理配置失败: {e}"))?;
     let cfg_json = generated
         .xray_json

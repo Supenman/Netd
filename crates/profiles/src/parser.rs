@@ -993,18 +993,6 @@ fn parse_query_params(query: &str) -> std::collections::HashMap<String, String> 
     map
 }
 
-fn looks_like_uri_list(text: &str) -> bool {
-    text.lines().any(|line| {
-        let l = line.trim().to_ascii_lowercase();
-        l.starts_with("socks5://")
-            || l.starts_with("socks://")
-            || l.starts_with("vless://")
-            || l.starts_with("vmess://")
-            || l.starts_with("trojan://")
-            || l.starts_with("ss://")
-    })
-}
-
 fn fallback_name(fragment: String, host: &str, port: u16) -> String {
     if fragment.trim().is_empty() {
         format!("{host}:{port}")
@@ -1104,16 +1092,8 @@ fn decode_base64_utf8(input: &str) -> io::Result<String> {
 }
 
 
-fn looks_like_clash_yaml(text: &str) -> bool {
-    text.lines().any(|line| line.trim_start().starts_with("proxies:"))
-}
-
 /// Lightweight parser for standard Clash / mihomo YAML `proxies:` blocks
 /// (supports both flow-style `- {name: ..., type: ss, ...}` and block-style items).
-fn parse_clash_yaml_proxies(text: &str) -> Vec<NodeProfile> {
-    parse_clash_yaml_proxies_with_report(text).0
-}
-
 fn parse_clash_yaml_proxies_with_report(text: &str) -> (Vec<NodeProfile>, Vec<String>) {
     let mut in_proxies = false;
     let mut nodes = Vec::new();

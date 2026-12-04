@@ -918,3 +918,123 @@ html, body {
   padding: 4px 10px;
   font-size: 11.5px;
 }
+
+/* Wave 4: Route Hit Tester & Purpose-based Route Groups */
+.route-test-res {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-subtle, rgba(0, 0, 0, 0.03));
+  border: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  font-size: 12.5px;
+}
+.route-test-res .rt-meta {
+  color: var(--text-muted);
+}
+.route-test-res .rt-lock {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(234, 88, 12, 0.14);
+  color: var(--orange);
+}
+.rg-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+.rg-item {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--surface-subtle, rgba(0, 0, 0, 0.02));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.rg-item.disabled {
+  opacity: 0.62;
+}
+.rg-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+.rg-info {
+  flex: 1;
+  min-width: 140px;
+}
+.rg-title {
+  font-size: 13px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.rg-count {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+.rg-preview {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 340px;
+}
+.rg-select {
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text);
+  font-size: 12px;
+  max-width: 185px;
+}
+.rg-lock-btn {
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.rg-lock-btn.active {
+  background: rgba(234, 88, 12, 0.14);
+  border-color: var(--orange);
+  color: var(--orange);
+  font-weight: 600;
+}
+.rg-new-form {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.rg-edit-box {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+.rg-edit-box input {
+  flex: 1;
+}
+

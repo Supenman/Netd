@@ -423,6 +423,40 @@
 
           <div class="card settings-card">
             <div class="card-head-row">
+              <h3 class="card-heading no-mb">路由命中测试（Route Hit Tester）</h3>
+              <span class="hw-desc">即时验证域名 / URL / IP 命中的路由组、规则与实际出口节点</span>
+            </div>
+            <div class="import-row">
+              <input type="text" id="input-route-test" class="mono" placeholder="输入域名、URL 或 IP（如 api.openai.com、https://claude.ai、100.64.0.5）" />
+              <button class="btn-jade sm" id="btn-route-test">测试命中</button>
+            </div>
+            <div class="route-test-res hidden" id="route-test-result"></div>
+          </div>
+
+          <div class="card settings-card">
+            <div class="card-head-row">
+              <div>
+                <h3 class="card-heading no-mb">按用途分路由组（多出口 &amp; 分组出口锁）</h3>
+                <div class="hw-desc">为 AI / 流媒体 / 开发等场景绑定独立节点；开启「出口锁」后直连模式不降级、节点不可用自动阻断防泄漏</div>
+              </div>
+              <button class="btn-soft sm" id="btn-add-route-group">+ 新建路由组</button>
+            </div>
+            <div class="rg-new-form hidden" id="rg-new-form">
+              <div class="import-row">
+                <input type="text" id="rg-new-name" placeholder="路由组名称（如：办公内网 / 日区游戏）" />
+                <input type="text" id="rg-new-domains" class="mono" placeholder="域名规则（逗号分隔，如 domain:example.com, full:api.foo.io）" />
+              </div>
+              <div class="hw-row">
+                <span class="hw-desc flex-1">新建后可在下方绑定指定节点或开启出口锁</span>
+                <button class="btn-soft sm" id="rg-new-cancel">取消</button>
+                <button class="btn-jade sm" id="rg-new-save">创建并生效</button>
+              </div>
+            </div>
+            <div class="rg-list" id="route-groups-list"></div>
+          </div>
+
+          <div class="card settings-card">
+            <div class="card-head-row">
               <h3 class="card-heading no-mb">自定义分流域名</h3>
               <div class="pill-group">
                 <button class="pill-chip" id="preset-ai">+ AI 服务</button>

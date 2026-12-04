@@ -3,7 +3,8 @@
 mod backend;
 
 use netd_profiles::{
-    ExitProbeResult, NodeProfile, PingResult, ProfileStore, RoutingPreferences, SpeedTestResult, WebDavConfig,
+    ExitProbeResult, NodeProfile, PingResult, ProfileStore, RouteTestResult, RoutingPreferences,
+    SpeedTestResult, WebDavConfig,
 };
 use netd_protocol::{ConnectionEntry, Diagnostics, LogEntry, Phase};
 use serde::Serialize;
@@ -205,6 +206,13 @@ async fn apply_routing(routing: RoutingPreferences) -> Result<ProfileStore, Stri
 #[tauri::command]
 async fn save_routing(routing: RoutingPreferences) -> Result<ProfileStore, String> {
     tokio::task::spawn_blocking(move || backend::save_routing_prefs(routing))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn test_route(target: String) -> Result<RouteTestResult, String> {
+    tokio::task::spawn_blocking(move || backend::test_route_sync(target))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -646,6 +654,7 @@ fn main() {
             set_takeover_mode,
             apply_routing,
             save_routing,
+            test_route,
             switch_node,
             ping_node,
             ping_all_nodes,

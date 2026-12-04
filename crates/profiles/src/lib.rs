@@ -1,4 +1,5 @@
 pub mod parser;
+pub mod routing;
 pub mod update;
 
 use std::env;
@@ -13,6 +14,7 @@ use serde_json::json;
 use tokio::net::TcpStream;
 
 pub use parser::{NodeKind, NodeProfile, parse_node_uri, parse_subscription_text, parse_subscription_with_report};
+pub use routing::{GroupAction, RouteGroup, RouteTestResult, default_route_groups, test_route_target};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 pub struct SubscriptionTraffic {
@@ -80,6 +82,8 @@ pub struct RoutingPreferences {
     pub routing_mode: String,
     #[serde(default)]
     pub takeover_mode: String,
+    #[serde(default = "default_route_groups")]
+    pub route_groups: Vec<RouteGroup>,
 }
 
 const fn default_true() -> bool {
@@ -111,6 +115,7 @@ impl Default for RoutingPreferences {
             bypass_cidrs: Vec::new(),
             routing_mode: "rule".to_owned(),
             takeover_mode: "tun".to_owned(),
+            route_groups: default_route_groups(),
         }
     }
 }
@@ -156,6 +161,7 @@ pub struct RenderOptions {
     pub proxy_ips: Vec<String>,
     pub bypass_apps: Vec<String>,
     pub bypass_cidrs: Vec<String>,
+    pub route_groups: Vec<RouteGroup>,
 }
 
 impl Default for RenderOptions {
@@ -179,6 +185,7 @@ impl Default for RenderOptions {
             proxy_ips: Vec::new(),
             bypass_apps: Vec::new(),
             bypass_cidrs: Vec::new(),
+            route_groups: Vec::new(),
         }
     }
 }
@@ -526,6 +533,16 @@ pub async fn ping_all_nodes(nodes: &[NodeProfile], timeout: Duration) -> Vec<Pin
 /// Renders `netd.local.toml` (and `xray.local.json` when the node requires an
 /// external sidecar core such as VLESS/Trojan/Shadowsocks).
 pub fn render_node_configs(node: &NodeProfile, opts: &RenderOptions) -> io::Result<GeneratedConfigs> {
+    render_node_configs_with_nodes(node, &[], opts)
+}
+
+/// Renders `netd.local.toml` and `xray.local.json` with full awareness of
+/// secondary nodes referenced by purpose-based `RouteGroup`s.
+pub fn render_node_configs_with_nodes(
+    node: &NodeProfile,
+    all_nodes: &[NodeProfile],
+    opts: &RenderOptions,
+) -> io::Result<GeneratedConfigs> {
     let dns_ip: IpAddr = opts.dns_server.trim().parse().map_err(|_| {
         io::Error::new(
             ErrorKind::InvalidInput,
@@ -574,8 +591,8 @@ pub fn render_node_configs(node: &NodeProfile, opts: &RenderOptions) -> io::Resu
         | NodeKind::Shadowsocks { .. }
         | NodeKind::Http { .. }
         | NodeKind::WireGuard { .. } => {
-            let xray_json = serde_json::to_string_pretty(&build_xray_config(node, opts))
-                .map_err(io::Error::other)?;
+            let (xray_val, bypass_ips) = build_xray_config_with_nodes(node, all_nodes, opts);
+            let xray_json = serde_json::to_string_pretty(&xray_val).map_err(io::Error::other)?;
             let mut toml = format!(
                 "upstream = \"127.0.0.1:{}\"\ndns_server = \"{}\"\nstrict_dns = {}\nexit_lock = {}\nauto_bypass_lan = {}\n",
                 opts.sidecar_socks_port,
@@ -590,7 +607,6 @@ pub fn render_node_configs(node: &NodeProfile, opts: &RenderOptions) -> io::Resu
                 escape_toml(&opts.sidecar_manifest),
                 escape_toml(&opts.xray_config_path),
             ));
-            let bypass_ips = resolve_host_bypass_ips(&node.host, node.port);
             if !bypass_ips.is_empty() {
                 let list = bypass_ips
                     .iter()
@@ -784,8 +800,23 @@ fn build_stream_settings(
     stream
 }
 
-fn build_xray_config(node: &NodeProfile, opts: &RenderOptions) -> serde_json::Value {
-    let outbound = match &node.kind {
+fn sanitize_outbound_tag(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .take(40)
+        .collect()
+}
+
+fn build_node_outbound(node: &NodeProfile, tag: &str) -> Option<serde_json::Value> {
+    if node.host.is_empty()
+        || node
+            .host
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '"' || c == '\\')
+    {
+        return None;
+    }
+    match &node.kind {
         NodeKind::Vless {
             uuid,
             flow,
@@ -819,12 +850,12 @@ fn build_xray_config(node: &NodeProfile, opts: &RenderOptions) -> serde_json::Va
                 grpc_service_name.as_deref(),
                 *allow_insecure,
             );
-            json!({
-                "tag": "proxy",
+            Some(json!({
+                "tag": tag,
                 "protocol": "vless",
                 "settings": { "vnext": [{ "address": node.host, "port": node.port, "users": [user] }] },
                 "streamSettings": stream
-            })
+            }))
         }
         NodeKind::Vmess {
             uuid,
@@ -853,8 +884,8 @@ fn build_xray_config(node: &NodeProfile, opts: &RenderOptions) -> serde_json::Va
                 grpc_service_name.as_deref(),
                 *allow_insecure,
             );
-            json!({
-                "tag": "proxy",
+            Some(json!({
+                "tag": tag,
                 "protocol": "vmess",
                 "settings": {
                     "vnext": [{
@@ -868,7 +899,7 @@ fn build_xray_config(node: &NodeProfile, opts: &RenderOptions) -> serde_json::Va
                     }]
                 },
                 "streamSettings": stream
-            })
+            }))
         }
         NodeKind::Trojan {
             password,
@@ -894,27 +925,27 @@ fn build_xray_config(node: &NodeProfile, opts: &RenderOptions) -> serde_json::Va
                 grpc_service_name.as_deref(),
                 *allow_insecure,
             );
-            json!({
-                "tag": "proxy",
+            Some(json!({
+                "tag": tag,
                 "protocol": "trojan",
                 "settings": { "servers": [{ "address": node.host, "port": node.port, "password": password }] },
                 "streamSettings": stream
-            })
+            }))
         }
-        NodeKind::Shadowsocks { method, password } => json!({
-            "tag": "proxy",
+        NodeKind::Shadowsocks { method, password } => Some(json!({
+            "tag": tag,
             "protocol": "shadowsocks",
             "settings": {
                 "servers": [{ "address": node.host, "port": node.port, "method": method, "password": password }]
             }
-        }),
+        })),
         NodeKind::Http { username, password, tls, sni, allow_insecure } => {
             let mut srv = json!({ "address": node.host, "port": node.port });
             if let Some(u) = username {
                 srv["users"] = json!([{ "user": u, "pass": password.as_deref().unwrap_or("") }]);
             }
             let mut out = json!({
-                "tag": "proxy",
+                "tag": tag,
                 "protocol": "http",
                 "settings": { "servers": [srv] }
             });
@@ -924,7 +955,18 @@ fn build_xray_config(node: &NodeProfile, opts: &RenderOptions) -> serde_json::Va
                     None, None, None, None, None, None, None, *allow_insecure,
                 );
             }
-            out
+            Some(out)
+        }
+        NodeKind::Socks5 { username, password } => {
+            let mut srv = json!({ "address": node.host, "port": node.port });
+            if let Some(u) = username {
+                srv["users"] = json!([{ "user": u, "pass": password.as_deref().unwrap_or("") }]);
+            }
+            Some(json!({
+                "tag": tag,
+                "protocol": "socks",
+                "settings": { "servers": [srv] }
+            }))
         }
         NodeKind::WireGuard { secret_key, public_key, local_address, mtu, reserved } => {
             let addr = local_address.as_deref().unwrap_or("172.16.0.2/32");
@@ -942,91 +984,178 @@ fn build_xray_config(node: &NodeProfile, opts: &RenderOptions) -> serde_json::Va
                     settings["reserved"] = json!(r);
                 }
             }
-            json!({
-                "tag": "proxy",
+            Some(json!({
+                "tag": tag,
                 "protocol": "wireguard",
                 "settings": settings
-            })
+            }))
         }
-        NodeKind::Socks5 { .. } | NodeKind::Hysteria2 { .. } => unreachable!(),
-    };
+        NodeKind::Hysteria2 { .. } => None,
+    }
+}
+
+fn build_xray_config_with_nodes(
+    node: &NodeProfile,
+    all_nodes: &[NodeProfile],
+    opts: &RenderOptions,
+) -> (serde_json::Value, Vec<IpAddr>) {
+    let primary_outbound = build_node_outbound(node, "proxy")
+        .expect("primary Xray node must be a supported Xray protocol");
+    let mut outbounds = vec![primary_outbound];
+    let mut emitted_tags = std::collections::HashSet::new();
+    emitted_tags.insert("proxy".to_owned());
+
+    let mut bypass_ips = resolve_host_bypass_ips(&node.host, node.port);
+
+    // Build per-group routing rules and lazily materialize secondary node outbounds.
+    let mut group_rules = Vec::new();
+    let mut locked_direct_rules = Vec::new();
+
+    for g in &opts.route_groups {
+        if !g.enabled || (g.domains.is_empty() && g.ips.is_empty()) {
+            continue;
+        }
+        let outbound_tag = match &g.action {
+            GroupAction::DefaultProxy => "proxy".to_owned(),
+            GroupAction::Direct => "direct".to_owned(),
+            GroupAction::Block => "block".to_owned(),
+            GroupAction::Node(nid) => {
+                if nid == &node.id {
+                    "proxy".to_owned()
+                } else if let Some(target) = all_nodes.iter().find(|n| n.id == *nid) {
+                    let tag = format!("node-{}", sanitize_outbound_tag(nid));
+                    if emitted_tags.contains(&tag) {
+                        tag
+                    } else if let Some(ob) = build_node_outbound(target, &tag) {
+                        emitted_tags.insert(tag.clone());
+                        outbounds.push(ob);
+                        for ip in resolve_host_bypass_ips(&target.host, target.port) {
+                            if !bypass_ips.contains(&ip) {
+                                bypass_ips.push(ip);
+                            }
+                        }
+                        tag
+                    } else if g.exit_lock {
+                        "block".to_owned()
+                    } else {
+                        "proxy".to_owned()
+                    }
+                } else if g.exit_lock {
+                    "block".to_owned()
+                } else {
+                    "proxy".to_owned()
+                }
+            }
+        };
+
+        let emit_into = |target_vec: &mut Vec<serde_json::Value>| {
+            if !g.domains.is_empty() {
+                target_vec.push(json!({
+                    "type": "field",
+                    "domain": g.domains,
+                    "outboundTag": outbound_tag
+                }));
+            }
+            if !g.ips.is_empty() {
+                target_vec.push(json!({
+                    "type": "field",
+                    "ip": g.ips,
+                    "outboundTag": outbound_tag
+                }));
+            }
+        };
+
+        emit_into(&mut group_rules);
+        if g.exit_lock {
+            emit_into(&mut locked_direct_rules);
+        }
+    }
+
+    outbounds.push(json!({ "tag": "direct", "protocol": "freedom" }));
+    outbounds.push(json!({ "tag": "block", "protocol": "blackhole" }));
 
     let mut rules = Vec::new();
-    // 1. User custom rules take highest precedence (can override AdBlock and private CIDRs).
-    if !opts.block_ips.is_empty() {
-        rules.push(json!({
-            "type": "field",
-            "ip": opts.block_ips,
-            "outboundTag": "block"
-        }));
-    }
-    if !opts.block_domains.is_empty() {
-        rules.push(json!({
-            "type": "field",
-            "domain": opts.block_domains,
-            "outboundTag": "block"
-        }));
-    }
-    if !opts.proxy_ips.is_empty() {
-        rules.push(json!({
-            "type": "field",
-            "ip": opts.proxy_ips,
-            "outboundTag": "proxy"
-        }));
-    }
-    if !opts.proxy_domains.is_empty() {
-        rules.push(json!({
-            "type": "field",
-            "domain": opts.proxy_domains,
-            "outboundTag": "proxy"
-        }));
-    }
-    if !opts.direct_ips.is_empty() {
-        rules.push(json!({
-            "type": "field",
-            "ip": opts.direct_ips,
-            "outboundTag": "direct"
-        }));
-    }
-    if !opts.direct_domains.is_empty() {
-        rules.push(json!({
-            "type": "field",
-            "domain": opts.direct_domains,
-            "outboundTag": "direct"
-        }));
-    }
-    // 2. Built-in AdBlock and private/LAN bypass.
-    if opts.block_ads {
-        rules.push(json!({
-            "type": "field",
-            "domain": ["geosite:category-ads-all"],
-            "outboundTag": "block"
-        }));
-    }
-    rules.push(json!({
-        "type": "field",
-        "ip": ["geoip:private"],
-        "outboundTag": "direct"
-    }));
-
     if opts.route_mode == RouteMode::Direct {
-        rules.clear();
+        // In Direct mode, exit-locked route groups still enforce their designated proxy/block.
+        rules.extend(locked_direct_rules);
         rules.push(json!({
             "type": "field",
             "port": "0-65535",
             "outboundTag": "direct"
         }));
-    } else if opts.route_mode == RouteMode::BypassCn {
+    } else {
+        // 1. User custom rules take highest precedence (can override groups, AdBlock, and private CIDRs).
+        if !opts.block_ips.is_empty() {
+            rules.push(json!({
+                "type": "field",
+                "ip": opts.block_ips,
+                "outboundTag": "block"
+            }));
+        }
+        if !opts.block_domains.is_empty() {
+            rules.push(json!({
+                "type": "field",
+                "domain": opts.block_domains,
+                "outboundTag": "block"
+            }));
+        }
+        if !opts.proxy_ips.is_empty() {
+            rules.push(json!({
+                "type": "field",
+                "ip": opts.proxy_ips,
+                "outboundTag": "proxy"
+            }));
+        }
+        if !opts.proxy_domains.is_empty() {
+            rules.push(json!({
+                "type": "field",
+                "domain": opts.proxy_domains,
+                "outboundTag": "proxy"
+            }));
+        }
+        if !opts.direct_ips.is_empty() {
+            rules.push(json!({
+                "type": "field",
+                "ip": opts.direct_ips,
+                "outboundTag": "direct"
+            }));
+        }
+        if !opts.direct_domains.is_empty() {
+            rules.push(json!({
+                "type": "field",
+                "domain": opts.direct_domains,
+                "outboundTag": "direct"
+            }));
+        }
+        // 2. Purpose-based Route Groups (evaluated top-to-bottom).
+        rules.extend(group_rules);
+
+        // 3. Built-in AdBlock and private/LAN bypass.
+        if opts.block_ads {
+            rules.push(json!({
+                "type": "field",
+                "domain": ["geosite:category-ads-all"],
+                "outboundTag": "block"
+            }));
+        }
         rules.push(json!({
             "type": "field",
-            "domain": ["geosite:cn"],
+            "ip": ["geoip:private"],
             "outboundTag": "direct"
         }));
-        rules.push(json!({
-            "type": "field",
-            "ip": ["geoip:cn"],
-            "outboundTag": "direct"
-        }));
+
+        if opts.route_mode == RouteMode::BypassCn {
+            rules.push(json!({
+                "type": "field",
+                "domain": ["geosite:cn"],
+                "outboundTag": "direct"
+            }));
+            rules.push(json!({
+                "type": "field",
+                "ip": ["geoip:cn"],
+                "outboundTag": "direct"
+            }));
+        }
     }
 
     let sniffing = json!({
@@ -1052,7 +1181,7 @@ fn build_xray_config(node: &NodeProfile, opts: &RenderOptions) -> serde_json::Va
         })
     };
 
-    json!({
+    let cfg = json!({
         "log": { "loglevel": "warning" },
         "dns": dns,
         "inbounds": [
@@ -1071,16 +1200,13 @@ fn build_xray_config(node: &NodeProfile, opts: &RenderOptions) -> serde_json::Va
                 "sniffing": sniffing
             }
         ],
-        "outbounds": [
-            outbound,
-            { "tag": "direct", "protocol": "freedom" },
-            { "tag": "block", "protocol": "blackhole" }
-        ],
+        "outbounds": outbounds,
         "routing": {
             "domainStrategy": domain_strategy,
             "rules": rules
         }
-    })
+    });
+    (cfg, bypass_ips)
 }
 
 fn format_host_port(host: &str, port: u16) -> String {
@@ -1856,4 +1982,68 @@ Surge-SS = ss, jp.surge.example, 8388, encrypt-method=chacha20-ietf-poly1305, pa
                 .unwrap();
         assert_eq!(global_v["routing"]["domainStrategy"], "AsIs");
     }
+
+    #[test]
+    fn renders_multi_outbound_route_groups_bypass_ips_and_exit_lock() {
+        let main_node = parse_node_uri(
+            "vless://11111111-2222-3333-4444-555555555555@203.0.113.10:443?type=tcp&security=tls#HK-Main",
+        )
+        .unwrap();
+        let ai_node = parse_node_uri(
+            "trojan://ai-pass@203.0.113.20:443?sni=us.example.com#US-AI",
+        )
+        .unwrap();
+        let all_nodes = vec![main_node.clone(), ai_node.clone()];
+
+        let mut opts = RenderOptions::default();
+        opts.route_mode = RouteMode::BypassCn;
+        opts.route_groups = vec![
+            RouteGroup {
+                id: "ai".to_owned(),
+                name: "AI 服务".to_owned(),
+                enabled: true,
+                domains: vec!["domain:openai.com".to_owned()],
+                ips: vec![],
+                action: GroupAction::Node(ai_node.id.clone()),
+                exit_lock: true,
+            },
+            RouteGroup {
+                id: "broken-lock".to_owned(),
+                name: "Locked Missing".to_owned(),
+                enabled: true,
+                domains: vec!["domain:locked.example.com".to_owned()],
+                ips: vec![],
+                action: GroupAction::Node("missing-node-id".to_owned()),
+                exit_lock: true,
+            },
+        ];
+
+        let rendered = render_node_configs_with_nodes(&main_node, &all_nodes, &opts).unwrap();
+        assert!(rendered.netd_toml.contains("\"203.0.113.10\""));
+        assert!(rendered.netd_toml.contains("\"203.0.113.20\""));
+
+        let v: serde_json::Value = serde_json::from_str(&rendered.xray_json.unwrap()).unwrap();
+        let outbounds = v["outbounds"].as_array().unwrap();
+        let expected_tag = format!("node-{}", sanitize_outbound_tag(&ai_node.id));
+        assert!(outbounds.iter().any(|o| o["tag"] == expected_tag && o["protocol"] == "trojan"));
+
+        let rules = v["routing"]["rules"].as_array().unwrap();
+        assert!(rules
+            .iter()
+            .any(|r| r["domain"] == json!(["domain:openai.com"]) && r["outboundTag"] == expected_tag));
+        assert!(rules
+            .iter()
+            .any(|r| r["domain"] == json!(["domain:locked.example.com"]) && r["outboundTag"] == "block"));
+
+        // Direct mode still preserves exit-locked groups ahead of catch-all direct.
+        opts.route_mode = RouteMode::Direct;
+        let direct_rendered = render_node_configs_with_nodes(&main_node, &all_nodes, &opts).unwrap();
+        let dv: serde_json::Value =
+            serde_json::from_str(&direct_rendered.xray_json.unwrap()).unwrap();
+        let drules = dv["routing"]["rules"].as_array().unwrap();
+        assert_eq!(drules[0]["outboundTag"], expected_tag);
+        assert_eq!(drules[1]["outboundTag"], "block");
+        assert_eq!(drules[2]["outboundTag"], "direct");
+    }
 }
+

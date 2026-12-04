@@ -624,6 +624,7 @@
     $("preset-game").classList.toggle("active", directDom.includes("domain:steamcontent.com"));
 
     renderBypassAppsList();
+    renderRouteGroups();
     $("env-badges").innerHTML = [
       ["Wintun", state.env.wintun_ready],
       ["Xray", state.env.xray_ready],
@@ -1437,6 +1438,7 @@
       block_ips: r.block_ips || [],
       bypass_apps: r.bypass_apps || [],
       bypass_cidrs: r.bypass_cidrs || [],
+      route_groups: r.route_groups || [],
     }, null, 2);
     try { await navigator.clipboard.writeText(payload); toast("已导出完整规则集 JSON 到剪贴板"); } catch (e) { toast(String(e), true); }
   });
@@ -1452,6 +1454,9 @@
       for (const k of ["direct_domains", "proxy_domains", "block_domains", "direct_ips", "proxy_ips", "block_ips", "bypass_apps", "bypass_cidrs"]) {
         const v = Reflect.get(obj, k);
         if (Array.isArray(v)) Reflect.set(patch, k, v.map(String));
+      }
+      if (Array.isArray(obj.route_groups)) {
+        patch.route_groups = obj.route_groups.filter((g) => g && typeof g === "object" && typeof g.id === "string" && typeof g.name === "string");
       }
       await doApplyRouting(patch);
       if ($("input-direct-domains")) $("input-direct-domains").value = (state.store.routing.direct_domains || []).join(", ");
@@ -1596,6 +1601,194 @@
       }));
       toast(`已探测到 ${apps.length} 个本机应用，点击即可一键加入直连绕过`);
     } catch (e) { toast(String(e), true); }
+  });
+
+  // Wave 4: Purpose-based Route Groups & Route Hit Tester
+  let editingGroupId = null;
+
+  function groupActionToKey(action) {
+    if (!action || typeof action !== "object") return "default_proxy";
+    if (action.kind === "node" && action.value) return `node:${action.value}`;
+    if (action.kind === "direct") return "direct";
+    if (action.kind === "block") return "block";
+    return "default_proxy";
+  }
+
+  function keyToGroupAction(key) {
+    if (key === "direct") return { kind: "direct" };
+    if (key === "block") return { kind: "block" };
+    if (key && key.startsWith("node:")) return { kind: "node", value: key.slice(5) };
+    return { kind: "default_proxy" };
+  }
+
+  function renderRouteGroups() {
+    const box = $("route-groups-list");
+    if (!box) return;
+    const groups = state.store.routing?.route_groups || [];
+    const nodes = state.store.nodes || [];
+    if (!groups.length) {
+      box.innerHTML = `<div class="hw-desc">暂无路由组，点击右上角「+ 新建路由组」即可创建</div>`;
+      return;
+    }
+    box.innerHTML = groups.map((g) => {
+      const curKey = groupActionToKey(g.action);
+      const domains = Array.isArray(g.domains) ? g.domains : [];
+      const ips = Array.isArray(g.ips) ? g.ips : [];
+      const preview = [...domains, ...ips].slice(0, 4).join(", ") + (domains.length + ips.length > 4 ? " …" : "");
+      const optsHtml = [
+        `<option value="default_proxy"${curKey === "default_proxy" ? " selected" : ""}>跟随主节点</option>`,
+        `<option value="direct"${curKey === "direct" ? " selected" : ""}>直连（Direct）</option>`,
+        `<option value="block"${curKey === "block" ? " selected" : ""}>拦截（Block）</option>`,
+        ...nodes.map((n) => {
+          const val = `node:${n.id}`;
+          return `<option value="${escapeHtml(val)}"${curKey === val ? " selected" : ""}>节点 · ${escapeHtml(n.name)}</option>`;
+        }),
+      ].join("");
+      const isEditing = editingGroupId === g.id;
+      const editHtml = isEditing
+        ? `<div class="rg-edit-box">
+            <input type="text" class="mono rg-edit-input" data-rgeditinput="${escapeHtml(g.id)}" value="${escapeHtml(domains.join(", "))}" placeholder="域名规则（逗号分隔，如 domain:openai.com, full:claude.ai）" />
+            <button class="btn-jade sm" data-rgsave="${escapeHtml(g.id)}">保存</button>
+            <button class="btn-soft sm" data-rgcancel="${escapeHtml(g.id)}">取消</button>
+          </div>`
+        : "";
+      return `<div class="rg-item${g.enabled ? "" : " disabled"}">
+        <div class="rg-row">
+          <button class="hw-switch sm${g.enabled ? " on" : ""}" data-rgtoggle="${escapeHtml(g.id)}" role="switch" aria-checked="${g.enabled ? "true" : "false"}">
+            <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
+          </button>
+          <div class="rg-info">
+            <div class="rg-title">${escapeHtml(g.name)} <span class="rg-count">${domains.length + ips.length} 条</span></div>
+            <div class="rg-preview mono" title="${escapeHtml([...domains, ...ips].join(", "))}">${escapeHtml(preview || "暂无规则")}</div>
+          </div>
+          <select class="rg-select" data-rgaction="${escapeHtml(g.id)}">${optsHtml}</select>
+          <button class="rg-lock-btn${g.exit_lock ? " active" : ""}" data-rglock="${escapeHtml(g.id)}" title="出口锁：直连模式不降级，指定节点不可用时自动阻断防泄漏">🔒 出口锁</button>
+          <button class="btn-soft sm" data-rgedit="${escapeHtml(g.id)}">编辑</button>
+          <button class="btn-soft sm" data-rgdel="${escapeHtml(g.id)}" title="删除此路由组">✕</button>
+        </div>
+        ${editHtml}
+      </div>`;
+    }).join("");
+
+    const updateGroups = (mutator) => {
+      const next = (state.store.routing?.route_groups || []).map((x) => ({
+        ...x,
+        domains: [...(x.domains || [])],
+        ips: [...(x.ips || [])],
+        action: x.action ? { ...x.action } : { kind: "default_proxy" },
+      }));
+      const res = mutator(next);
+      doApplyRouting({ route_groups: Array.isArray(res) ? res : next });
+    };
+
+    box.querySelectorAll("[data-rgtoggle]").forEach((btn) => btn.addEventListener("click", () => {
+      const id = btn.dataset.rgtoggle;
+      updateGroups((list) => {
+        const g = list.find((x) => x.id === id);
+        if (g) g.enabled = !g.enabled;
+      });
+    }));
+
+    box.querySelectorAll("[data-rgaction]").forEach((sel) => sel.addEventListener("change", () => {
+      const id = sel.dataset.rgaction;
+      const val = sel.value;
+      updateGroups((list) => {
+        const g = list.find((x) => x.id === id);
+        if (g) g.action = keyToGroupAction(val);
+      });
+    }));
+
+    box.querySelectorAll("[data-rglock]").forEach((btn) => btn.addEventListener("click", () => {
+      const id = btn.dataset.rglock;
+      updateGroups((list) => {
+        const g = list.find((x) => x.id === id);
+        if (g) g.exit_lock = !g.exit_lock;
+      });
+    }));
+
+    box.querySelectorAll("[data-rgedit]").forEach((btn) => btn.addEventListener("click", () => {
+      const id = btn.dataset.rgedit;
+      editingGroupId = editingGroupId === id ? null : id;
+      renderRouteGroups();
+    }));
+
+    box.querySelectorAll("[data-rgcancel]").forEach((btn) => btn.addEventListener("click", () => {
+      editingGroupId = null;
+      renderRouteGroups();
+    }));
+
+    box.querySelectorAll("[data-rgsave]").forEach((btn) => btn.addEventListener("click", () => {
+      const id = btn.dataset.rgsave;
+      const inp = box.querySelector(`[data-rgeditinput="${CSS.escape(id)}"]`);
+      const items = (inp?.value || "").split(/[,\n]+/).map((s) => s.trim()).filter(Boolean);
+      editingGroupId = null;
+      updateGroups((list) => {
+        const g = list.find((x) => x.id === id);
+        if (g) g.domains = items;
+      });
+    }));
+
+    box.querySelectorAll("[data-rgdel]").forEach((btn) => btn.addEventListener("click", () => {
+      const id = btn.dataset.rgdel;
+      if (editingGroupId === id) editingGroupId = null;
+      updateGroups((list) => list.filter((x) => x.id !== id));
+    }));
+  }
+
+  $("btn-add-route-group")?.addEventListener("click", () => {
+    $("rg-new-form")?.classList.toggle("hidden");
+    $("rg-new-name")?.focus();
+  });
+  $("rg-new-cancel")?.addEventListener("click", () => {
+    $("rg-new-form")?.classList.add("hidden");
+  });
+  $("rg-new-save")?.addEventListener("click", () => {
+    const name = ($("rg-new-name")?.value || "").trim();
+    const domains = ($("rg-new-domains")?.value || "").split(/[,\n]+/).map((s) => s.trim()).filter(Boolean);
+    if (!name) { toast("请输入路由组名称", true); return; }
+    if (!domains.length) { toast("请至少输入一条域名规则", true); return; }
+    const cur = [...(state.store.routing?.route_groups || [])];
+    cur.push({
+      id: `grp-${Date.now().toString(36)}`,
+      name,
+      enabled: true,
+      domains,
+      ips: [],
+      action: { kind: "default_proxy" },
+      exit_lock: false,
+    });
+    $("rg-new-name").value = "";
+    $("rg-new-domains").value = "";
+    $("rg-new-form")?.classList.add("hidden");
+    doApplyRouting({ route_groups: cur });
+  });
+
+  async function runRouteTest() {
+    const target = ($("input-route-test")?.value || "").trim();
+    const box = $("route-test-result");
+    if (!target) { toast("请输入待测试的域名、URL 或 IP", true); return; }
+    try {
+      const res = await invoke("test_route", { target });
+      const actTag = res.action === "proxy"
+        ? `<span class="tag-proxy">代理 Proxy</span>`
+        : res.action === "block"
+          ? `<span class="chip-warn">拦截 Block</span>`
+          : `<span class="tag-direct">直连 Direct</span>`;
+      const nodeHtml = res.node_name ? `<span>出口节点：<strong class="mono">${escapeHtml(res.node_name)}</strong></span>` : "";
+      const lockHtml = res.exit_locked ? `<span class="rt-lock">🔒 出口锁生效</span>` : "";
+      box.innerHTML = `${actTag}
+        <span class="mono">${escapeHtml(res.target)}</span>
+        <span class="rt-meta">命中：${escapeHtml(res.matched_by)}（<code class="mono">${escapeHtml(res.matched_rule)}</code>）</span>
+        ${nodeHtml}
+        ${lockHtml}`;
+      box.classList.remove("hidden");
+    } catch (e) {
+      toast(String(e), true);
+    }
+  }
+  $("btn-route-test")?.addEventListener("click", runRouteTest);
+  $("input-route-test")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") runRouteTest();
   });
 
   bootstrap().then(pollDiag);
