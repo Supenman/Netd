@@ -238,7 +238,7 @@ fn create_restricted_token() -> io::Result<OwnedHandle> {
     let label = TOKEN_MANDATORY_LABEL {
         Label: SID_AND_ATTRIBUTES {
             Sid: low_sid.as_mut_ptr().cast(),
-            Attributes: SE_GROUP_INTEGRITY,
+            Attributes: SE_GROUP_INTEGRITY as u32,
         },
     };
     // SAFETY: restricted is a valid primary token and label references live low_sid.
