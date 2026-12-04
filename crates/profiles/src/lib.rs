@@ -509,6 +509,7 @@ pub fn render_node_configs(node: &NodeProfile, opts: &RenderOptions) -> io::Resu
             if let (Some(u), Some(p)) = (username, password) {
                 toml.push_str(&format!("username = \"{}\"\npassword = \"{}\"\n", escape_toml(u), escape_toml(p)));
             }
+            append_bypass_toml(&mut toml, opts);
             Ok(GeneratedConfigs {
                 netd_toml: toml,
                 xray_json: None,
@@ -520,19 +521,22 @@ pub fn render_node_configs(node: &NodeProfile, opts: &RenderOptions) -> io::Resu
             let xray_json = serde_json::to_string_pretty(&build_xray_config(node, opts))
                 .map_err(io::Error::other)?;
             let mut toml = format!(
-                "upstream = \"127.0.0.1:{}\"\ndns_server = \"{}\"\nstrict_dns = {}\nexit_lock = {}\nauto_bypass_lan = {}\n\n[sidecar]\nmanifest = \"{}\"\nargs = [\"run\", \"-c\", \"{}\"]\n",
+                "upstream = \"127.0.0.1:{}\"\ndns_server = \"{}\"\nstrict_dns = {}\nexit_lock = {}\nauto_bypass_lan = {}\n",
                 opts.sidecar_socks_port,
                 opts.dns_server,
                 opts.strict_dns,
                 opts.exit_lock,
                 opts.auto_bypass_lan,
+            );
+            append_bypass_toml(&mut toml, opts);
+            toml.push_str(&format!(
+                "\n[sidecar]\nmanifest = \"{}\"\nargs = [\"run\", \"-c\", \"{}\"]\n",
                 escape_toml(&opts.sidecar_manifest),
                 escape_toml(&opts.xray_config_path),
-            );
+            ));
             if node.host.parse::<IpAddr>().is_ok() {
                 toml.push_str(&format!("extra_bypass_ips = [\"{}\"]\n", node.host));
             }
-            append_bypass_toml(&mut toml, opts);
             Ok(GeneratedConfigs {
                 netd_toml: toml,
                 xray_json: Some(xray_json),
@@ -566,18 +570,21 @@ pub fn render_node_configs(node: &NodeProfile, opts: &RenderOptions) -> io::Resu
             }
             let hy_json = serde_json::to_string_pretty(&hy).map_err(io::Error::other)?;
             let mut toml = format!(
-                "upstream = \"127.0.0.1:{}\"\ndns_server = \"{}\"\nstrict_dns = {}\nexit_lock = {}\nauto_bypass_lan = {}\n\n[sidecar]\nmanifest = \"sidecars/hysteria.manifest.json\"\nargs = [\"client\", \"-c\", \"{}\"]\n",
+                "upstream = \"127.0.0.1:{}\"\ndns_server = \"{}\"\nstrict_dns = {}\nexit_lock = {}\nauto_bypass_lan = {}\n",
                 opts.sidecar_socks_port,
                 opts.dns_server,
                 opts.strict_dns,
                 opts.exit_lock,
                 opts.auto_bypass_lan,
-                escape_toml(&opts.xray_config_path),
             );
+            append_bypass_toml(&mut toml, opts);
+            toml.push_str(&format!(
+                "\n[sidecar]\nmanifest = \"sidecars/hysteria.manifest.json\"\nargs = [\"client\", \"-c\", \"{}\"]\n",
+                escape_toml(&opts.xray_config_path),
+            ));
             if node.host.parse::<IpAddr>().is_ok() {
                 toml.push_str(&format!("extra_bypass_ips = [\"{}\"]\n", node.host));
             }
-            append_bypass_toml(&mut toml, opts);
             Ok(GeneratedConfigs {
                 netd_toml: toml,
                 xray_json: Some(hy_json),
@@ -1510,8 +1517,11 @@ proxies:
         opts.bypass_cidrs = vec!["10.20.0.0/16".to_owned()];
         let rendered = render_node_configs(&hy, &opts).unwrap();
         assert!(rendered.netd_toml.contains("hysteria.manifest.json"));
-        assert!(rendered.netd_toml.contains("dns_bypass_apps"));
-        assert!(rendered.netd_toml.contains("bypass_cidrs"));
+        let app_pos = rendered.netd_toml.find("dns_bypass_apps").unwrap();
+        let cidr_pos = rendered.netd_toml.find("bypass_cidrs").unwrap();
+        let sidecar_pos = rendered.netd_toml.find("[sidecar]").unwrap();
+        assert!(app_pos < sidecar_pos, "dns_bypass_apps must be before [sidecar]");
+        assert!(cidr_pos < sidecar_pos, "bypass_cidrs must be before [sidecar]");
         let j: serde_json::Value = serde_json::from_str(rendered.xray_json.as_deref().unwrap()).unwrap();
         assert_eq!(j["auth"], "secret123");
         assert_eq!(j["obfs"]["type"], "salamander");
