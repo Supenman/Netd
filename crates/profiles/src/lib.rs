@@ -51,6 +51,8 @@ pub struct RoutingPreferences {
     #[serde(default)]
     pub block_domains: Vec<String>,
     #[serde(default)]
+    pub block_ips: Vec<String>,
+    #[serde(default)]
     pub auto_connect: bool,
     #[serde(default)]
     pub sub_auto_update_hours: u32,
@@ -94,6 +96,7 @@ impl Default for RoutingPreferences {
             direct_domains: Vec::new(),
             proxy_domains: Vec::new(),
             block_domains: Vec::new(),
+            block_ips: Vec::new(),
             auto_connect: false,
             sub_auto_update_hours: 0,
             allow_lan: false,
@@ -143,6 +146,7 @@ pub struct RenderOptions {
     pub direct_domains: Vec<String>,
     pub proxy_domains: Vec<String>,
     pub block_domains: Vec<String>,
+    pub block_ips: Vec<String>,
     pub allow_lan: bool,
     pub sidecar_socks_port: u16,
     pub sidecar_manifest: String,
@@ -165,6 +169,7 @@ impl Default for RenderOptions {
             direct_domains: Vec::new(),
             proxy_domains: Vec::new(),
             block_domains: Vec::new(),
+            block_ips: Vec::new(),
             allow_lan: false,
             sidecar_socks_port: 10808,
             sidecar_manifest: "sidecars/xray.manifest.json".to_owned(),
@@ -499,15 +504,41 @@ pub async fn ping_all_nodes(nodes: &[NodeProfile], timeout: Duration) -> Vec<Pin
 /// Renders `netd.local.toml` (and `xray.local.json` when the node requires an
 /// external sidecar core such as VLESS/Trojan/Shadowsocks).
 pub fn render_node_configs(node: &NodeProfile, opts: &RenderOptions) -> io::Result<GeneratedConfigs> {
+    let dns_ip: IpAddr = opts.dns_server.trim().parse().map_err(|_| {
+        io::Error::new(
+            ErrorKind::InvalidInput,
+            "dns_server must be a valid IPv4 or IPv6 address",
+        )
+    })?;
+    if node.host.is_empty()
+        || node
+            .host
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '"' || c == '\\')
+    {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "node.host contains forbidden characters",
+        ));
+    }
+    let dns_str = dns_ip.to_string();
     match &node.kind {
         NodeKind::Socks5 { username, password } => {
             let upstream = format_host_port(&node.host, node.port);
             let mut toml = format!(
-                "upstream = \"{upstream}\"\ndns_server = \"{}\"\nstrict_dns = {}\nexit_lock = {}\nauto_bypass_lan = {}\n",
-                opts.dns_server, opts.strict_dns, opts.exit_lock, opts.auto_bypass_lan
+                "upstream = \"{}\"\ndns_server = \"{}\"\nstrict_dns = {}\nexit_lock = {}\nauto_bypass_lan = {}\n",
+                escape_toml(&upstream),
+                escape_toml(&dns_str),
+                opts.strict_dns,
+                opts.exit_lock,
+                opts.auto_bypass_lan
             );
             if let (Some(u), Some(p)) = (username, password) {
-                toml.push_str(&format!("username = \"{}\"\npassword = \"{}\"\n", escape_toml(u), escape_toml(p)));
+                toml.push_str(&format!(
+                    "username = \"{}\"\npassword = \"{}\"\n",
+                    escape_toml(u),
+                    escape_toml(p)
+                ));
             }
             append_bypass_toml(&mut toml, opts);
             Ok(GeneratedConfigs {
@@ -515,7 +546,10 @@ pub fn render_node_configs(node: &NodeProfile, opts: &RenderOptions) -> io::Resu
                 xray_json: None,
             })
         }
-        NodeKind::Vless { .. } | NodeKind::Vmess { .. } | NodeKind::Trojan { .. } | NodeKind::Shadowsocks { .. }
+        NodeKind::Vless { .. }
+        | NodeKind::Vmess { .. }
+        | NodeKind::Trojan { .. }
+        | NodeKind::Shadowsocks { .. }
         | NodeKind::Http { .. }
         | NodeKind::WireGuard { .. } => {
             let xray_json = serde_json::to_string_pretty(&build_xray_config(node, opts))
@@ -523,7 +557,7 @@ pub fn render_node_configs(node: &NodeProfile, opts: &RenderOptions) -> io::Resu
             let mut toml = format!(
                 "upstream = \"127.0.0.1:{}\"\ndns_server = \"{}\"\nstrict_dns = {}\nexit_lock = {}\nauto_bypass_lan = {}\n",
                 opts.sidecar_socks_port,
-                opts.dns_server,
+                escape_toml(&dns_str),
                 opts.strict_dns,
                 opts.exit_lock,
                 opts.auto_bypass_lan,
@@ -534,8 +568,8 @@ pub fn render_node_configs(node: &NodeProfile, opts: &RenderOptions) -> io::Resu
                 escape_toml(&opts.sidecar_manifest),
                 escape_toml(&opts.xray_config_path),
             ));
-            if node.host.parse::<IpAddr>().is_ok() {
-                toml.push_str(&format!("extra_bypass_ips = [\"{}\"]\n", node.host));
+            if let Ok(ip) = node.host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
+                toml.push_str(&format!("extra_bypass_ips = [\"{ip}\"]\n"));
             }
             Ok(GeneratedConfigs {
                 netd_toml: toml,
@@ -549,8 +583,9 @@ pub fn render_node_configs(node: &NodeProfile, opts: &RenderOptions) -> io::Resu
             obfs_password,
             allow_insecure,
         } => {
+            let http_port = opts.sidecar_socks_port.saturating_add(1);
             let mut hy = json!({
-                "server": format!("{}:{}", node.host, node.port),
+                "server": format_host_port(&node.host, node.port),
                 "auth": password,
                 "tls": {
                     "sni": sni.as_deref().unwrap_or(&node.host),
@@ -560,7 +595,7 @@ pub fn render_node_configs(node: &NodeProfile, opts: &RenderOptions) -> io::Resu
                     "listen": format!("{}:{}", if opts.allow_lan { "0.0.0.0" } else { "127.0.0.1" }, opts.sidecar_socks_port),
                 },
                 "http": {
-                    "listen": format!("{}:{}", if opts.allow_lan { "0.0.0.0" } else { "127.0.0.1" }, opts.sidecar_socks_port + 1),
+                    "listen": format!("{}:{}", if opts.allow_lan { "0.0.0.0" } else { "127.0.0.1" }, http_port),
                 }
             });
             if let Some(o) = obfs {
@@ -575,7 +610,7 @@ pub fn render_node_configs(node: &NodeProfile, opts: &RenderOptions) -> io::Resu
             let mut toml = format!(
                 "upstream = \"127.0.0.1:{}\"\ndns_server = \"{}\"\nstrict_dns = {}\nexit_lock = {}\nauto_bypass_lan = {}\n",
                 opts.sidecar_socks_port,
-                opts.dns_server,
+                escape_toml(&dns_str),
                 opts.strict_dns,
                 opts.exit_lock,
                 opts.auto_bypass_lan,
@@ -585,8 +620,8 @@ pub fn render_node_configs(node: &NodeProfile, opts: &RenderOptions) -> io::Resu
                 "\n[sidecar]\nmanifest = \"sidecars/hysteria.manifest.json\"\nargs = [\"client\", \"-c\", \"{}\"]\n",
                 escape_toml(&opts.xray_config_path),
             ));
-            if node.host.parse::<IpAddr>().is_ok() {
-                toml.push_str(&format!("extra_bypass_ips = [\"{}\"]\n", node.host));
+            if let Ok(ip) = node.host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
+                toml.push_str(&format!("extra_bypass_ips = [\"{ip}\"]\n"));
             }
             Ok(GeneratedConfigs {
                 netd_toml: toml,
@@ -880,6 +915,13 @@ fn build_xray_config(node: &NodeProfile, opts: &RenderOptions) -> serde_json::Va
             "outboundTag": "proxy"
         }));
     }
+    if !opts.block_ips.is_empty() {
+        rules.push(json!({
+            "type": "field",
+            "ip": opts.block_ips,
+            "outboundTag": "block"
+        }));
+    }
     if !opts.block_domains.is_empty() {
         rules.push(json!({
             "type": "field",
@@ -932,7 +974,7 @@ fn build_xray_config(node: &NodeProfile, opts: &RenderOptions) -> serde_json::Va
             },
             {
                 "listen": if opts.allow_lan { "0.0.0.0" } else { "127.0.0.1" },
-                "port": opts.sidecar_socks_port + 1,
+                "port": opts.sidecar_socks_port.saturating_add(1),
                 "protocol": "http",
                 "settings": { "allowTransparent": false }
             }
@@ -958,7 +1000,21 @@ fn format_host_port(host: &str, port: u16) -> String {
 }
 
 fn escape_toml(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 
@@ -1595,5 +1651,61 @@ Surge-SS = ss, jp.surge.example, 8388, encrypt-method=chacha20-ietf-poly1305, pa
         let wg_uri = parse_node_uri("wireguard://priv123@wg2.example.com:51820?publickey=pub456&address=172.16.0.2/32&mtu=1280#WG-JP").unwrap();
         assert_eq!(wg_uri.name, "WG-JP");
         assert_eq!(wg_uri.port, 51820);
+    }
+
+    #[test]
+    fn rejects_toml_injection_and_escapes_control_chars() {
+        let mut node = parse_node_uri(
+            "vless://11111111-2222-3333-4444-555555555555@edge.example.com:443?type=tcp&security=tls#HK",
+        )
+        .unwrap();
+        let mut bad_dns = RenderOptions::default();
+        bad_dns.dns_server = "1.1.1.1\"\n[sidecar]\nmanifest=\"evil\"".to_owned();
+        assert_eq!(
+            render_node_configs(&node, &bad_dns).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+
+        node.host = "evil.com\"\n[sidecar]".to_owned();
+        assert_eq!(
+            render_node_configs(&node, &RenderOptions::default())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+
+        assert_eq!(escape_toml("a\nb\rc\t\"\\"), "a\\nb\\rc\\t\\\"\\\\");
+
+        let hy_ipv6 = NodeProfile {
+            id: "hy-v6".to_owned(),
+            name: "HY-V6".to_owned(),
+            host: "2001:db8::1".to_owned(),
+            port: 443,
+            source_id: None,
+            kind: NodeKind::Hysteria2 {
+                password: "pw".to_owned(),
+                sni: Some("hy.example.com".to_owned()),
+                obfs: None,
+                obfs_password: None,
+                allow_insecure: false,
+            },
+        };
+        let rendered = render_node_configs(&hy_ipv6, &RenderOptions::default()).unwrap();
+        let hy_json = rendered.xray_json.unwrap();
+        assert!(hy_json.contains("\"[2001:db8::1]:443\""));
+        assert!(rendered.netd_toml.contains("extra_bypass_ips = [\"2001:db8::1\"]"));
+    }
+
+    #[test]
+    fn renders_block_ips_to_blackhole() {
+        let node = parse_node_uri(
+            "vless://11111111-2222-3333-4444-555555555555@edge.example.com:443?type=tcp&security=tls#HK",
+        )
+        .unwrap();
+        let mut opts = RenderOptions::default();
+        opts.block_ips = vec!["1.2.3.4/32".to_owned()];
+        let rendered = render_node_configs(&node, &opts).unwrap();
+        let x = rendered.xray_json.unwrap();
+        assert!(x.contains("1.2.3.4/32") && x.contains("\"outboundTag\": \"block\""));
     }
 }

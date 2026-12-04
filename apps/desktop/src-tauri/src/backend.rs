@@ -239,6 +239,7 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
         direct_domains: routing.direct_domains,
         proxy_domains: routing.proxy_domains,
         block_domains: routing.block_domains.clone(),
+        block_ips: routing.block_ips.clone(),
         block_ads: routing.block_ads,
         direct_ips: routing.direct_ips,
         proxy_ips: routing.proxy_ips,
@@ -259,6 +260,7 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
             .await
             .map_err(|e| e.to_string())??;
     }
+    let tun_preferred = store.routing.takeover_mode == "tun";
     match send_command(Command::ApplyConfig {
         netd_toml: rendered.netd_toml,
         xray_json: rendered.xray_json,
@@ -268,13 +270,25 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
     {
         Ok(Response::Ok { .. } | Response::Diagnostics { .. }) => Ok(store),
         Ok(Response::Error { message }) => {
-            if is_local_core_running() { Ok(store) } else { Err(message) }
+            if is_local_core_running() || !tun_preferred {
+                Ok(store)
+            } else {
+                Err(message)
+            }
         }
         Ok(_) => {
-            if is_local_core_running() { Ok(store) } else { Err("热切换返回异常响应".to_owned()) }
+            if is_local_core_running() || !tun_preferred {
+                Ok(store)
+            } else {
+                Err("热切换返回异常响应".to_owned())
+            }
         }
         Err(e) => {
-            if is_local_core_running() { Ok(store) } else { Err(e) }
+            if is_local_core_running() || !tun_preferred {
+                Ok(store)
+            } else {
+                Err(e)
+            }
         }
     }
 }
@@ -391,11 +405,23 @@ pub fn environment_status() -> EnvironmentStatus {
 
 fn curl_download_file(url: &str, dest: &std::path::Path, proxy: Option<&str>) -> Result<(), String> {
     let mut cmd = hidden_command("curl.exe");
-    cmd.args(["-fsSL", "--retry", "2", "--connect-timeout", "15", "--max-time", "120"]);
+    cmd.args([
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--retry",
+        "2",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "120",
+    ]);
     if let Some(p) = proxy {
         cmd.args(["-x", p]);
     }
-    cmd.args(["-o", &dest.to_string_lossy(), url]);
+    cmd.args(["-o", &dest.to_string_lossy(), "--", url]);
     let out = cmd.output().map_err(|e| format!("调用 curl.exe 失败: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
@@ -424,20 +450,24 @@ fn sha256_file_certutil(path: &std::path::Path) -> Result<String, String> {
         .ok_or_else(|| "无法解析 SHA-256 输出".to_owned())
 }
 
+fn private_user_work_dir(subdir: &str) -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Netd")
+        .join(subdir)
+}
+
 pub fn setup_all_elevated() -> Result<String, String> {
+    const WINTUN_SHA256: &str = "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce";
     let env = environment_status();
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Netd"));
 
-    // Pure-ASCII staging dir avoids non-ASCII Windows username OEM codepage issues in cmd.exe
-    let public_stage = PathBuf::from(r"C:\Users\Public\netd-stage");
-    let stage = if fs::create_dir_all(&public_stage).is_ok() {
-        public_stage
-    } else {
-        std::env::temp_dir().join("netd-stage")
-    };
+    // Stage in the current user's private LOCALAPPDATA directory (never world-writable C:\Users\Public)
+    let stage = private_user_work_dir("stage");
     let _ = fs::remove_dir_all(&stage);
     let stage_sidecars = stage.join("sidecars");
     fs::create_dir_all(&stage_sidecars).map_err(|e| format!("创建临时目录失败: {e}"))?;
@@ -456,6 +486,10 @@ pub fn setup_all_elevated() -> Result<String, String> {
     if !env.wintun_ready {
         let bundled_dll = exe_dir.join("wintun.dll");
         if bundled_dll.is_file() {
+            let hash = sha256_file_certutil(&bundled_dll)?;
+            if hash != WINTUN_SHA256 {
+                return Err(format!("内置 Wintun SHA-256 校验失败: {hash}"));
+            }
             fs::copy(&bundled_dll, stage.join("wintun.dll"))
                 .map_err(|e| format!("复制内置 wintun.dll 失败: {e}"))?;
         } else {
@@ -479,7 +513,7 @@ pub fn setup_all_elevated() -> Result<String, String> {
                 return Err("压缩包中缺少 amd64/wintun.dll".to_owned());
             }
             let hash = sha256_file_certutil(&dll)?;
-            if hash != "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce" {
+            if hash != WINTUN_SHA256 {
                 return Err(format!("Wintun SHA-256 校验失败: {hash}"));
             }
             fs::copy(&dll, stage.join("wintun.dll")).map_err(|e| format!("暂存 wintun.dll 失败: {e}"))?;
@@ -542,7 +576,7 @@ pub fn setup_all_elevated() -> Result<String, String> {
         }
     }
 
-    // Step 3: Clean elevated PowerShell script (Copy-Item -Force avoids xcopy/cmd quote bugs)
+    // Step 3: Clean elevated PowerShell script using single-quoted literals only (no PS expansion)
     let ps1 = stage.join("install-netd-components.ps1");
     let netd_exe = exe_dir.join("netd.exe");
     let stage_esc = stage.display().to_string().replace('\'', "''");
@@ -550,17 +584,25 @@ pub fn setup_all_elevated() -> Result<String, String> {
     let netd_esc = netd_exe.display().to_string().replace('\'', "''");
     let mut ps_lines = vec![
         "$ErrorActionPreference = 'Stop'".to_owned(),
+        "if (Get-Service -Name 'NetdService' -ErrorAction SilentlyContinue) { Stop-Service -Name 'NetdService' -Force -ErrorAction SilentlyContinue }".to_owned(),
         "New-Item -ItemType Directory -Path 'C:\\ProgramData\\Netd\\sidecars' -Force | Out-Null".to_owned(),
+        "icacls 'C:\\ProgramData\\Netd' /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null".to_owned(),
     ];
     if stage.join("wintun.dll").is_file() {
-        ps_lines.push(format!("Copy-Item '{stage_esc}\\wintun.dll' 'C:\\ProgramData\\Netd\\wintun.dll' -Force"));
+        ps_lines.push(format!("Copy-Item -LiteralPath '{stage_esc}\\wintun.dll' -Destination 'C:\\ProgramData\\Netd\\wintun.dll' -Force"));
     }
     if stage_sidecars.join("xray.exe").is_file() {
-        ps_lines.push(format!("Copy-Item '{sc_esc}\\*' 'C:\\ProgramData\\Netd\\sidecars\\' -Force"));
+        ps_lines.push(format!("Copy-Item -Path '{sc_esc}\\*' -Destination 'C:\\ProgramData\\Netd\\sidecars\\' -Force"));
     }
     if netd_exe.is_file() {
+        // Copy netd.exe into protected Program Files\Netd so LocalSystem never executes from a user-writable portable folder
+        ps_lines.push("New-Item -ItemType Directory -Path 'C:\\Program Files\\Netd' -Force | Out-Null".to_owned());
+        ps_lines.push(format!("$srcNetd = '{netd_esc}'"));
+        ps_lines.push("$dstNetd = 'C:\\Program Files\\Netd\\netd.exe'".to_owned());
+        ps_lines.push("if ($srcNetd.ToLowerInvariant() -ne $dstNetd.ToLowerInvariant()) { Copy-Item -LiteralPath $srcNetd -Destination $dstNetd -Force }".to_owned());
+        ps_lines.push("$quotedBin = '\"' + $dstNetd + '\"'".to_owned());
         ps_lines.push("if (-not (Get-Service -Name 'NetdService' -ErrorAction SilentlyContinue)) {".to_owned());
-        ps_lines.push(format!("  sc.exe create NetdService binPath= \"`\"{netd_esc}`\"\" start= auto DisplayName= \"Netd Tunnel Service\" | Out-Null"));
+        ps_lines.push("  New-Service -Name 'NetdService' -BinaryPathName $quotedBin -DisplayName 'Netd Tunnel Service' -StartupType Automatic | Out-Null".to_owned());
         ps_lines.push("  sc.exe failure NetdService reset= 86400 actions= restart/3000/restart/5000/restart/10000 | Out-Null".to_owned());
         ps_lines.push("}".to_owned());
         ps_lines.push("Start-Service -Name 'NetdService' -ErrorAction SilentlyContinue".to_owned());
@@ -569,12 +611,13 @@ pub fn setup_all_elevated() -> Result<String, String> {
 
     let ps1_esc = ps1.display().to_string().replace('\'', "''");
     let run_cmd = format!(
-        "$p = Start-Process powershell.exe -Verb RunAs -PassThru -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','{ps1_esc}'; exit $p.ExitCode"
+        "$p = Start-Process powershell.exe -Verb RunAs -PassThru -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','\"{ps1_esc}\"'; exit $p.ExitCode"
     );
     let st = hidden_command("powershell.exe")
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &run_cmd])
         .status()
         .map_err(|e| format!("请求管理员权限失败: {e}"))?;
+    let _ = fs::remove_dir_all(&stage);
     if !st.success() {
         return Err("未完成管理员授权（请点击 UAC 弹窗中的“是”）".to_owned());
     }
@@ -646,8 +689,9 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         .ok_or_else(|| "当前选中节点不存在".to_owned())?;
 
     let is_hy2 = matches!(node.kind, NodeKind::Hysteria2 { .. });
-    let exe_name = if is_hy2 { "hysteria-windows-amd64.exe" } else { "xray.exe" };
+    let exe_name = if is_hy2 { "hysteria.exe" } else { "xray.exe" };
     let exe_path = find_sidecar_exe(exe_name)
+        .or_else(|| if is_hy2 { find_sidecar_exe("hysteria-windows-amd64.exe") } else { None })
         .ok_or_else(|| format!("未找到内置代理内核 {exe_name}，请使用安装包安装或检查 sidecars 目录"))?;
 
     let local_dir = std::env::var_os("LOCALAPPDATA")
@@ -674,6 +718,7 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         direct_domains: routing.direct_domains.clone(),
         proxy_domains: routing.proxy_domains.clone(),
         block_domains: routing.block_domains.clone(),
+        block_ips: routing.block_ips.clone(),
         block_ads: routing.block_ads,
         direct_ips: routing.direct_ips.clone(),
         proxy_ips: routing.proxy_ips.clone(),
@@ -942,11 +987,18 @@ pub fn open_data_dir() -> Result<String, String> {
 
 pub fn open_release_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
-    if !trimmed.starts_with("https://github.com/Supenman/Netd") {
+    if !netd_profiles::update::is_trusted_release_url(trimmed) {
         return Err("不支持的外部链接".to_owned());
     }
-    hidden_command("cmd.exe")
-        .args(["/C", "start", "", trimmed])
+    let url_esc = trimmed.replace('\'', "''");
+    hidden_command("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &format!("Start-Process -FilePath '{url_esc}'"),
+        ])
         .spawn()
         .map_err(|e| e.to_string())?;
     Ok(())
@@ -975,6 +1027,13 @@ pub fn download_and_install_update_sync(
     sha256sums_url: Option<String>,
     filename: String,
 ) -> Result<String, String> {
+    if !netd_profiles::update::is_trusted_asset_url(&installer_url) {
+        return Err("拒绝下载非官方发布源的安装包".to_owned());
+    }
+    let sums_url = sha256sums_url
+        .filter(|u| netd_profiles::update::is_trusted_asset_url(u))
+        .ok_or_else(|| "缺少官方 SHA256SUMS.txt 校验清单，已拒绝安装未校验更新".to_owned())?;
+
     let safe_name = filename
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
@@ -982,30 +1041,41 @@ pub fn download_and_install_update_sync(
     if !safe_name.starts_with("Netd-Setup-") || !safe_name.ends_with(".exe") {
         return Err("无效的安装包文件名".to_owned());
     }
-    let dir = PathBuf::from(r"C:\Users\Public\netd-update");
+    let dir = private_user_work_dir("updates");
     fs::create_dir_all(&dir).map_err(|e| format!("创建更新目录失败: {e}"))?;
     let exe_path = dir.join(&safe_name);
+    let sums_path = dir.join("SHA256SUMS.txt");
     let proxy = active_http_proxy();
     curl_download_file(&installer_url, &exe_path, proxy.as_deref())?;
+    curl_download_file(&sums_url, &sums_path, proxy.as_deref()).map_err(|e| {
+        let _ = fs::remove_file(&exe_path);
+        format!("下载 SHA256SUMS.txt 失败，已中止更新: {e}")
+    })?;
 
-    if let Some(sums_url) = sha256sums_url {
-        let sums_path = dir.join("SHA256SUMS.txt");
-        if curl_download_file(&sums_url, &sums_path, proxy.as_deref()).is_ok() {
-            if let Ok(text) = fs::read_to_string(&sums_path) {
-                if let Some(expected) = text.lines().find_map(|line| {
-                    let mut parts = line.split_whitespace();
-                    let hash = parts.next()?;
-                    let name = parts.next()?;
-                    (name == safe_name && hash.len() == 64).then(|| hash.to_ascii_lowercase())
-                }) {
-                    let actual = sha256_file_certutil(&exe_path)?;
-                    if actual != expected {
-                        let _ = fs::remove_file(&exe_path);
-                        return Err("安装包 SHA-256 校验不匹配，已中止更新".to_owned());
-                    }
-                }
-            }
-        }
+    let text = fs::read_to_string(&sums_path).map_err(|e| {
+        let _ = fs::remove_file(&exe_path);
+        format!("读取 SHA256SUMS.txt 失败: {e}")
+    })?;
+    let expected = text
+        .lines()
+        .find_map(|line| {
+            let mut parts = line.split_whitespace();
+            let hash = parts.next()?;
+            let name = parts.next()?.trim_start_matches('*');
+            (name == safe_name && hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()))
+                .then(|| hash.to_ascii_lowercase())
+        })
+        .ok_or_else(|| {
+            let _ = fs::remove_file(&exe_path);
+            format!("SHA256SUMS.txt 中未找到 {safe_name} 的校验值，已中止更新")
+        })?;
+    let actual = sha256_file_certutil(&exe_path).map_err(|e| {
+        let _ = fs::remove_file(&exe_path);
+        e
+    })?;
+    if actual != expected {
+        let _ = fs::remove_file(&exe_path);
+        return Err("安装包 SHA-256 校验不匹配，已中止更新".to_owned());
     }
 
     let exe_esc = exe_path.display().to_string().replace('\'', "''");
@@ -1024,7 +1094,11 @@ pub fn download_and_install_update_sync(
 
 pub fn read_clipboard_sync() -> Result<String, String> {
     let out = hidden_command("powershell.exe")
-        .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
+        .args([
+            "-NoProfile",
+            "-Command",
+            "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Clipboard -Raw",
+        ])
         .output()
         .map_err(|e| format!("读取剪贴板失败: {e}"))?;
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())

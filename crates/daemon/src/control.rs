@@ -125,7 +125,14 @@ impl Control {
         restart_if_active: bool,
     ) -> io::Result<()> {
         // Validate before touching any file on disk.
-        let _ = Config::parse_and_validate(netd_toml)?;
+        let parsed = Config::parse_and_validate(netd_toml)?;
+        let protected_dir = self
+            .config
+            .parent()
+            .ok_or_else(|| io::Error::other("Netd config has no parent directory"))?;
+        if let Some(sidecar) = parsed.sidecar.as_ref() {
+            sidecar.validate_for_ipc(protected_dir)?;
+        }
         if let Some(xray) = xray_json {
             if xray.len() > 256 * 1024 {
                 return Err(io::Error::new(
@@ -133,14 +140,11 @@ impl Control {
                     "Xray configuration is too large",
                 ));
             }
-            let _: serde_json::Value = serde_json::from_str(xray).map_err(|_| {
+            let val: serde_json::Value = serde_json::from_str(xray).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid Xray JSON configuration")
             })?;
-            let sidecar_dir = self
-                .config
-                .parent()
-                .ok_or_else(|| io::Error::other("Netd config has no parent directory"))?
-                .join("sidecars");
+            validate_sidecar_json_for_ipc(&val)?;
+            let sidecar_dir = protected_dir.join("sidecars");
             std::fs::create_dir_all(&sidecar_dir)?;
             let xray_path = sidecar_dir.join("xray.local.json");
             let xray_tmp = xray_path.with_extension("json.tmp");
@@ -317,6 +321,62 @@ impl Control {
     }
 }
 
+/// Rejects dangerous sidecar JSON fields (file read/write primitives, RPC API)
+/// that must never be accepted from unprivileged IPC `Command::ApplyConfig`.
+fn validate_sidecar_json_for_ipc(value: &serde_json::Value) -> io::Result<()> {
+    let Some(obj) = value.as_object() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "sidecar JSON root must be an object",
+        ));
+    };
+    if obj.contains_key("api") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "sidecar API endpoint is forbidden via IPC",
+        ));
+    }
+    if let Some(log_obj) = obj.get("log").and_then(serde_json::Value::as_object) {
+        for field in ["access", "error"] {
+            if let Some(path) = log_obj.get(field).and_then(serde_json::Value::as_str) {
+                let trimmed = path.trim();
+                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none") {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("sidecar log.{field} file output is forbidden via IPC"),
+                    ));
+                }
+            }
+        }
+    }
+    fn scan_forbidden_keys(val: &serde_json::Value) -> io::Result<()> {
+        match val {
+            serde_json::Value::Object(map) => {
+                for (k, v) in map {
+                    if matches!(
+                        k.as_str(),
+                        "certificateFile" | "keyFile" | "caFile" | "certFile"
+                    ) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("sidecar file path field `{k}` is forbidden via IPC"),
+                        ));
+                    }
+                    scan_forbidden_keys(v)?;
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    scan_forbidden_keys(item)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    scan_forbidden_keys(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,5 +404,38 @@ mod tests {
         assert_eq!(Journal::open(&path).unwrap().phase(), Phase::Restoring);
         let pending: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(pending["changes"], changes);
+    }
+
+    #[test]
+    fn ipc_sidecar_json_validator_blocks_file_io_and_api() {
+        assert!(validate_sidecar_json_for_ipc(&json!({
+            "log": { "loglevel": "warning" },
+            "inbounds": [],
+            "outbounds": []
+        }))
+        .is_ok());
+
+        assert_eq!(
+            validate_sidecar_json_for_ipc(&json!({
+                "log": { "access": "C:\\Windows\\win.ini" }
+            }))
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            validate_sidecar_json_for_ipc(&json!({ "api": { "tag": "api" } }))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            validate_sidecar_json_for_ipc(&json!({
+                "outbounds": [{ "streamSettings": { "tlsSettings": { "keyFile": "C:\\secret.pem" } } }]
+            }))
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 }

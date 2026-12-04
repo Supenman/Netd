@@ -11,7 +11,11 @@ $ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $sidecarDir = Join-Path $DataDir "sidecars"
+if (Get-Service -Name "NetdService" -ErrorAction SilentlyContinue) {
+    Stop-Service -Name "NetdService" -Force -ErrorAction SilentlyContinue
+}
 New-Item -ItemType Directory -Path $sidecarDir -Force | Out-Null
+& icacls.exe $DataDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
 
 $url = "https://github.com/XTLS/Xray-core/releases/download/v$Version/Xray-windows-64.zip"
 $tmp = Join-Path $env:TEMP ("netd-xray-" + [Guid]::NewGuid().ToString("N"))
@@ -22,7 +26,7 @@ try {
     Write-Host "Downloading Xray-core v$Version (MPL-2.0) from $url..."
     $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
     if ($curl) {
-        & curl.exe -fsSL --retry 2 --connect-timeout 15 --max-time 120 -o $zip $url
+        & curl.exe -fsSL --proto =https --proto-redir =https --retry 2 --connect-timeout 15 --max-time 120 -o $zip -- $url
         if ($LASTEXITCODE -ne 0) {
             Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
         }
@@ -51,7 +55,7 @@ try {
     } | ConvertTo-Json -Depth 2
 
     $manifestPath = Join-Path $sidecarDir "xray.manifest.json"
-    Set-Content -Path $manifestPath -Value $manifest -Encoding UTF8
+    [IO.File]::WriteAllText($manifestPath, $manifest, [Text.UTF8Encoding]::new($false))
     Write-Host "Installed Xray-core v$Version (SHA-256: $sha256) and wrote $manifestPath"
 } finally {
     Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue

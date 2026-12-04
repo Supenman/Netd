@@ -21,6 +21,14 @@ pub struct SidecarManifest {
 
 impl SidecarManifest {
     pub fn read(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref();
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "sidecar manifest must be a regular file",
+            ));
+        }
         let mut text = String::new();
         File::open(path)?
             .take(64 * 1024 + 1)
@@ -31,7 +39,8 @@ impl SidecarManifest {
                 "sidecar manifest is too large",
             ));
         }
-        let manifest: Self = serde_json::from_str(&text)
+        let clean = text.trim_start_matches('\u{feff}');
+        let manifest: Self = serde_json::from_str(clean)
             .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
         manifest.validate()?;
         Ok(manifest)
@@ -93,7 +102,22 @@ pub fn verify_binary(protected_dir: &Path, manifest: &SidecarManifest) -> io::Re
         ));
     }
 
-    let path = protected_dir.join(&manifest.executable_rel_path);
+    // Reject any intermediate directory reparse points along executable_rel_path.
+    let mut walk = protected_dir.to_path_buf();
+    let rel = Path::new(&manifest.executable_rel_path);
+    let components: Vec<_> = rel.components().collect();
+    for component in &components[..components.len().saturating_sub(1)] {
+        walk.push(component);
+        let meta = fs::symlink_metadata(&walk)?;
+        if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "sidecar intermediate directory must be a regular directory",
+            ));
+        }
+    }
+
+    let path = protected_dir.join(rel);
     let file_meta = fs::symlink_metadata(&path)?;
     if !file_meta.is_file() || file_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(io::Error::new(
@@ -181,5 +205,18 @@ mod tests {
             sha256: "not-a-sha256".to_owned(),
         };
         assert_eq!(bad_hash.validate().unwrap_err().kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn reads_utf8_bom_prefixed_manifest() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("xray.manifest.json");
+        let content = format!(
+            "\u{feff}{{\"name\":\"xray-core\",\"version\":\"25.3.6\",\"license\":\"MPL-2.0\",\"executable_rel_path\":\"sidecars/xray.exe\",\"sha256\":\"{}\"}}",
+            "a".repeat(64)
+        );
+        fs::write(&path, content.as_bytes()).unwrap();
+        let parsed = SidecarManifest::read(&path).unwrap();
+        assert_eq!(parsed.name, "xray-core");
     }
 }

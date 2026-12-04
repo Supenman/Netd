@@ -3,7 +3,7 @@ use std::io::{self, ErrorKind};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-const MAX_FRAME_BYTES: usize = 4096;
+const MAX_FRAME_BYTES: usize = 512 * 1024;
 
 /// The wire format is a little-endian u32 byte count followed by UTF-8 JSON.
 pub async fn read_frame<T: DeserializeOwned>(
@@ -33,7 +33,8 @@ pub async fn write_frame<T: Serialize>(
         ));
     }
     stream.write_u32_le(payload.len() as u32).await?;
-    stream.write_all(&payload).await
+    stream.write_all(&payload).await?;
+    stream.flush().await
 }
 
 #[cfg(test)]
@@ -46,6 +47,21 @@ mod tests {
         let (mut writer, mut reader) = tokio::io::duplex(128);
         let request = Request {
             command: Command::Status,
+        };
+        write_frame(&mut writer, &request).await.unwrap();
+        assert_eq!(read_frame::<Request>(&mut reader).await.unwrap(), request);
+    }
+
+    #[tokio::test]
+    async fn framing_supports_large_apply_config_and_logs_payloads() {
+        let (mut writer, mut reader) = tokio::io::duplex(128 * 1024);
+        let large_json = format!("{{\"pad\":\"{}\"}}", "x".repeat(64 * 1024));
+        let request = Request {
+            command: Command::ApplyConfig {
+                netd_toml: "upstream = \"127.0.0.1:10808\"\ndns_server = \"1.1.1.1\"\n".to_owned(),
+                xray_json: Some(large_json),
+                restart_if_active: true,
+            },
         };
         write_frame(&mut writer, &request).await.unwrap();
         assert_eq!(read_frame::<Request>(&mut reader).await.unwrap(), request);

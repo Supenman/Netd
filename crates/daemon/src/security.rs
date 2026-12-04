@@ -230,10 +230,55 @@ pub fn ensure_journal_directory(journal: &Path, service: bool) -> io::Result<()>
     let service_acl = SecurityDescriptor::parse(SERVICE_DIRECTORY)?.owner_and_dacl()?;
     let console_acl = SecurityDescriptor::parse(CONSOLE_DIRECTORY)?.owner_and_dacl()?;
     if existing != service_acl && existing != console_acl {
-        return Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            "Netd journal directory must be owned by SYSTEM or Administrators with a private ACL",
-        ));
+        if existing.starts_with("O:SY") || existing.starts_with("O:BA") {
+            // Directory was created by an elevated installer/setup script with inherited
+            // ProgramData ACLs; atomically harden it to the protected private DACL.
+            let mut present = 0;
+            let mut defaulted = 0;
+            let mut dacl = null_mut();
+            // SAFETY: descriptor is valid and output pointers are writable.
+            let ok = unsafe {
+                GetSecurityDescriptorDacl(descriptor.0.0, &mut present, &mut dacl, &mut defaulted)
+            };
+            if ok == 0 || present == 0 || dacl.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: path and dacl remain alive across the call.
+            let set_res = unsafe {
+                SetNamedSecurityInfoW(
+                    path.as_ptr() as *mut u16,
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    dacl,
+                    null_mut(),
+                )
+            };
+            if set_res != 0 {
+                return Err(io::Error::from_raw_os_error(set_res as i32));
+            }
+        } else {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "Netd journal directory must be owned by SYSTEM or Administrators with a private ACL",
+            ));
+        }
+    }
+
+    let sidecars_dir = directory.join("sidecars");
+    match fs::symlink_metadata(&sidecars_dir) {
+        Ok(meta)
+            if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 =>
+        {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "Netd sidecars directory is not a regular directory",
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
 
     for path in [
@@ -241,7 +286,10 @@ pub fn ensure_journal_directory(journal: &Path, service: bool) -> io::Result<()>
         journal.with_extension("lock"),
         journal.with_extension("json.tmp"),
         journal.with_file_name("netd.local.toml"),
+        journal.with_file_name("netd.local.toml.tmp"),
         journal.with_file_name("wintun.dll"),
+        sidecars_dir.join("xray.local.json"),
+        sidecars_dir.join("xray.local.json.tmp"),
     ] {
         match fs::symlink_metadata(path) {
             Ok(metadata)

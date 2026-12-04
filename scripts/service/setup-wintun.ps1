@@ -46,6 +46,7 @@ try {
     }
 
     New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
+    & icacls.exe $DataDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
     Copy-Item -Path $dllSrc -Destination $TargetDll -Force
     Write-Host "Verified and installed Wintun 0.14.1 amd64 to $TargetDll"
 } finally {

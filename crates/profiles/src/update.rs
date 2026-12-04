@@ -27,6 +27,10 @@ pub fn check_latest_release_with_proxy(
     let mut cmd = crate::hidden_command("curl.exe");
     cmd.args([
         "-fsSL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
         "--max-time",
         "12",
         "-H",
@@ -37,7 +41,7 @@ pub fn check_latest_release_with_proxy(
     if let Some(p) = proxy {
         cmd.args(["-x", p]);
     }
-    cmd.arg(RELEASES_API);
+    cmd.args(["--", RELEASES_API]);
     let output = cmd.output()?;
     if !output.status.success() {
         return Err(io::Error::other("failed to query GitHub releases"));
@@ -48,11 +52,15 @@ pub fn check_latest_release_with_proxy(
         .get("tag_name")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "missing tag_name"))?;
-    let url = body
+    let raw_url = body
         .get("html_url")
         .and_then(serde_json::Value::as_str)
-        .unwrap_or("https://github.com/Supenman/Netd/releases")
-        .to_owned();
+        .unwrap_or("https://github.com/Supenman/Netd/releases");
+    let url = if is_trusted_release_url(raw_url) {
+        raw_url.to_owned()
+    } else {
+        "https://github.com/Supenman/Netd/releases".to_owned()
+    };
 
     let mut installer_url = None;
     let mut installer_name = None;
@@ -64,6 +72,7 @@ pub fn check_latest_release_with_proxy(
             let dl = a
                 .get("browser_download_url")
                 .and_then(serde_json::Value::as_str)
+                .filter(|u| is_trusted_asset_url(u))
                 .map(str::to_owned);
             if name.starts_with("Netd-Setup-") && name.ends_with(".exe") {
                 installer_url = dl;
@@ -88,6 +97,25 @@ pub fn check_latest_release_with_proxy(
         installer_size,
         sha256sums_url,
     })
+}
+
+pub fn is_trusted_release_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '&' | '|' | '^' | '%' | '<' | '>' | '"' | '\'' | '`'))
+    {
+        return false;
+    }
+    trimmed == "https://github.com/Supenman/Netd"
+        || trimmed.starts_with("https://github.com/Supenman/Netd/")
+}
+
+pub fn is_trusted_asset_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    is_trusted_release_url(trimmed)
+        && trimmed.starts_with("https://github.com/Supenman/Netd/releases/download/")
 }
 
 pub fn is_newer_semver(candidate: &str, current: &str) -> bool {
@@ -116,5 +144,17 @@ mod tests {
         assert!(!is_newer_semver("0.3.0", "0.3.0"));
         assert!(!is_newer_semver("0.2.9", "0.3.0"));
         assert!(!is_newer_semver("invalid", "0.3.0"));
+    }
+
+    #[test]
+    fn validates_trusted_release_and_asset_urls() {
+        assert!(is_trusted_release_url("https://github.com/Supenman/Netd/releases/tag/v1.2.2"));
+        assert!(!is_trusted_release_url("https://github.com/Supenman/Netd.evil.com/releases"));
+        assert!(!is_trusted_release_url("https://github.com/Supenman/Netd/releases&calc.exe"));
+        assert!(is_trusted_asset_url(
+            "https://github.com/Supenman/Netd/releases/download/v1.2.2/Netd-Setup-1.2.2-x64.exe"
+        ));
+        assert!(!is_trusted_asset_url("https://evil.example/Netd-Setup.exe"));
+        assert!(!is_trusted_asset_url("file:///C:/Windows/System32/cmd.exe"));
     }
 }

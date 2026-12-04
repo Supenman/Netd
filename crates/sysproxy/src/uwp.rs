@@ -153,8 +153,20 @@ fn list_app_containers() -> io::Result<BTreeSet<String>> {
     Ok(sids)
 }
 
+fn check_net_isolation_path() -> std::path::PathBuf {
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let candidate = std::path::PathBuf::from(root)
+            .join("System32")
+            .join("CheckNetIsolation.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    std::path::PathBuf::from(r"C:\Windows\System32\CheckNetIsolation.exe")
+}
+
 fn list_exempt_sids() -> io::Result<BTreeSet<String>> {
-    let output = Command::new("CheckNetIsolation.exe")
+    let output = Command::new(check_net_isolation_path())
         .args(["LoopbackExempt", "-s"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()?;
@@ -166,7 +178,7 @@ fn list_exempt_sids() -> io::Result<BTreeSet<String>> {
 }
 
 fn run_check_net_isolation(args: &[&str]) -> io::Result<Result<(), String>> {
-    let output = Command::new("CheckNetIsolation.exe")
+    let output = Command::new(check_net_isolation_path())
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .output()?;

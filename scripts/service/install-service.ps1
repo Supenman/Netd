@@ -49,13 +49,13 @@ if ([IO.Path]::GetFullPath($srcCli) -ine [IO.Path]::GetFullPath($dstCli)) {
     Copy-Item -Path $srcCli -Destination $dstCli -Force
 }
 
-$binPath = "`"$(Join-Path $InstallDir 'netd.exe')`""
+$quotedBinPath = "`"$(Join-Path $InstallDir 'netd.exe')`""
+$scBinPath = "\`"$(Join-Path $InstallDir 'netd.exe')\`""
 if ($existing) {
-    & sc.exe config $ServiceName binPath= $binPath start= auto DisplayName= "Netd Tunnel Service" | Out-Null
+    & sc.exe config $ServiceName binPath= $scBinPath start= auto DisplayName= "Netd Tunnel Service" | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "sc.exe config failed with exit code $LASTEXITCODE" }
 } else {
-    & sc.exe create $ServiceName binPath= $binPath start= auto DisplayName= "Netd Tunnel Service" | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "sc.exe create failed with exit code $LASTEXITCODE" }
+    New-Service -Name $ServiceName -BinaryPathName $quotedBinPath -DisplayName "Netd Tunnel Service" -StartupType Automatic | Out-Null
 }
 
 & sc.exe description $ServiceName "Headless Windows TUN proxy daemon with journaled network recovery." | Out-Null
@@ -64,6 +64,8 @@ if ($existing) {
 & sc.exe failureflag $ServiceName 1 | Out-Null
 
 $dataDir = "C:\ProgramData\Netd"
+New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
+& icacls.exe $dataDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
 $wintunPath = Join-Path $dataDir "wintun.dll"
 $configPath = Join-Path $dataDir "netd.local.toml"
 if (-not (Test-Path $wintunPath) -or -not (Test-Path $configPath)) {

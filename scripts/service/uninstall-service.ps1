@@ -9,6 +9,7 @@
 param(
     [string]$InstallDir = "C:\Program Files\Netd",
     [string]$ServiceName = "NetdService",
+    [switch]$KeepInstallDir,
     [switch]$PurgeData
 )
 
@@ -39,7 +40,7 @@ if ($existing) {
     Write-Host "Service $ServiceName is not installed." -ForegroundColor Yellow
 }
 
-if (Test-Path $InstallDir) {
+if (-not $KeepInstallDir -and (Test-Path $InstallDir)) {
     Remove-Item -Path $InstallDir -Recurse -Force
     Write-Host "Removed $InstallDir." -ForegroundColor Green
 }

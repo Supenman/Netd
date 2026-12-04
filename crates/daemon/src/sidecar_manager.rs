@@ -35,10 +35,11 @@ impl SidecarConfig {
         if rel.is_absolute()
             || rel.as_os_str().is_empty()
             || !rel.components().all(|c| matches!(c, Component::Normal(_)))
+            || !self.manifest.ends_with(".manifest.json")
         {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
-                "sidecar.manifest must be a clean relative path under C:\\ProgramData\\Netd",
+                "sidecar.manifest must be a clean relative .manifest.json path under C:\\ProgramData\\Netd",
             ));
         }
         for ip in &self.extra_bypass_ips {
@@ -48,6 +49,36 @@ impl SidecarConfig {
                     "sidecar.extra_bypass_ips contains an unusable address",
                 ));
             }
+        }
+        Ok(())
+    }
+
+    /// Strict validation applied to configurations submitted over unprivileged IPC
+    /// (`Command::ApplyConfig`) to prevent manifest forgery or arbitrary argument injection.
+    pub fn validate_for_ipc(&self, protected_dir: &Path) -> io::Result<()> {
+        self.validate()?;
+        let normalized_manifest = self.manifest.replace('\\', "/");
+        let expected_subcmd = match normalized_manifest.as_str() {
+            "sidecars/xray.manifest.json" => "run",
+            "sidecars/hysteria.manifest.json" => "client",
+            _ => {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "IPC ApplyConfig only allows bundled xray or hysteria sidecar manifests",
+                ));
+            }
+        };
+        let expected_cfg = protected_dir.join("sidecars").join("xray.local.json");
+        let valid_args = self.args.len() == 3
+            && self.args[0] == expected_subcmd
+            && self.args[1] == "-c"
+            && (Path::new(&self.args[2]) == expected_cfg
+                || self.args[2].replace('\\', "/") == "sidecars/xray.local.json");
+        if !valid_args {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "IPC ApplyConfig only allows fixed sidecar config arguments",
+            ));
         }
         Ok(())
     }
@@ -165,7 +196,7 @@ mod tests {
         );
 
         let bad_ip = SidecarConfig {
-            manifest: "sidecars/xray.json".to_owned(),
+            manifest: "sidecars/xray.manifest.json".to_owned(),
             args: Vec::new(),
             extra_bypass_ips: vec!["0.0.0.0".parse().unwrap()],
             max_restarts: 5,
@@ -174,5 +205,42 @@ mod tests {
             bad_ip.validate().unwrap_err().kind(),
             ErrorKind::InvalidData
         );
+
+        let forged_manifest = SidecarConfig {
+            manifest: "sidecars/xray.local.json".to_owned(),
+            args: vec!["run".to_owned(), "-c".to_owned(), "sidecars/xray.local.json".to_owned()],
+            extra_bypass_ips: Vec::new(),
+            max_restarts: 5,
+        };
+        assert_eq!(
+            forged_manifest.validate().unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+
+        let injected_args = SidecarConfig {
+            manifest: "sidecars/xray.manifest.json".to_owned(),
+            args: vec!["run".to_owned(), "-c".to_owned(), "C:\\Users\\Public\\evil.json".to_owned()],
+            extra_bypass_ips: Vec::new(),
+            max_restarts: 5,
+        };
+        assert_eq!(
+            injected_args
+                .validate_for_ipc(Path::new(r"C:\ProgramData\Netd"))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+
+        let valid_ipc = SidecarConfig {
+            manifest: "sidecars/xray.manifest.json".to_owned(),
+            args: vec![
+                "run".to_owned(),
+                "-c".to_owned(),
+                r"C:\ProgramData\Netd\sidecars\xray.local.json".to_owned(),
+            ],
+            extra_bypass_ips: Vec::new(),
+            max_restarts: 5,
+        };
+        assert!(valid_ipc.validate_for_ipc(Path::new(r"C:\ProgramData\Netd")).is_ok());
     }
 }

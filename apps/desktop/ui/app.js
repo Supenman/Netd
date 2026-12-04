@@ -348,7 +348,7 @@
         const isSel = n.id === state.store.active_id;
         const lv = state.latencies[n.id];
         const msTxt = typeof lv === "number" ? `${lv}ms` : lv === "timeout" ? "超时" : "--";
-        return `<div class="qnode-row ${isSel ? "active" : ""}" data-id="${n.id}">
+        return `<div class="qnode-row ${isSel ? "active" : ""}" data-id="${escapeHtml(n.id)}">
           <span class="qnode-name">${escapeHtml(n.name)}</span>
           <span class="qnode-ms mono">${msTxt}</span>
           ${buildSigBarsHTML(n.id)}
@@ -385,7 +385,7 @@
       $("sub-strip").classList.remove("hidden");
       const sp = $("sub-pills");
       sp.innerHTML = `<button class="pill-chip ${state.subFilter === "all" ? "active" : ""}" data-sub="all">全部订阅 (${subs.length})</button>` +
-        subs.map((s) => `<span class="sub-chip-wrap"><button class="pill-chip ${state.subFilter === s.id ? "active" : ""}" data-sub="${s.id}">${escapeHtml(s.name)}</button><button class="sub-del-btn" data-delsub="${s.id}" title="移除订阅">×</button></span>`).join("");
+        subs.map((s) => `<span class="sub-chip-wrap"><button class="pill-chip ${state.subFilter === s.id ? "active" : ""}" data-sub="${escapeHtml(s.id)}">${escapeHtml(s.name)}</button><button class="sub-del-btn" data-delsub="${escapeHtml(s.id)}" title="移除订阅">×</button></span>`).join("");
       sp.querySelectorAll("[data-sub]").forEach((b) => b.addEventListener("click", () => { state.subFilter = b.dataset.sub; renderNodes(); }));
       sp.querySelectorAll("[data-delsub]").forEach((b) => b.addEventListener("click", async () => {
         try {
@@ -411,7 +411,7 @@
     }
 
     const pp = $("proto-pills");
-    const protos = [["all", "全部协议"], ["vless", "VLESS"], ["vmess", "VMess"], ["trojan", "Trojan"], ["hysteria2", "Hysteria2"], ["shadowsocks", "SS"], ["wireguard", "WireGuard"], ["http", "HTTP"]];
+    const protos = [["all", "全部协议"], ["vless", "VLESS"], ["vmess", "VMess"], ["trojan", "Trojan"], ["hysteria2", "Hysteria2"], ["shadowsocks", "SS"], ["wireguard", "WireGuard"], ["http", "HTTP"], ["socks5", "SOCKS5"]];
     pp.innerHTML = protos.map(([k, l]) => `<button class="pill-chip ${state.protoFilter === k ? "active" : ""}" data-proto="${k}">${l}</button>`).join("") +
       `<button class="pill-chip ${state.sortLatency ? "active" : ""}" id="chip-sort-lat">按延迟排序</button>` +
       `<button class="pill-chip ${state.onlyPinned ? "active" : ""}" id="chip-only-pin">★ 仅收藏</button>` +
@@ -435,7 +435,7 @@
     const pins = new Set(state.store.pinned_ids || []);
     let list = nodes.filter((n) => {
       if (state.regionFilter !== "all" && detectRegion(n.name) !== state.regionFilter) return false;
-      if (state.protoFilter !== "all" && protoInfo(n.kind).key !== state.protoFilter) return false;
+      if (state.protoFilter !== "all" && protoInfo(n).key !== state.protoFilter) return false;
       if (state.subFilter !== "all" && n.source_id !== state.subFilter) return false;
       if (state.onlyPinned && !pins.has(n.id)) return false;
       if (state.hideTimeout && Object.prototype.hasOwnProperty.call(state.latencies, n.id) && state.latencies[n.id] === "timeout") return false;
@@ -459,25 +459,26 @@
     grid.innerHTML = list.map((n) => {
       const isSel = n.id === state.store.active_id;
       const isPin = pins.has(n.id);
-      const pi = protoInfo(n.kind);
+      const pi = protoInfo(n);
       const lv = state.latencies[n.id];
       const msTxt = typeof lv === "number" ? `${lv}ms` : lv === "timeout" ? "超时" : "测速";
-      return `<div class="card node-card ${isSel ? "active" : ""}" data-id="${n.id}">
+      const safeId = escapeHtml(n.id);
+      return `<div class="card node-card ${isSel ? "active" : ""}" data-id="${safeId}">
         <div class="node-card-top">
           <span class="node-card-name">${escapeHtml(n.name)}</span>
-          <button class="star-btn ${isPin ? "pinned" : ""}" data-pin="${n.id}" title="置顶收藏">${isPin ? "★" : "☆"}</button>
+          <button class="star-btn ${isPin ? "pinned" : ""}" data-pin="${safeId}" title="置顶收藏">${isPin ? "★" : "☆"}</button>
         </div>
         <div class="node-card-mid">
           <span class="proto-pill">${pi.label}</span>
           <div>
-            <button class="copy-btn" data-share="${n.id}" title="复制节点分享链接">分享</button>
-            <button class="copy-btn" data-edit="${n.id}" title="编辑节点">编辑</button>
+            <button class="copy-btn" data-share="${safeId}" title="复制节点分享链接">分享</button>
+            <button class="copy-btn" data-edit="${safeId}" title="编辑节点">编辑</button>
             <button class="copy-btn" data-copy="${escapeHtml(n.host)}:${n.port}" title="复制服务器地址">复制</button>
-            <button class="del-btn" data-del="${n.id}" title="删除节点">×</button>
+            <button class="del-btn" data-del="${safeId}" title="删除节点">×</button>
           </div>
         </div>
         <div class="node-card-bot">
-          <button class="node-lat-btn mono" data-ping="${n.id}" data-host="${escapeHtml(n.host)}" data-port="${n.port}" title="${escapeHtml(latencyTooltip(n.id))}">${msTxt}</button>
+          <button class="node-lat-btn mono" data-ping="${safeId}" data-host="${escapeHtml(n.host)}" data-port="${n.port}" title="${escapeHtml(latencyTooltip(n.id))}">${msTxt}</button>
           ${buildSigBarsHTML(n.id)}
           <span class="active-dot ${isSel ? "on" : ""}"></span>
         </div>
@@ -654,7 +655,7 @@
     state.busyPower = true;
     renderHome();
     try {
-      if (mode !== "off" && !state.env.config_ready && state.store.active_id) {
+      if (mode === "tun" && !state.env.config_ready && state.store.active_id) {
         state.store = await invoke("switch_node", { id: state.store.active_id, routing: state.store.routing });
       }
       const msg = await invoke("set_takeover_mode", { mode });
@@ -868,7 +869,7 @@
     ];
     const nodeItems = (state.store.nodes || []).map((n) => ({
       title: `${n.name} (${detectRegion(n.name)})`,
-      tag: typeof state.latencies[n.id] === "number" ? `${state.latencies[n.id]}ms` : protoInfo(n.kind).label,
+      tag: typeof state.latencies[n.id] === "number" ? `${state.latencies[n.id]}ms` : protoInfo(n).label,
       run: () => doSwitchNode(n.id),
     }));
     return [...actions, ...nodeItems];
@@ -1115,11 +1116,17 @@
     });
   });
 
-  const copyShell = async (label, txt) => { await navigator.clipboard.writeText(txt); toast(`已复制 ${label} 代理命令`); };
-  $("btn-copy-ps").addEventListener("click", () => { const a = $("input-sysproxy").value.trim(); copyShell("PowerShell", `$env:HTTP_PROXY="http://${a}"; $env:HTTPS_PROXY="http://${a}"; $env:ALL_PROXY="socks5h://${a}"`); });
-  $("btn-copy-cmd").addEventListener("click", () => { const a = $("input-sysproxy").value.trim(); copyShell("CMD", `set HTTP_PROXY=http://${a} && set HTTPS_PROXY=http://${a} && set ALL_PROXY=socks5h://${a}`); });
-  $("btn-copy-bash").addEventListener("click", () => { const a = $("input-sysproxy").value.trim(); copyShell("Bash", `export HTTP_PROXY="http://${a}" HTTPS_PROXY="http://${a}" ALL_PROXY="socks5h://${a}"`); });
-  $("btn-git-on").addEventListener("click", async () => { try { state.gitProxy = await invoke("set_git_proxy", { url: `socks5h://${$("input-sysproxy").value.trim()}` }); toast("已启用 Git 全局代理"); renderSettings(); } catch (e) { toast(String(e)); } });
+  const deriveSocksAddr = (httpAddr) => {
+    const m = /^(.+):(\d+)$/.exec(httpAddr);
+    if (!m) return "127.0.0.1:10808";
+    const port = Number(m[2]);
+    return `${m[1]}:${port === 10809 ? 10808 : (port > 1 ? port - 1 : 10808)}`;
+  };
+  const copyShell = async (label, txt) => { try { await navigator.clipboard.writeText(txt); toast(`已复制 ${label} 代理命令`); } catch (e) { toast(String(e), true); } };
+  $("btn-copy-ps").addEventListener("click", () => { const a = $("input-sysproxy").value.trim() || "127.0.0.1:10809"; const s = deriveSocksAddr(a); copyShell("PowerShell", `$env:HTTP_PROXY="http://${a}"; $env:HTTPS_PROXY="http://${a}"; $env:ALL_PROXY="socks5h://${s}"`); });
+  $("btn-copy-cmd").addEventListener("click", () => { const a = $("input-sysproxy").value.trim() || "127.0.0.1:10809"; const s = deriveSocksAddr(a); copyShell("CMD", `set HTTP_PROXY=http://${a} && set HTTPS_PROXY=http://${a} && set ALL_PROXY=socks5h://${s}`); });
+  $("btn-copy-bash").addEventListener("click", () => { const a = $("input-sysproxy").value.trim() || "127.0.0.1:10809"; const s = deriveSocksAddr(a); copyShell("Bash", `export HTTP_PROXY="http://${a}" HTTPS_PROXY="http://${a}" ALL_PROXY="socks5h://${s}"`); });
+  $("btn-git-on").addEventListener("click", async () => { try { const a = $("input-sysproxy").value.trim() || "127.0.0.1:10809"; state.gitProxy = await invoke("set_git_proxy", { url: `http://${a}` }); toast("已启用 Git 全局代理"); renderSettings(); } catch (e) { toast(String(e)); } });
   $("btn-git-off").addEventListener("click", async () => { try { state.gitProxy = await invoke("set_git_proxy", { url: null }); toast("已清除 Git 全局代理"); renderSettings(); } catch (e) { toast(String(e)); } });
 
   const getWd = () => ({ url: $("wd-url").value.trim(), username: $("wd-user").value.trim(), password: $("wd-pass").value });
@@ -1240,7 +1247,7 @@
       const total = s.traffic ? s.traffic.total : 0;
       const exp = s.traffic?.expire ? ` · 到期 ${new Date(s.traffic.expire * 1000).toLocaleDateString()}` : "";
       const meta = total > 0 ? `${cnt} 节点 · 已用 ${fmtBytes(used)} / ${fmtBytes(total)}${exp}` : `${cnt} 节点${exp}`;
-      return `<div class="sub-edit-card" data-sub-card="${s.id}">
+      return `<div class="sub-edit-card" data-sub-card="${escapeHtml(s.id)}">
         <div class="field-2col">
           <div class="field-row" style="max-width:180px"><label>订阅名称</label><input type="text" class="sub-ed-name" value="${escapeHtml(s.name)}" /></div>
           <div class="field-row"><label>订阅链接 (URL)</label><input type="text" class="sub-ed-url mono" value="${escapeHtml(s.url)}" /></div>
@@ -1304,18 +1311,18 @@
     const n = (state.store.nodes || []).find((x) => x.id === nodeId);
     if (!n) return;
     editingNode = JSON.parse(JSON.stringify(n));
-    $("node-modal-title").textContent = `编辑节点 · ${protoInfo(n.kind).label}`;
+    $("node-modal-title").textContent = `编辑节点 · ${protoInfo(n).label}`;
     $("ed-node-name").value = n.name || "";
     $("ed-node-host").value = n.host || "";
     $("ed-node-port").value = n.port || 443;
-    const hasSni = n.kind && typeof n.kind === "object" && ("sni" in n.kind);
-    const hasInsecure = n.kind && typeof n.kind === "object" && ("allow_insecure" in n.kind);
+    const hasSni = ("sni" in n);
+    const hasInsecure = ("allow_insecure" in n);
     $("ed-sni-wrap").classList.toggle("hidden", !hasSni);
     $("ed-insecure-wrap").classList.toggle("hidden", !hasInsecure);
-    if (hasSni) $("ed-node-sni").value = n.kind.sni || "";
-    if (hasInsecure) setSwitch($("ed-node-insecure"), !!n.kind.allow_insecure);
-    const net = (n.kind && n.kind.network) ? ` · 传输 ${n.kind.network}` : "";
-    $("ed-node-proto-info").textContent = `协议 ${protoInfo(n.kind).label}${net}`;
+    if (hasSni) $("ed-node-sni").value = n.sni || "";
+    if (hasInsecure) setSwitch($("ed-node-insecure"), !!n.allow_insecure);
+    const net = n.network ? ` · 传输 ${n.network}` : "";
+    $("ed-node-proto-info").textContent = `协议 ${protoInfo(n).label}${net}`;
     $("node-modal-backdrop").classList.remove("hidden");
   }
   function closeNodeEditor() { $("node-modal-backdrop").classList.add("hidden"); editingNode = null; }
@@ -1356,7 +1363,7 @@
         kind = { protocol: "socks5" };
       }
       try {
-        state.store = await invoke("add_node", { node: { id: "", name, host, port, kind } });
+        state.store = await invoke("add_node", { node: { id: "", name, host, port, ...kind } });
         toast(`已新建节点：${name}`);
         closeNodeEditor();
         renderAll();
@@ -1371,14 +1378,12 @@
     editingNode.name = name;
     editingNode.host = host;
     editingNode.port = port;
-    if (editingNode.kind && typeof editingNode.kind === "object") {
-      if ("sni" in editingNode.kind) {
-        const sni = $("ed-node-sni").value.trim();
-        editingNode.kind.sni = sni || null;
-      }
-      if ("allow_insecure" in editingNode.kind) {
-        editingNode.kind.allow_insecure = $("ed-node-insecure").getAttribute("aria-checked") === "true";
-      }
+    if ("sni" in editingNode) {
+      const sni = $("ed-node-sni").value.trim();
+      editingNode.sni = sni || null;
+    }
+    if ("allow_insecure" in editingNode) {
+      editingNode.allow_insecure = $("ed-node-insecure").getAttribute("aria-checked") === "true";
     }
     try {
       state.store = await invoke("update_node", { node: editingNode, routing: state.store.routing });
@@ -1418,6 +1423,7 @@
       block_domains: r.block_domains || [],
       direct_ips: r.direct_ips || [],
       proxy_ips: r.proxy_ips || [],
+      block_ips: r.block_ips || [],
       bypass_apps: r.bypass_apps || [],
       bypass_cidrs: r.bypass_cidrs || [],
     }, null, 2);
@@ -1427,12 +1433,12 @@
     try {
       let txt = "";
       try { txt = (await navigator.clipboard.readText()).trim(); } catch {}
-      if (!txt && invoke) txt = (await invoke("read_clipboard_text")).trim();
+      if (!txt && invoke) txt = (await invoke("read_clipboard")).trim();
       const obj = JSON.parse(txt);
       if (!obj || typeof obj !== "object") throw new Error("invalid");
       const patch = {};
       if (typeof obj.block_ads === "boolean") patch.block_ads = obj.block_ads;
-      for (const k of ["direct_domains", "proxy_domains", "block_domains", "direct_ips", "proxy_ips", "bypass_apps", "bypass_cidrs"]) {
+      for (const k of ["direct_domains", "proxy_domains", "block_domains", "direct_ips", "proxy_ips", "block_ips", "bypass_apps", "bypass_cidrs"]) {
         const v = Reflect.get(obj, k);
         if (Array.isArray(v)) Reflect.set(patch, k, v.map(String));
       }
@@ -1482,10 +1488,25 @@
 
 
   function quickRouteHost(host, rtype) {
-    const clean = String(host || "").trim();
-    if (!clean) return;
-    const entry = clean.includes(":") ? clean : `domain:${clean}`;
+    const raw = String(host || "").trim().replace(/^\[|\]$/g, "");
+    if (!raw) return;
+    const isIpv4 = /^(\d{1,3}\.){3}\d{1,3}$/.test(raw);
+    const isIpv6 = raw.includes(":") && /^[0-9a-fA-F:]+$/.test(raw);
     const r = state.store.routing || {};
+    if (isIpv4 || isIpv6) {
+      const cidr = isIpv4 ? `${raw}/32` : `${raw}/128`;
+      const directIps = (r.direct_ips || []).filter((x) => x !== cidr && x !== raw);
+      const proxyIps = (r.proxy_ips || []).filter((x) => x !== cidr && x !== raw);
+      const blockIps = (r.block_ips || []).filter((x) => x !== cidr && x !== raw);
+      if (rtype === "direct") directIps.push(cidr);
+      else if (rtype === "block") blockIps.push(cidr);
+      else proxyIps.push(cidr);
+      if ($("input-direct-ips")) $("input-direct-ips").value = directIps.join(", ");
+      if ($("input-proxy-ips")) $("input-proxy-ips").value = proxyIps.join(", ");
+      doApplyRouting({ direct_ips: directIps, proxy_ips: proxyIps, block_ips: blockIps });
+      return;
+    }
+    const entry = `domain:${raw}`;
     const direct = (r.direct_domains || []).filter((x) => x !== entry);
     const proxy = (r.proxy_domains || []).filter((x) => x !== entry);
     const block = (r.block_domains || []).filter((x) => x !== entry);

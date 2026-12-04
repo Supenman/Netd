@@ -56,14 +56,15 @@ Name: "{autodesktop}\Netd"; Filename: "{app}\netd-desktop.exe"; Tasks: desktopic
 
 [Run]
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\install-service.ps1"" -SourceDir ""{app}"" -InstallDir ""{app}"" -StartNow"; Flags: runhidden waituntilterminated; StatusMsg: "Registering NetdService..."
-Filename: "{app}\netd-desktop.exe"; Description: "Launch Netd UI"; Flags: nowait postinstall skipifsilent skipifdoesntexist
+Filename: "{app}\netd-desktop.exe"; Description: "Launch Netd UI"; Flags: nowait postinstall runasoriginaluser skipifsilent skipifdoesntexist
 
 [UninstallRun]
 Filename: "taskkill.exe"; Parameters: "/F /IM netd-desktop.exe"; Flags: runhidden waituntilterminated; RunOnceId: "StopNetdDesktop"
 Filename: "{app}\netd-cli.exe"; Parameters: "stop"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "StopNetdTunnel"
-Filename: "{app}\netd-sysproxy.exe"; Parameters: "disable"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "RestoreNetdSysProxy"
-Filename: "{app}\netd-sysproxy.exe"; Parameters: "uwp restore"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "RestoreNetdUwp"
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\uninstall-service.ps1"" -InstallDir ""{app}"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveNetdService"
+Filename: "{app}\netd-sysproxy.exe"; Parameters: "disable"; Flags: runhidden waituntilterminated runasoriginaluser skipifdoesntexist; RunOnceId: "RestoreNetdSysProxy"
+Filename: "{app}\netd-sysproxy.exe"; Parameters: "uwp restore"; Flags: runhidden waituntilterminated runasoriginaluser skipifdoesntexist; RunOnceId: "RestoreNetdUwp"
+Filename: "reg.exe"; Parameters: "delete ""HKCU\Software\Microsoft\Windows\CurrentVersion\Run"" /v NetdDesktop /f"; Flags: runhidden waituntilterminated runasoriginaluser; RunOnceId: "RemoveNetdAutostart"
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\uninstall-service.ps1"" -InstallDir ""{app}"" -KeepInstallDir"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveNetdService"
 
 [Code]
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -76,6 +77,5 @@ begin
   CliPath := ExpandConstant('{app}\netd-cli.exe');
   if FileExists(CliPath) then
     Exec(CliPath, 'stop', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec('sc.exe', 'stop NetdService', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(800);
+  Exec('powershell.exe', '-NoProfile -Command "if (Get-Service NetdService -ErrorAction SilentlyContinue) { Stop-Service NetdService -Force -ErrorAction SilentlyContinue; (Get-Service NetdService).WaitForStatus(''Stopped'', [TimeSpan]::FromSeconds(15)) }"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;

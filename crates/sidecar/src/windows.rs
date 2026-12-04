@@ -6,10 +6,12 @@ use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::{
-    Foundation::{HANDLE, STILL_ACTIVE},
+    Foundation::{HANDLE, WAIT_FAILED, WAIT_TIMEOUT},
     Security::{
-        CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, TOKEN_ADJUST_DEFAULT,
-        TOKEN_ADJUST_PRIVILEGES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
+        CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE,
+        SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL,
+        TOKEN_QUERY, TokenIntegrityLevel, WinLowLabelSid,
     },
     System::{
         JobObjects::{
@@ -17,9 +19,11 @@ use windows_sys::Win32::{
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
             SetInformationJobObject, TerminateJobObject,
         },
+        SystemServices::SE_GROUP_INTEGRITY,
         Threading::{
             CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessAsUserW, GetCurrentProcess,
-            GetExitCodeProcess, OpenProcessToken, PROCESS_INFORMATION, ResumeThread, STARTUPINFOW,
+            OpenProcessToken, PROCESS_INFORMATION, ResumeThread, STARTUPINFOW, TerminateProcess,
+            WaitForSingleObject,
         },
     },
 };
@@ -132,7 +136,8 @@ impl SidecarProcess {
         let thread = unsafe { OwnedHandle::from_raw_handle(proc_info.hThread) };
 
         if let Err(error) = job.assign(process.as_raw_handle()) {
-            let _ = job.terminate(1);
+            // SAFETY: process handle is valid and not yet bound to the job.
+            unsafe { TerminateProcess(process.as_raw_handle(), 1) };
             return Err(error);
         }
 
@@ -156,13 +161,12 @@ impl SidecarProcess {
     }
 
     pub fn is_running(&self) -> io::Result<bool> {
-        let mut code: u32 = 0;
-        // SAFETY: process handle is valid and code is writable.
-        let ok = unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) };
-        if ok == 0 {
+        // SAFETY: process handle is valid; zero timeout polls liveness without blocking.
+        let wait = unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) };
+        if wait == WAIT_FAILED {
             return Err(io::Error::last_os_error());
         }
-        Ok(code == STILL_ACTIVE as u32)
+        Ok(wait == WAIT_TIMEOUT)
     }
 
     pub fn terminate(&self) -> io::Result<()> {
@@ -212,7 +216,44 @@ fn create_restricted_token() -> io::Result<OwnedHandle> {
         return Err(io::Error::other("CreateRestrictedToken returned null handle"));
     }
     // SAFETY: restricted is a valid newly created token handle.
-    Ok(unsafe { OwnedHandle::from_raw_handle(restricted) })
+    let restricted = unsafe { OwnedHandle::from_raw_handle(restricted) };
+
+    // Lower Mandatory Integrity Level to Low (S-1-16-4096) so the sidecar cannot
+    // write to Medium/High/System IL files or registry keys (e.g. C:\ProgramData\Netd)
+    // while still being able to read its own config/assets and open sockets.
+    let mut low_sid = vec![0u8; SECURITY_MAX_SID_SIZE as usize];
+    let mut sid_size = low_sid.len() as u32;
+    // SAFETY: low_sid is sized to SECURITY_MAX_SID_SIZE.
+    if unsafe {
+        CreateWellKnownSid(
+            WinLowLabelSid,
+            null_mut(),
+            low_sid.as_mut_ptr().cast(),
+            &mut sid_size,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let label = TOKEN_MANDATORY_LABEL {
+        Label: SID_AND_ATTRIBUTES {
+            Sid: low_sid.as_mut_ptr().cast(),
+            Attributes: SE_GROUP_INTEGRITY,
+        },
+    };
+    // SAFETY: restricted is a valid primary token and label references live low_sid.
+    if unsafe {
+        SetTokenInformation(
+            restricted.as_raw_handle(),
+            TokenIntegrityLevel,
+            std::ptr::from_ref(&label).cast(),
+            size_of::<TOKEN_MANDATORY_LABEL>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(restricted)
 }
 
 fn build_command_line(exe: &PathBuf, args: &[String]) -> Vec<u16> {
