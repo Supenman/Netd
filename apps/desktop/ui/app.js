@@ -104,6 +104,7 @@
       ["shadowsocks", { key: "shadowsocks", label: "SS" }],
       ["http", { key: "http", label: "HTTP" }],
       ["wireguard", { key: "wireguard", label: "WireGuard" }],
+      ["hysteria2", { key: "hysteria2", label: "Hysteria2" }],
       ["socks5", { key: "socks5", label: "SOCKS5" }],
     ]);
     return map.get(k) || { key: k || "other", label: (k || "node").toUpperCase() };
@@ -388,7 +389,7 @@
     }
 
     const pp = $("proto-pills");
-    const protos = [["all", "全部协议"], ["vless", "VLESS"], ["vmess", "VMess"], ["trojan", "Trojan"], ["shadowsocks", "SS"], ["wireguard", "WireGuard"], ["http", "HTTP"]];
+    const protos = [["all", "全部协议"], ["vless", "VLESS"], ["vmess", "VMess"], ["trojan", "Trojan"], ["hysteria2", "Hysteria2"], ["shadowsocks", "SS"], ["wireguard", "WireGuard"], ["http", "HTTP"]];
     pp.innerHTML = protos.map(([k, l]) => `<button class="pill-chip ${state.protoFilter === k ? "active" : ""}" data-proto="${k}">${l}</button>`).join("") +
       `<button class="pill-chip ${state.sortLatency ? "active" : ""}" id="chip-sort-lat">按延迟排序</button>` +
       `<button class="pill-chip ${state.onlyPinned ? "active" : ""}" id="chip-only-pin">★ 仅收藏</button>` +
@@ -599,6 +600,7 @@
     const directDom = r.direct_domains || [];
     $("preset-game").classList.toggle("active", directDom.includes("domain:steamcontent.com"));
 
+    renderBypassAppsList();
     $("env-badges").innerHTML = [
       ["Wintun", state.env.wintun_ready],
       ["Xray", state.env.xray_ready],
@@ -914,6 +916,7 @@
       state.lanIp = b.lan_ip;
       $("input-direct-domains").value = (state.store.routing.direct_domains || []).join(", ");
       $("input-proxy-domains").value = (state.store.routing.proxy_domains || []).join(", ");
+      if ($("input-bypass-cidrs")) $("input-bypass-cidrs").value = (state.store.routing.bypass_cidrs || []).join(", ");
       $("input-block-domains").value = (state.store.routing.block_domains || []).join(", ");
       $("input-direct-ips").value = (state.store.routing.direct_ips || []).join(", ");
       $("input-proxy-ips").value = (state.store.routing.proxy_ips || []).join(", ");
@@ -1054,6 +1057,7 @@
       block_domains: parse($("input-block-domains").value),
       direct_ips: parse($("input-direct-ips").value),
       proxy_ips: parse($("input-proxy-ips").value),
+      bypass_cidrs: parse($("input-bypass-cidrs")?.value || ""),
     });
   });
 
@@ -1351,27 +1355,41 @@
   $("preset-social").addEventListener("click", () => togglePreset("social"));
   $("preset-game").addEventListener("click", () => togglePreset("game"));
   $("btn-export-rules").addEventListener("click", async () => {
+    const r = state.store.routing || {};
     const payload = JSON.stringify({
-      block_ads: !!state.store.routing.block_ads,
-      direct_domains: state.store.routing.direct_domains || [],
-      proxy_domains: state.store.routing.proxy_domains || [],
-      direct_ips: state.store.routing.direct_ips || [],
-      proxy_ips: state.store.routing.proxy_ips || [],
+      format: "netd-ruleset-v1",
+      block_ads: !!r.block_ads,
+      direct_domains: r.direct_domains || [],
+      proxy_domains: r.proxy_domains || [],
+      block_domains: r.block_domains || [],
+      direct_ips: r.direct_ips || [],
+      proxy_ips: r.proxy_ips || [],
+      bypass_apps: r.bypass_apps || [],
+      bypass_cidrs: r.bypass_cidrs || [],
     }, null, 2);
-    try { await navigator.clipboard.writeText(payload); toast("已导出分流规则 JSON 到剪贴板"); } catch (e) { toast(String(e), true); }
+    try { await navigator.clipboard.writeText(payload); toast("已导出完整规则集 JSON 到剪贴板"); } catch (e) { toast(String(e), true); }
   });
   $("btn-import-rules").addEventListener("click", async () => {
     try {
-      const txt = await navigator.clipboard.readText();
+      let txt = "";
+      try { txt = (await navigator.clipboard.readText()).trim(); } catch {}
+      if (!txt && invoke) txt = (await invoke("read_clipboard_text")).trim();
       const obj = JSON.parse(txt);
+      if (!obj || typeof obj !== "object") throw new Error("invalid");
       const patch = {};
       if (typeof obj.block_ads === "boolean") patch.block_ads = obj.block_ads;
-      if (Array.isArray(obj.direct_domains)) { patch.direct_domains = obj.direct_domains; $("input-direct-domains").value = obj.direct_domains.join(", "); }
-      if (Array.isArray(obj.proxy_domains)) { patch.proxy_domains = obj.proxy_domains; $("input-proxy-domains").value = obj.proxy_domains.join(", "); }
-      if (Array.isArray(obj.direct_ips)) { patch.direct_ips = obj.direct_ips; $("input-direct-ips").value = obj.direct_ips.join(", "); }
-      if (Array.isArray(obj.proxy_ips)) { patch.proxy_ips = obj.proxy_ips; $("input-proxy-ips").value = obj.proxy_ips.join(", "); }
+      for (const k of ["direct_domains", "proxy_domains", "block_domains", "direct_ips", "proxy_ips", "bypass_apps", "bypass_cidrs"]) {
+        const v = Reflect.get(obj, k);
+        if (Array.isArray(v)) Reflect.set(patch, k, v.map(String));
+      }
       await doApplyRouting(patch);
-      toast("已从剪贴板导入并应用分流规则");
+      if ($("input-direct-domains")) $("input-direct-domains").value = (state.store.routing.direct_domains || []).join(", ");
+      if ($("input-proxy-domains")) $("input-proxy-domains").value = (state.store.routing.proxy_domains || []).join(", ");
+      if ($("input-block-domains")) $("input-block-domains").value = (state.store.routing.block_domains || []).join(", ");
+      if ($("input-direct-ips")) $("input-direct-ips").value = (state.store.routing.direct_ips || []).join(", ");
+      if ($("input-proxy-ips")) $("input-proxy-ips").value = (state.store.routing.proxy_ips || []).join(", ");
+      if ($("input-bypass-cidrs")) $("input-bypass-cidrs").value = (state.store.routing.bypass_cidrs || []).join(", ");
+      toast("已从剪贴板导入完整规则集并实时生效");
     } catch (e) { toast("剪贴板中不是有效的规则 JSON", true); }
   });
   $("btn-copy-logs").addEventListener("click", async () => {
@@ -1441,6 +1459,58 @@
   };
   $("map-dst-dot")?.addEventListener("click", jumpMapRegion);
   $("map-dst-lbl")?.addEventListener("click", jumpMapRegion);
+
+
+  function renderBypassAppsList() {
+    const box = $("bypass-apps-list");
+    if (!box) return;
+    const apps = state.store.routing.bypass_apps || [];
+    if (!apps.length) {
+      box.innerHTML = '<span class="hw-desc">暂未配置直连绕过应用（开启防 DNS 泄漏或出口锁定时生效）</span>';
+      return;
+    }
+    box.innerHTML = apps.map((p, idx) => {
+      const shortName = p.split(/[\\/]/).pop() || p;
+      return `<span class="sub-chip-wrap"><span class="pill-chip" title="${escapeHtml(p)}">${escapeHtml(shortName)}</span><button class="sub-del-btn" data-delapp="${idx}" title="移除">×</button></span>`;
+    }).join("");
+    box.querySelectorAll("[data-delapp]").forEach((b) => b.addEventListener("click", () => {
+      const i = Number(b.dataset.delapp);
+      const next = (state.store.routing.bypass_apps || []).filter((_, idx) => idx !== i);
+      doApplyRouting({ bypass_apps: next });
+    }));
+  }
+
+  $("btn-add-app")?.addEventListener("click", () => {
+    const val = ($("input-bypass-app")?.value || "").trim().replace(/^"|"$/g, "");
+    if (!val || val.length < 4 || val.charAt(1) !== ":") {
+      toast("请输入有效的 Windows 绝对路径（如 C:\\...\\WeChat.exe）", true);
+      return;
+    }
+    const cur = [...(state.store.routing.bypass_apps || [])];
+    if (!cur.includes(val)) cur.push(val);
+    $("input-bypass-app").value = "";
+    doApplyRouting({ bypass_apps: cur });
+  });
+
+  $("btn-save-bypass-cidrs")?.addEventListener("click", () => {
+    const items = ($("input-bypass-cidrs")?.value || "").split(/[,\n\s]+/).map((x) => x.trim()).filter(Boolean);
+    doApplyRouting({ bypass_cidrs: items });
+  });
+
+  $("btn-scan-apps")?.addEventListener("click", async () => {
+    try {
+      const apps = await invoke("detect_installed_apps");
+      const box = $("detected-apps-pills");
+      if (!apps.length) { toast("未在默认安装目录探测到常用应用，可手动粘贴 .exe 路径"); return; }
+      box.innerHTML = apps.map((a) => `<button class="pill-chip" data-addapp="${escapeHtml(a.path)}" title="${escapeHtml(a.path)}">+ ${escapeHtml(a.label)}</button>`).join("");
+      box.querySelectorAll("[data-addapp]").forEach((b) => b.addEventListener("click", () => {
+        const cur = [...(state.store.routing.bypass_apps || [])];
+        if (!cur.includes(b.dataset.addapp)) cur.push(b.dataset.addapp);
+        doApplyRouting({ bypass_apps: cur });
+      }));
+      toast(`已探测到 ${apps.length} 个本机应用，点击即可一键加入直连绕过`);
+    } catch (e) { toast(String(e), true); }
+  });
 
   bootstrap().then(pollDiag);
   setInterval(pollDiag, 2000);

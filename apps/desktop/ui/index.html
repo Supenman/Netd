@@ -435,6 +435,22 @@
               <button class="btn-jade sm" id="btn-save-domains">保存并生效</button>
             </div>
           </div>
+          <div class="card settings-card">
+            <div class="card-head-row">
+              <h3 class="card-heading no-mb">应用/进程直连绕过（WFP）与底层直连网段</h3>
+              <button class="btn-soft sm" id="btn-scan-apps">扫描本机常用应用</button>
+            </div>
+            <div class="pill-group" id="detected-apps-pills"></div>
+            <div class="import-row">
+              <input type="text" id="input-bypass-app" placeholder="输入需直连绕过的应用绝对路径（如 C:\Program Files\Tencent\WeChat\WeChat.exe）" />
+              <button class="btn-soft sm" id="btn-add-app">添加应用</button>
+            </div>
+            <div class="pill-group" id="bypass-apps-list"></div>
+            <div class="import-row">
+              <input type="text" id="input-bypass-cidrs" placeholder="Wintun 底层直连 CIDR 网段（逗号分隔，如 10.20.0.0/16, 172.30.0.0/16）" />
+              <button class="btn-soft sm" id="btn-save-bypass-cidrs">保存网段</button>
+            </div>
+          </div>
         </div>
 
         <!-- Settings Tab 3: 开发与同步 -->

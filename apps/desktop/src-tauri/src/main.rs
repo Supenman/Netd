@@ -390,6 +390,11 @@ async fn restore_backup() -> Result<ProfileStore, String> {
 }
 
 #[tauri::command]
+fn detect_installed_apps() -> Vec<backend::DetectedApp> {
+    backend::detect_installed_apps()
+}
+
+#[tauri::command]
 fn open_data_dir() -> Result<String, String> {
     backend::open_data_dir()
 }
@@ -597,6 +602,7 @@ fn main() {
             run_health_check,
             backup_profiles,
             restore_backup,
+            detect_installed_apps,
             open_data_dir,
             check_updates,
             open_release_url,

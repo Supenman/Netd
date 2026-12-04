@@ -237,6 +237,8 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
         block_ads: routing.block_ads,
         direct_ips: routing.direct_ips,
         proxy_ips: routing.proxy_ips,
+        bypass_apps: routing.bypass_apps,
+        bypass_cidrs: routing.bypass_cidrs,
         ..RenderOptions::default()
     };
     let rendered = render_node_configs(&node, &opts).map_err(|e| format!("渲染节点配置失败: {e}"))?;
@@ -470,7 +472,7 @@ pub fn setup_all_elevated() -> Result<String, String> {
     if !env.xray_ready {
         let bundled_sidecars = exe_dir.join("sidecars");
         if bundled_sidecars.join("xray.exe").is_file() {
-            for name in ["xray.exe", "geoip.dat", "geosite.dat", "xray.manifest.json"] {
+            for name in ["xray.exe", "geoip.dat", "geosite.dat", "xray.manifest.json", "hysteria.exe", "hysteria.manifest.json"] {
                 let src = bundled_sidecars.join(name);
                 if src.is_file() {
                     fs::copy(&src, stage_sidecars.join(name))
@@ -865,6 +867,7 @@ pub fn proto_label(kind: &NodeKind) -> &'static str {
         NodeKind::Shadowsocks { .. } => "SS",
         NodeKind::Http { .. } => "HTTP",
         NodeKind::WireGuard { .. } => "WireGuard",
+        NodeKind::Hysteria2 { .. } => "Hysteria2",
         NodeKind::Socks5 { .. } => "SOCKS5",
     }
 }
@@ -877,6 +880,7 @@ pub fn proto_key(kind: &NodeKind) -> &'static str {
         NodeKind::Shadowsocks { .. } => "shadowsocks",
         NodeKind::Http { .. } => "http",
         NodeKind::WireGuard { .. } => "wireguard",
+        NodeKind::Hysteria2 { .. } => "hysteria2",
         NodeKind::Socks5 { .. } => "socks5",
     }
 }
@@ -1227,4 +1231,55 @@ pub fn export_node_uri(id: String) -> Result<String, String> {
         .ok_or_else(|| "未找到指定节点".to_owned())?;
     node.to_share_uri()
         .ok_or_else(|| "当前节点协议暂不支持标准分享链接，请改用复制地址".to_owned())
+}
+
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DetectedApp {
+    pub label: String,
+    pub path: String,
+}
+
+pub fn detect_installed_apps() -> Vec<DetectedApp> {
+    let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_owned());
+    let pf86 = std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".to_owned());
+    let candidates: Vec<(&str, Vec<String>)> = vec![
+        ("微信 (WeChat)", vec![
+            format!(r"{pf}\Tencent\WeChat\WeChat.exe"),
+            format!(r"{pf86}\Tencent\WeChat\WeChat.exe"),
+            format!(r"{pf}\Tencent\Weixin\Weixin.exe"),
+        ]),
+        ("QQ", vec![
+            format!(r"{pf}\Tencent\QQNT\QQ.exe"),
+            format!(r"{pf86}\Tencent\QQ\Bin\QQ.exe"),
+        ]),
+        ("Steam", vec![
+            format!(r"{pf86}\Steam\steam.exe"),
+            format!(r"{pf}\Steam\steam.exe"),
+        ]),
+        ("网易云音乐", vec![
+            format!(r"{pf86}\Netease\CloudMusic\cloudmusic.exe"),
+            format!(r"{pf}\Netease\CloudMusic\cloudmusic.exe"),
+        ]),
+        ("迅雷", vec![
+            format!(r"{pf86}\Thunder Network\Thunder\Program\Thunder.exe"),
+            format!(r"{pf}\Thunder Network\Thunder\Program\Thunder.exe"),
+        ]),
+        ("钉钉", vec![
+            format!(r"{pf86}\DingDing\DingtalkLauncher.exe"),
+            format!(r"{local}\DingTalk\DingtalkLauncher.exe"),
+        ]),
+        ("飞书", vec![
+            format!(r"{local}\Feishu\Feishu.exe"),
+            format!(r"{pf}\Feishu\Feishu.exe"),
+        ]),
+    ];
+    let mut found = Vec::new();
+    for (label, paths) in candidates {
+        if let Some(hit) = paths.into_iter().find(|p| std::path::Path::new(p).is_file()) {
+            found.push(DetectedApp { label: label.to_owned(), path: hit });
+        }
+    }
+    found
 }

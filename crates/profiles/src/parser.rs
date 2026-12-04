@@ -97,6 +97,17 @@ pub enum NodeKind {
         #[serde(default)]
         reserved: Option<Vec<u8>>,
     },
+    Hysteria2 {
+        password: String,
+        #[serde(default)]
+        sni: Option<String>,
+        #[serde(default)]
+        obfs: Option<String>,
+        #[serde(default)]
+        obfs_password: Option<String>,
+        #[serde(default)]
+        allow_insecure: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -140,7 +151,7 @@ pub fn parse_subscription_with_report(input: &str) -> io::Result<(Vec<NodeProfil
                 }
                 if let Some((scheme, _)) = l.split_once("://") {
                     let s = scheme.to_ascii_lowercase();
-                    if matches!(s.as_str(), "hysteria2" | "hy2" | "hysteria" | "tuic" | "anytls") {
+                    if matches!(s.as_str(), "hysteria" | "tuic" | "anytls") {
                         if !skipped.iter().any(|x| x == &s) {
                             skipped.push(s);
                         }
@@ -229,11 +240,49 @@ pub fn parse_node_uri(uri: &str) -> io::Result<NodeProfile> {
         "ss" => parse_shadowsocks(body, fragment),
         "http" => parse_http(body, fragment, false),
         "https" => parse_http(body, fragment, true),
+        "hysteria2" | "hy2" => parse_hysteria2(body, fragment),
         _ => Err(io::Error::new(
             ErrorKind::Unsupported,
             format!("unsupported proxy scheme: {scheme}"),
         )),
     }
+}
+
+
+fn parse_hysteria2(body: &str, fragment: String) -> io::Result<NodeProfile> {
+    let (authority_and_path, query) = match body.split_once('?') {
+        Some((a, q)) => (a, q),
+        None => (body, ""),
+    };
+    let authority = authority_and_path.split('/').next().unwrap_or(authority_and_path);
+    let (password_raw, host_port) = authority
+        .rsplit_once('@')
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "Hysteria2 URI missing password"))?;
+    let (host, port) = split_host_port(host_port)?;
+    let params = parse_query_params(query);
+    let name = if fragment.is_empty() { format!("HY2 {host}:{port}") } else { fragment };
+    let password = percent_decode(password_raw);
+    let sni = params.get("sni").cloned().filter(|s| !s.is_empty());
+    let obfs = params.get("obfs").cloned().filter(|s| !s.is_empty());
+    let obfs_password = params.get("obfs-password").cloned().filter(|s| !s.is_empty());
+    let allow_insecure = params
+        .get("insecure")
+        .or_else(|| params.get("allowInsecure"))
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    Ok(NodeProfile {
+        id: make_id_unique("hysteria2", &host, port, &format!("{name}|{password}")),
+        name,
+        host,
+        port,
+        source_id: None,
+        kind: NodeKind::Hysteria2 {
+            password,
+            sni,
+            obfs,
+            obfs_password,
+            allow_insecure,
+        },
+    })
 }
 
 fn parse_socks5(body: &str, fragment: String) -> io::Result<NodeProfile> {
@@ -785,6 +834,19 @@ fn map_to_node(map: &std::collections::HashMap<String, String>) -> Option<NodePr
                     .collect()
             }),
         },
+        "hysteria2" | "hy2" => {
+            let password = map.get("password").or_else(|| map.get("auth-str")).cloned().unwrap_or_default();
+            if password.is_empty() {
+                return None;
+            }
+            NodeKind::Hysteria2 {
+                password,
+                sni: map.get("sni").cloned().filter(|s| !s.is_empty()),
+                obfs: map.get("obfs").cloned().filter(|s| !s.is_empty()),
+                obfs_password: map.get("obfs-password").cloned().filter(|s| !s.is_empty()),
+                allow_insecure: is_truthy(map.get("skip-cert-verify")),
+            }
+        }
         "trojan" => NodeKind::Trojan {
             password: map.get("password")?.clone(),
             sni: map.get("sni").or_else(|| map.get("servername")).cloned(),

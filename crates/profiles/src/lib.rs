@@ -70,6 +70,10 @@ pub struct RoutingPreferences {
     pub proxy_ips: Vec<String>,
     #[serde(default)]
     pub node_strategy: Option<String>,
+    #[serde(default)]
+    pub bypass_apps: Vec<String>,
+    #[serde(default)]
+    pub bypass_cidrs: Vec<String>,
 }
 
 const fn default_true() -> bool {
@@ -96,6 +100,8 @@ impl Default for RoutingPreferences {
             direct_ips: Vec::new(),
             proxy_ips: Vec::new(),
             node_strategy: None,
+            bypass_apps: Vec::new(),
+            bypass_cidrs: Vec::new(),
         }
     }
 }
@@ -137,6 +143,8 @@ pub struct RenderOptions {
     pub block_ads: bool,
     pub direct_ips: Vec<String>,
     pub proxy_ips: Vec<String>,
+    pub bypass_apps: Vec<String>,
+    pub bypass_cidrs: Vec<String>,
 }
 
 impl Default for RenderOptions {
@@ -157,6 +165,8 @@ impl Default for RenderOptions {
             block_ads: false,
             direct_ips: Vec::new(),
             proxy_ips: Vec::new(),
+            bypass_apps: Vec::new(),
+            bypass_cidrs: Vec::new(),
         }
     }
 }
@@ -223,6 +233,15 @@ impl NodeProfile {
                     _ => String::new(),
                 };
                 Some(format!("{scheme}://{auth}{}:{}#{label}", self.host, self.port))
+            }
+            NodeKind::Hysteria2 { password, sni, obfs, obfs_password, allow_insecure } => {
+                let mut params = Vec::new();
+                if let Some(v) = sni { params.push(format!("sni={v}")); }
+                if let Some(v) = obfs { params.push(format!("obfs={v}")); }
+                if let Some(v) = obfs_password { params.push(format!("obfs-password={v}")); }
+                if *allow_insecure { params.push("insecure=1".to_owned()); }
+                let q = if params.is_empty() { String::new() } else { format!("?{}", params.join("&")) };
+                Some(format!("hysteria2://{password}@{}:{}{q}#{label}", self.host, self.port))
             }
             _ => None,
         }
@@ -506,11 +525,80 @@ pub fn render_node_configs(node: &NodeProfile, opts: &RenderOptions) -> io::Resu
             if node.host.parse::<IpAddr>().is_ok() {
                 toml.push_str(&format!("extra_bypass_ips = [\"{}\"]\n", node.host));
             }
+            append_bypass_toml(&mut toml, opts);
             Ok(GeneratedConfigs {
                 netd_toml: toml,
                 xray_json: Some(xray_json),
             })
         }
+        NodeKind::Hysteria2 {
+            password,
+            sni,
+            obfs,
+            obfs_password,
+            allow_insecure,
+        } => {
+            let mut hy = json!({
+                "server": format!("{}:{}", node.host, node.port),
+                "auth": password,
+                "tls": {
+                    "sni": sni.as_deref().unwrap_or(&node.host),
+                    "insecure": *allow_insecure,
+                },
+                "socks5": {
+                    "listen": format!("{}:{}", if opts.allow_lan { "0.0.0.0" } else { "127.0.0.1" }, opts.sidecar_socks_port),
+                }
+            });
+            if let Some(o) = obfs {
+                if !o.is_empty() {
+                    hy["obfs"] = json!({
+                        "type": o,
+                        "salamander": { "password": obfs_password.as_deref().unwrap_or("") }
+                    });
+                }
+            }
+            let hy_json = serde_json::to_string_pretty(&hy).map_err(io::Error::other)?;
+            let mut toml = format!(
+                "upstream = \"127.0.0.1:{}\"\ndns_server = \"{}\"\nstrict_dns = {}\nexit_lock = {}\nauto_bypass_lan = {}\n\n[sidecar]\nmanifest = \"sidecars/hysteria.manifest.json\"\nargs = [\"client\", \"-c\", \"{}\"]\n",
+                opts.sidecar_socks_port,
+                opts.dns_server,
+                opts.strict_dns,
+                opts.exit_lock,
+                opts.auto_bypass_lan,
+                escape_toml(&opts.xray_config_path),
+            );
+            if node.host.parse::<IpAddr>().is_ok() {
+                toml.push_str(&format!("extra_bypass_ips = [\"{}\"]\n", node.host));
+            }
+            append_bypass_toml(&mut toml, opts);
+            Ok(GeneratedConfigs {
+                netd_toml: toml,
+                xray_json: Some(hy_json),
+            })
+        }
+    }
+}
+
+fn append_bypass_toml(toml: &mut String, opts: &RenderOptions) {
+    let valid_apps: Vec<String> = opts
+        .bypass_apps
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| s.len() > 3 && s.as_bytes().get(1) == Some(&b':'))
+        .map(|s| format!("\"{}\"", escape_toml(s)))
+        .collect();
+    if !valid_apps.is_empty() {
+        toml.push_str(&format!("dns_bypass_apps = [{}]\n", valid_apps.join(", ")));
+    }
+    let valid_cidrs: Vec<String> = opts
+        .bypass_cidrs
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| s.contains('/'))
+        .map(|s| format!("\"{}\"", escape_toml(s)))
+        .collect();
+    if !valid_cidrs.is_empty() {
+        toml.push_str(&format!("bypass_cidrs = [{}]\n", valid_cidrs.join(", ")));
     }
 }
 
@@ -746,7 +834,7 @@ fn build_xray_config(node: &NodeProfile, opts: &RenderOptions) -> serde_json::Va
                 "settings": settings
             })
         }
-        NodeKind::Socks5 { .. } => unreachable!(),
+        NodeKind::Socks5 { .. } | NodeKind::Hysteria2 { .. } => unreachable!(),
     };
 
     let mut rules = vec![json!({
@@ -1346,12 +1434,13 @@ proxies:
   - { name: "CDN-JP", type: vless, server: cdn.example.com, port: 443, uuid: "22222222-2222-2222-2222-222222222222", tls: true }
   - { name: "WG-01", type: wireguard, server: 198.51.100.8, port: 51820, private-key: "priv", public-key: "pub", ip: "10.0.0.2/32" }
   - { name: "HTTP-01", type: http, server: 198.51.100.9, port: 8080, username: "u", password: "p" }
-  - { name: "HY2-Skip", type: hysteria2, server: 198.51.100.10, port: 443, password: "pw" }
+  - { name: "HY2-01", type: hysteria2, server: 198.51.100.10, port: 443, password: "pw" }
+  - { name: "TUIC-Skip", type: tuic, server: 198.51.100.11, port: 443 }
 "#;
         let (nodes, skipped) = parse_subscription_with_report(yaml).unwrap();
-        assert_eq!(nodes.len(), 4);
+        assert_eq!(nodes.len(), 5);
         assert_ne!(nodes[0].id, nodes[1].id);
-        assert_eq!(skipped, vec!["hysteria2"]);
+        assert_eq!(skipped, vec!["tuic"]);
 
         let wg_cfg = render_node_configs(&nodes[2], &RenderOptions::default()).unwrap();
         assert!(wg_cfg.xray_json.unwrap().contains("\"wireguard\""));
@@ -1397,5 +1486,21 @@ proxies:
         let x = rendered.xray_json.unwrap();
         assert!(x.contains("domain:tracker.example.com"));
         assert!(x.contains("\"outboundTag\": \"block\""));
+    }
+
+    #[test]
+    fn renders_hysteria2_and_wfp_bypass_apps_and_cidrs() {
+        let hy = parse_node_uri("hy2://secret123@hy.example.com:8443?sni=hy.example.com&obfs=salamander&obfs-password=obfspw&insecure=1#HK-HY2").unwrap();
+        let mut opts = RenderOptions::default();
+        opts.bypass_apps = vec![r"C:\Program Files\WeChat\WeChat.exe".to_owned()];
+        opts.bypass_cidrs = vec!["10.20.0.0/16".to_owned()];
+        let rendered = render_node_configs(&hy, &opts).unwrap();
+        assert!(rendered.netd_toml.contains("hysteria.manifest.json"));
+        assert!(rendered.netd_toml.contains("dns_bypass_apps"));
+        assert!(rendered.netd_toml.contains("bypass_cidrs"));
+        let j: serde_json::Value = serde_json::from_str(rendered.xray_json.as_deref().unwrap()).unwrap();
+        assert_eq!(j["auth"], "secret123");
+        assert_eq!(j["obfs"]["type"], "salamander");
+        assert!(hy.to_share_uri().unwrap().starts_with("hysteria2://secret123@"));
     }
 }

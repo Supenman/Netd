@@ -86,6 +86,18 @@ jobs:
             sha256 = $xraySha
           } | ConvertTo-Json | Set-Content -Path "$sidecars\xray.manifest.json" -Encoding UTF8
 
+          # 3. Hysteria 2 app/v2.14.0 (MIT License)
+          $hyExe = "$sidecars\hysteria.exe"
+          Invoke-WebRequest -Uri "https://github.com/HyNetworks/hysteria/releases/download/app/v2.14.0/hysteria-windows-amd64.exe" -OutFile $hyExe
+          $hySha = (Get-FileHash $hyExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          @{
+            name = "hysteria2"
+            version = "2.14.0"
+            license = "MIT"
+            executable_rel_path = "sidecars/hysteria.exe"
+            sha256 = $hySha
+          } | ConvertTo-Json | Set-Content -Path "$sidecars\hysteria.manifest.json" -Encoding UTF8
+
           Remove-Item $wintunZip, $xrayZip, "$deps\wintun-ext", "$deps\xray-ext" -Recurse -Force
 
       - name: Copy desktop binary for Inno Setup
