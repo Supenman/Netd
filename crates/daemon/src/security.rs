@@ -243,10 +243,14 @@ pub fn ensure_journal_directory(journal: &Path, service: bool) -> io::Result<()>
             if ok == 0 || present == 0 || dacl.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            // SAFETY: path and dacl remain alive across the call.
+            let dir_handle = OpenOptions::new()
+                .access_mode(WRITE_DAC)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(directory)?;
+            // SAFETY: dir_handle and dacl remain alive across the call.
             let set_res = unsafe {
-                SetNamedSecurityInfoW(
-                    path.as_ptr() as *mut u16,
+                SetSecurityInfo(
+                    dir_handle.as_raw_handle(),
                     SE_FILE_OBJECT,
                     DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
                     null_mut(),
