@@ -61,9 +61,9 @@ Filename: "{app}\netd-desktop.exe"; Description: "Launch Netd UI"; Flags: nowait
 [UninstallRun]
 Filename: "taskkill.exe"; Parameters: "/F /IM netd-desktop.exe"; Flags: runhidden waituntilterminated; RunOnceId: "StopNetdDesktop"
 Filename: "{app}\netd-cli.exe"; Parameters: "stop"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "StopNetdTunnel"
-Filename: "{app}\netd-sysproxy.exe"; Parameters: "disable"; Flags: runhidden waituntilterminated runasoriginaluser skipifdoesntexist; RunOnceId: "RestoreNetdSysProxy"
-Filename: "{app}\netd-sysproxy.exe"; Parameters: "uwp restore"; Flags: runhidden waituntilterminated runasoriginaluser skipifdoesntexist; RunOnceId: "RestoreNetdUwp"
-Filename: "reg.exe"; Parameters: "delete ""HKCU\Software\Microsoft\Windows\CurrentVersion\Run"" /v NetdDesktop /f"; Flags: runhidden waituntilterminated runasoriginaluser; RunOnceId: "RemoveNetdAutostart"
+Filename: "{app}\netd-sysproxy.exe"; Parameters: "disable"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "RestoreNetdSysProxy"
+Filename: "{app}\netd-sysproxy.exe"; Parameters: "uwp restore"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "RestoreNetdUwp"
+Filename: "reg.exe"; Parameters: "delete ""HKCU\Software\Microsoft\Windows\CurrentVersion\Run"" /v NetdDesktop /f"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveNetdAutostart"
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\uninstall-service.ps1"" -InstallDir ""{app}"" -KeepInstallDir"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveNetdService"
 
 [Code]
