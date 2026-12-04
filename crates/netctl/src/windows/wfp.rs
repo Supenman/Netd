@@ -391,9 +391,9 @@ impl WfpExitLock {
             // SAFETY: sublayer lives through FwpmSubLayerAdd0.
             check_wfp(unsafe { FwpmSubLayerAdd0(guard.engine, &sublayer, null_mut()) })?;
 
-            for layer in [
-                FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-                FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+            for (layer, dhcp_port) in [
+                (FWPM_LAYER_ALE_AUTH_CONNECT_V4, 67u16),
+                (FWPM_LAYER_ALE_AUTH_CONNECT_V6, 547u16),
             ] {
                 // 1. Permit outbound traffic via Netd Wintun interface.
                 let mut permit_tun = [cond_local_interface(&mut tun_luid)];
@@ -441,11 +441,6 @@ impl WfpExitLock {
                 }
 
                 // 4. Permit DHCPv4 (port 67) / DHCPv6 (port 547) so lease renewal & Wi-Fi reconnect work.
-                let dhcp_port = if layer == FWPM_LAYER_ALE_AUTH_CONNECT_V4 {
-                    67
-                } else {
-                    547
-                };
                 let mut permit_dhcp = [cond_remote_port(dhcp_port)];
                 add_filter(
                     guard.engine,

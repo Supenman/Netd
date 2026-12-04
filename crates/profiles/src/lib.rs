@@ -1790,7 +1790,7 @@ Surge-SS = ss, jp.surge.example, 8388, encrypt-method=chacha20-ietf-poly1305, pa
         opts.block_ads = true;
         opts.proxy_domains = vec!["domain:allow.example.com".to_owned()];
         let rendered = render_node_configs(&node, &opts).unwrap();
-        let v: Value = serde_json::from_str(&rendered.xray_json.unwrap()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&rendered.xray_json.unwrap()).unwrap();
         assert_eq!(v["inbounds"][0]["sniffing"]["enabled"], true);
         assert_eq!(v["dns"]["servers"][0]["address"], "223.5.5.5");
         let rules = v["routing"]["rules"].as_array().unwrap();
@@ -1805,7 +1805,7 @@ Surge-SS = ss, jp.surge.example, 8388, encrypt-method=chacha20-ietf-poly1305, pa
         assert!(proxy_pos < ads_pos, "user proxy_domains must precede block_ads");
 
         opts.route_mode = RouteMode::Global;
-        let global_v: Value =
+        let global_v: serde_json::Value =
             serde_json::from_str(&render_node_configs(&node, &opts).unwrap().xray_json.unwrap())
                 .unwrap();
         assert_eq!(global_v["routing"]["domainStrategy"], "AsIs");
