@@ -1,9 +1,13 @@
 # Changelog
 
-## Unreleased
+## v1.3.0 (2026-12-04)
 
-- **Versioning**: All workspace crates now inherit a single `version` from `[workspace.package]` (previously stuck at `0.10.0` while the desktop app / installer were at `1.2.2`).
-- **Docs**: README and CHANGELOG brought up to date with v0.4.0 – v1.2.2.
+- **Purpose-based Route Groups & Per-Group Exit Lock**: Added multi-outbound Xray rendering for purpose-based route groups (`AI 服务`, `流媒体`, `开发与云`, `社交与通讯`, plus custom groups), automatic `extra_bypass_ips` for secondary nodes, and fail-closed per-group **Exit Lock** (preserved even in Direct mode; routes to `block` if the assigned node is unavailable).
+- **Route Hit Tester**: Added an instant Route Hit Tester in Settings → Network & Routing (`test_route`) to inspect which route group, rule, outbound node, or Exit Lock handles any domain, URL, or IP.
+- **TUN, DNS & Forwarder Hardening**: Enabled Xray inbound sniffing (`http`/`tls`/`quic`, `routeOnly: true`), split DNS (`223.5.5.5` for `geosite:cn`, `AsIs` in Global mode), custom rule precedence over AdBlock/private CIDRs, domain `node.host` bypass resolution, Wintun MTU=1400 / Metric=1 / 4 MiB ring, UDP NAT backpressure & `0.0.0.0` relay fix, `TCP_NODELAY` & half-close timeout, sleep/resume Kill Switch retention, and WFP DHCP/NDP permits.
+- **WinINet SysProxy & Local Core Reliability**: Switched `sysproxy` to WinINet `INTERNET_OPTION_PER_CONNECTION_OPTION` with rollback, IPv6/local default bypass, console/logoff cleanup; bound standalone desktop local core to a `KILL_ON_JOB_CLOSE` Job Object with port `10809` liveness probe and serialized `SysProxyJournal` locking.
+- **Security & Installer Fixes**: Hardened IPC framing (`512 KiB`) and Named Pipe owner SID verification, lowered sidecar restricted token to Low IL, fixed fresh-install `ProgramData\Netd` ACLs via handle-based `SetSecurityInfo`, prevented TOML/command injection & XSS, enforced updater fail-closed SHA-256 + URL allowlist, and fixed Inno Setup upgrade/autostart handling.
+- **Parsers, Concurrency, MCP & CI**: Unified subscription parsers with BOM/Clash YAML nested-list/Hysteria2/VMess/Trojan/SS fixes, bounded `ping_all_nodes` concurrency (`Semaphore(24)`), proxy-aware exit/speed probes, hardened MCP stdin & JSON-RPC compliance, unified all workspace crate versions under `[workspace.package]`, and added a CI Version sync gate.
 
 ## v1.2.2 (2026-12-04)
 
