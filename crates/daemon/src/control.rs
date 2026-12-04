@@ -455,6 +455,7 @@ mod tests {
                 .is_some_and(|m| m.contains("recovery pending"))
         );
         assert_eq!(diag.pending_journal_changes, 1);
+        drop(control);
         assert_eq!(Journal::open(&path).unwrap().phase(), Phase::Restoring);
         let pending: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(pending["changes"], changes);

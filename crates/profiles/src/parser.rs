@@ -1517,4 +1517,123 @@ proxies:
             NodeKind::Shadowsocks { method, password } if method == "aes-256-gcm" && password == "secret1"
         ));
     }
+
+    #[test]
+    fn extracts_clash_rules_section_preserving_direct_reject_and_proxy_rules() {
+        let yaml = "\
+proxies:
+  - {name: HK, type: ss, server: hk.example.com, port: 443, cipher: aes-256-gcm, password: pw}
+rules:
+  - DOMAIN-SUFFIX,corp.example.com,DIRECT
+  - DOMAIN,ads.tracker.io,REJECT
+  - DOMAIN-KEYWORD,openai,AI
+  - IP-CIDR,10.20.0.0/16,DIRECT,no-resolve
+  - IP-CIDR,198.51.100.0/24,PROXY
+";
+        let extracted = extract_clash_rules(yaml);
+        assert!(extracted.direct_domains.contains(&"domain:corp.example.com".to_owned()));
+        assert!(extracted.block_domains.contains(&"full:ads.tracker.io".to_owned()));
+        assert!(extracted.proxy_domains.contains(&"keyword:openai".to_owned()));
+        assert!(extracted.direct_ips.contains(&"10.20.0.0/16".to_owned()));
+        assert!(extracted.proxy_ips.contains(&"198.51.100.0/24".to_owned()));
+    }
+}
+
+/// Structured rules extracted from a Clash / mihomo YAML `rules:` section.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClashImportedRules {
+    pub direct_domains: Vec<String>,
+    pub proxy_domains: Vec<String>,
+    pub block_domains: Vec<String>,
+    pub direct_ips: Vec<String>,
+    pub proxy_ips: Vec<String>,
+    pub block_ips: Vec<String>,
+}
+
+/// Parses a Clash/mihomo YAML `rules:` block (DOMAIN, DOMAIN-SUFFIX, DOMAIN-KEYWORD,
+/// IP-CIDR, IP-CIDR6) into Netd routing lists so imported Clash configs keep their rules.
+pub fn extract_clash_rules(text: &str) -> ClashImportedRules {
+    let mut out = ClashImportedRules::default();
+    let mut in_rules = false;
+    for raw_line in text.trim_start_matches('\u{feff}').lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw_line.len() - raw_line.trim_start().len();
+        if indent == 0 {
+            in_rules = trimmed == "rules:" || trimmed.starts_with("rules:#") || trimmed.starts_with("rules: ");
+            continue;
+        }
+        if !in_rules {
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix('-') else {
+            continue;
+        };
+        let entry = strip_unquoted_inline_comment(rest.trim())
+            .trim()
+            .trim_matches(|c| c == '\'' || c == '"');
+        let parts: Vec<&str> = entry.split(',').map(str::trim).collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let rtype = parts[0].to_ascii_uppercase();
+        let val = parts[1];
+        let target = parts[2].to_ascii_uppercase();
+        if val.is_empty() {
+            continue;
+        }
+        let push_unique = |vec: &mut Vec<String>, item: String| {
+            if !vec.contains(&item) {
+                vec.push(item);
+            }
+        };
+        let is_direct = target == "DIRECT";
+        let is_block = target == "REJECT" || target == "REJECT-DROP" || target == "BLOCK";
+        match rtype.as_str() {
+            "DOMAIN-SUFFIX" => {
+                let rule = format!("domain:{val}");
+                if is_block {
+                    push_unique(&mut out.block_domains, rule);
+                } else if is_direct {
+                    push_unique(&mut out.direct_domains, rule);
+                } else {
+                    push_unique(&mut out.proxy_domains, rule);
+                }
+            }
+            "DOMAIN" => {
+                let rule = format!("full:{val}");
+                if is_block {
+                    push_unique(&mut out.block_domains, rule);
+                } else if is_direct {
+                    push_unique(&mut out.direct_domains, rule);
+                } else {
+                    push_unique(&mut out.proxy_domains, rule);
+                }
+            }
+            "DOMAIN-KEYWORD" => {
+                let rule = format!("keyword:{val}");
+                if is_block {
+                    push_unique(&mut out.block_domains, rule);
+                } else if is_direct {
+                    push_unique(&mut out.direct_domains, rule);
+                } else {
+                    push_unique(&mut out.proxy_domains, rule);
+                }
+            }
+            "IP-CIDR" | "IP-CIDR6" => {
+                let rule = val.to_owned();
+                if is_block {
+                    push_unique(&mut out.block_ips, rule);
+                } else if is_direct {
+                    push_unique(&mut out.direct_ips, rule);
+                } else {
+                    push_unique(&mut out.proxy_ips, rule);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }

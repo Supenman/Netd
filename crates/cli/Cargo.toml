@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+netd-profiles.workspace = true
 netd-protocol.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
