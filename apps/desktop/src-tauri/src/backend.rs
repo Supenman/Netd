@@ -233,6 +233,7 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
         route_mode: if routing.bypass_cn { RouteMode::BypassCn } else { RouteMode::Global },
         direct_domains: routing.direct_domains,
         proxy_domains: routing.proxy_domains,
+        block_domains: routing.block_domains.clone(),
         block_ads: routing.block_ads,
         direct_ips: routing.direct_ips,
         proxy_ips: routing.proxy_ips,

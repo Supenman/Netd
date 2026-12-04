@@ -889,3 +889,14 @@ html, body {
   color: var(--text-muted);
   white-space: nowrap;
 }
+
+/* Connection Row 1-Click Quick-Route Pills & Interactive Map Target */
+.conn-acts { display: inline-flex; gap: 4px; opacity: 0.42; transition: opacity 0.14s ease; }
+.conn-row:hover .conn-acts { opacity: 1; }
+.conn-act-btn {
+  border: 1px solid var(--hairline); background: var(--surface); color: var(--text-sec);
+  font-family: inherit; font-size: 10.5px; font-weight: 600; padding: 2px 8px; border-radius: 99px; cursor: pointer;
+}
+.conn-act-btn:hover { background: var(--ink-pill); color: var(--ink-pill-text); border-color: transparent; }
+.conn-act-btn.blk:hover { background: var(--orange); color: #fff; }
+#map-dst-dot, #map-dst-lbl { cursor: pointer; }

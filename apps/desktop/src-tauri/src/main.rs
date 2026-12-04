@@ -89,6 +89,12 @@ fn win_hide(window: tauri::WebviewWindow) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn win_quit(app: AppHandle) {
+    backend::restore_sysproxy_if_active();
+    app.exit(0);
+}
+
+#[tauri::command]
 async fn get_bootstrap() -> Result<AppBootstrap, String> {
     tokio::task::spawn_blocking(|| {
         let store = backend::load_profiles().unwrap_or_default();
@@ -553,6 +559,7 @@ fn main() {
             win_minimize,
             win_toggle_maximize,
             win_hide,
+            win_quit,
             get_bootstrap,
             get_diagnostics,
             get_connections,

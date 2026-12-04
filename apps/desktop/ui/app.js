@@ -33,6 +33,7 @@
     hideTimeout: localStorage.getItem("netd.hideTimeout") === "1",
     onlyActiveConns: localStorage.getItem("netd.onlyActiveConns") === "1",
     sortConnsTraffic: false,
+    closeToTray: localStorage.getItem("netd.closeToTray") !== "0",
     actProtoFilter: "all",
     logLevelFilter: "all",
     confirmClear: false,
@@ -126,7 +127,13 @@
   function buildSigBarsHTML(nodeId) {
     const hist = state.latHistory[nodeId] || [];
     const latest = state.latencies[nodeId];
-    let html = '<span class="sig-bars">';
+    const okVals = hist.filter((v) => typeof v === "number");
+    const avg = okVals.length ? Math.round(okVals.reduce((a, b) => a + b, 0) / okVals.length) : null;
+    const loss = hist.length ? Math.round(((hist.length - okVals.length) / hist.length) * 100) : 0;
+    const tip = hist.length
+      ? `最近 ${hist.length} 次测速 · 平均 ${avg == null ? "--" : avg + "ms"} · 丢包 ${loss}%`
+      : "尚未测速";
+    let html = `<span class="sig-bars" title="${escapeHtml(tip)}">`;
     if (hist.length === 0) {
       for (let i = 0; i < 10; i++) html += '<i class="sig-bar"></i>';
       return html + "</span>";
@@ -522,13 +529,24 @@
         box.innerHTML = '<div class="empty-box">暂无匹配的连接记录</div>';
         return;
       }
-      box.innerHTML = rows.slice(0, 80).map((c) => `<div class="conn-row">
-        <span class="conn-dest mono">${escapeHtml(c.destination)}</span>
-        <span class="${c.active ? "tag-proxy" : "tag-direct"}">${c.active ? "活跃" : "已关闭"}</span>
-        <span class="conn-proto">${escapeHtml(c.protocol.toUpperCase())}</span>
-        <span class="conn-split mono">↑ ${fmtBytes(c.tx_bytes)} · ↓ ${fmtBytes(c.rx_bytes)}</span>
-        <span class="conn-bytes mono">${fmtBytes(c.rx_bytes + c.tx_bytes)}</span>
-      </div>`).join("");
+      box.innerHTML = rows.slice(0, 80).map((c) => {
+        const hostOnly = String(c.destination || "").replace(/:\d+$/, "");
+        return `<div class="conn-row">
+          <span class="conn-dest mono">${escapeHtml(c.destination)}</span>
+          <span class="conn-acts">
+            <button class="conn-act-btn" data-qrule="proxy" data-host="${escapeHtml(hostOnly)}">代理</button>
+            <button class="conn-act-btn" data-qrule="direct" data-host="${escapeHtml(hostOnly)}">直连</button>
+            <button class="conn-act-btn blk" data-qrule="block" data-host="${escapeHtml(hostOnly)}">拦截</button>
+          </span>
+          <span class="${c.active ? "tag-proxy" : "tag-direct"}">${c.active ? "活跃" : "已关闭"}</span>
+          <span class="conn-proto">${escapeHtml(c.protocol.toUpperCase())}</span>
+          <span class="conn-split mono">↑ ${fmtBytes(c.tx_bytes)} · ↓ ${fmtBytes(c.rx_bytes)}</span>
+          <span class="conn-bytes mono">${fmtBytes(c.rx_bytes + c.tx_bytes)}</span>
+        </div>`;
+      }).join("");
+      box.querySelectorAll("[data-qrule]").forEach((b) => b.addEventListener("click", () => {
+        quickRouteHost(b.dataset.host, b.dataset.qrule);
+      }));
     } else {
       const rows = [...state.logs].reverse().filter((l) => {
         if (state.logLevelFilter !== "all" && !l.level.toLowerCase().includes(state.logLevelFilter)) return false;
@@ -551,6 +569,7 @@
     setSwitch($("sw-autostart"), !!state.autostart);
     setSwitch($("sw-autoconnect"), !!r.auto_connect);
     setSwitch($("sw-failover"), !!r.auto_failover);
+    setSwitch($("sw-close-tray"), !!state.closeToTray);
     setSwitch($("sw-set-dns"), !!r.strict_dns);
     setSwitch($("sw-set-lock"), !!r.exit_lock);
     setSwitch($("sw-set-lan"), !!r.auto_bypass_lan);
@@ -895,6 +914,7 @@
       state.lanIp = b.lan_ip;
       $("input-direct-domains").value = (state.store.routing.direct_domains || []).join(", ");
       $("input-proxy-domains").value = (state.store.routing.proxy_domains || []).join(", ");
+      $("input-block-domains").value = (state.store.routing.block_domains || []).join(", ");
       $("input-direct-ips").value = (state.store.routing.direct_ips || []).join(", ");
       $("input-proxy-ips").value = (state.store.routing.proxy_ips || []).join(", ");
       $("wd-url").value = state.webdav.url || "";
@@ -936,7 +956,7 @@
   });
   $("btn-min").addEventListener("click", () => invoke?.("win_minimize"));
   $("btn-max").addEventListener("click", () => invoke?.("win_toggle_maximize"));
-  $("btn-close").addEventListener("click", () => invoke?.("win_hide"));
+  $("btn-close").addEventListener("click", () => invoke?.(state.closeToTray ? "win_hide" : "win_quit"));
 
   $("nav-tabs").querySelectorAll(".nav-tab").forEach((t) => t.addEventListener("click", () => switchPage(t.dataset.page)));
   $("btn-cmd-open").addEventListener("click", openCmd);
@@ -1031,6 +1051,7 @@
     doApplyRouting({
       direct_domains: parse($("input-direct-domains").value),
       proxy_domains: parse($("input-proxy-domains").value),
+      block_domains: parse($("input-block-domains").value),
       direct_ips: parse($("input-direct-ips").value),
       proxy_ips: parse($("input-proxy-ips").value),
     });
@@ -1386,6 +1407,40 @@
     updateCreateProtoFields();
     $("node-modal-backdrop").classList.remove("hidden");
   });
+
+
+  function quickRouteHost(host, rtype) {
+    const clean = String(host || "").trim();
+    if (!clean) return;
+    const entry = clean.includes(":") ? clean : `domain:${clean}`;
+    const r = state.store.routing || {};
+    const direct = (r.direct_domains || []).filter((x) => x !== entry);
+    const proxy = (r.proxy_domains || []).filter((x) => x !== entry);
+    const block = (r.block_domains || []).filter((x) => x !== entry);
+    if (rtype === "direct") direct.push(entry);
+    else if (rtype === "block") block.push(entry);
+    else proxy.push(entry);
+    $("input-direct-domains").value = direct.join(", ");
+    $("input-proxy-domains").value = proxy.join(", ");
+    $("input-block-domains").value = block.join(", ");
+    doApplyRouting({ direct_domains: direct, proxy_domains: proxy, block_domains: block });
+  }
+
+  $("sw-close-tray").addEventListener("click", () => {
+    state.closeToTray = !state.closeToTray;
+    localStorage.setItem("netd.closeToTray", state.closeToTray ? "1" : "0");
+    toast(state.closeToTray ? "关闭窗口时将最小化到托盘" : "关闭窗口时将直接退出 Netd");
+    renderSettings();
+  });
+
+  const jumpMapRegion = () => {
+    const activeNode = (state.store.nodes || []).find((n) => n.id === state.store.active_id);
+    const reg = activeNode ? detectRegion(activeNode.name) : "all";
+    state.regionFilter = reg;
+    switchPage("nodes");
+  };
+  $("map-dst-dot")?.addEventListener("click", jumpMapRegion);
+  $("map-dst-lbl")?.addEventListener("click", jumpMapRegion);
 
   bootstrap().then(pollDiag);
   setInterval(pollDiag, 2000);

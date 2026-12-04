@@ -304,6 +304,13 @@
                     <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
                   </button>
                 </div>
+                <div class="hairline"></div>
+                <div class="hw-row">
+                  <span class="hw-label">关闭窗口时最小化到托盘</span>
+                  <button class="hw-switch sm" id="sw-close-tray" role="switch" aria-checked="true">
+                    <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
+                  </button>
+                </div>
               </div>
 
               <div class="card settings-card compact">
@@ -416,6 +423,7 @@
             </div>
             <input type="text" class="full-input" id="input-direct-domains" placeholder="直连域名（逗号分隔，如 example.cn, domain:steamcontent.com）" />
             <input type="text" class="full-input" id="input-proxy-domains" placeholder="强制代理域名（逗号分隔，如 domain:openai.com, domain:github.com）" />
+            <input type="text" class="full-input" id="input-block-domains" placeholder="强制拦截域名（逗号分隔，如 domain:ads.example.com，也可在连接页一键点选）" />
             <div class="import-row">
               <input type="text" id="input-direct-ips" class="mono" placeholder="直连 IP / CIDR（如 10.0.0.0/8, 198.51.100.0/24）" />
               <input type="text" id="input-proxy-ips" class="mono" placeholder="强制代理 IP / CIDR（如 149.154.160.0/20）" />

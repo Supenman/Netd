@@ -49,6 +49,8 @@ pub struct RoutingPreferences {
     #[serde(default)]
     pub proxy_domains: Vec<String>,
     #[serde(default)]
+    pub block_domains: Vec<String>,
+    #[serde(default)]
     pub auto_connect: bool,
     #[serde(default)]
     pub sub_auto_update_hours: u32,
@@ -83,6 +85,7 @@ impl Default for RoutingPreferences {
             bypass_cn: true,
             direct_domains: Vec::new(),
             proxy_domains: Vec::new(),
+            block_domains: Vec::new(),
             auto_connect: false,
             sub_auto_update_hours: 0,
             allow_lan: false,
@@ -126,6 +129,7 @@ pub struct RenderOptions {
     pub route_mode: RouteMode,
     pub direct_domains: Vec<String>,
     pub proxy_domains: Vec<String>,
+    pub block_domains: Vec<String>,
     pub allow_lan: bool,
     pub sidecar_socks_port: u16,
     pub sidecar_manifest: String,
@@ -145,6 +149,7 @@ impl Default for RenderOptions {
             route_mode: RouteMode::Global,
             direct_domains: Vec::new(),
             proxy_domains: Vec::new(),
+            block_domains: Vec::new(),
             allow_lan: false,
             sidecar_socks_port: 10808,
             sidecar_manifest: "sidecars/xray.manifest.json".to_owned(),
@@ -770,6 +775,13 @@ fn build_xray_config(node: &NodeProfile, opts: &RenderOptions) -> serde_json::Va
             "outboundTag": "proxy"
         }));
     }
+    if !opts.block_domains.is_empty() {
+        rules.push(json!({
+            "type": "field",
+            "domain": opts.block_domains,
+            "outboundTag": "block"
+        }));
+    }
     if !opts.proxy_domains.is_empty() {
         rules.push(json!({
             "type": "field",
@@ -1371,5 +1383,19 @@ proxies:
         assert!(rules.iter().any(|r| r["outboundTag"] == "block"));
         assert!(rules.iter().any(|r| r["outboundTag"] == "direct" && r["ip"][0] == "198.51.100.0/24"));
         assert!(rules.iter().any(|r| r["outboundTag"] == "proxy" && r["ip"][0] == "203.0.113.0/24"));
+    }
+
+    #[test]
+    fn renders_custom_block_domains_to_blackhole() {
+        let node = parse_node_uri(
+            "vless://11111111-2222-3333-4444-555555555555@edge.example.com:443?type=tcp&security=tls#HK",
+        )
+        .unwrap();
+        let mut opts = RenderOptions::default();
+        opts.block_domains = vec!["domain:tracker.example.com".to_owned()];
+        let rendered = render_node_configs(&node, &opts).unwrap();
+        let x = rendered.xray_json.unwrap();
+        assert!(x.contains("domain:tracker.example.com"));
+        assert!(x.contains("\"outboundTag\": \"block\""));
     }
 }
