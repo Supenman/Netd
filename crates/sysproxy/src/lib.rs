@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 pub use windows::{WindowsSysProxy, default_journal_path};
 
-pub const DEFAULT_BYPASS: &str = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>";
+pub const DEFAULT_BYPASS: &str = "localhost;127.*;[::1];169.254.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;*.local;<local>";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -61,7 +61,16 @@ impl SysProxyJournal {
             .create(true)
             .truncate(false)
             .open(path.with_extension("lock"))?;
-        lock.try_lock().map_err(io::Error::from)?;
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(_) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(error) => return Err(io::Error::from(error)),
+            }
+        }
 
         let record = match fs::read(&path) {
             Ok(bytes) => {
@@ -89,6 +98,20 @@ impl SysProxyJournal {
         backend: &mut impl SysProxyBackend,
         target: ProxyState,
     ) -> io::Result<()> {
+        if target
+            .server
+            .as_deref()
+            .is_some_and(|s| s.contains('\0'))
+            || target
+                .bypass
+                .as_deref()
+                .is_some_and(|s| s.contains('\0'))
+        {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "system proxy settings cannot contain NUL bytes",
+            ));
+        }
         if target.enabled
             && target
                 .server
@@ -101,17 +124,26 @@ impl SysProxyJournal {
             ));
         }
 
+        let had_record = self.record.is_some();
         let old_value = match &self.record {
             Some(existing) => existing.old_value.clone(),
             None => backend.read()?,
         };
         let next = JournalRecord {
-            old_value,
+            old_value: old_value.clone(),
             expected_value: target.clone(),
         };
         self.save(&next)?;
+        if let Err(error) = backend.write(&target) {
+            // Best-effort rollback so a partial write never leaves WinINet stuck.
+            let _ = backend.write(&old_value);
+            if !had_record {
+                let _ = robust_remove(&self.path);
+            }
+            return Err(error);
+        }
         self.record = Some(next);
-        backend.write(&target)
+        Ok(())
     }
 
     pub fn restore(&mut self, backend: &mut impl SysProxyBackend) -> io::Result<RestoreOutcome> {

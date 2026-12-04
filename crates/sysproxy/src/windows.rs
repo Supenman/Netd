@@ -6,10 +6,13 @@ use std::ptr::null_mut;
 use windows_sys::Win32::{
     Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
     Networking::WinInet::{
-        INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED, InternetSetOptionW,
+        INTERNET_OPTION_PER_CONNECTION_OPTION, INTERNET_OPTION_REFRESH,
+        INTERNET_OPTION_SETTINGS_CHANGED, INTERNET_PER_CONN_FLAGS, INTERNET_PER_CONN_OPTION_LISTW,
+        INTERNET_PER_CONN_OPTIONW, INTERNET_PER_CONN_OPTIONW_0, INTERNET_PER_CONN_PROXY_BYPASS,
+        INTERNET_PER_CONN_PROXY_SERVER, InternetSetOptionW, PROXY_TYPE_DIRECT, PROXY_TYPE_PROXY,
     },
     System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_SZ,
+        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_SZ,
         REG_VALUE_TYPE, RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
         RegSetValueExW,
     },
@@ -55,15 +58,61 @@ impl SysProxyBackend for WindowsSysProxy {
     }
 
     fn write(&mut self, state: &ProxyState) -> io::Result<()> {
-        let key = RegKey::open(KEY_SET_VALUE)?;
-        key.write_dword("ProxyEnable", u32::from(state.enabled))?;
-        match &state.server {
-            Some(value) => key.write_string("ProxyServer", value)?,
-            None => key.delete_value("ProxyServer")?,
-        }
-        match &state.bypass {
-            Some(value) => key.write_string("ProxyOverride", value)?,
-            None => key.delete_value("ProxyOverride")?,
+        // Atomically update WinINet per-connection options (syncs both registry and
+        // Connections\DefaultConnectionSettings so Chromium/Edge/Settings/UWP see it immediately).
+        let mut server_wide = wide(state.server.as_deref().unwrap_or(""));
+        let mut bypass_wide = wide(state.bypass.as_deref().unwrap_or(""));
+        let flags = if state.enabled {
+            PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY
+        } else {
+            PROXY_TYPE_DIRECT
+        };
+        let mut options = [
+            INTERNET_PER_CONN_OPTIONW {
+                dwOption: INTERNET_PER_CONN_FLAGS,
+                Value: INTERNET_PER_CONN_OPTIONW_0 { dwValue: flags },
+            },
+            INTERNET_PER_CONN_OPTIONW {
+                dwOption: INTERNET_PER_CONN_PROXY_SERVER,
+                Value: INTERNET_PER_CONN_OPTIONW_0 {
+                    pszValue: server_wide.as_mut_ptr(),
+                },
+            },
+            INTERNET_PER_CONN_OPTIONW {
+                dwOption: INTERNET_PER_CONN_PROXY_BYPASS,
+                Value: INTERNET_PER_CONN_OPTIONW_0 {
+                    pszValue: bypass_wide.as_mut_ptr(),
+                },
+            },
+        ];
+        let mut list = INTERNET_PER_CONN_OPTION_LISTW {
+            dwSize: size_of::<INTERNET_PER_CONN_OPTION_LISTW>() as u32,
+            pszConnection: null_mut(),
+            dwOptionCount: options.len() as u32,
+            dwOptionError: 0,
+            pOptions: options.as_mut_ptr(),
+        };
+        // SAFETY: list, options, and wide string buffers stay alive across InternetSetOptionW.
+        let ok = unsafe {
+            InternetSetOptionW(
+                null_mut(),
+                INTERNET_OPTION_PER_CONNECTION_OPTION,
+                std::ptr::from_mut(&mut list).cast(),
+                size_of::<INTERNET_PER_CONN_OPTION_LISTW>() as u32,
+            )
+        };
+        if ok == 0 {
+            // Fallback to direct registry write if WinINet per-connection call fails.
+            let key = RegKey::open(KEY_SET_VALUE)?;
+            key.write_dword("ProxyEnable", u32::from(state.enabled))?;
+            match &state.server {
+                Some(value) => key.write_string("ProxyServer", value)?,
+                None => key.delete_value("ProxyServer")?,
+            }
+            match &state.bypass {
+                Some(value) => key.write_string("ProxyOverride", value)?,
+                None => key.delete_value("ProxyOverride")?,
+            }
         }
         notify_wininet()
     }
@@ -137,7 +186,7 @@ impl RegKey {
             return Ok(None);
         }
         check_reg(status)?;
-        if kind != REG_SZ {
+        if kind != REG_SZ && kind != REG_EXPAND_SZ {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
                 "unexpected registry string value type",

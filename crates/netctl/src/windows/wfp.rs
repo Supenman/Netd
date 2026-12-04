@@ -127,7 +127,13 @@ impl WfpDnsGuard {
 
                 // 3. Permit explicitly configured per-app DNS bypass executables.
                 for app_path in bypass_apps {
-                    let app_id = AppIdBlob::from_path(app_path)?;
+                    let app_id = match AppIdBlob::from_path(app_path) {
+                        Ok(id) => id,
+                        Err(error) => {
+                            log::warn!("skipping missing WFP DNS bypass app `{app_path}`: {error}");
+                            continue;
+                        }
+                    };
                     let mut permit_app = [
                         cond_remote_port(DNS_PORT),
                         cond_app_id(app_id.as_ptr()),
@@ -415,7 +421,13 @@ impl WfpExitLock {
 
                 // 3. Permit explicitly allowed bypass apps.
                 for app_path in allowed_apps {
-                    let app_id = AppIdBlob::from_path(app_path)?;
+                    let app_id = match AppIdBlob::from_path(app_path) {
+                        Ok(id) => id,
+                        Err(error) => {
+                            log::warn!("skipping missing WFP exit-lock app `{app_path}`: {error}");
+                            continue;
+                        }
+                    };
                     let mut permit_app = [cond_app_id(app_id.as_ptr())];
                     add_filter(
                         guard.engine,
@@ -428,7 +440,24 @@ impl WfpExitLock {
                     )?;
                 }
 
-                // 4. Block all other direct outbound traffic.
+                // 4. Permit DHCPv4 (port 67) / DHCPv6 (port 547) so lease renewal & Wi-Fi reconnect work.
+                let dhcp_port = if layer == FWPM_LAYER_ALE_AUTH_CONNECT_V4 {
+                    67
+                } else {
+                    547
+                };
+                let mut permit_dhcp = [cond_remote_port(dhcp_port)];
+                add_filter(
+                    guard.engine,
+                    layer,
+                    sublayer_key,
+                    "Netd Exit Lock Permit DHCP",
+                    FWP_ACTION_PERMIT,
+                    WEIGHT_PERMIT,
+                    &mut permit_dhcp,
+                )?;
+
+                // 5. Block all other direct outbound traffic.
                 add_filter(
                     guard.engine,
                     layer,
@@ -440,8 +469,12 @@ impl WfpExitLock {
                 )?;
             }
 
-            // 5. Permit pinned bypass CIDRs (upstream SOCKS5, UDP relay, LAN/VPN).
-            for &(ip_addr, prefix) in allowed_cidrs {
+            // 6. Permit pinned bypass CIDRs (upstream SOCKS5, UDP relay, LAN/VPN) + IPv6 link-local/NDP.
+            let ndp_cidrs: [(IpAddr, u8); 2] = [
+                ("fe80::".parse().unwrap(), 10),
+                ("ff02::".parse().unwrap(), 16),
+            ];
+            for &(ip_addr, prefix) in allowed_cidrs.iter().chain(ndp_cidrs.iter()) {
                 match ip_addr {
                     IpAddr::V4(v4) => {
                         let mask = u32::MAX.checked_shl(u32::from(32 - prefix)).unwrap_or(0);

@@ -568,8 +568,14 @@ pub fn render_node_configs(node: &NodeProfile, opts: &RenderOptions) -> io::Resu
                 escape_toml(&opts.sidecar_manifest),
                 escape_toml(&opts.xray_config_path),
             ));
-            if let Ok(ip) = node.host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
-                toml.push_str(&format!("extra_bypass_ips = [\"{ip}\"]\n"));
+            let bypass_ips = resolve_host_bypass_ips(&node.host, node.port);
+            if !bypass_ips.is_empty() {
+                let list = bypass_ips
+                    .iter()
+                    .map(|ip| format!("\"{ip}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                toml.push_str(&format!("extra_bypass_ips = [{list}]\n"));
             }
             Ok(GeneratedConfigs {
                 netd_toml: toml,
@@ -620,8 +626,14 @@ pub fn render_node_configs(node: &NodeProfile, opts: &RenderOptions) -> io::Resu
                 "\n[sidecar]\nmanifest = \"sidecars/hysteria.manifest.json\"\nargs = [\"client\", \"-c\", \"{}\"]\n",
                 escape_toml(&opts.xray_config_path),
             ));
-            if let Ok(ip) = node.host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
-                toml.push_str(&format!("extra_bypass_ips = [\"{ip}\"]\n"));
+            let bypass_ips = resolve_host_bypass_ips(&node.host, node.port);
+            if !bypass_ips.is_empty() {
+                let list = bypass_ips
+                    .iter()
+                    .map(|ip| format!("\"{ip}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                toml.push_str(&format!("extra_bypass_ips = [{list}]\n"));
             }
             Ok(GeneratedConfigs {
                 netd_toml: toml,
@@ -629,6 +641,34 @@ pub fn render_node_configs(node: &NodeProfile, opts: &RenderOptions) -> io::Resu
             })
         }
     }
+}
+
+fn resolve_host_bypass_ips(host: &str, port: u16) -> Vec<IpAddr> {
+    let bare = host.trim().trim_matches(|c| c == '[' || c == ']');
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+            Vec::new()
+        } else {
+            vec![ip]
+        };
+    }
+    let mut out = Vec::new();
+    if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(bare, port)) {
+        for addr in addrs {
+            let ip = addr.ip();
+            if !ip.is_loopback()
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+                && !out.contains(&ip)
+            {
+                out.push(ip);
+                if out.len() >= 8 {
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 fn append_bypass_toml(toml: &mut String, opts: &RenderOptions) {
@@ -889,32 +929,8 @@ fn build_xray_config(node: &NodeProfile, opts: &RenderOptions) -> serde_json::Va
         NodeKind::Socks5 { .. } | NodeKind::Hysteria2 { .. } => unreachable!(),
     };
 
-    let mut rules = vec![json!({
-        "type": "field",
-        "ip": ["geoip:private"],
-        "outboundTag": "direct"
-    })];
-    if opts.block_ads {
-        rules.push(json!({
-            "type": "field",
-            "domain": ["geosite:category-ads-all"],
-            "outboundTag": "block"
-        }));
-    }
-    if !opts.direct_ips.is_empty() {
-        rules.push(json!({
-            "type": "field",
-            "ip": opts.direct_ips,
-            "outboundTag": "direct"
-        }));
-    }
-    if !opts.proxy_ips.is_empty() {
-        rules.push(json!({
-            "type": "field",
-            "ip": opts.proxy_ips,
-            "outboundTag": "proxy"
-        }));
-    }
+    let mut rules = Vec::new();
+    // 1. User custom rules take highest precedence (can override AdBlock and private CIDRs).
     if !opts.block_ips.is_empty() {
         rules.push(json!({
             "type": "field",
@@ -929,11 +945,25 @@ fn build_xray_config(node: &NodeProfile, opts: &RenderOptions) -> serde_json::Va
             "outboundTag": "block"
         }));
     }
+    if !opts.proxy_ips.is_empty() {
+        rules.push(json!({
+            "type": "field",
+            "ip": opts.proxy_ips,
+            "outboundTag": "proxy"
+        }));
+    }
     if !opts.proxy_domains.is_empty() {
         rules.push(json!({
             "type": "field",
             "domain": opts.proxy_domains,
             "outboundTag": "proxy"
+        }));
+    }
+    if !opts.direct_ips.is_empty() {
+        rules.push(json!({
+            "type": "field",
+            "ip": opts.direct_ips,
+            "outboundTag": "direct"
         }));
     }
     if !opts.direct_domains.is_empty() {
@@ -943,6 +973,20 @@ fn build_xray_config(node: &NodeProfile, opts: &RenderOptions) -> serde_json::Va
             "outboundTag": "direct"
         }));
     }
+    // 2. Built-in AdBlock and private/LAN bypass.
+    if opts.block_ads {
+        rules.push(json!({
+            "type": "field",
+            "domain": ["geosite:category-ads-all"],
+            "outboundTag": "block"
+        }));
+    }
+    rules.push(json!({
+        "type": "field",
+        "ip": ["geoip:private"],
+        "outboundTag": "direct"
+    }));
+
     if opts.route_mode == RouteMode::Direct {
         rules.clear();
         rules.push(json!({
@@ -963,20 +1007,46 @@ fn build_xray_config(node: &NodeProfile, opts: &RenderOptions) -> serde_json::Va
         }));
     }
 
+    let sniffing = json!({
+        "enabled": true,
+        "destOverride": ["http", "tls", "quic"],
+        "routeOnly": true
+    });
+    let domain_strategy = if opts.route_mode == RouteMode::Global {
+        "AsIs"
+    } else {
+        "IPIfNonMatch"
+    };
+    let dns = if opts.route_mode == RouteMode::BypassCn {
+        json!({
+            "servers": [
+                { "address": "223.5.5.5", "domains": ["geosite:cn"] },
+                opts.dns_server
+            ]
+        })
+    } else {
+        json!({
+            "servers": [opts.dns_server]
+        })
+    };
+
     json!({
         "log": { "loglevel": "warning" },
+        "dns": dns,
         "inbounds": [
             {
                 "listen": if opts.allow_lan { "0.0.0.0" } else { "127.0.0.1" },
                 "port": opts.sidecar_socks_port,
                 "protocol": "socks",
-                "settings": { "auth": "noauth", "udp": true, "ip": "127.0.0.1" }
+                "settings": { "auth": "noauth", "udp": true, "ip": "127.0.0.1" },
+                "sniffing": sniffing
             },
             {
                 "listen": if opts.allow_lan { "0.0.0.0" } else { "127.0.0.1" },
                 "port": opts.sidecar_socks_port.saturating_add(1),
                 "protocol": "http",
-                "settings": { "allowTransparent": false }
+                "settings": { "allowTransparent": false },
+                "sniffing": sniffing
             }
         ],
         "outbounds": [
@@ -985,7 +1055,7 @@ fn build_xray_config(node: &NodeProfile, opts: &RenderOptions) -> serde_json::Va
             { "tag": "block", "protocol": "blackhole" }
         ],
         "routing": {
-            "domainStrategy": "IPIfNonMatch",
+            "domainStrategy": domain_strategy,
             "rules": rules
         }
     })
@@ -1707,5 +1777,37 @@ Surge-SS = ss, jp.surge.example, 8388, encrypt-method=chacha20-ietf-poly1305, pa
         let rendered = render_node_configs(&node, &opts).unwrap();
         let x = rendered.xray_json.unwrap();
         assert!(x.contains("1.2.3.4/32") && x.contains("\"outboundTag\": \"block\""));
+    }
+
+    #[test]
+    fn enables_sniffing_split_dns_and_custom_rule_precedence() {
+        let node = parse_node_uri(
+            "vless://11111111-2222-3333-4444-555555555555@edge.example.com:443?type=tcp&security=tls#HK",
+        )
+        .unwrap();
+        let mut opts = RenderOptions::default();
+        opts.route_mode = RouteMode::BypassCn;
+        opts.block_ads = true;
+        opts.proxy_domains = vec!["domain:allow.example.com".to_owned()];
+        let rendered = render_node_configs(&node, &opts).unwrap();
+        let v: Value = serde_json::from_str(&rendered.xray_json.unwrap()).unwrap();
+        assert_eq!(v["inbounds"][0]["sniffing"]["enabled"], true);
+        assert_eq!(v["dns"]["servers"][0]["address"], "223.5.5.5");
+        let rules = v["routing"]["rules"].as_array().unwrap();
+        let proxy_pos = rules
+            .iter()
+            .position(|r| r["outboundTag"] == "proxy")
+            .unwrap();
+        let ads_pos = rules
+            .iter()
+            .position(|r| r["domain"] == json!(["geosite:category-ads-all"]))
+            .unwrap();
+        assert!(proxy_pos < ads_pos, "user proxy_domains must precede block_ads");
+
+        opts.route_mode = RouteMode::Global;
+        let global_v: Value =
+            serde_json::from_str(&render_node_configs(&node, &opts).unwrap().xray_json.unwrap())
+                .unwrap();
+        assert_eq!(global_v["routing"]["domainStrategy"], "AsIs");
     }
 }

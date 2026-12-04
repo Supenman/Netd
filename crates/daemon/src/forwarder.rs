@@ -259,7 +259,7 @@ async fn run_loop(
     let udp_cfg = config.clone();
     let udp_stats = stats.clone();
     let udp_stop = shutdown.clone();
-    let udp_task = tokio::spawn(run_udp_loop(udp_socket, udp_cfg, udp_stats, udp_stop));
+    let mut udp_task = tokio::spawn(run_udp_loop(udp_socket, udp_cfg, udp_stats, udp_stop));
 
     let mut sessions = JoinSet::new();
     let result = loop {
@@ -289,6 +289,12 @@ async fn run_loop(
                     Ok(Ok(())) => Ok(()),
                     Ok(Err(error)) => Err(error),
                     Err(error) => Err(io::Error::other(format!("smoltcp runner failed: {error}"))),
+                };
+            }
+            res = &mut udp_task => {
+                break match res {
+                    Ok(()) => Ok(()),
+                    Err(error) => Err(io::Error::other(format!("UDP forwarder loop failed: {error}"))),
                 };
             }
             Some(_) = sessions.join_next(), if !sessions.is_empty() => {}
@@ -325,6 +331,17 @@ async fn run_loop(
     result
 }
 
+struct ConnCloseGuard {
+    stats: Arc<ForwarderStats>,
+    conn_id: u64,
+}
+
+impl Drop for ConnCloseGuard {
+    fn drop(&mut self) {
+        self.stats.close_connection(self.conn_id);
+    }
+}
+
 async fn handle_tcp(
     local: TcpStream,
     target: SocketAddr,
@@ -332,18 +349,17 @@ async fn handle_tcp(
     stats: Arc<ForwarderStats>,
 ) -> io::Result<()> {
     let conn_id = stats.open_connection("tcp", target);
-    let result = async {
-        let remote = tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            socks5::connect(config.upstream, config.auth(), target),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 TCP connect timed out"))??;
-        pump_bidirectional_tracked(local, remote, stats.clone(), Some(conn_id)).await
-    }
-    .await;
-    stats.close_connection(conn_id);
-    result
+    let _conn_guard = ConnCloseGuard {
+        stats: stats.clone(),
+        conn_id,
+    };
+    let remote = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        socks5::connect(config.upstream, config.auth(), target),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 TCP connect timed out"))??;
+    pump_bidirectional_tracked(local, remote, stats, Some(conn_id)).await
 }
 
 #[cfg(test)]
@@ -354,6 +370,8 @@ where
 {
     pump_bidirectional_tracked(local, remote, stats, None).await
 }
+
+const HALF_CLOSE_TIMEOUT: Duration = Duration::from_secs(60);
 
 async fn pump_bidirectional_tracked<L, R>(
     local: L,
@@ -370,21 +388,24 @@ where
 
     let tx_stats = stats.clone();
     let client_to_remote = async move {
-        let mut buf = [0u8; 16 * 1024];
+        let mut buf = vec![0u8; 16 * 1024];
         loop {
             let n = local_rx.read(&mut buf).await?;
             if n == 0 {
-                let _ = remote_tx.shutdown().await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), remote_tx.shutdown()).await;
                 return Ok::<(), io::Error>(());
             }
             remote_tx.write_all(&buf[..n]).await?;
-            match conn_id { Some(id) => tx_stats.record_conn_tx(id, n as u64), None => tx_stats.record_tx(n as u64) }
+            match conn_id {
+                Some(id) => tx_stats.record_conn_tx(id, n as u64),
+                None => tx_stats.record_tx(n as u64),
+            }
         }
     };
 
     let rx_stats = stats;
     let remote_to_client = async move {
-        let mut buf = [0u8; 16 * 1024];
+        let mut buf = vec![0u8; 16 * 1024];
         loop {
             let n = remote_rx.read(&mut buf).await?;
             if n == 0 {
@@ -392,12 +413,34 @@ where
                 return Ok::<(), io::Error>(());
             }
             local_tx.write_all(&buf[..n]).await?;
-            match conn_id { Some(id) => rx_stats.record_conn_rx(id, n as u64), None => rx_stats.record_rx(n as u64) }
+            match conn_id {
+                Some(id) => rx_stats.record_conn_rx(id, n as u64),
+                None => rx_stats.record_rx(n as u64),
+            }
         }
     };
 
-    let (tx_res, rx_res) = tokio::join!(client_to_remote, remote_to_client);
-    tx_res.or(rx_res)
+    tokio::pin!(client_to_remote);
+    tokio::pin!(remote_to_client);
+
+    tokio::select! {
+        tx_res = &mut client_to_remote => {
+            tx_res?;
+            // Local side finished cleanly (half-close); allow remote a bounded window to finish.
+            match tokio::time::timeout(HALF_CLOSE_TIMEOUT, &mut remote_to_client).await {
+                Ok(rx_res) => rx_res,
+                Err(_) => Ok(()),
+            }
+        }
+        rx_res = &mut remote_to_client => {
+            rx_res?;
+            // Remote side finished cleanly (half-close); allow local a bounded window to finish.
+            match tokio::time::timeout(HALF_CLOSE_TIMEOUT, &mut client_to_remote).await {
+                Ok(tx_res) => tx_res,
+                Err(_) => Ok(()),
+            }
+        }
+    }
 }
 
 async fn run_udp_loop(
@@ -444,8 +487,11 @@ async fn run_udp_loop(
                 let payload = if let Some(sender) = nat.get(&local_addr) {
                     match sender.try_send((remote_addr, payload)) {
                         Ok(()) => continue,
-                        Err(mpsc::error::TrySendError::Full((_, p)))
-                        | Err(mpsc::error::TrySendError::Closed((_, p))) => {
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            // Backpressure: drop only this datagram and keep the live NAT association intact.
+                            continue;
+                        }
+                        Err(mpsc::error::TrySendError::Closed((_, p))) => {
                             nat.remove(&local_addr);
                             p
                         }
@@ -453,11 +499,11 @@ async fn run_udp_loop(
                 } else {
                     payload
                 };
-                if nat.len() >= MAX_SESSIONS / 2 {
+                if nat.len() >= MAX_SESSIONS / 2 || tasks.len() >= MAX_SESSIONS {
                     continue;
                 }
 
-                let (pkt_tx, pkt_rx) = mpsc::channel(64);
+                let (pkt_tx, pkt_rx) = mpsc::channel(256);
                 let _ = pkt_tx.try_send((remote_addr, payload));
                 nat.insert(local_addr, pkt_tx);
 
@@ -507,7 +553,11 @@ async fn handle_udp_nat(
 
     loop {
         tokio::select! {
-            _ = shutdown.changed(), if *shutdown.borrow() => break,
+            _ = shutdown.changed() => {
+                if *shutdown.borrow_and_update() {
+                    break;
+                }
+            }
             ctrl = control.read(&mut control_buf) => {
                 match ctrl {
                     Ok(0) | Err(_) => break,
@@ -526,7 +576,12 @@ async fn handle_udp_nat(
                 stats.record_tx(payload.len() as u64);
             }
             recv_res = socket.recv(&mut remote_buf) => {
-                let n = recv_res?;
+                let n = match recv_res {
+                    Ok(n) => n,
+                    // Windows surfaces ICMP Port Unreachable on connected UDP sockets as WSAECONNRESET (10054).
+                    Err(error) if error.raw_os_error() == Some(10054) => continue,
+                    Err(error) => return Err(error),
+                };
                 if let Ok((src_addr, payload)) = socks5::decode_udp_datagram(&remote_buf[..n]) {
                     let msg: UdpMsg = (payload.to_vec(), src_addr, local_addr);
                     let mut sink = udp_tx.lock().await;

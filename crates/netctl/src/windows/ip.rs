@@ -211,19 +211,53 @@ pub fn address_ready(interface: &str, ip: IpAddr) -> io::Result<bool> {
     Ok(row.DadState == IpDadStatePreferred)
 }
 
+pub fn configure_interface_mtu_and_metric(
+    interface: &str,
+    mtu: u32,
+    metric: u32,
+) -> io::Result<()> {
+    let iface_luid = luid(interface)?;
+    for family in [AF_INET, AF_INET6] {
+        let mut row = match interface_row(iface_luid, family) {
+            Ok(row) => row,
+            Err(_) if family == AF_INET6 => continue,
+            Err(error) => return Err(error),
+        };
+        row.NlMtu = mtu;
+        row.UseAutomaticMetric = false;
+        row.Metric = metric;
+        if family == AF_INET {
+            // MSDN: SetIpInterfaceEntry requires SitePrefixLength == 0 for IPv4.
+            row.SitePrefixLength = 0;
+        }
+        // SAFETY: row was populated by GetIpInterfaceEntry and modified with valid fields.
+        if let Err(error) = check(unsafe { SetIpInterfaceEntry(&mut row) }) {
+            if family == AF_INET6 {
+                log::warn!("could not set IPv6 MTU/metric on Netd adapter: {error}");
+            } else {
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn interface_mtu(interface: &str) -> io::Result<u16> {
-    let (v4, v6) = (
-        interface_row(luid(interface)?, AF_INET)?,
-        interface_row(luid(interface)?, AF_INET6)?,
-    );
-    u16::try_from(v4.NlMtu.min(v6.NlMtu))
+    let iface_luid = luid(interface)?;
+    let v4 = interface_row(iface_luid, AF_INET)?;
+    let mtu = match interface_row(iface_luid, AF_INET6) {
+        Ok(v6) => v4.NlMtu.min(v6.NlMtu),
+        Err(_) => v4.NlMtu,
+    };
+    u16::try_from(mtu)
         .ok()
         .filter(|mtu| *mtu >= 1280)
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "unsupported TUN MTU"))
 }
 
-pub fn bypass_route(
+fn bypass_route_max_prefix(
     ip: IpAddr,
+    max_prefix: u8,
     tunnel: Option<&str>,
     exclude: &[RouteKey],
 ) -> io::Result<RouteKey> {
@@ -238,7 +272,7 @@ pub fn bypass_route(
             continue;
         };
         let prefix = row.DestinationPrefix.PrefixLength;
-        if row.Loopback || !contains(destination, prefix, ip) {
+        if row.Loopback || prefix > max_prefix || !contains(destination, prefix, ip) {
             continue;
         }
         let Some(gateway) = address_of(&row.NextHop) else {
@@ -285,6 +319,14 @@ pub fn bypass_route(
     Ok(key)
 }
 
+pub fn bypass_route(
+    ip: IpAddr,
+    tunnel: Option<&str>,
+    exclude: &[RouteKey],
+) -> io::Result<RouteKey> {
+    bypass_route_max_prefix(ip, host_prefix(ip), tunnel, exclude)
+}
+
 pub fn bypass_cidr(
     network: IpAddr,
     prefix: u8,
@@ -297,7 +339,9 @@ pub fn bypass_cidr(
             "CIDR prefix length exceeds address width",
         ));
     }
-    let mut key = bypass_route(network, tunnel, exclude)?;
+    // Only match existing routes no more specific than `prefix` so a /24 on-link
+    // LAN route (NextHop 0.0.0.0) is never widened to an entire /16 or /8 supernet.
+    let mut key = bypass_route_max_prefix(network, prefix, tunnel, exclude)?;
     key.destination = network;
     key.prefix = prefix;
     Ok(key)

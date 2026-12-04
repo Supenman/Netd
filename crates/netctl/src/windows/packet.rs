@@ -18,7 +18,7 @@ pub struct PacketDevice {
 
 impl PacketDevice {
     pub(super) fn new(session: Arc<wintun::Session>) -> io::Result<(Self, oneshot::Receiver<()>)> {
-        let (packets, received) = mpsc::channel(64);
+        let (packets, received) = mpsc::channel(512);
         let read_session = session.clone();
         let reader = thread::Builder::new()
             .name("netd-wintun-rx".to_owned())
@@ -112,15 +112,22 @@ impl AsyncWrite for PacketDevice {
 impl Drop for PacketDevice {
     fn drop(&mut self) {
         self.received.close();
+        let mut shutdown_ok = self.shutdown_signaled;
         if !self.shutdown_signaled {
-            if let Err(error) = self.session.shutdown() {
-                log::warn!("could not signal Wintun shutdown: {error}");
-                return;
+            match self.session.shutdown() {
+                Ok(()) => {
+                    self.shutdown_signaled = true;
+                    shutdown_ok = true;
+                }
+                Err(error) => {
+                    log::warn!("could not signal Wintun shutdown: {error}");
+                }
             }
-            self.shutdown_signaled = true;
         }
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
+        if shutdown_ok {
+            if let Some(reader) = self.reader.take() {
+                let _ = reader.join();
+            }
         }
         if let Some(released) = self.released.take() {
             let _ = released.send(());

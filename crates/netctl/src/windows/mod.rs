@@ -98,6 +98,9 @@ impl WindowsNetwork {
                 Some(json!(prefix)),
             )?;
         }
+        if let Err(error) = ip::configure_interface_mtu_and_metric(interface, 1400, 1) {
+            log::warn!("could not configure Wintun MTU/metric: {error}");
+        }
         Ok(())
     }
 
@@ -137,7 +140,7 @@ impl WindowsNetwork {
             .as_ref()
             .ok_or_else(|| io::Error::other("Netd adapter is unavailable"))?;
         let mtu = ip::interface_mtu(interface)?;
-        let (device, released) = PacketDevice::new(adapter.start_session(0x80000)?)?;
+        let (device, released) = PacketDevice::new(adapter.start_session(0x400000)?)?;
         Ok((device, mtu, released))
     }
 

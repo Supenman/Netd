@@ -17,6 +17,7 @@ async fn handshake(
     credentials: Option<(&str, &str)>,
 ) -> io::Result<TcpStream> {
     let mut stream = TcpStream::connect(upstream).await?;
+    let _ = stream.set_nodelay(true);
     let method = if credentials.is_some() {
         AUTH_USERPASS
     } else {
@@ -137,7 +138,10 @@ pub async fn udp_associate(
     };
     write_addr(&mut req, zero_addr);
     stream.write_all(&req).await?;
-    let relay = read_reply_addr(&mut stream, true).await?;
+    let mut relay = read_reply_addr(&mut stream, true).await?;
+    if relay.ip().is_unspecified() && relay.port() != 0 {
+        relay.set_ip(upstream.ip());
+    }
     Ok((stream, relay))
 }
 

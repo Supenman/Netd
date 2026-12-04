@@ -436,13 +436,16 @@ impl Tunnel {
         let refresh = self.refresh.take().unwrap();
         match self.install_bypasses(network, journal) {
             Ok(()) => Ok(()),
-            Err(error)
-                if error.kind() == ErrorKind::NetworkUnreachable
-                    && now.duration_since(refresh.since) < ROUTE_RETRY_LIMIT =>
-            {
+            Err(error) if error.kind() == ErrorKind::NetworkUnreachable => {
+                // Keep tunnel & WFP Kill Switch engaged while Wi-Fi / DHCP recovers after sleep/roaming.
+                let backoff = if now.duration_since(refresh.since) < ROUTE_RETRY_LIMIT {
+                    ROUTE_DEBOUNCE
+                } else {
+                    Duration::from_secs(2)
+                };
                 self.refresh = Some(Refresh {
                     since: refresh.since,
-                    due: now + ROUTE_DEBOUNCE,
+                    due: now + backoff,
                 });
                 Ok(())
             }

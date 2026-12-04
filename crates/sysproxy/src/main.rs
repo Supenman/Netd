@@ -98,14 +98,20 @@ fn parse_target(args: &[String]) -> io::Result<ProxyState> {
 }
 
 async fn watch_with_netd(target: ProxyState) -> io::Result<()> {
+    let journal_path = default_journal_path()?;
     let mut backend = WindowsSysProxy::new();
-    let mut journal = SysProxyJournal::open(default_journal_path()?)?;
     // Self-heal any leftover state from a previous crash before enabling.
-    if journal.is_active() {
-        let _ = journal.restore(&mut backend)?;
+    {
+        let mut journal = SysProxyJournal::open(&journal_path)?;
+        if journal.is_active() {
+            let _ = journal.restore(&mut backend)?;
+        }
     }
 
     let mut ctrl_c = tokio::signal::windows::ctrl_c()?;
+    let mut ctrl_close = tokio::signal::windows::ctrl_close()?;
+    let mut ctrl_logoff = tokio::signal::windows::ctrl_logoff()?;
+    let mut ctrl_shutdown = tokio::signal::windows::ctrl_shutdown()?;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -113,24 +119,32 @@ async fn watch_with_netd(target: ProxyState) -> io::Result<()> {
     loop {
         tokio::select! {
             _ = ctrl_c.recv() => break,
+            _ = ctrl_close.recv() => break,
+            _ = ctrl_logoff.recv() => break,
+            _ = ctrl_shutdown.recv() => break,
             _ = tick.tick() => {
                 match query_netd_phase().await {
                     Ok(Phase::Active) => {
                         consecutive_failures = 0;
+                        let mut journal = SysProxyJournal::open(&journal_path)?;
                         if !journal.is_active() {
                             journal.apply(&mut backend, target.clone())?;
                         }
                     }
                     Ok(_) => {
                         consecutive_failures = 0;
+                        let mut journal = SysProxyJournal::open(&journal_path)?;
                         if journal.is_active() {
                             let _ = journal.restore(&mut backend)?;
                         }
                     }
                     Err(_) => {
                         consecutive_failures = consecutive_failures.saturating_add(1);
-                        if consecutive_failures >= 3 && journal.is_active() {
-                            let _ = journal.restore(&mut backend)?;
+                        if consecutive_failures >= 3 {
+                            let mut journal = SysProxyJournal::open(&journal_path)?;
+                            if journal.is_active() {
+                                let _ = journal.restore(&mut backend)?;
+                            }
                         }
                     }
                 }
@@ -138,6 +152,7 @@ async fn watch_with_netd(target: ProxyState) -> io::Result<()> {
         }
     }
 
+    let mut journal = SysProxyJournal::open(&journal_path)?;
     let outcome = journal.restore(&mut backend)?;
     if outcome != RestoreOutcome::AlreadyIdle {
         println!("{outcome:?}");

@@ -257,11 +257,23 @@ impl Control {
         }
         self.network
             .configure_dns(&mut self.journal, &interface, config.dns_server())?;
+        let mut wfp_apps: Vec<String> = config.dns_bypass_apps().to_vec();
+        if let Some(sidecar_cfg) = config.sidecar.as_ref() {
+            if let Some(protected_dir) = self.config.parent() {
+                if let Ok(manifest) = netd_sidecar::SidecarManifest::read(protected_dir.join(&sidecar_cfg.manifest)) {
+                    let exe_path = protected_dir.join(&manifest.executable_rel_path);
+                    let exe_str = exe_path.to_string_lossy().into_owned();
+                    if !wfp_apps.iter().any(|p| p.eq_ignore_ascii_case(&exe_str)) {
+                        wfp_apps.push(exe_str);
+                    }
+                }
+            }
+        }
         if config.strict_dns() {
-            self.tunnel.as_mut().unwrap().enable_strict_dns(config.dns_bypass_apps())?;
+            self.tunnel.as_mut().unwrap().enable_strict_dns(&wfp_apps)?;
         }
         if config.exit_lock() {
-            self.tunnel.as_mut().unwrap().enable_exit_lock(config.dns_bypass_apps())?;
+            self.tunnel.as_mut().unwrap().enable_exit_lock(&wfp_apps)?;
         }
         self.journal.activate()
     }

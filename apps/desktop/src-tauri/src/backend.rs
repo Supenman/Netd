@@ -629,25 +629,35 @@ pub fn setup_all_elevated() -> Result<String, String> {
 
 
 
-static LOCAL_CORE_CHILD: OnceLock<Mutex<Option<std::process::Child>>> = OnceLock::new();
+struct LocalCoreHandle {
+    child: std::process::Child,
+    _job: Option<netd_sidecar::JobObject>,
+}
 
-fn local_core_slot() -> &'static Mutex<Option<std::process::Child>> {
+static LOCAL_CORE_CHILD: OnceLock<Mutex<Option<LocalCoreHandle>>> = OnceLock::new();
+static SYSPROXY_OP_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn local_core_slot() -> &'static Mutex<Option<LocalCoreHandle>> {
     LOCAL_CORE_CHILD.get_or_init(|| Mutex::new(None))
+}
+
+fn sysproxy_op_lock() -> &'static Mutex<()> {
+    SYSPROXY_OP_LOCK.get_or_init(|| Mutex::new(()))
 }
 
 pub fn stop_local_core() {
     if let Ok(mut guard) = local_core_slot().lock() {
-        if let Some(mut child) = guard.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(mut handle) = guard.take() {
+            let _ = handle.child.kill();
+            let _ = handle.child.wait();
         }
     }
 }
 
 pub fn is_local_core_running() -> bool {
     if let Ok(mut guard) = local_core_slot().lock() {
-        if let Some(ref mut child) = *guard {
-            if child.try_wait().ok().flatten().is_none() {
+        if let Some(ref mut handle) = *guard {
+            if handle.child.try_wait().ok().flatten().is_none() {
                 return true;
             }
             *guard = None;
@@ -677,7 +687,7 @@ fn find_sidecar_exe(filename: &str) -> Option<PathBuf> {
 }
 
 pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
-    stop_local_core();
+    // 1. Validate node, locate binary, and render config BEFORE stopping any running core.
     let active_id = store
         .active_id
         .as_deref()
@@ -732,6 +742,16 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
     let cfg_json = generated
         .xray_json
         .ok_or_else(|| "当前节点协议暂不支持系统代理直出，请改用 TUN 模式".to_owned())?;
+    let http_port = opts.sidecar_socks_port.saturating_add(1);
+
+    // 2. Serialize stop -> write -> spawn -> JobObject bind -> port probe under the lock.
+    let mut guard = local_core_slot()
+        .lock()
+        .map_err(|_| "本地代理内核锁异常".to_owned())?;
+    if let Some(mut old) = guard.take() {
+        let _ = old.child.kill();
+        let _ = old.child.wait();
+    }
     fs::write(&cfg_path, cfg_json).map_err(|e| format!("写入本地内核配置失败: {e}"))?;
 
     let mut cmd = hidden_command(&exe_path.to_string_lossy());
@@ -747,12 +767,45 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
 
-    let child = cmd.spawn().map_err(|e| format!("启动本地代理内核失败: {e}"))?;
-    if let Ok(mut guard) = local_core_slot().lock() {
-        *guard = Some(child);
+    let mut child = cmd.spawn().map_err(|e| format!("启动本地代理内核失败: {e}"))?;
+    #[cfg(windows)]
+    let job = {
+        use std::os::windows::io::AsRawHandle;
+        match netd_sidecar::JobObject::new() {
+            Ok(j) => {
+                let _ = j.assign(child.as_raw_handle());
+                Some(j)
+            }
+            Err(_) => None,
+        }
+    };
+    #[cfg(not(windows))]
+    let job: Option<netd_sidecar::JobObject> = None;
+
+    // 3. Verify the local core stays alive and binds the HTTP proxy port (up to 2s).
+    let probe_addr = std::net::SocketAddr::from(([127, 0, 0, 1], http_port));
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut ready = false;
+    while std::time::Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!(
+                "本地代理内核启动后立即退出（退出码 {:?}），请检查节点配置或端口 {http_port} 是否被占用",
+                status.code()
+            ));
+        }
+        if std::net::TcpStream::connect_timeout(&probe_addr, Duration::from_millis(120)).is_ok() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
     }
-    // Brief wait so port 10809 binds before WinINet points to it
-    std::thread::sleep(Duration::from_millis(220));
+    if !ready {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("本地代理内核未能监听 127.0.0.1:{http_port}，请检查端口占用或内核配置"));
+    }
+
+    *guard = Some(LocalCoreHandle { child, _job: job });
     Ok(())
 }
 
@@ -767,8 +820,7 @@ pub async fn apply_takeover_mode(mode: &str) -> Result<String, String> {
                 }
             }
             let _ = tokio::task::spawn_blocking(sysproxy_disable).await;
-            store.routing.takeover_mode = "off".to_owned();
-            let _ = save_routing_prefs(store.routing);
+            // Preserve store.routing.takeover_mode ("sysproxy" or "tun") so the UI pill and power button stay aligned.
             Ok("已断开接管，系统网络已还原".to_owned())
         }
         "sysproxy" => {
@@ -780,7 +832,10 @@ pub async fn apply_takeover_mode(mode: &str) -> Result<String, String> {
             let store_for_core = store.clone();
             tokio::task::spawn_blocking(move || {
                 start_local_core_for_store(&store_for_core)?;
-                sysproxy_enable("127.0.0.1:10809".to_owned())?;
+                if let Err(e) = sysproxy_enable("127.0.0.1:10809".to_owned()) {
+                    stop_local_core();
+                    return Err(e);
+                }
                 Ok::<(), String>(())
             })
             .await
@@ -805,6 +860,9 @@ pub async fn apply_takeover_mode(mode: &str) -> Result<String, String> {
 }
 
 pub fn sysproxy_status() -> Result<SysProxyStatus, String> {
+    let _op_guard = sysproxy_op_lock()
+        .lock()
+        .map_err(|_| "系统代理锁异常".to_owned())?;
     let mut backend = WindowsSysProxy::new();
     let journal = SysProxyJournal::open(
         default_journal_path().map_err(|e| format!("解析代理日志失败: {e}"))?,
@@ -824,6 +882,9 @@ pub fn sysproxy_enable(server: String) -> Result<SysProxyStatus, String> {
         return Err("代理地址不能为空".to_owned());
     }
     {
+        let _op_guard = sysproxy_op_lock()
+            .lock()
+            .map_err(|_| "系统代理锁异常".to_owned())?;
         let mut backend = WindowsSysProxy::new();
         let mut journal = SysProxyJournal::open(
             default_journal_path().map_err(|e| format!("解析代理日志失败: {e}"))?,
@@ -845,6 +906,9 @@ pub fn sysproxy_enable(server: String) -> Result<SysProxyStatus, String> {
 
 pub fn sysproxy_disable() -> Result<SysProxyStatus, String> {
     {
+        let _op_guard = sysproxy_op_lock()
+            .lock()
+            .map_err(|_| "系统代理锁异常".to_owned())?;
         let mut backend = WindowsSysProxy::new();
         let mut journal = SysProxyJournal::open(
             default_journal_path().map_err(|e| format!("解析代理日志失败: {e}"))?,
