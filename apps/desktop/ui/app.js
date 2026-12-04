@@ -33,6 +33,8 @@
     hideTimeout: localStorage.getItem("netd.hideTimeout") === "1",
     onlyActiveConns: localStorage.getItem("netd.onlyActiveConns") === "1",
     sortConnsTraffic: false,
+    actProtoFilter: "all",
+    logLevelFilter: "all",
     confirmClear: false,
     busyPower: false,
     busyPing: false,
@@ -108,6 +110,17 @@
 
   function setSwitch(el, on) {
     if (el) el.setAttribute("aria-checked", on ? "true" : "false");
+  }
+
+  function latencyTooltip(nodeId) {
+    const hist = state.latHistory[nodeId] || [];
+    if (!hist.length) return "点击测速";
+    const ok = hist.filter((x) => typeof x === "number");
+    const loss = Math.round(((hist.length - ok.length) / hist.length) * 100);
+    if (!ok.length) return `最近 ${hist.length} 次均超时 (丢包 100%)`;
+    const min = Math.min(...ok), max = Math.max(...ok);
+    const avg = Math.round(ok.reduce((a, b) => a + b, 0) / ok.length);
+    return `最近 ${hist.length} 次：最小 ${min}ms · 均值 ${avg}ms · 最大 ${max}ms · 丢包 ${loss}%`;
   }
 
   function buildSigBarsHTML(nodeId) {
@@ -291,6 +304,8 @@
     setSwitch($("sw-home-lock"), !!r.exit_lock);
     setSwitch($("sw-home-rules"), !!r.bypass_cn);
     $("home-mode-hint").textContent = r.bypass_cn ? "绕过大陆 · 自动内网" : "全局代理模式";
+    const curStrat = r.node_strategy || (r.auto_failover ? "failover" : "fixed");
+    $("home-strategy-seg")?.querySelectorAll(".mseg-btn").forEach((b) => b.classList.toggle("active", b.dataset.strat === curStrat));
 
     // Top 3 quick nodes
     const list = $("home-node-list");
@@ -425,13 +440,14 @@
         <div class="node-card-mid">
           <span class="proto-pill">${pi.label}</span>
           <div>
-          <button class="copy-node-btn" data-edit="${n.id}" title="编辑节点">编辑</button>
+            <button class="copy-btn" data-share="${n.id}" title="复制节点分享链接">分享</button>
+            <button class="copy-btn" data-edit="${n.id}" title="编辑节点">编辑</button>
             <button class="copy-btn" data-copy="${escapeHtml(n.host)}:${n.port}" title="复制服务器地址">复制</button>
             <button class="del-btn" data-del="${n.id}" title="删除节点">×</button>
           </div>
         </div>
         <div class="node-card-bot">
-          <button class="node-lat-btn mono" data-ping="${n.id}" data-host="${escapeHtml(n.host)}" data-port="${n.port}">${msTxt}</button>
+          <button class="node-lat-btn mono" data-ping="${n.id}" data-host="${escapeHtml(n.host)}" data-port="${n.port}" title="${escapeHtml(latencyTooltip(n.id))}">${msTxt}</button>
           ${buildSigBarsHTML(n.id)}
           <span class="active-dot ${isSel ? "on" : ""}"></span>
         </div>
@@ -446,6 +462,14 @@
     grid.querySelectorAll("[data-copy]").forEach((b) => b.addEventListener("click", async (e) => {
       e.stopPropagation();
       try { await navigator.clipboard.writeText(b.dataset.copy); toast(`已复制地址：${b.dataset.copy}`); } catch {}
+    }));
+    grid.querySelectorAll("[data-share]").forEach((b) => b.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      try {
+        const uri = await invoke("export_node_uri", { id: b.dataset.share });
+        await navigator.clipboard.writeText(uri);
+        toast("已复制节点分享链接到剪贴板");
+      } catch (err) { toast(String(err), true); }
     }));
     grid.querySelectorAll("[data-edit]").forEach((b) => b.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -472,11 +496,24 @@
     $("stat-total").textContent = fmtBytes(total);
     $("dot-only-active").classList.toggle("on", state.onlyActiveConns);
 
+    $("btn-copy-logs").classList.toggle("hidden", state.actTab !== "logs");
+    const sf = $("act-subfilters");
+    if (state.actTab === "conns") {
+      sf.innerHTML = [["all", "全部协议"], ["tcp", "TCP"], ["udp", "UDP"]]
+        .map(([k, l]) => `<button class="pill-chip ${state.actProtoFilter === k ? "active" : ""}" data-ap="${k}">${l}</button>`).join("");
+      sf.querySelectorAll("[data-ap]").forEach((b) => b.addEventListener("click", () => { state.actProtoFilter = b.dataset.ap; renderActivity(); }));
+    } else {
+      sf.innerHTML = [["all", "全部级别"], ["info", "INFO"], ["warn", "WARN"], ["error", "ERROR"]]
+        .map(([k, l]) => `<button class="pill-chip ${state.logLevelFilter === k ? "active" : ""}" data-ll="${k}">${l}</button>`).join("");
+      sf.querySelectorAll("[data-ll]").forEach((b) => b.addEventListener("click", () => { state.logLevelFilter = b.dataset.ll; renderActivity(); }));
+    }
+
     const q = ($("act-search").value || "").trim().toLowerCase();
     const box = $("activity-list");
     if (state.actTab === "conns") {
       let rows = [...state.conns].reverse().filter((c) => {
         if (state.onlyActiveConns && !c.active) return false;
+        if (state.actProtoFilter !== "all" && c.protocol.toLowerCase() !== state.actProtoFilter) return false;
         if (q && !`${c.protocol} ${c.destination}`.toLowerCase().includes(q)) return false;
         return true;
       });
@@ -489,15 +526,20 @@
         <span class="conn-dest mono">${escapeHtml(c.destination)}</span>
         <span class="${c.active ? "tag-proxy" : "tag-direct"}">${c.active ? "活跃" : "已关闭"}</span>
         <span class="conn-proto">${escapeHtml(c.protocol.toUpperCase())}</span>
+        <span class="conn-split mono">↑ ${fmtBytes(c.tx_bytes)} · ↓ ${fmtBytes(c.rx_bytes)}</span>
         <span class="conn-bytes mono">${fmtBytes(c.rx_bytes + c.tx_bytes)}</span>
       </div>`).join("");
     } else {
-      const rows = [...state.logs].reverse().filter((l) => !q || `${l.level} ${l.message}`.toLowerCase().includes(q));
+      const rows = [...state.logs].reverse().filter((l) => {
+        if (state.logLevelFilter !== "all" && !l.level.toLowerCase().includes(state.logLevelFilter)) return false;
+        if (q && !`${l.level} ${l.message}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
       if (!rows.length) {
         box.innerHTML = '<div class="empty-box">暂无运行日志</div>';
         return;
       }
-      box.innerHTML = rows.slice(0, 120).map((l) => `<div class="log-row">
+      box.innerHTML = rows.slice(0, 140).map((l) => `<div class="log-row">
         <span class="conn-proto mono" style="font-weight:700">${escapeHtml(l.level.toUpperCase())}</span>
         <span class="conn-dest">${escapeHtml(l.message)}</span>
       </div>`).join("");
@@ -513,6 +555,7 @@
     setSwitch($("sw-set-lock"), !!r.exit_lock);
     setSwitch($("sw-set-lan"), !!r.auto_bypass_lan);
     setSwitch($("sw-allow-lan"), !!r.allow_lan);
+    setSwitch($("sw-block-ads"), !!r.block_ads);
 
     const isDark = (r.theme || "light") === "dark";
     document.documentElement.setAttribute("data-theme", isDark ? "dark" : "light");
@@ -533,6 +576,9 @@
     $("preset-ai").classList.toggle("active", proxyDom.includes("domain:openai.com"));
     $("preset-dev").classList.toggle("active", proxyDom.includes("domain:github.com"));
     $("preset-media").classList.toggle("active", proxyDom.includes("domain:youtube.com"));
+    $("preset-social").classList.toggle("active", proxyDom.includes("domain:telegram.org"));
+    const directDom = r.direct_domains || [];
+    $("preset-game").classList.toggle("active", directDom.includes("domain:steamcontent.com"));
 
     $("env-badges").innerHTML = [
       ["Wintun", state.env.wintun_ready],
@@ -849,6 +895,8 @@
       state.lanIp = b.lan_ip;
       $("input-direct-domains").value = (state.store.routing.direct_domains || []).join(", ");
       $("input-proxy-domains").value = (state.store.routing.proxy_domains || []).join(", ");
+      $("input-direct-ips").value = (state.store.routing.direct_ips || []).join(", ");
+      $("input-proxy-ips").value = (state.store.routing.proxy_ips || []).join(", ");
       $("wd-url").value = state.webdav.url || "";
       $("wd-user").value = state.webdav.username || "";
       $("wd-pass").value = state.webdav.password || "";
@@ -860,8 +908,18 @@
     const sets = {
       ai: ["domain:openai.com", "domain:chatgpt.com", "domain:anthropic.com", "domain:claude.ai", "domain:gemini.google.com"],
       dev: ["domain:github.com", "domain:githubusercontent.com", "domain:npmjs.org", "domain:crates.io", "domain:huggingface.co"],
-      media: ["domain:youtube.com", "domain:googlevideo.com", "domain:netflix.com", "domain:spotify.com"],
+      media: ["domain:youtube.com", "domain:googlevideo.com", "domain:netflix.com", "domain:spotify.com", "domain:disneyplus.com"],
+      social: ["domain:t.me", "domain:telegram.org", "domain:x.com", "domain:twitter.com", "domain:discord.com"],
     };
+    if (key === "game") {
+      const gList = ["domain:steamcontent.com", "domain:steampowered.com", "domain:epicgames.com", "domain:battle.net"];
+      const cur = [...(state.store.routing.direct_domains || [])];
+      const hasAll = gList.every((d) => cur.includes(d));
+      const next = hasAll ? cur.filter((x) => !gList.includes(x)) : Array.from(new Set([...cur, ...gList]));
+      $("input-direct-domains").value = next.join(", ");
+      doApplyRouting({ direct_domains: next });
+      return;
+    }
     const list = sets[key] || [];
     const cur = [...(state.store.routing.proxy_domains || [])];
     const hasAll = list.every((d) => cur.includes(d));
@@ -893,6 +951,11 @@
     if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "c") { e.preventDefault(); doTogglePower(); }
     else if (e.ctrlKey && e.key.toLowerCase() === "k") { e.preventDefault(); openCmd(); }
     else if (e.ctrlKey && e.key.toLowerCase() === "f") { e.preventDefault(); switchPage("nodes"); $("node-search").focus(); }
+    else if (e.ctrlKey && e.key === "1") { e.preventDefault(); switchPage("home"); }
+    else if (e.ctrlKey && e.key === "2") { e.preventDefault(); switchPage("nodes"); }
+    else if (e.ctrlKey && e.key === "3") { e.preventDefault(); switchPage("activity"); }
+    else if (e.ctrlKey && e.key === "4") { e.preventDefault(); switchPage("settings"); }
+    else if (e.ctrlKey && e.key.toLowerCase() === "r") { e.preventDefault(); pollDiag(); toast("已刷新实时状态"); }
     else if (e.key === "Escape") { closeCmd(); closeSubModal(); closeNodeEditor(); }
   });
 
@@ -965,7 +1028,12 @@
   $("preset-media").addEventListener("click", () => togglePreset("media"));
   $("btn-save-domains").addEventListener("click", () => {
     const parse = (s) => s.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
-    doApplyRouting({ direct_domains: parse($("input-direct-domains").value), proxy_domains: parse($("input-proxy-domains").value) });
+    doApplyRouting({
+      direct_domains: parse($("input-direct-domains").value),
+      proxy_domains: parse($("input-proxy-domains").value),
+      direct_ips: parse($("input-direct-ips").value),
+      proxy_ips: parse($("input-proxy-ips").value),
+    });
   });
 
   const copyShell = async (label, txt) => { await navigator.clipboard.writeText(txt); toast(`已复制 ${label} 代理命令`); };
@@ -1151,6 +1219,9 @@
 
   let editingNode = null;
   function openNodeEditor(nodeId) {
+    createMode = false;
+    $("ed-create-proto-row").classList.add("hidden");
+    $("ed-method-wrap").classList.add("hidden");
     const n = (state.store.nodes || []).find((x) => x.id === nodeId);
     if (!n) return;
     editingNode = JSON.parse(JSON.stringify(n));
@@ -1181,6 +1252,38 @@
     setSwitch($("ed-node-insecure"), !cur);
   });
   $("btn-node-save").addEventListener("click", async () => {
+    if (createMode) {
+      const proto = $("ed-node-proto").value;
+      const name = $("ed-node-name").value.trim();
+      const host = $("ed-node-host").value.trim();
+      const port = Number($("ed-node-port").value);
+      const secret = $("ed-node-secret").value.trim();
+      const sni = $("ed-node-sni").value.trim() || null;
+      const allowInsecure = $("ed-node-insecure").getAttribute("aria-checked") === "true";
+      if (!name || !host || !(port >= 1 && port <= 65535)) { toast("请填写有效的节点名称、地址和端口", true); return; }
+      let kind;
+      if (proto === "vless") {
+        if (!secret) { toast("请填写 VLESS UUID", true); return; }
+        kind = { protocol: "vless", uuid: secret, security: "tls", sni, network: "tcp", allow_insecure: allowInsecure };
+      } else if (proto === "trojan") {
+        if (!secret) { toast("请填写 Trojan 密码", true); return; }
+        kind = { protocol: "trojan", password: secret, sni, allow_insecure: allowInsecure };
+      } else if (proto === "shadowsocks") {
+        if (!secret) { toast("请填写 Shadowsocks 密码", true); return; }
+        kind = { protocol: "shadowsocks", method: $("ed-node-method").value.trim() || "aes-256-gcm", password: secret };
+      } else if (proto === "http") {
+        kind = { protocol: "http", tls: !!sni, sni, allow_insecure: allowInsecure };
+      } else {
+        kind = { protocol: "socks5" };
+      }
+      try {
+        state.store = await invoke("add_node", { node: { id: "", name, host, port, kind } });
+        toast(`已新建节点：${name}`);
+        closeNodeEditor();
+        renderAll();
+      } catch (err) { toast(String(err), true); }
+      return;
+    }
     if (!editingNode) return;
     const name = $("ed-node-name").value.trim();
     const host = $("ed-node-host").value.trim();
@@ -1204,6 +1307,84 @@
       closeNodeEditor();
       renderAll();
     } catch (err) { toast(String(err), true); }
+  });
+
+
+  // v1.2.0 Home strategy pill
+  $("home-strategy-seg")?.querySelectorAll(".mseg-btn").forEach((b) => {
+    b.addEventListener("click", async () => {
+      const strat = b.dataset.strat;
+      if (strat === "fastest") {
+        await doSaveRouting({ node_strategy: "fastest", auto_failover: true });
+        doPingAll(true);
+      } else if (strat === "failover") {
+        await doSaveRouting({ node_strategy: "failover", auto_failover: true }, "已切换策略：异常自动切备用");
+      } else {
+        await doSaveRouting({ node_strategy: "fixed", auto_failover: false }, "已切换策略：固定当前节点");
+      }
+    });
+  });
+
+  // v1.2.0 AdBlock, Social/Game presets, Rule JSON export/import, Copy logs
+  $("sw-block-ads").addEventListener("click", () => doApplyRouting({ block_ads: !state.store.routing.block_ads }));
+  $("preset-social").addEventListener("click", () => togglePreset("social"));
+  $("preset-game").addEventListener("click", () => togglePreset("game"));
+  $("btn-export-rules").addEventListener("click", async () => {
+    const payload = JSON.stringify({
+      block_ads: !!state.store.routing.block_ads,
+      direct_domains: state.store.routing.direct_domains || [],
+      proxy_domains: state.store.routing.proxy_domains || [],
+      direct_ips: state.store.routing.direct_ips || [],
+      proxy_ips: state.store.routing.proxy_ips || [],
+    }, null, 2);
+    try { await navigator.clipboard.writeText(payload); toast("已导出分流规则 JSON 到剪贴板"); } catch (e) { toast(String(e), true); }
+  });
+  $("btn-import-rules").addEventListener("click", async () => {
+    try {
+      const txt = await navigator.clipboard.readText();
+      const obj = JSON.parse(txt);
+      const patch = {};
+      if (typeof obj.block_ads === "boolean") patch.block_ads = obj.block_ads;
+      if (Array.isArray(obj.direct_domains)) { patch.direct_domains = obj.direct_domains; $("input-direct-domains").value = obj.direct_domains.join(", "); }
+      if (Array.isArray(obj.proxy_domains)) { patch.proxy_domains = obj.proxy_domains; $("input-proxy-domains").value = obj.proxy_domains.join(", "); }
+      if (Array.isArray(obj.direct_ips)) { patch.direct_ips = obj.direct_ips; $("input-direct-ips").value = obj.direct_ips.join(", "); }
+      if (Array.isArray(obj.proxy_ips)) { patch.proxy_ips = obj.proxy_ips; $("input-proxy-ips").value = obj.proxy_ips.join(", "); }
+      await doApplyRouting(patch);
+      toast("已从剪贴板导入并应用分流规则");
+    } catch (e) { toast("剪贴板中不是有效的规则 JSON", true); }
+  });
+  $("btn-copy-logs").addEventListener("click", async () => {
+    const lines = (state.logs || []).map((l) => `[${l.level.toUpperCase()}] ${l.message}`).join("\n");
+    if (!lines) { toast("当前暂无日志可复制"); return; }
+    try { await navigator.clipboard.writeText(lines); toast(`已复制 ${state.logs.length} 条运行日志`); } catch (e) { toast(String(e), true); }
+  });
+
+  // v1.2.0 Manual Node Create mode on Node Modal
+  let createMode = false;
+  function updateCreateProtoFields() {
+    const proto = $("ed-node-proto").value;
+    $("ed-method-wrap").classList.toggle("hidden", proto !== "shadowsocks");
+    $("ed-sni-wrap").classList.toggle("hidden", !(proto === "vless" || proto === "trojan" || proto === "http"));
+    $("ed-insecure-wrap").classList.toggle("hidden", !(proto === "vless" || proto === "trojan" || proto === "http"));
+    $("ed-secret-wrap").classList.toggle("hidden", proto === "socks5" || proto === "http");
+    $("ed-secret-label").textContent = proto === "vless" ? "UUID" : "密码";
+  }
+  $("ed-node-proto").addEventListener("change", updateCreateProtoFields);
+  $("btn-add-node").addEventListener("click", () => {
+    createMode = true;
+    editingNode = null;
+    $("node-modal-title").textContent = "手动新建节点";
+    $("ed-create-proto-row").classList.remove("hidden");
+    $("ed-node-proto").value = "vless";
+    $("ed-node-name").value = "";
+    $("ed-node-host").value = "";
+    $("ed-node-port").value = 443;
+    $("ed-node-secret").value = "";
+    $("ed-node-sni").value = "";
+    setSwitch($("ed-node-insecure"), false);
+    $("ed-node-proto-info").textContent = "新建后自动加入节点库";
+    updateCreateProtoFields();
+    $("node-modal-backdrop").classList.remove("hidden");
   });
 
   bootstrap().then(pollDiag);

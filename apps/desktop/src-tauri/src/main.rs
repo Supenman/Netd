@@ -190,6 +190,20 @@ async fn toggle_pin(id: String) -> Result<ProfileStore, String> {
 }
 
 #[tauri::command]
+async fn add_node(node: netd_profiles::NodeProfile) -> Result<ProfileStore, String> {
+    tokio::task::spawn_blocking(move || backend::add_manual_node(node))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn export_node_uri(id: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || backend::export_node_uri(id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn remove_node(id: String) -> Result<ProfileStore, String> {
     tokio::task::spawn_blocking(move || backend::remove_node(id))
         .await
@@ -550,6 +564,8 @@ fn main() {
             ping_node,
             ping_all_nodes,
             toggle_pin,
+            add_node,
+            export_node_uri,
             remove_node,
             clear_nodes,
             import_url,

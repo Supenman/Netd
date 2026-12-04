@@ -233,6 +233,9 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
         route_mode: if routing.bypass_cn { RouteMode::BypassCn } else { RouteMode::Global },
         direct_domains: routing.direct_domains,
         proxy_domains: routing.proxy_domains,
+        block_ads: routing.block_ads,
+        direct_ips: routing.direct_ips,
+        proxy_ips: routing.proxy_ips,
         ..RenderOptions::default()
     };
     let rendered = render_node_configs(&node, &opts).map_err(|e| format!("渲染节点配置失败: {e}"))?;
@@ -1193,4 +1196,34 @@ pub fn remove_nodes_bulk(ids: Vec<String>) -> Result<ProfileStore, String> {
     store.remove_nodes_by_ids(&ids);
     store.save(&path).map_err(|e| e.to_string())?;
     Ok(store)
+}
+
+pub fn add_manual_node(mut node: NodeProfile) -> Result<ProfileStore, String> {
+    if node.name.trim().is_empty() || node.host.trim().is_empty() || node.port == 0 {
+        return Err("请填写有效的节点名称、地址和端口".to_owned());
+    }
+    if node.id.trim().is_empty() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        node.id = format!("manual-{}-{}-{ts}", node.host.trim(), node.port);
+    }
+    let path = default_store_path().map_err(|e| e.to_string())?;
+    let mut store = ProfileStore::load(&path).map_err(|e| e.to_string())?;
+    upsert_nodes_into(&mut store, vec![node]);
+    store.save(&path).map_err(|e| e.to_string())?;
+    Ok(store)
+}
+
+pub fn export_node_uri(id: String) -> Result<String, String> {
+    let path = default_store_path().map_err(|e| e.to_string())?;
+    let store = ProfileStore::load(&path).map_err(|e| e.to_string())?;
+    let node = store
+        .nodes
+        .iter()
+        .find(|n| n.id == id)
+        .ok_or_else(|| "未找到指定节点".to_owned())?;
+    node.to_share_uri()
+        .ok_or_else(|| "当前节点协议暂不支持标准分享链接，请改用复制地址".to_owned())
 }

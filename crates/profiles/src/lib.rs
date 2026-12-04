@@ -60,6 +60,14 @@ pub struct RoutingPreferences {
     pub dns_server: Option<String>,
     #[serde(default)]
     pub auto_failover: bool,
+    #[serde(default)]
+    pub block_ads: bool,
+    #[serde(default)]
+    pub direct_ips: Vec<String>,
+    #[serde(default)]
+    pub proxy_ips: Vec<String>,
+    #[serde(default)]
+    pub node_strategy: Option<String>,
 }
 
 const fn default_true() -> bool {
@@ -81,6 +89,10 @@ impl Default for RoutingPreferences {
             theme: None,
             dns_server: None,
             auto_failover: false,
+            block_ads: false,
+            direct_ips: Vec::new(),
+            proxy_ips: Vec::new(),
+            node_strategy: None,
         }
     }
 }
@@ -118,6 +130,9 @@ pub struct RenderOptions {
     pub sidecar_socks_port: u16,
     pub sidecar_manifest: String,
     pub xray_config_path: String,
+    pub block_ads: bool,
+    pub direct_ips: Vec<String>,
+    pub proxy_ips: Vec<String>,
 }
 
 impl Default for RenderOptions {
@@ -134,6 +149,9 @@ impl Default for RenderOptions {
             sidecar_socks_port: 10808,
             sidecar_manifest: "sidecars/xray.manifest.json".to_owned(),
             xray_config_path: r"C:\ProgramData\Netd\sidecars\xray.local.json".to_owned(),
+            block_ads: false,
+            direct_ips: Vec::new(),
+            proxy_ips: Vec::new(),
         }
     }
 }
@@ -149,6 +167,61 @@ pub fn default_store_path() -> io::Result<PathBuf> {
         .map(PathBuf::from)
         .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "LOCALAPPDATA is not set"))?;
     Ok(base.join("Netd").join("profiles.json"))
+}
+
+impl NodeProfile {
+    /// Generates a standard shareable URI (vless://, trojan://, ss://, socks5://, http://).
+    pub fn to_share_uri(&self) -> Option<String> {
+        let label = self.name.replace('#', "").replace(' ', "%20");
+        match &self.kind {
+            NodeKind::Vless {
+                uuid, flow, security, sni, network, public_key, short_id,
+                fingerprint, spider_x, ws_path, ws_host, grpc_service_name, allow_insecure,
+            } => {
+                let mut params = Vec::new();
+                if let Some(n) = network { params.push(format!("type={n}")); }
+                if let Some(s) = security { params.push(format!("security={s}")); }
+                if let Some(v) = sni { params.push(format!("sni={v}")); }
+                if let Some(v) = flow { params.push(format!("flow={v}")); }
+                if let Some(v) = public_key { params.push(format!("pbk={v}")); }
+                if let Some(v) = short_id { params.push(format!("sid={v}")); }
+                if let Some(v) = fingerprint { params.push(format!("fp={v}")); }
+                if let Some(v) = spider_x { params.push(format!("spx={v}")); }
+                if let Some(v) = ws_path { params.push(format!("path={v}")); }
+                if let Some(v) = ws_host { params.push(format!("host={v}")); }
+                if let Some(v) = grpc_service_name { params.push(format!("serviceName={v}")); }
+                if *allow_insecure { params.push("allowInsecure=1".to_owned()); }
+                let q = if params.is_empty() { String::new() } else { format!("?{}", params.join("&")) };
+                Some(format!("vless://{uuid}@{}:{}{q}#{label}", self.host, self.port))
+            }
+            NodeKind::Trojan { password, sni, allow_insecure, .. } => {
+                let mut params = Vec::new();
+                if let Some(v) = sni { params.push(format!("sni={v}")); }
+                if *allow_insecure { params.push("allowInsecure=1".to_owned()); }
+                let q = if params.is_empty() { String::new() } else { format!("?{}", params.join("&")) };
+                Some(format!("trojan://{password}@{}:{}{q}#{label}", self.host, self.port))
+            }
+            NodeKind::Shadowsocks { method, password } => {
+                Some(format!("ss://{method}:{password}@{}:{}#{label}", self.host, self.port))
+            }
+            NodeKind::Socks5 { username, password } => {
+                let auth = match (username, password) {
+                    (Some(u), Some(p)) => format!("{u}:{p}@"),
+                    _ => String::new(),
+                };
+                Some(format!("socks5://{auth}{}:{}#{label}", self.host, self.port))
+            }
+            NodeKind::Http { username, password, tls, .. } => {
+                let scheme = if *tls { "https" } else { "http" };
+                let auth = match (username, password) {
+                    (Some(u), Some(p)) => format!("{u}:{p}@"),
+                    _ => String::new(),
+                };
+                Some(format!("{scheme}://{auth}{}:{}#{label}", self.host, self.port))
+            }
+            _ => None,
+        }
+    }
 }
 
 impl ProfileStore {
@@ -676,6 +749,27 @@ fn build_xray_config(node: &NodeProfile, opts: &RenderOptions) -> serde_json::Va
         "ip": ["geoip:private"],
         "outboundTag": "direct"
     })];
+    if opts.block_ads {
+        rules.push(json!({
+            "type": "field",
+            "domain": ["geosite:category-ads-all"],
+            "outboundTag": "block"
+        }));
+    }
+    if !opts.direct_ips.is_empty() {
+        rules.push(json!({
+            "type": "field",
+            "ip": opts.direct_ips,
+            "outboundTag": "direct"
+        }));
+    }
+    if !opts.proxy_ips.is_empty() {
+        rules.push(json!({
+            "type": "field",
+            "ip": opts.proxy_ips,
+            "outboundTag": "proxy"
+        }));
+    }
     if !opts.proxy_domains.is_empty() {
         rules.push(json!({
             "type": "field",
@@ -713,7 +807,8 @@ fn build_xray_config(node: &NodeProfile, opts: &RenderOptions) -> serde_json::Va
         }],
         "outbounds": [
             outbound,
-            { "tag": "direct", "protocol": "freedom" }
+            { "tag": "direct", "protocol": "freedom" },
+            { "tag": "block", "protocol": "blackhole" }
         ],
         "routing": {
             "domainStrategy": "IPIfNonMatch",
@@ -1254,5 +1349,27 @@ proxies:
         let updated = store.update_subscription(&sub.id, "主力机场", "https://b.example.com/sub").unwrap();
         assert_eq!(updated.name, "主力机场");
         assert_eq!(updated.url, "https://b.example.com/sub");
+    }
+
+    #[test]
+    fn renders_adblock_and_ip_cidr_rules_and_share_uri() {
+        let node = parse_node_uri(
+            "vless://11111111-2222-3333-4444-555555555555@hk.example.com:443?type=ws&security=tls&sni=hk.example.com&path=%2Fws#HK-01",
+        )
+        .unwrap();
+        let uri = node.to_share_uri().unwrap();
+        assert!(uri.starts_with("vless://11111111-2222-3333-4444-555555555555@hk.example.com:443?"));
+        assert!(uri.contains("#HK-01"));
+
+        let mut opts = RenderOptions::default();
+        opts.block_ads = true;
+        opts.direct_ips = vec!["198.51.100.0/24".to_owned()];
+        opts.proxy_ips = vec!["203.0.113.0/24".to_owned()];
+        let rendered = render_node_configs(&node, &opts).unwrap();
+        let j: serde_json::Value = serde_json::from_str(rendered.xray_json.as_deref().unwrap()).unwrap();
+        let rules = j["routing"]["rules"].as_array().unwrap();
+        assert!(rules.iter().any(|r| r["outboundTag"] == "block"));
+        assert!(rules.iter().any(|r| r["outboundTag"] == "direct" && r["ip"][0] == "198.51.100.0/24"));
+        assert!(rules.iter().any(|r| r["outboundTag"] == "proxy" && r["ip"][0] == "203.0.113.0/24"));
     }
 }

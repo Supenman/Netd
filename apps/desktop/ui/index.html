@@ -153,6 +153,11 @@
           <div class="card active-nodes-card">
             <div class="card-head-row">
               <span class="card-title-sm">活动节点</span>
+              <div class="mini-seg" id="home-strategy-seg">
+                <button class="mseg-btn active" data-strat="fixed">固定</button>
+                <button class="mseg-btn" data-strat="fastest">最快</button>
+                <button class="mseg-btn" data-strat="failover">备用</button>
+              </div>
               <button class="link-btn" id="btn-goto-nodes">全部 →</button>
             </div>
             <div class="quick-node-list" id="home-node-list"></div>
@@ -204,6 +209,7 @@
           <button class="btn-jade" id="btn-nodes-fastest">自动选最快</button>
           <button class="btn-soft" id="btn-nodes-ping">全部测速</button>
           <button class="btn-soft" id="btn-manage-subs">管理订阅</button>
+          <button class="btn-soft" id="btn-add-node">+ 新建</button>
           <button class="btn-soft" id="btn-toggle-import">导入订阅</button>
         </div>
 
@@ -248,7 +254,9 @@
           </div>
           <button class="btn-soft" id="btn-only-active">仅看活跃 <i class="mini-dot" id="dot-only-active"></i></button>
           <button class="btn-soft" id="btn-sort-traffic">按流量排序</button>
+          <button class="btn-soft hidden" id="btn-copy-logs">复制日志</button>
         </div>
+        <div class="nodes-subbar" id="act-subfilters"></div>
 
         <div class="stat-strip">
           <div class="card stat-card"><span class="stat-k">活跃会话</span><strong class="stat-v mono" id="stat-active">0</strong></div>
@@ -352,6 +360,16 @@
           <div class="card settings-card">
             <div class="hw-row">
               <div>
+                <div class="hw-label">去广告拦截 (AdBlock)</div>
+                <div class="hw-desc">通过 geosite:category-ads-all 拦截常见广告与追踪域名</div>
+              </div>
+              <button class="hw-switch sm" id="sw-block-ads" role="switch" aria-checked="false">
+                <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
+              </button>
+            </div>
+            <div class="hairline"></div>
+            <div class="hw-row">
+              <div>
                 <div class="hw-label">局域网共享代理 (LAN Sharing)</div>
                 <div class="hw-desc" id="lan-share-desc">允许同局域网设备连接本机代理端口</div>
               </div>
@@ -392,12 +410,20 @@
                 <button class="pill-chip" id="preset-ai">+ AI 服务</button>
                 <button class="pill-chip" id="preset-dev">+ 开发者</button>
                 <button class="pill-chip" id="preset-media">+ 流媒体</button>
+                <button class="pill-chip" id="preset-social">+ 社交/TG</button>
+                <button class="pill-chip" id="preset-game">+ 游戏直连</button>
               </div>
             </div>
-            <input type="text" class="full-input" id="input-direct-domains" placeholder="直连域名（逗号分隔，如 example.cn, internal.corp）" />
+            <input type="text" class="full-input" id="input-direct-domains" placeholder="直连域名（逗号分隔，如 example.cn, domain:steamcontent.com）" />
             <input type="text" class="full-input" id="input-proxy-domains" placeholder="强制代理域名（逗号分隔，如 domain:openai.com, domain:github.com）" />
-            <div class="hw-row">
-              <span class="hw-desc">保存后自动同步当前节点并免 UAC 热生效</span>
+            <div class="import-row">
+              <input type="text" id="input-direct-ips" class="mono" placeholder="直连 IP / CIDR（如 10.0.0.0/8, 198.51.100.0/24）" />
+              <input type="text" id="input-proxy-ips" class="mono" placeholder="强制代理 IP / CIDR（如 149.154.160.0/20）" />
+            </div>
+            <div class="hw-row wrap-row">
+              <span class="hw-desc flex-1">保存后自动免 UAC 热生效</span>
+              <button class="btn-soft sm" id="btn-export-rules">导出规则 JSON</button>
+              <button class="btn-soft sm" id="btn-import-rules">导入规则 JSON</button>
               <button class="btn-jade sm" id="btn-save-domains">保存并生效</button>
             </div>
           </div>
@@ -496,6 +522,26 @@
           <button class="btn-soft sm" id="btn-node-modal-close">取消</button>
         </div>
         <div class="modal-body">
+          <div class="field-2col hidden" id="ed-create-proto-row">
+            <div class="field-row">
+              <label>协议类型</label>
+              <select id="ed-node-proto" class="swiss-select">
+                <option value="vless">VLESS</option>
+                <option value="trojan">Trojan</option>
+                <option value="shadowsocks">Shadowsocks (SS)</option>
+                <option value="socks5">SOCKS5</option>
+                <option value="http">HTTP / HTTPS</option>
+              </select>
+            </div>
+            <div class="field-row" id="ed-secret-wrap">
+              <label id="ed-secret-label">UUID / 密码</label>
+              <input type="text" id="ed-node-secret" class="mono" placeholder="输入 UUID 或密码" />
+            </div>
+          </div>
+          <div class="field-row hidden" id="ed-method-wrap">
+            <label>加密方式（SS）</label>
+            <input type="text" id="ed-node-method" class="mono" value="aes-256-gcm" placeholder="aes-256-gcm / chacha20-ietf-poly1305" />
+          </div>
           <div class="field-row"><label>节点名称</label><input type="text" id="ed-node-name" /></div>
           <div class="field-2col">
             <div class="field-row"><label>服务器地址</label><input type="text" id="ed-node-host" class="mono" /></div>
