@@ -1,9 +1,9 @@
 use std::ffi::{OsStr, c_void};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::windows::{
     ffi::OsStrExt,
-    fs::MetadataExt,
+    fs::{MetadataExt, OpenOptionsExt},
     io::{AsRawHandle, FromRawHandle, OwnedHandle},
 };
 use std::path::Path;
@@ -21,7 +21,10 @@ use windows_sys::Win32::{
         OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES,
         TOKEN_QUERY, TOKEN_USER, TokenUser,
     },
-    Storage::FileSystem::{CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT},
+    Storage::FileSystem::{
+        CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, WRITE_DAC,
+    },
     System::{
         RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken},
         Threading::{GetCurrentProcess, OpenProcessToken},
