@@ -386,11 +386,13 @@ pub async fn ping_one(host: String, port: u16) -> Option<u64> {
 }
 
 pub fn probe_exit_sync() -> ExitProbeResult {
-    probe_exit_connectivity()
+    let proxy = active_http_proxy();
+    netd_profiles::probe_exit_connectivity_with_proxy(proxy.as_deref())
 }
 
 pub fn speed_test_sync() -> SpeedTestResult {
-    measure_download_speed()
+    let proxy = active_http_proxy();
+    netd_profiles::measure_download_speed_with_proxy(proxy.as_deref())
 }
 
 pub fn environment_status() -> EnvironmentStatus {

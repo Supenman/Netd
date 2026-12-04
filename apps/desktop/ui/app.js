@@ -889,8 +889,10 @@
     }));
   }
 
+  let pollDiagBusy = false;
   async function pollDiag() {
-    if (!invoke) return;
+    if (!invoke || pollDiagBusy) return;
+    pollDiagBusy = true;
     try {
       const d = await invoke("get_diagnostics");
       const now = performance.now();
@@ -899,17 +901,23 @@
         if (dt > 0.1 && d.rx_bytes >= state.prevTraffic.rx && d.tx_bytes >= state.prevTraffic.tx) {
           state.rxSpeed = (d.rx_bytes - state.prevTraffic.rx) / dt;
           state.txSpeed = (d.tx_bytes - state.prevTraffic.tx) / dt;
+        } else if (d.rx_bytes < state.prevTraffic.rx || d.tx_bytes < state.prevTraffic.tx) {
+          state.rxSpeed = 0;
+          state.txSpeed = 0;
         }
       }
       state.prevTraffic = { t: now, rx: d.rx_bytes, tx: d.tx_bytes };
       state.rxHist.push(state.rxSpeed);
       if (state.rxHist.length > 40) state.rxHist.shift();
+      const restarts = d.sidecar_restarts || 0;
+      if (!isPhaseActive(d.phase) || restarts < state.lastSidecarRestarts) {
+        state.lastSidecarRestarts = restarts;
+      }
       const triggerFailover = state.store.routing.auto_failover
         && isPhaseActive(d.phase)
-        && (d.sidecar_restarts || 0) >= state.lastSidecarRestarts + 2
+        && restarts >= state.lastSidecarRestarts + 2
         && (state.store.nodes || []).length > 1
         && !state.busyPing;
-      state.lastSidecarRestarts = d.sidecar_restarts || 0;
       state.diag = d;
       state.env = {
         wintun_ready: !!d.wintun_ready,
@@ -917,6 +925,7 @@
         config_ready: !!d.config_ready,
       };
       if (triggerFailover) {
+        state.lastSidecarRestarts = restarts;
         toast("检测到当前节点异常重启，正在自动切换至最快备用节点…");
         doPingAll(true);
       }
@@ -924,6 +933,8 @@
       state.diag = null;
       state.rxSpeed = 0;
       state.txSpeed = 0;
+    } finally {
+      pollDiagBusy = false;
     }
     renderHome();
     if (state.page === "settings") renderSettings();

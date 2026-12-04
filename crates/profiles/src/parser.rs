@@ -125,7 +125,7 @@ pub struct NodeProfile {
 /// Parses either a newline-separated list of proxy URIs or a Base64-encoded
 /// subscription payload into structured `NodeProfile` entries.
 pub fn parse_subscription_with_report(input: &str) -> io::Result<(Vec<NodeProfile>, Vec<String>)> {
-    let trimmed = input.trim();
+    let trimmed = input.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         return Err(io::Error::new(ErrorKind::InvalidInput, "subscription text is empty"));
     }
@@ -152,9 +152,25 @@ pub fn parse_subscription_with_report(input: &str) -> io::Result<(Vec<NodeProfil
         skipped.extend(yaml_skipped);
     }
     if nodes.is_empty() {
-        let decoded = decode_base64_utf8(trimmed).unwrap_or_else(|_| trimmed.to_owned());
-        if decoded.contains("proxies:") {
-            let (yaml_nodes, yaml_skipped) = parse_clash_yaml_proxies_with_report(&decoded);
+        let decoded_raw = decode_base64_utf8(trimmed).unwrap_or_else(|_| trimmed.to_owned());
+        let decoded = decoded_raw.trim_start_matches('\u{feff}').trim();
+        if decoded.starts_with('{') || decoded.starts_with('[') {
+            let (json_nodes, json_skipped) = parse_json_subscription_with_report(decoded);
+            nodes.extend(json_nodes);
+            skipped.extend(json_skipped);
+        }
+        if nodes.is_empty() && decoded.contains("[Interface]") && decoded.contains("[Peer]") {
+            if let Some(wg_node) = parse_wireguard_conf(decoded) {
+                nodes.push(wg_node);
+            }
+        }
+        if nodes.is_empty() && decoded.contains("[Proxy]") {
+            let (surge_nodes, surge_skipped) = parse_surge_proxy_section(decoded);
+            nodes.extend(surge_nodes);
+            skipped.extend(surge_skipped);
+        }
+        if nodes.is_empty() && decoded.contains("proxies:") {
+            let (yaml_nodes, yaml_skipped) = parse_clash_yaml_proxies_with_report(decoded);
             nodes.extend(yaml_nodes);
             skipped.extend(yaml_skipped);
         }
@@ -193,48 +209,10 @@ pub fn parse_subscription_with_report(input: &str) -> io::Result<(Vec<NodeProfil
 }
 
 pub fn parse_subscription_text(input: &str) -> io::Result<Vec<NodeProfile>> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
+    if input.trim_start_matches('\u{feff}').trim().is_empty() {
         return Ok(Vec::new());
     }
-    if looks_like_clash_yaml(trimmed) {
-        let yaml_nodes = parse_clash_yaml_proxies(trimmed);
-        if !yaml_nodes.is_empty() {
-            return Ok(yaml_nodes);
-        }
-    }
-    let decoded = if looks_like_uri_list(trimmed) {
-        trimmed.to_owned()
-    } else {
-        decode_base64_utf8(trimmed).unwrap_or_else(|_| trimmed.to_owned())
-    };
-    if looks_like_clash_yaml(&decoded) {
-        let yaml_nodes = parse_clash_yaml_proxies(&decoded);
-        if !yaml_nodes.is_empty() {
-            return Ok(yaml_nodes);
-        }
-    }
-
-    let mut nodes = Vec::new();
-    for (idx, line) in decoded.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Ok(mut node) = parse_node_uri(line) {
-            if node.id.is_empty() {
-                node.id = format!("node-{}", idx + 1);
-            }
-            nodes.push(node);
-        }
-    }
-    if nodes.is_empty() {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            "no supported proxy URIs found (supports socks5://, vless://, vmess://, trojan://, ss://)",
-        ));
-    }
-    Ok(nodes)
+    parse_subscription_with_report(input).map(|(nodes, _)| nodes)
 }
 
 pub fn parse_node_uri(uri: &str) -> io::Result<NodeProfile> {
@@ -274,16 +252,26 @@ fn parse_hysteria2(body: &str, fragment: String) -> io::Result<NodeProfile> {
     let (password_raw, host_port) = authority
         .rsplit_once('@')
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "Hysteria2 URI missing password"))?;
-    let (host, port) = split_host_port(host_port)?;
+    let (host, port) = split_host_port(host_port).or_else(|_| {
+        let bare = host_port.trim().trim_matches(|c| c == '[' || c == ']');
+        if bare.is_empty() {
+            Err(io::Error::new(ErrorKind::InvalidData, "Hysteria2 URI missing host"))
+        } else {
+            Ok((bare.to_owned(), 443u16))
+        }
+    })?;
     let params = parse_query_params(query);
     let name = if fragment.is_empty() { format!("HY2 {host}:{port}") } else { fragment };
     let password = percent_decode(password_raw);
+    if password.is_empty() {
+        return Err(io::Error::new(ErrorKind::InvalidData, "Hysteria2 password is empty"));
+    }
     let sni = params.get("sni").cloned().filter(|s| !s.is_empty());
     let obfs = params.get("obfs").cloned().filter(|s| !s.is_empty());
     let obfs_password = params.get("obfs-password").cloned().filter(|s| !s.is_empty());
     let allow_insecure = params
         .get("insecure")
-        .or_else(|| params.get("allowInsecure"))
+        .or_else(|| params.get("allowinsecure"))
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     Ok(NodeProfile {
         id: make_id_unique("hysteria2", &host, port, &format!("{name}|{password}")),
@@ -304,7 +292,7 @@ fn parse_hysteria2(body: &str, fragment: String) -> io::Result<NodeProfile> {
 
 fn parse_wireguard_uri(body: &str, fragment: String) -> io::Result<NodeProfile> {
     let (before_q, query) = body.split_once('?').unwrap_or((body, ""));
-    let (priv_raw, host_port) = before_q.split_once('@').ok_or_else(|| {
+    let (priv_raw, host_port) = before_q.rsplit_once('@').ok_or_else(|| {
         io::Error::new(ErrorKind::InvalidInput, "wireguard URI missing private key")
     })?;
     let (host, port) = split_host_port(host_port)?;
@@ -833,10 +821,13 @@ fn parse_vmess(body: &str, fragment: String) -> io::Result<NodeProfile> {
             .and_then(|v| match v {
                 serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
                 serde_json::Value::Number(n) => Some(n.to_string()),
+                serde_json::Value::Bool(b) => Some(if *b { "true" } else { "false" }.to_owned()),
                 _ => None,
             })
     };
     let host = get_str("add")
+        .map(|s| s.trim_matches(|c| c == '[' || c == ']').to_owned())
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "vmess missing add"))?;
     let port: u16 = get_str("port")
         .and_then(|p| p.parse().ok())
@@ -859,7 +850,14 @@ fn parse_vmess(body: &str, fragment: String) -> io::Result<NodeProfile> {
     } else {
         None
     };
-    let ws_path = if network.as_deref() == Some("ws") { path_val } else { None };
+    let ws_path = if matches!(
+        network.as_deref(),
+        Some("ws" | "httpupgrade" | "xhttp" | "splithttp")
+    ) {
+        path_val
+    } else {
+        None
+    };
     let name = fallback_name(get_str("ps").unwrap_or(fragment), &host, port);
     Ok(NodeProfile {
         id: make_id_unique("vmess", &host, port, &name),
@@ -870,7 +868,7 @@ fn parse_vmess(body: &str, fragment: String) -> io::Result<NodeProfile> {
         kind: NodeKind::Vmess {
             uuid,
             alter_id,
-            cipher: get_str("scy"),
+            cipher: get_str("scy").or_else(|| get_str("security")),
             security,
             sni: get_str("sni").or_else(|| get_str("host")),
             network,
@@ -878,7 +876,12 @@ fn parse_vmess(body: &str, fragment: String) -> io::Result<NodeProfile> {
             ws_host: get_str("host"),
             grpc_service_name,
             fingerprint: get_str("fp"),
-            allow_insecure: is_truthy(get_str("skip-cert-verify").as_ref()),
+            allow_insecure: is_truthy(
+                get_str("skip-cert-verify")
+                    .or_else(|| get_str("allowInsecure"))
+                    .or_else(|| get_str("insecure"))
+                    .as_ref(),
+            ),
         },
     })
 }
@@ -886,7 +889,7 @@ fn parse_vmess(body: &str, fragment: String) -> io::Result<NodeProfile> {
 fn parse_trojan(body: &str, fragment: String) -> io::Result<NodeProfile> {
     let (main, query) = split_query(body);
     let (password, hostport) = main
-        .split_once('@')
+        .rsplit_once('@')
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "trojan URI missing password@host"))?;
     if password.is_empty() {
         return Err(io::Error::new(ErrorKind::InvalidData, "trojan password is empty"));
@@ -903,7 +906,7 @@ fn parse_trojan(body: &str, fragment: String) -> io::Result<NodeProfile> {
         kind: NodeKind::Trojan {
             password: percent_decode(password),
             sni: params.get("sni").or_else(|| params.get("peer")).cloned(),
-            network: params.get("type").cloned(),
+            network: params.get("type").map(|s| s.to_ascii_lowercase()),
             ws_path: params.get("path").cloned(),
             ws_host: params.get("host").cloned(),
             grpc_service_name: params.get("servicename").cloned(),
@@ -916,13 +919,15 @@ fn parse_trojan(body: &str, fragment: String) -> io::Result<NodeProfile> {
 fn parse_shadowsocks(body: &str, fragment: String) -> io::Result<NodeProfile> {
     let (main, _) = split_query(body);
     let (method, password, hostport) = if let Some((userinfo, hp)) = main.rsplit_once('@') {
-        let decoded = decode_base64_utf8(userinfo).unwrap_or_else(|_| percent_decode(userinfo));
+        let pct_decoded = percent_decode(userinfo);
+        let decoded = decode_base64_utf8(&pct_decoded).unwrap_or(pct_decoded);
         let (m, p) = decoded
             .split_once(':')
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "invalid ss userinfo"))?;
         (m.to_owned(), p.to_owned(), hp.to_owned())
     } else {
-        let decoded = decode_base64_utf8(main)?;
+        let trimmed_main = main.trim_end_matches('/');
+        let decoded = decode_base64_utf8(trimmed_main)?;
         let (userinfo, hp) = decoded
             .rsplit_once('@')
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "invalid legacy ss URI"))?;
@@ -931,6 +936,9 @@ fn parse_shadowsocks(body: &str, fragment: String) -> io::Result<NodeProfile> {
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "invalid ss method:password"))?;
         (m.to_owned(), p.to_owned(), hp.to_owned())
     };
+    if method.trim().is_empty() {
+        return Err(io::Error::new(ErrorKind::InvalidData, "ss cipher method is empty"));
+    }
     let (host, port) = split_host_port(&hostport)?;
     let name = fallback_name(fragment, &host, port);
     Ok(NodeProfile {
@@ -1127,14 +1135,17 @@ fn parse_clash_yaml_proxies_with_report(text: &str) -> (Vec<NodeProfile>, Vec<St
         }
     };
 
+    let mut proxy_indent: Option<usize> = None;
     for raw_line in text.lines() {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if !raw_line.starts_with(' ') && !raw_line.starts_with('\t') {
+        let indent = raw_line.bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
+        if indent == 0 {
             if trimmed.starts_with("proxies:") {
                 in_proxies = true;
+                proxy_indent = None;
                 continue;
             } else if in_proxies {
                 flush(&mut current, &mut nodes, &mut skipped);
@@ -1146,8 +1157,13 @@ fn parse_clash_yaml_proxies_with_report(text: &str) -> (Vec<NodeProfile>, Vec<St
         }
 
         if let Some(rest) = trimmed.strip_prefix("- ") {
+            let expected = *proxy_indent.get_or_insert(indent);
+            if indent > expected {
+                // Nested YAML list inside the current proxy (e.g., `alpn:\n  - h2`); do not flush proxy!
+                continue;
+            }
             flush(&mut current, &mut nodes, &mut skipped);
-            let rest = rest.trim();
+            let rest = strip_unquoted_inline_comment(rest).trim();
             if rest.starts_with('{') && rest.ends_with('}') {
                 let inner = &rest[1..rest.len() - 1];
                 let map = parse_flow_map(inner);
@@ -1172,6 +1188,22 @@ fn parse_clash_yaml_proxies_with_report(text: &str) -> (Vec<NodeProfile>, Vec<St
     }
     flush(&mut current, &mut nodes, &mut skipped);
     (nodes, skipped)
+}
+
+fn strip_unquoted_inline_comment(s: &str) -> &str {
+    let mut in_quote: Option<char> = None;
+    let bytes = s.as_bytes();
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '\'' | '"' if in_quote.is_none() => in_quote = Some(ch),
+            q if in_quote == Some(q) => in_quote = None,
+            '#' if in_quote.is_none() && (i == 0 || bytes[i - 1].is_ascii_whitespace()) => {
+                return s[..i].trim_end();
+            }
+            _ => {}
+        }
+    }
+    s
 }
 
 fn parse_flow_map(inner: &str) -> std::collections::HashMap<String, String> {
@@ -1225,7 +1257,14 @@ fn insert_kv_or_nested(map: &mut std::collections::HashMap<String, String>, entr
 fn parse_kv(line: &str) -> Option<(String, String)> {
     let (k, v) = line.split_once(':')?;
     let key = k.trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
-    let val = v.trim().trim_matches(|c| c == '"' || c == '\'').to_owned();
+    let v_clean = strip_unquoted_inline_comment(v.trim());
+    let val = if (v_clean.starts_with('"') && v_clean.ends_with('"') && v_clean.len() >= 2)
+        || (v_clean.starts_with('\'') && v_clean.ends_with('\'') && v_clean.len() >= 2)
+    {
+        v_clean[1..v_clean.len() - 1].to_owned()
+    } else {
+        v_clean.to_owned()
+    };
     if key.is_empty() || val.is_empty() {
         None
     } else {
@@ -1452,6 +1491,50 @@ proxies:
             &nodes[1].kind,
             NodeKind::Vmess { network: Some(net), ws_path: Some(path), ws_host: Some(h), security: Some(sec), .. }
             if net == "ws" && path == "/clashws" && h == "ws.example.com" && sec == "tls"
+        ));
+    }
+
+    #[test]
+    fn parses_clash_yaml_nested_lists_inline_comments_and_bom() {
+        let yaml = "\u{feff}proxies:\n  - name: \"HK-ALPN\"\n    type: trojan\n    server: hk.example.com # primary\n    port: 443 # https\n    alpn:\n      - h2\n      - http/1.1\n    password: \"p@ss#1\"\n    sni: hk.example.com\n";
+        let nodes = parse_subscription_text(yaml).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].name, "HK-ALPN");
+        assert_eq!(nodes[0].host, "hk.example.com");
+        assert_eq!(nodes[0].port, 443);
+        assert!(matches!(
+            &nodes[0].kind,
+            NodeKind::Trojan { password, sni: Some(s), .. } if password == "p@ss#1" && s == "hk.example.com"
+        ));
+    }
+
+    #[test]
+    fn parses_hy2_allowinsecure_vmess_bool_tls_trojan_at_and_ss_pct_padding() {
+        let hy = parse_node_uri("hysteria2://my-pw@hy.example.com?allowInsecure=1&sni=hy.example.com#HY").unwrap();
+        assert_eq!(hy.port, 443);
+        assert!(matches!(&hy.kind, NodeKind::Hysteria2 { allow_insecure: true, .. }));
+
+        // Base64 of {"add":"[2001:db8::1]","port":443,"id":"11111111-2222-3333-4444-555555555555","net":"xhttp","path":"/xh","tls":true,"skip-cert-verify":true,"ps":"VM-XH"}
+        let vmess_b64 = "eyJhZGQiOiJbMjAwMTpkYjg6OjFdIiwicG9ydCI6NDQzLCJpZCI6IjExMTExMTExLTIyMjItMzMzMy00NDQ0LTU1NTU1NTU1NTU1NSIsIm5ldCI6InhodHRwIiwicGF0aCI6Ii94aCIsInRscyI6dHJ1ZSwic2tpcC1jZXJ0LXZlcmlmeSI6dHJ1ZSwicHMiOiJWTS1YSCJ9";
+        let vm = parse_node_uri(&format!("vmess://{vmess_b64}")).unwrap();
+        assert_eq!(vm.host, "2001:db8::1");
+        assert!(matches!(
+            &vm.kind,
+            NodeKind::Vmess { security: Some(s), ws_path: Some(p), allow_insecure: true, .. }
+            if s == "tls" && p == "/xh"
+        ));
+
+        let tr = parse_node_uri("trojan://p@ss@tr.example.com:443?type=WS#TR").unwrap();
+        assert!(matches!(
+            &tr.kind,
+            NodeKind::Trojan { password, network: Some(n), .. } if password == "p@ss" && n == "ws"
+        ));
+
+        // Base64 of "aes-256-gcm:secret1" is "YWVzLTI1Ni1nY206c2VjcmV0MQ==" -> test with %3D%3D padding
+        let ss = parse_node_uri("ss://YWVzLTI1Ni1nY206c2VjcmV0MQ%3D%3D@ss.example.com:8388#SS").unwrap();
+        assert!(matches!(
+            &ss.kind,
+            NodeKind::Shadowsocks { method, password } if method == "aes-256-gcm" && password == "secret1"
         ));
     }
 }

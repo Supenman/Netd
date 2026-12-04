@@ -40,6 +40,19 @@ jobs:
           }
           Write-Host "License gate passed: $($meta.packages.Count) packages verified, 0 GPL/AGPL crates."
 
+      - name: Version sync gate
+        shell: pwsh
+        run: |
+          $rootVer = ([regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
+          $deskVer = ([regex]::Match((Get-Content apps/desktop/src-tauri/Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
+          $tauriVer = (Get-Content apps/desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $issVer = ([regex]::Match((Get-Content scripts/installer/netd.iss -Raw), '#define MyAppVersion "([^"]+)"')).Groups[1].Value
+          if (-not $rootVer -or $rootVer -ne $deskVer -or $rootVer -ne $tauriVer -or $rootVer -ne $issVer) {
+            Write-Error "Version mismatch! workspace=$rootVer desktop=$deskVer tauri=$tauriVer iss=$issVer"
+            exit 1
+          }
+          Write-Host "Version sync gate passed: all manifests at v$rootVer"
+
       - name: Run workspace unit & integration tests
         run: cargo test --workspace --target x86_64-pc-windows-msvc --locked
 

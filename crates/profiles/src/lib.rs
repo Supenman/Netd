@@ -271,10 +271,13 @@ impl ProfileStore {
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("json.tmp");
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
         let mut file = File::create(&tmp)?;
         serde_json::to_writer_pretty(&mut file, self).map_err(io::Error::other)?;
         file.write_all(b"\n")?;
@@ -372,8 +375,15 @@ impl ProfileStore {
             }
             return Ok(existing.clone());
         }
+        let next_num = self
+            .subscriptions
+            .iter()
+            .filter_map(|s| s.id.strip_prefix("sub-")?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0)
+            + 1;
         let sub = SubscriptionSource {
-            id: format!("sub-{}", self.subscriptions.len() + 1),
+            id: format!("sub-{next_num}"),
             name: label,
             url: trimmed_url.to_owned(),
             last_updated_secs: now,
@@ -386,7 +396,16 @@ impl ProfileStore {
     pub fn remove_subscription(&mut self, id: &str) -> bool {
         let before = self.subscriptions.len();
         self.subscriptions.retain(|s| s.id != id);
-        self.subscriptions.len() != before
+        if self.subscriptions.len() != before {
+            for node in &mut self.nodes {
+                if node.source_id.as_deref() == Some(id) {
+                    node.source_id = None;
+                }
+            }
+            true
+        } else {
+            false
+        }
     }
 
     pub fn update_subscription(&mut self, id: &str, name: &str, url: &str) -> io::Result<SubscriptionSource> {
@@ -481,12 +500,15 @@ pub struct PingResult {
 /// Concurrently measures TCP handshake latency for all nodes and returns
 /// results sorted fastest-first (timed-out/unreachable nodes last).
 pub async fn ping_all_nodes(nodes: &[NodeProfile], timeout: Duration) -> Vec<PingResult> {
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(24));
     let mut set = tokio::task::JoinSet::new();
     for node in nodes {
         let id = node.id.clone();
         let host = node.host.clone();
         let port = node.port;
+        let sem = sem.clone();
         set.spawn(async move {
+            let _permit = sem.acquire_owned().await.ok();
             let latency_ms = tcp_ping_ms(&host, port, timeout).await.ok();
             PingResult { id, latency_ms }
         });
@@ -1185,19 +1207,31 @@ fn parse_curl_speed_output(raw: &str) -> Option<(u64, f64)> {
 /// Measures real end-to-end download throughput (in MB/s) through the active route
 /// using a 10 MiB Cloudflare edge payload with `CREATE_NO_WINDOW`.
 pub fn measure_download_speed() -> SpeedTestResult {
+    measure_download_speed_with_proxy(None)
+}
+
+pub fn measure_download_speed_with_proxy(proxy: Option<&str>) -> SpeedTestResult {
     let sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
-    let output = hidden_command("curl.exe")
-        .args([
-            "-fsSL",
-            "--max-time",
-            "15",
-            "-o",
-            sink,
-            "-w",
-            "%{size_download} %{time_total}",
-            "https://speed.cloudflare.com/__down?bytes=10485760",
-        ])
-        .output();
+    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let mut cmd = hidden_command(curl);
+    cmd.args([
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--max-time",
+        "15",
+        "-o",
+        sink,
+        "-w",
+        "%{size_download} %{time_total}",
+    ]);
+    if let Some(p) = proxy {
+        cmd.args(["-x", p]);
+    }
+    cmd.args(["--", "https://speed.cloudflare.com/__down?bytes=10485760"]);
+    let output = cmd.output();
     match output {
         Ok(out) if out.status.success() => {
             let text = String::from_utf8_lossy(&out.stdout);
@@ -1308,16 +1342,28 @@ fn parse_cloudflare_trace(raw: &str) -> (Option<String>, Option<String>, Option<
 /// Probes real end-to-end HTTPS connectivity, latency, and exit IP/country
 /// through the currently active system route / TUN tunnel via Cloudflare trace.
 pub fn probe_exit_connectivity() -> ExitProbeResult {
-    let output = hidden_command("curl.exe")
-        .args([
-            "-fsSL",
-            "--max-time",
-            "6",
-            "-w",
-            "\nNETD_TIME=%{time_total}\n",
-            "https://cloudflare.com/cdn-cgi/trace",
-        ])
-        .output();
+    probe_exit_connectivity_with_proxy(None)
+}
+
+pub fn probe_exit_connectivity_with_proxy(proxy: Option<&str>) -> ExitProbeResult {
+    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let mut cmd = hidden_command(curl);
+    cmd.args([
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--max-time",
+        "6",
+        "-w",
+        "\nNETD_TIME=%{time_total}\n",
+    ]);
+    if let Some(p) = proxy {
+        cmd.args(["-x", p]);
+    }
+    cmd.args(["--", "https://cloudflare.com/cdn-cgi/trace"]);
+    let output = cmd.output();
     match output {
         Ok(out) if out.status.success() => {
             let text = String::from_utf8_lossy(&out.stdout);

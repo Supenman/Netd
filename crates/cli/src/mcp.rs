@@ -1,16 +1,56 @@
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 
-use netd_protocol::{Command, PIPE_PATH, Request, request};
+use netd_protocol::{Command, PIPE_PATH, Request, Response, request};
 use serde_json::{Value, json};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
+const MAX_MCP_LINE_BYTES: usize = 64 * 1024;
+
+fn read_bounded_stdin_line() -> io::Result<Option<String>> {
+    let stdin = io::stdin();
+    let mut handle = stdin.lock();
+    let mut buf = Vec::new();
+    let n = handle
+        .by_ref()
+        .take((MAX_MCP_LINE_BYTES + 1) as u64)
+        .read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > MAX_MCP_LINE_BYTES {
+        let mut discard = Vec::new();
+        let _ = handle.read_until(b'\n', &mut discard);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "MCP JSON-RPC message exceeds 64 KiB limit",
+        ));
+    }
+    let line = String::from_utf8(buf)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(Some(line))
+}
 
 pub async fn serve_stdio() -> io::Result<()> {
-    let stdin = io::stdin();
     let mut stdout = io::stdout();
 
-    for line in stdin.lock().lines() {
-        let line = line?;
+    loop {
+        let next = tokio::task::spawn_blocking(read_bounded_stdin_line)
+            .await
+            .map_err(io::Error::other)?;
+        let line = match next {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("parse error: {error}") }
+                });
+                write_json_line(&mut stdout, &err)?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -41,16 +81,33 @@ fn write_json_line(stdout: &mut io::Stdout, value: &Value) -> io::Result<()> {
 }
 
 async fn handle_message(msg: &Value) -> Option<Value> {
-    let method = msg.get("method").and_then(Value::as_str)?;
-    let id = msg.get("id").cloned();
+    let Some(obj) = msg.as_object() else {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": -32600, "message": "invalid request: expected JSON object" }
+        }));
+    };
+    let id = obj.get("id").cloned();
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        return id.map(|req_id| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": { "code": -32600, "message": "invalid request: missing method" }
+            })
+        });
+    };
 
     // JSON-RPC notifications have no id and expect no response.
-    if id.is_none() {
-        return None;
-    }
-    let id = id.unwrap();
+    let id = id?;
 
     let response = match method {
+        "ping" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
+        }),
         "initialize" => json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -85,7 +142,7 @@ async fn handle_message(msg: &Value) -> Option<Value> {
                     },
                     {
                         "name": "netd_logs",
-                        "description": "Read-only recent warning/error log entries from NetdService (sanitized, max 100 entries).",
+                        "description": "Read-only recent warning/error log entries from NetdService (max 100 entries).",
                         "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
                     }
                 ]
@@ -107,6 +164,7 @@ async fn handle_message(msg: &Value) -> Option<Value> {
             match cmd {
                 Some(command) => match request(PIPE_PATH, &Request { command }).await {
                     Ok(resp) => {
+                        let is_err = matches!(resp, Response::Error { .. });
                         let text = serde_json::to_string_pretty(&resp)
                             .unwrap_or_else(|_| "{}".to_owned());
                         json!({
@@ -114,7 +172,7 @@ async fn handle_message(msg: &Value) -> Option<Value> {
                             "id": id,
                             "result": {
                                 "content": [{ "type": "text", "text": text }],
-                                "isError": false
+                                "isError": is_err
                             }
                         })
                     }
@@ -166,6 +224,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unknown["error"]["code"], -32602);
+
+        let ping = handle_message(&json!({"jsonrpc": "2.0", "id": 4, "method": "ping"}))
+            .await
+            .unwrap();
+        assert_eq!(ping["result"], json!({}));
+
+        let invalid = handle_message(&json!({"jsonrpc": "2.0", "id": 5}))
+            .await
+            .unwrap();
+        assert_eq!(invalid["error"]["code"], -32600);
 
         // Notifications must not emit a response.
         assert!(
