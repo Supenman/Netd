@@ -14,7 +14,11 @@ use serde_json::json;
 use tokio::net::TcpStream;
 
 pub use parser::{NodeKind, NodeProfile, parse_node_uri, parse_subscription_text, parse_subscription_with_report};
-pub use routing::{GroupAction, RouteGroup, RouteTestResult, default_route_groups, test_route_target};
+pub use routing::{
+    DEV_NET_CIDRS, DEV_NET_DOMAINS, GroupAction, RouteGroup, RouteTestResult, RuleShadowWarning,
+    default_route_groups, detect_rule_shadows, group_probe_url, pick_fastest_xray_node,
+    test_route_target,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 pub struct SubscriptionTraffic {
@@ -84,10 +88,18 @@ pub struct RoutingPreferences {
     pub takeover_mode: String,
     #[serde(default = "default_route_groups")]
     pub route_groups: Vec<RouteGroup>,
+    #[serde(default)]
+    pub node_latencies: std::collections::HashMap<String, u64>,
+    #[serde(default = "default_mcp_policy")]
+    pub mcp_write_policy: String,
 }
 
 const fn default_true() -> bool {
     true
+}
+
+fn default_mcp_policy() -> String {
+    "deny".to_owned()
 }
 
 impl Default for RoutingPreferences {
@@ -116,6 +128,8 @@ impl Default for RoutingPreferences {
             routing_mode: "rule".to_owned(),
             takeover_mode: "tun".to_owned(),
             route_groups: default_route_groups(),
+            node_latencies: std::collections::HashMap::new(),
+            mcp_write_policy: default_mcp_policy(),
         }
     }
 }
@@ -162,6 +176,7 @@ pub struct RenderOptions {
     pub bypass_apps: Vec<String>,
     pub bypass_cidrs: Vec<String>,
     pub route_groups: Vec<RouteGroup>,
+    pub node_latencies: std::collections::HashMap<String, u64>,
 }
 
 impl Default for RenderOptions {
@@ -186,6 +201,7 @@ impl Default for RenderOptions {
             bypass_apps: Vec::new(),
             bypass_cidrs: Vec::new(),
             route_groups: Vec::new(),
+            node_latencies: std::collections::HashMap::new(),
         }
     }
 }
@@ -1135,31 +1151,45 @@ fn build_xray_config_with_nodes(
         if !g.enabled || (g.domains.is_empty() && g.ips.is_empty()) {
             continue;
         }
+        let mut resolve_node_tag = |target: &NodeProfile, exit_lock: bool| -> String {
+            if target.id == node.id {
+                return "proxy".to_owned();
+            }
+            let tag = format!("node-{}", sanitize_outbound_tag(&target.id));
+            if emitted_tags.contains(&tag) {
+                tag
+            } else if let Some(ob) = build_node_outbound(target, &tag) {
+                emitted_tags.insert(tag.clone());
+                outbounds.push(ob);
+                for ip in resolve_host_bypass_ips(&target.host, target.port) {
+                    if !bypass_ips.contains(&ip) {
+                        bypass_ips.push(ip);
+                    }
+                }
+                tag
+            } else if exit_lock {
+                "block".to_owned()
+            } else {
+                "proxy".to_owned()
+            }
+        };
+
         let outbound_tag = match &g.action {
             GroupAction::DefaultProxy => "proxy".to_owned(),
             GroupAction::Direct => "direct".to_owned(),
             GroupAction::Block => "block".to_owned(),
+            GroupAction::AutoFastest => {
+                if let Some(fastest) = pick_fastest_xray_node(all_nodes, &opts.node_latencies) {
+                    resolve_node_tag(fastest, g.exit_lock)
+                } else {
+                    "proxy".to_owned()
+                }
+            }
             GroupAction::Node(nid) => {
                 if nid == &node.id {
                     "proxy".to_owned()
                 } else if let Some(target) = all_nodes.iter().find(|n| n.id == *nid) {
-                    let tag = format!("node-{}", sanitize_outbound_tag(nid));
-                    if emitted_tags.contains(&tag) {
-                        tag
-                    } else if let Some(ob) = build_node_outbound(target, &tag) {
-                        emitted_tags.insert(tag.clone());
-                        outbounds.push(ob);
-                        for ip in resolve_host_bypass_ips(&target.host, target.port) {
-                            if !bypass_ips.contains(&ip) {
-                                bypass_ips.push(ip);
-                            }
-                        }
-                        tag
-                    } else if g.exit_lock {
-                        "block".to_owned()
-                    } else {
-                        "proxy".to_owned()
-                    }
+                    resolve_node_tag(target, g.exit_lock)
                 } else if g.exit_lock {
                     "block".to_owned()
                 } else {
@@ -1204,7 +1234,7 @@ fn build_xray_config_with_nodes(
             "outboundTag": "direct"
         }));
     } else {
-        // 1. User custom rules take highest precedence (can override groups, AdBlock, and private CIDRs).
+        // 1. User custom rules take highest precedence (can override groups, AdBlock, and DevNet).
         if !opts.block_ips.is_empty() {
             rules.push(json!({
                 "type": "field",
@@ -1250,7 +1280,7 @@ fn build_xray_config_with_nodes(
         // 2. Purpose-based Route Groups (evaluated top-to-bottom).
         rules.extend(group_rules);
 
-        // 3. Built-in AdBlock and private/LAN bypass.
+        // 3. Built-in AdBlock and private/LAN/Developer Network bypass (even in Global mode).
         if opts.block_ads {
             rules.push(json!({
                 "type": "field",
@@ -1258,11 +1288,24 @@ fn build_xray_config_with_nodes(
                 "outboundTag": "block"
             }));
         }
-        rules.push(json!({
-            "type": "field",
-            "ip": ["geoip:private"],
-            "outboundTag": "direct"
-        }));
+        if opts.auto_bypass_lan {
+            rules.push(json!({
+                "type": "field",
+                "domain": DEV_NET_DOMAINS,
+                "outboundTag": "direct"
+            }));
+            rules.push(json!({
+                "type": "field",
+                "ip": DEV_NET_CIDRS,
+                "outboundTag": "direct"
+            }));
+        } else {
+            rules.push(json!({
+                "type": "field",
+                "ip": ["geoip:private"],
+                "outboundTag": "direct"
+            }));
+        }
 
         if opts.route_mode == RouteMode::BypassCn {
             rules.push(json!({
@@ -1583,6 +1626,47 @@ fn parse_cloudflare_trace(raw: &str) -> (Option<String>, Option<String>, Option<
         }
     }
     (ip, country, latency_ms)
+}
+
+/// Measures real end-to-end HTTPS round-trip latency (ms) against `url` (defaulting to
+/// `generate_204`) through an optional local HTTP/SOCKS proxy. Unlike raw TCP ping, this
+/// validates proxy credentials, TLS handshakes, UDP protocols (Hysteria2/WireGuard), and
+/// target-site reachability (e.g. AI / streaming endpoints).
+pub fn probe_proxy_http_latency_ms(proxy: Option<&str>, url: &str) -> Option<u64> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return None;
+    }
+    let sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let mut cmd = hidden_command(curl);
+    cmd.args([
+        "-sS",
+        "-L",
+        "--max-time",
+        "6",
+        "-o",
+        sink,
+        "-w",
+        "%{http_code} %{time_total}",
+    ]);
+    if let Some(p) = proxy {
+        cmd.args(["-x", p]);
+    }
+    cmd.args(["--", trimmed]);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut parts = text.split_whitespace();
+    let code: u16 = parts.next()?.parse().ok()?;
+    let secs: f64 = parts.next()?.parse().ok()?;
+    if (200..400).contains(&code) && secs.is_finite() && secs >= 0.0 {
+        Some((secs * 1000.0).round() as u64)
+    } else {
+        None
+    }
 }
 
 /// Probes real end-to-end HTTPS connectivity, latency, and exit IP/country
@@ -2213,6 +2297,59 @@ Surge-SS = ss, jp.surge.example, 8388, encrypt-method=chacha20-ietf-poly1305, pa
         assert_eq!(drules[0]["outboundTag"], expected_tag);
         assert_eq!(drules[1]["outboundTag"], "block");
         assert_eq!(drules[2]["outboundTag"], "direct");
+    }
+
+    #[test]
+    fn emits_devnet_rules_in_global_mode_auto_fastest_and_hy2_acl() {
+        let slow = parse_node_uri(
+            "vless://11111111-2222-3333-4444-555555555555@203.0.113.10:443?type=tcp&security=tls#Slow",
+        )
+        .unwrap();
+        let fast = parse_node_uri(
+            "trojan://pass@203.0.113.30:443?sni=fast.example.com#Fast",
+        )
+        .unwrap();
+        let mut opts = RenderOptions::default();
+        opts.route_mode = RouteMode::Global;
+        opts.auto_bypass_lan = true;
+        opts.node_latencies.insert(slow.id.clone(), 180);
+        opts.node_latencies.insert(fast.id.clone(), 28);
+        opts.route_groups = vec![RouteGroup {
+            id: "dev".to_owned(),
+            name: "Dev".to_owned(),
+            enabled: true,
+            domains: vec!["domain:github.com".to_owned()],
+            ips: vec![],
+            action: GroupAction::AutoFastest,
+            exit_lock: false,
+        }];
+        let rendered = render_node_configs_with_nodes(&slow, &[slow.clone(), fast.clone()], &opts).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&rendered.xray_json.unwrap()).unwrap();
+        let rules = v["routing"]["rules"].as_array().unwrap();
+        let fast_tag = format!("node-{}", sanitize_outbound_tag(&fast.id));
+        assert!(rules
+            .iter()
+            .any(|r| r["domain"] == json!(["domain:github.com"]) && r["outboundTag"] == fast_tag));
+        assert!(rules
+            .iter()
+            .any(|r| r["domain"] == json!(DEV_NET_DOMAINS) && r["outboundTag"] == "direct"));
+        assert!(rules
+            .iter()
+            .any(|r| r["ip"] == json!(DEV_NET_CIDRS) && r["outboundTag"] == "direct"));
+
+        // Hysteria2 emits inline ACL rules for block/direct/BypassCn
+        let hy = parse_node_uri("hy2://pw@203.0.113.50:443/?sni=hy.example.com#HY").unwrap();
+        let mut hy_opts = RenderOptions::default();
+        hy_opts.route_mode = RouteMode::BypassCn;
+        hy_opts.block_domains = vec!["domain:ads.example.com".to_owned()];
+        hy_opts.direct_domains = vec!["full:intra.corp".to_owned()];
+        let hy_rendered = render_node_configs_with_nodes(&hy, &[hy.clone()], &hy_opts).unwrap();
+        let hv: serde_json::Value = serde_json::from_str(&hy_rendered.xray_json.unwrap()).unwrap();
+        let acl = hv["acl"]["inline"].as_array().unwrap();
+        assert!(acl.iter().any(|x| x == "reject(suffix:ads.example.com)"));
+        assert!(acl.iter().any(|x| x == "direct(intra.corp)"));
+        assert!(acl.iter().any(|x| x == "direct(100.64.0.0/10)"));
+        assert!(acl.iter().any(|x| x == "direct(suffix:cn)"));
     }
 }
 

@@ -218,6 +218,20 @@ async fn test_route(target: String) -> Result<RouteTestResult, String> {
 }
 
 #[tauri::command]
+async fn get_rule_shadows() -> Result<Vec<netd_profiles::RuleShadowWarning>, String> {
+    tokio::task::spawn_blocking(backend::rule_shadows_sync)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn probe_group_latency(group_id: String) -> Result<Option<u64>, String> {
+    tokio::task::spawn_blocking(move || backend::probe_group_latency_sync(group_id))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn switch_node(id: String, routing: RoutingPreferences) -> Result<ProfileStore, String> {
     backend::switch_node_now(id, routing).await
 }
@@ -655,6 +669,8 @@ fn main() {
             apply_routing,
             save_routing,
             test_route,
+            get_rule_shadows,
+            probe_group_latency,
             switch_node,
             ping_node,
             ping_all_nodes,

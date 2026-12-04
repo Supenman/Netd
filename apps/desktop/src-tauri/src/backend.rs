@@ -247,6 +247,7 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
         bypass_apps: routing.bypass_apps,
         bypass_cidrs: routing.bypass_cidrs,
         route_groups: routing.route_groups,
+        node_latencies: routing.node_latencies,
         ..RenderOptions::default()
     };
     let rendered = render_node_configs_with_nodes(&node, &store.nodes, &opts)
@@ -395,11 +396,38 @@ pub fn remove_subscription(id: String) -> Result<ProfileStore, String> {
 }
 
 pub async fn ping_all(nodes: Vec<NodeProfile>) -> Vec<PingResult> {
-    ping_all_nodes(&nodes, Duration::from_secs(3)).await
+    let results = ping_all_nodes(&nodes, Duration::from_secs(3)).await;
+    if let Ok(path) = default_store_path() {
+        if let Ok(mut store) = ProfileStore::load(&path) {
+            for r in &results {
+                if let Some(ms) = r.latency_ms {
+                    store.routing.node_latencies.insert(r.id.clone(), ms);
+                } else {
+                    store.routing.node_latencies.remove(&r.id);
+                }
+            }
+            let _ = store.save(&path);
+        }
+    }
+    results
 }
 
 pub async fn ping_one(host: String, port: u16) -> Option<u64> {
     tcp_ping_ms(&host, port, Duration::from_secs(3)).await.ok()
+}
+
+pub fn rule_shadows_sync() -> Result<Vec<netd_profiles::RuleShadowWarning>, String> {
+    let store = load_profiles()?;
+    Ok(netd_profiles::detect_rule_shadows(
+        &store.routing,
+        &store.nodes,
+    ))
+}
+
+pub fn probe_group_latency_sync(group_id: String) -> Option<u64> {
+    let proxy = active_http_proxy();
+    let url = netd_profiles::group_probe_url(&group_id);
+    netd_profiles::probe_proxy_http_latency_ms(proxy.as_deref(), url)
 }
 
 pub fn probe_exit_sync() -> ExitProbeResult {
@@ -754,6 +782,7 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         bypass_apps: routing.bypass_apps.clone(),
         bypass_cidrs: routing.bypass_cidrs.clone(),
         route_groups: routing.route_groups.clone(),
+        node_latencies: routing.node_latencies.clone(),
         xray_config_path: cfg_path.to_string_lossy().into_owned(),
         ..RenderOptions::default()
     };

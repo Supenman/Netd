@@ -265,7 +265,14 @@ impl Control {
         self.network
             .configure_addresses(&mut self.journal, &interface)?;
         let device = self.network.open_device(&interface)?;
-        self.tunnel = Some(Tunnel::start(device, config, interface.clone(), bypass)?);
+        let underlay_if_index = self.network.underlay_interface_index(Some(&interface)).ok();
+        self.tunnel = Some(Tunnel::start(
+            device,
+            config,
+            interface.clone(),
+            bypass,
+            underlay_if_index,
+        )?);
         wait_for_addresses(&self.network, &interface).await?;
         let tunnel = self.tunnel.as_mut().unwrap();
         if tunnel.failed() {
@@ -437,10 +444,17 @@ mod tests {
             json!({"phase": "preparing", "changes": changes}).to_string(),
         )
         .unwrap();
-        let Err(error) = Control::open(&path).await else {
-            panic!("startup must not report readiness after incomplete recovery");
-        };
-        assert!(error.to_string().contains("recovery pending"));
+        let control = Control::open(&path)
+            .await
+            .expect("startup must keep IPC online so user/CLI can recover pending entries");
+        let diag = control.diagnostics();
+        assert_eq!(diag.phase, Phase::Restoring);
+        assert!(
+            diag.last_error
+                .as_deref()
+                .is_some_and(|m| m.contains("recovery pending"))
+        );
+        assert_eq!(diag.pending_journal_changes, 1);
         assert_eq!(Journal::open(&path).unwrap().phase(), Phase::Restoring);
         let pending: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(pending["changes"], changes);

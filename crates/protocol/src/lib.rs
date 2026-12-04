@@ -120,6 +120,12 @@ pub struct ConnectionEntry {
     pub active: bool,
     pub tx_bytes: u64,
     pub rx_bytes: u64,
+    #[serde(default)]
+    pub process_name: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub route: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]

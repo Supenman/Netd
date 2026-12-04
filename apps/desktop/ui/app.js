@@ -545,7 +545,7 @@
       let rows = [...state.conns].reverse().filter((c) => {
         if (state.onlyActiveConns && !c.active) return false;
         if (state.actProtoFilter !== "all" && c.protocol.toLowerCase() !== state.actProtoFilter) return false;
-        if (q && !`${c.protocol} ${c.destination}`.toLowerCase().includes(q)) return false;
+        if (q && !`${c.protocol} ${c.destination} ${c.process_name || ""} ${c.host || ""} ${c.route || ""}`.toLowerCase().includes(q)) return false;
         return true;
       });
       if (state.sortConnsTraffic) rows.sort((a, b) => (b.rx_bytes + b.tx_bytes) - (a.rx_bytes + a.tx_bytes));
@@ -554,13 +554,21 @@
         return;
       }
       box.innerHTML = rows.slice(0, 80).map((c) => {
-        const hostOnly = String(c.destination || "").replace(/:\d+$/, "");
+        const ipOnly = String(c.destination || "").replace(/:\d+$/, "");
+        const ruleTarget = c.host || ipOnly;
+        const procBadge = c.process_name ? `<span class="conn-proc" title="${escapeHtml(c.process_name)}">${escapeHtml(c.process_name)}</span>` : "";
+        const routeBadge = c.route === "direct-app" ? `<span class="tag-direct">应用直连</span>` : "";
+        const destHtml = c.host
+          ? `<span class="conn-dest mono">${escapeHtml(c.host)}<span class="conn-host-sub">${escapeHtml(c.destination)}</span></span>`
+          : `<span class="conn-dest mono">${escapeHtml(c.destination)}</span>`;
         return `<div class="conn-row">
-          <span class="conn-dest mono">${escapeHtml(c.destination)}</span>
+          ${procBadge}
+          ${destHtml}
+          ${routeBadge}
           <span class="conn-acts">
-            <button class="conn-act-btn" data-qrule="proxy" data-host="${escapeHtml(hostOnly)}">代理</button>
-            <button class="conn-act-btn" data-qrule="direct" data-host="${escapeHtml(hostOnly)}">直连</button>
-            <button class="conn-act-btn blk" data-qrule="block" data-host="${escapeHtml(hostOnly)}">拦截</button>
+            <button class="conn-act-btn" data-qrule="proxy" data-host="${escapeHtml(ruleTarget)}">代理</button>
+            <button class="conn-act-btn" data-qrule="direct" data-host="${escapeHtml(ruleTarget)}">直连</button>
+            <button class="conn-act-btn blk" data-qrule="block" data-host="${escapeHtml(ruleTarget)}">拦截</button>
           </span>
           <span class="${c.active ? "tag-proxy" : "tag-direct"}">${c.active ? "活跃" : "已关闭"}</span>
           <span class="conn-proto">${escapeHtml(c.protocol.toUpperCase())}</span>
@@ -1603,11 +1611,13 @@
     } catch (e) { toast(String(e), true); }
   });
 
-  // Wave 4: Purpose-based Route Groups & Route Hit Tester
+  // Wave 4 + P1: Purpose-based Route Groups, AutoFastest, HTTP 204 Group Probe & Rule Shadows
   let editingGroupId = null;
+  const groupProbeLatency = {};
 
   function groupActionToKey(action) {
     if (!action || typeof action !== "object") return "default_proxy";
+    if (action.kind === "auto_fastest") return "auto_fastest";
     if (action.kind === "node" && action.value) return `node:${action.value}`;
     if (action.kind === "direct") return "direct";
     if (action.kind === "block") return "block";
@@ -1615,15 +1625,35 @@
   }
 
   function keyToGroupAction(key) {
+    if (key === "auto_fastest") return { kind: "auto_fastest" };
     if (key === "direct") return { kind: "direct" };
     if (key === "block") return { kind: "block" };
     if (key && key.startsWith("node:")) return { kind: "node", value: key.slice(5) };
     return { kind: "default_proxy" };
   }
 
+  async function refreshRuleShadows() {
+    const banner = $("rule-shadow-banner");
+    if (!banner || !invoke) return;
+    try {
+      const list = await invoke("get_rule_shadows");
+      if (!Array.isArray(list) || !list.length) {
+        banner.classList.add("hidden");
+        banner.innerHTML = "";
+        return;
+      }
+      banner.innerHTML = list.slice(0, 6).map((w) => {
+        const isErr = w.severity === "error";
+        return `<div class="shadow-item${isErr ? " err" : ""}"><span>${isErr ? "⛔" : "⚠️"}</span><span>${escapeHtml(w.message)}</span></div>`;
+      }).join("");
+      banner.classList.remove("hidden");
+    } catch {}
+  }
+
   function renderRouteGroups() {
     const box = $("route-groups-list");
     if (!box) return;
+    refreshRuleShadows();
     const groups = state.store.routing?.route_groups || [];
     const nodes = state.store.nodes || [];
     if (!groups.length) {
@@ -1635,8 +1665,17 @@
       const domains = Array.isArray(g.domains) ? g.domains : [];
       const ips = Array.isArray(g.ips) ? g.ips : [];
       const preview = [...domains, ...ips].slice(0, 4).join(", ") + (domains.length + ips.length > 4 ? " …" : "");
+      const lat = groupProbeLatency[g.id];
+      const latHtml = lat === "loading"
+        ? `<span class="rg-latency mono">测速中…</span>`
+        : typeof lat === "number"
+          ? `<span class="rg-latency mono">${lat} ms</span>`
+          : lat === "fail"
+            ? `<span class="chip-warn">不可达</span>`
+            : "";
       const optsHtml = [
         `<option value="default_proxy"${curKey === "default_proxy" ? " selected" : ""}>跟随主节点</option>`,
+        `<option value="auto_fastest"${curKey === "auto_fastest" ? " selected" : ""}>⚡ 自动最快节点</option>`,
         `<option value="direct"${curKey === "direct" ? " selected" : ""}>直连（Direct）</option>`,
         `<option value="block"${curKey === "block" ? " selected" : ""}>拦截（Block）</option>`,
         ...nodes.map((n) => {
@@ -1658,10 +1697,11 @@
             <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
           </button>
           <div class="rg-info">
-            <div class="rg-title">${escapeHtml(g.name)} <span class="rg-count">${domains.length + ips.length} 条</span></div>
+            <div class="rg-title">${escapeHtml(g.name)} <span class="rg-count">${domains.length + ips.length} 条</span> ${latHtml}</div>
             <div class="rg-preview mono" title="${escapeHtml([...domains, ...ips].join(", "))}">${escapeHtml(preview || "暂无规则")}</div>
           </div>
           <select class="rg-select" data-rgaction="${escapeHtml(g.id)}">${optsHtml}</select>
+          <button class="btn-soft sm" data-rgprobe="${escapeHtml(g.id)}" title="通过当前代理实测该路由组目标站点真实 HTTPS 延迟">测速</button>
           <button class="rg-lock-btn${g.exit_lock ? " active" : ""}" data-rglock="${escapeHtml(g.id)}" title="出口锁：直连模式不降级，指定节点不可用时自动阻断防泄漏">🔒 出口锁</button>
           <button class="btn-soft sm" data-rgedit="${escapeHtml(g.id)}">编辑</button>
           <button class="btn-soft sm" data-rgdel="${escapeHtml(g.id)}" title="删除此路由组">✕</button>
@@ -1680,6 +1720,19 @@
       const res = mutator(next);
       doApplyRouting({ route_groups: Array.isArray(res) ? res : next });
     };
+
+    box.querySelectorAll("[data-rgprobe]").forEach((btn) => btn.addEventListener("click", async () => {
+      const id = btn.dataset.rgprobe;
+      groupProbeLatency[id] = "loading";
+      renderRouteGroups();
+      try {
+        const ms = await invoke("probe_group_latency", { groupId: id });
+        groupProbeLatency[id] = typeof ms === "number" ? ms : "fail";
+      } catch {
+        groupProbeLatency[id] = "fail";
+      }
+      renderRouteGroups();
+    }));
 
     box.querySelectorAll("[data-rgtoggle]").forEach((btn) => btn.addEventListener("click", () => {
       const id = btn.dataset.rgtoggle;

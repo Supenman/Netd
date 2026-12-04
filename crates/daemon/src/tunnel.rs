@@ -114,7 +114,7 @@ impl Config {
         Ok(())
     }
 
-    fn forwarder_config(&self) -> ForwarderConfig {
+    fn forwarder_config(&self, underlay_if_index: Option<u32>) -> ForwarderConfig {
         ForwarderConfig {
             upstream: self.upstream,
             dns_server: self.dns_server,
@@ -123,6 +123,8 @@ impl Config {
                 .as_ref()
                 .zip(self.password.as_ref())
                 .map(|(user, pass)| (user.clone(), pass.clone())),
+            bypass_apps: self.dns_bypass_apps.clone(),
+            underlay_if_index,
         }
     }
 
@@ -289,10 +291,11 @@ impl Tunnel {
         config: &Config,
         interface: String,
         targets: Vec<BypassTarget>,
+        underlay_if_index: Option<u32>,
     ) -> io::Result<Self> {
         let (device, mtu, device_released) = device;
         let monitor = RouteMonitor::new()?;
-        let forwarder = start_forwarder(device, mtu, &config.forwarder_config())?;
+        let forwarder = start_forwarder(device, mtu, &config.forwarder_config(underlay_if_index))?;
         Ok(Self {
             interface,
             targets,

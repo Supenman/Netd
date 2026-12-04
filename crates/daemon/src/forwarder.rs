@@ -28,6 +28,8 @@ pub struct ForwarderConfig {
     pub upstream: SocketAddr,
     pub dns_server: IpAddr,
     pub credentials: Option<(String, String)>,
+    pub bypass_apps: Vec<String>,
+    pub underlay_if_index: Option<u32>,
 }
 
 impl ForwarderConfig {
@@ -35,6 +37,14 @@ impl ForwarderConfig {
         self.credentials
             .as_ref()
             .map(|(user, pass)| (user.as_str(), pass.as_str()))
+    }
+
+    fn is_bypass_app(&self, path: &str) -> bool {
+        let norm = path.trim().replace('/', "\\");
+        self.bypass_apps.iter().any(|entry| {
+            let e = entry.trim().replace('/', "\\");
+            !e.is_empty() && e.eq_ignore_ascii_case(&norm)
+        })
     }
 }
 
@@ -80,7 +90,13 @@ impl ForwarderStats {
             .unwrap_or_default()
     }
 
-    fn open_connection(&self, protocol: &str, destination: SocketAddr) -> u64 {
+    fn open_connection(
+        &self,
+        protocol: &str,
+        destination: SocketAddr,
+        process_name: Option<String>,
+        route: Option<String>,
+    ) -> u64 {
         let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed) + 1;
         if let Ok(mut q) = self.connections.lock() {
             if q.len() >= MAX_TRACKED_CONNECTIONS {
@@ -93,9 +109,22 @@ impl ForwarderStats {
                 active: true,
                 tx_bytes: 0,
                 rx_bytes: 0,
+                process_name,
+                host: None,
+                route,
             });
         }
         id
+    }
+
+    fn set_conn_host(&self, id: u64, host: String) {
+        if let Ok(mut q) = self.connections.lock() {
+            if let Some(entry) = q.iter_mut().rev().find(|e| e.id == id) {
+                if entry.host.is_none() {
+                    entry.host = Some(host);
+                }
+            }
+        }
     }
 
     fn record_conn_tx(&self, id: u64, bytes: u64) {
@@ -299,7 +328,7 @@ async fn run_loop(
             }
             Some(_) = sessions.join_next(), if !sessions.is_empty() => {}
             accepted = tcp_listener.next() => {
-                let Some((stream, _local_addr, remote_addr)) = accepted else {
+                let Some((stream, local_addr, remote_addr)) = accepted else {
                     break Ok(());
                 };
                 if sessions.len() >= MAX_SESSIONS {
@@ -310,7 +339,7 @@ async fn run_loop(
                 let st = stats.clone();
                 sessions.spawn(async move {
                     let _guard = SessionGuard::enter(st.clone());
-                    if let Err(error) = handle_tcp(stream, remote_addr, cfg, st).await {
+                    if let Err(error) = handle_tcp(stream, local_addr, remote_addr, cfg, st).await {
                         log::debug!("TCP session closed: {error}");
                     }
                 });
@@ -344,22 +373,142 @@ impl Drop for ConnCloseGuard {
 
 async fn handle_tcp(
     local: TcpStream,
+    local_addr: SocketAddr,
     target: SocketAddr,
     config: Arc<ForwarderConfig>,
     stats: Arc<ForwarderStats>,
 ) -> io::Result<()> {
-    let conn_id = stats.open_connection("tcp", target);
+    let owner = netd_netctl::lookup_tcp_owner(local_addr, target);
+    let bypass_direct = owner
+        .as_ref()
+        .is_some_and(|p| config.is_bypass_app(&p.path))
+        && config.underlay_if_index.is_some();
+    let route_label = if bypass_direct {
+        Some("direct-app".to_owned())
+    } else {
+        Some("proxy".to_owned())
+    };
+    let conn_id = stats.open_connection(
+        "tcp",
+        target,
+        owner.as_ref().map(|p| p.name.clone()),
+        route_label,
+    );
     let _conn_guard = ConnCloseGuard {
         stats: stats.clone(),
         conn_id,
     };
-    let remote = tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        socks5::connect(config.upstream, config.auth(), target),
-    )
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 TCP connect timed out"))??;
+    let remote = if bypass_direct {
+        let if_idx = config.underlay_if_index.unwrap();
+        let std_stream = tokio::task::spawn_blocking(move || {
+            netd_netctl::connect_direct_on_interface(target, if_idx, CONNECT_TIMEOUT)
+        })
+        .await
+        .map_err(io::Error::other)??;
+        tokio::net::TcpStream::from_std(std_stream)?
+    } else {
+        tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            socks5::connect(config.upstream, config.auth(), target),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 TCP connect timed out"))??
+    };
     pump_bidirectional_tracked(local, remote, stats, Some(conn_id)).await
+}
+
+/// Extracts the destination hostname from a TLS ClientHello SNI extension or an
+/// HTTP/1.x `Host:` header for connection observability (non-destructive).
+pub fn sniff_client_host(buf: &[u8]) -> Option<String> {
+    if let Some(sni) = parse_tls_sni(buf) {
+        return Some(sni);
+    }
+    parse_http_host(buf)
+}
+
+fn parse_tls_sni(buf: &[u8]) -> Option<String> {
+    // TLS record header: 0x16 (Handshake), 2-byte version, 2-byte length
+    if buf.len() < 43 || buf[0] != 0x16 {
+        return None;
+    }
+    let rec_len = usize::from(u16::from_be_bytes([buf[3], buf[4]]));
+    let body = buf.get(5..5 + rec_len.min(buf.len() - 5))?;
+    // Handshake: 0x01 (ClientHello), 3-byte length, 2-byte version, 32-byte random
+    if body.len() < 39 || body[0] != 0x01 {
+        return None;
+    }
+    let mut pos = 38;
+    // Session ID
+    let sid_len = usize::from(*body.get(pos)?);
+    pos = pos.checked_add(1 + sid_len)?;
+    // Cipher suites
+    let cs_len = usize::from(u16::from_be_bytes([*body.get(pos)?, *body.get(pos + 1)?]));
+    pos = pos.checked_add(2 + cs_len)?;
+    // Compression methods
+    let cm_len = usize::from(*body.get(pos)?);
+    pos = pos.checked_add(1 + cm_len)?;
+    // Extensions length
+    let ext_total = usize::from(u16::from_be_bytes([*body.get(pos)?, *body.get(pos + 1)?]));
+    pos += 2;
+    let ext_end = pos.saturating_add(ext_total).min(body.len());
+    while pos + 4 <= ext_end {
+        let ext_type = u16::from_be_bytes([body[pos], body[pos + 1]]);
+        let ext_len = usize::from(u16::from_be_bytes([body[pos + 2], body[pos + 3]]));
+        pos += 4;
+        if pos + ext_len > ext_end {
+            break;
+        }
+        if ext_type == 0x0000 && ext_len >= 5 {
+            // server_name_list: 2-byte list len, 1-byte name_type (0=host_name), 2-byte host len
+            let mut epos = pos + 2;
+            let eend = pos + ext_len;
+            while epos + 3 <= eend {
+                let name_type = body[epos];
+                let name_len = usize::from(u16::from_be_bytes([body[epos + 1], body[epos + 2]]));
+                epos += 3;
+                if epos + name_len > eend {
+                    break;
+                }
+                if name_type == 0 && name_len > 0 && name_len <= 253 {
+                    if let Ok(host) = std::str::from_utf8(&body[epos..epos + name_len]) {
+                        if host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') {
+                            return Some(host.to_ascii_lowercase());
+                        }
+                    }
+                }
+                epos += name_len;
+            }
+        }
+        pos += ext_len;
+    }
+    None
+}
+
+fn parse_http_host(buf: &[u8]) -> Option<String> {
+    let head_len = buf.len().min(1024);
+    let head = std::str::from_utf8(&buf[..head_len]).ok()?;
+    let first_line = head.lines().next()?;
+    let looks_http = ["GET ", "POST ", "PUT ", "DELETE ", "HEAD ", "OPTIONS ", "PATCH ", "CONNECT "]
+        .iter()
+        .any(|m| first_line.starts_with(m));
+    if !looks_http {
+        return None;
+    }
+    for line in head.lines().skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("host") {
+                let raw = v.trim();
+                let host = raw.split(':').next().unwrap_or(raw).trim();
+                if !host.is_empty() && host.len() <= 253 {
+                    return Some(host.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -389,11 +538,18 @@ where
     let tx_stats = stats.clone();
     let client_to_remote = async move {
         let mut buf = vec![0u8; 16 * 1024];
+        let mut sniffed = false;
         loop {
             let n = local_rx.read(&mut buf).await?;
             if n == 0 {
                 let _ = tokio::time::timeout(Duration::from_secs(2), remote_tx.shutdown()).await;
                 return Ok::<(), io::Error>(());
+            }
+            if !sniffed {
+                sniffed = true;
+                if let (Some(id), Some(host)) = (conn_id, sniff_client_host(&buf[..n])) {
+                    tx_stats.set_conn_host(id, host);
+                }
             }
             remote_tx.write_all(&buf[..n]).await?;
             match conn_id {
@@ -671,5 +827,46 @@ mod tests {
         let snap = stats.snapshot();
         assert_eq!(snap.tx_bytes, 16);
         assert_eq!(snap.rx_bytes, 16);
+    }
+
+    #[test]
+    fn sniffs_http_host_and_tls_sni_from_initial_packet() {
+        let http = b"GET / HTTP/1.1\r\nHost: API.OpenAI.com:443\r\nUser-Agent: test\r\n\r\n";
+        assert_eq!(sniff_client_host(http).as_deref(), Some("api.openai.com"));
+
+        // Minimal synthetic TLS 1.2 ClientHello with SNI extension for "claude.ai"
+        let host = b"claude.ai";
+        let mut sni_ext = Vec::new();
+        sni_ext.extend_from_slice(&0u16.to_be_bytes()); // extension type = server_name
+        let ext_data_len = 2 + 1 + 2 + host.len();
+        sni_ext.extend_from_slice(&(ext_data_len as u16).to_be_bytes());
+        sni_ext.extend_from_slice(&((1 + 2 + host.len()) as u16).to_be_bytes());
+        sni_ext.push(0); // host_name
+        sni_ext.extend_from_slice(&(host.len() as u16).to_be_bytes());
+        sni_ext.extend_from_slice(host);
+
+        let mut ch = Vec::new();
+        ch.extend_from_slice(&[0x03, 0x03]); // TLS 1.2
+        ch.extend_from_slice(&[0u8; 32]); // random
+        ch.push(0); // session id len
+        ch.extend_from_slice(&2u16.to_be_bytes()); // cipher suites len
+        ch.extend_from_slice(&[0x13, 0x01]);
+        ch.push(1); // compression methods len
+        ch.push(0);
+        ch.extend_from_slice(&(sni_ext.len() as u16).to_be_bytes());
+        ch.extend_from_slice(&sni_ext);
+
+        let mut hs = vec![0x01]; // ClientHello
+        let ch_len = ch.len();
+        hs.push(((ch_len >> 16) & 0xff) as u8);
+        hs.push(((ch_len >> 8) & 0xff) as u8);
+        hs.push((ch_len & 0xff) as u8);
+        hs.extend_from_slice(&ch);
+
+        let mut rec = vec![0x16, 0x03, 0x01];
+        rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&hs);
+
+        assert_eq!(sniff_client_host(&rec).as_deref(), Some("claude.ai"));
     }
 }

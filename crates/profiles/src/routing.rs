@@ -8,6 +8,28 @@ fn default_true() -> bool {
     true
 }
 
+/// Developer & local network domain rules kept direct across modes (unless overridden
+/// by explicit user proxy/block rules).
+pub const DEV_NET_DOMAINS: &[&str] = &[
+    "domain:localhost",
+    "domain:local",
+    "domain:lan",
+    "domain:home.arpa",
+    "domain:localdomain",
+    "domain:internal",
+    "domain:ts.net",
+    "domain:test",
+    "domain:nip.io",
+    "domain:sslip.io",
+];
+
+/// Private, loopback, link-local, Tailscale CGNAT & ULA CIDRs kept direct.
+pub const DEV_NET_CIDRS: &[&str] = &[
+    "geoip:private",
+    "100.64.0.0/10",
+    "fd7a:115c:a1e0::/48",
+];
+
 /// Target outbound action for a purpose-based route group.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
@@ -15,12 +37,34 @@ pub enum GroupAction {
     /// Route through the primary active node.
     #[default]
     DefaultProxy,
+    /// Automatically pick the lowest-latency compatible node from measured latencies.
+    AutoFastest,
     /// Route through a specific node ID from `ProfileStore.nodes`.
     Node(String),
     /// Send directly via the physical underlay.
     Direct,
     /// Drop / blackhole matching connections.
     Block,
+}
+
+/// Returns a purpose-appropriate HTTP probe target URL for a route group.
+pub fn group_probe_url(group_id: &str) -> &'static str {
+    match group_id {
+        "ai" => "https://chatgpt.com/robots.txt",
+        "streaming" => "https://www.youtube.com/generate_204",
+        "dev" => "https://api.github.com/zen",
+        "social" => "https://x.com/robots.txt",
+        _ => "https://www.gstatic.com/generate_204",
+    }
+}
+
+/// Warning emitted when one routing rule shadows another or references an unusable node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RuleShadowWarning {
+    pub severity: String, // "warning" | "error"
+    pub affected: String,
+    pub shadowed_by: String,
+    pub message: String,
 }
 
 /// A purpose-based routing group (e.g., AI, Streaming, Dev) with independent
@@ -251,16 +295,21 @@ fn is_private_or_dev_target(target: &str, parsed_ip: Option<IpAddr>) -> Option<&
         let _ = (Ipv4Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED);
         return None;
     }
-    if target == "localhost"
-        || target.ends_with(".localhost")
-        || target.ends_with(".local")
-        || target.ends_with(".lan")
-        || target.ends_with(".internal")
-        || target.ends_with(".ts.net")
-    {
-        return Some("本地 / 局域网 / Tailscale 域名");
+    if DEV_NET_DOMAINS.iter().any(|r| domain_matches(r, target)) {
+        return Some("开发者 / 局域网 / Tailscale 域名");
     }
     None
+}
+
+/// Picks the fastest Xray-compatible node from `nodes` using optional measured latencies.
+pub fn pick_fastest_xray_node<'a>(
+    nodes: &'a [NodeProfile],
+    latencies: &std::collections::HashMap<String, u64>,
+) -> Option<&'a NodeProfile> {
+    nodes
+        .iter()
+        .filter(|n| !matches!(n.kind, crate::NodeKind::Hysteria2 { .. }))
+        .min_by_key(|n| latencies.get(&n.id).copied().unwrap_or(u64::MAX))
 }
 
 /// Evaluates which rule, route group, and outbound node handles `target`.
@@ -304,6 +353,20 @@ pub fn test_route_target(
                     matched_by: format!("路由组 · {}", g.name),
                     matched_rule,
                     node_name: default_node_name.clone(),
+                    exit_locked: g.exit_lock,
+                }
+            }
+            GroupAction::AutoFastest => {
+                let fastest = pick_fastest_xray_node(nodes, &routing.node_latencies)
+                    .map(|n| n.name.clone())
+                    .or_else(|| default_node_name.clone());
+                let fail_closed = g.exit_lock && fastest.is_none();
+                RouteTestResult {
+                    target: target.clone(),
+                    action: if fail_closed { "block" } else { "proxy" }.to_owned(),
+                    matched_by: format!("路由组 · {}（自动最快）", g.name),
+                    matched_rule,
+                    node_name: fastest,
                     exit_locked: g.exit_lock,
                 }
             }
@@ -487,6 +550,125 @@ pub fn test_route_target(
     }
 }
 
+fn rule_bare_host(rule: &str) -> Option<String> {
+    let r = rule.trim().to_ascii_lowercase();
+    if r.is_empty() || r.starts_with("geosite:") || r.starts_with("regexp:") || r.starts_with("keyword:") {
+        return None;
+    }
+    let bare = r
+        .strip_prefix("full:")
+        .or_else(|| r.strip_prefix("domain:"))
+        .unwrap_or(&r);
+    if bare.is_empty() {
+        None
+    } else {
+        Some(bare.to_owned())
+    }
+}
+
+/// Detects routing rule shadowing, conflicting priorities, and broken/incompatible
+/// route group bindings (inspired by Bowel's shadow diagnostics).
+pub fn detect_rule_shadows(
+    routing: &RoutingPreferences,
+    nodes: &[NodeProfile],
+) -> Vec<RuleShadowWarning> {
+    let mut warnings = Vec::new();
+
+    // 1. Check custom rules conflicting with each other (block > proxy > direct).
+    for d in &routing.direct_domains {
+        let Some(host) = rule_bare_host(d) else { continue; };
+        if let Some(upper) = routing.block_domains.iter().find(|r| domain_matches(r, &host)) {
+            warnings.push(RuleShadowWarning {
+                severity: "warning".to_owned(),
+                affected: format!("直连域名 {d}"),
+                shadowed_by: format!("拦截域名 {upper}"),
+                message: format!("自定义直连规则 `{d}` 被更高优先级的拦截规则 `{upper}` 遮蔽"),
+            });
+        } else if let Some(upper) = routing.proxy_domains.iter().find(|r| domain_matches(r, &host)) {
+            warnings.push(RuleShadowWarning {
+                severity: "warning".to_owned(),
+                affected: format!("直连域名 {d}"),
+                shadowed_by: format!("强制代理域名 {upper}"),
+                message: format!("自定义直连规则 `{d}` 被更高优先级的强制代理规则 `{upper}` 遮蔽"),
+            });
+        }
+    }
+
+    // 2. Check custom rules shadowing enabled route groups & group-vs-group shadows.
+    let mut seen_group_domains: Vec<(String, String)> = Vec::new();
+    for g in &routing.route_groups {
+        if !g.enabled {
+            continue;
+        }
+        // Check node binding health.
+        if let GroupAction::Node(nid) = &g.action {
+            match nodes.iter().find(|n| n.id == *nid) {
+                None => warnings.push(RuleShadowWarning {
+                    severity: if g.exit_lock { "error" } else { "warning" }.to_owned(),
+                    affected: format!("路由组 · {}", g.name),
+                    shadowed_by: "节点不存在".to_owned(),
+                    message: if g.exit_lock {
+                        format!("路由组「{}」开启了出口锁，但绑定节点已删除，该组流量将被阻断", g.name)
+                    } else {
+                        format!("路由组「{}」绑定的节点已删除，将自动回退到默认主节点", g.name)
+                    },
+                }),
+                Some(n) if matches!(n.kind, crate::NodeKind::Hysteria2 { .. }) => {
+                    warnings.push(RuleShadowWarning {
+                        severity: if g.exit_lock { "error" } else { "warning" }.to_owned(),
+                        affected: format!("路由组 · {}", g.name),
+                        shadowed_by: format!("节点 {} (Hysteria2)", n.name),
+                        message: format!(
+                            "路由组「{}」绑定了 Hysteria2 节点「{}」，Xray 多出站暂不支持 Hysteria2 二级分流{}",
+                            g.name,
+                            n.name,
+                            if g.exit_lock { "（出口锁将阻断该组流量）" } else { "（将回退主节点）" }
+                        ),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        for d in &g.domains {
+            let Some(host) = rule_bare_host(d) else { continue; };
+            if let Some(upper) = routing
+                .block_domains
+                .iter()
+                .chain(routing.proxy_domains.iter())
+                .chain(routing.direct_domains.iter())
+                .find(|r| domain_matches(r, &host))
+            {
+                warnings.push(RuleShadowWarning {
+                    severity: "warning".to_owned(),
+                    affected: format!("路由组「{}」· {d}", g.name),
+                    shadowed_by: format!("自定义规则 {upper}"),
+                    message: format!(
+                        "路由组「{}」中的 `{d}` 被更高优先级的自定义规则 `{upper}` 遮蔽",
+                        g.name
+                    ),
+                });
+            } else if let Some((prev_group, prev_rule)) = seen_group_domains
+                .iter()
+                .find(|(_, r)| domain_matches(r, &host))
+            {
+                warnings.push(RuleShadowWarning {
+                    severity: "warning".to_owned(),
+                    affected: format!("路由组「{}」· {d}", g.name),
+                    shadowed_by: format!("路由组「{prev_group}」· {prev_rule}"),
+                    message: format!(
+                        "路由组「{}」中的 `{d}` 被排在前面的路由组「{prev_group}」规则 `{prev_rule}` 遮蔽",
+                        g.name
+                    ),
+                });
+            }
+            seen_group_domains.push((g.name.clone(), d.clone()));
+        }
+    }
+
+    warnings
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,5 +719,24 @@ mod tests {
         routing.routing_mode = "rule".to_owned();
         let ts = test_route_target("100.64.0.5", &routing, &[n1.clone()], Some(&n1.id));
         assert_eq!(ts.action, "direct");
+
+        // AutoFastest picks lowest latency node
+        routing.node_latencies.insert(n1.id.clone(), 120);
+        routing.node_latencies.insert(n2.id.clone(), 35);
+        routing.route_groups[0].action = GroupAction::AutoFastest;
+        let auto = test_route_target("openai.com", &routing, &[n1.clone(), n2.clone()], Some(&n1.id));
+        assert_eq!(auto.node_name.as_deref(), Some("US-AI"));
+    }
+
+    #[test]
+    fn detects_rule_shadows_and_broken_locked_groups() {
+        let mut routing = RoutingPreferences::default();
+        routing.direct_domains.push("domain:openai.com".to_owned());
+        routing.route_groups[0].action = GroupAction::Node("gone-node".to_owned());
+        routing.route_groups[0].exit_lock = true;
+
+        let warnings = detect_rule_shadows(&routing, &[]);
+        assert!(warnings.iter().any(|w| w.severity == "error" && w.affected.contains("AI 服务")));
+        assert!(warnings.iter().any(|w| w.shadowed_by.contains("domain:openai.com")));
     }
 }
