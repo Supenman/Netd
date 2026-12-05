@@ -9,6 +9,7 @@ use crate::sidecar_manager::{SidecarConfig, SidecarSupervisor};
 pub trait CoreDriver: Send {
     fn engine_name(&self) -> &str;
     fn maintain(&mut self) -> io::Result<()>;
+    fn restart(&mut self) -> io::Result<()>;
     fn restarts(&self) -> u32;
     fn stop(self: Box<Self>);
 }
@@ -21,6 +22,10 @@ impl CoreDriver for ExternalSocks5Driver {
     }
 
     fn maintain(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn restart(&mut self) -> io::Result<()> {
         Ok(())
     }
 
@@ -51,6 +56,10 @@ impl CoreDriver for ManagedSidecarDriver {
 
     fn maintain(&mut self) -> io::Result<()> {
         self.supervisor.maintain()
+    }
+
+    fn restart(&mut self) -> io::Result<()> {
+        self.supervisor.restart_for_rebind()
     }
 
     fn restarts(&self) -> u32 {

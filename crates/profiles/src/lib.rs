@@ -815,6 +815,41 @@ pub fn render_node_configs(node: &NodeProfile, opts: &RenderOptions) -> io::Resu
 /// Returns `true` if rendering `node` (together with its chained `dialer_proxy_id`
 /// relays and any enabled `RouteGroup` target nodes) requires the optional `sing-box`
 /// full-protocol extension core rather than the built-in MIT/MPL Xray/Hysteria2 cores.
+impl NodeKind {
+    /// Returns true for UDP-based proxy protocols whose reachability and latency
+    /// cannot be accurately measured with a raw TCP handshake (`tcp_ping_ms`).
+    pub fn is_udp_protocol(&self) -> bool {
+        matches!(
+            self,
+            NodeKind::Hysteria2 { .. }
+                | NodeKind::Hysteria1 { .. }
+                | NodeKind::Tuic { .. }
+                | NodeKind::WireGuard { .. }
+                | NodeKind::Masque { .. }
+        )
+    }
+
+    /// Returns true if this Hysteria2 node uses `allow_insecure: true` without
+    /// a pinned certificate SHA-256 (Xray-core v26.11.9 removed `allowInsecure`,
+    /// so unpinned self-signed Hy2 nodes fall back to `hysteria.exe` or `sing-box`).
+    fn is_unpinned_insecure_hy2(&self) -> bool {
+        matches!(
+            self,
+            NodeKind::Hysteria2 {
+                allow_insecure: true,
+                pin_sha256: None,
+                ..
+            }
+        )
+    }
+}
+
+impl NodeProfile {
+    pub fn is_udp_protocol(&self) -> bool {
+        self.kind.is_udp_protocol()
+    }
+}
+
 pub fn needs_singbox(
     node: &NodeProfile,
     all_nodes: &[NodeProfile],
@@ -822,9 +857,9 @@ pub fn needs_singbox(
 ) -> bool {
     let mut visited = std::collections::HashSet::new();
     let mut stack: Vec<&NodeProfile> = vec![node];
-    let primary_is_hy2 = matches!(node.kind, NodeKind::Hysteria2 { .. });
+    let primary_is_legacy_hy2 = node.kind.is_unpinned_insecure_hy2();
     let mut has_secondary_node = false;
-    let mut secondary_has_hy2 = false;
+    let mut secondary_has_legacy_hy2 = false;
 
     for g in &opts.route_groups {
         if !g.enabled || (g.domains.is_empty() && g.ips.is_empty()) {
@@ -834,8 +869,8 @@ pub fn needs_singbox(
             GroupAction::Node(nid) if nid != &node.id => {
                 if let Some(target) = all_nodes.iter().find(|n| n.id == *nid) {
                     has_secondary_node = true;
-                    if matches!(target.kind, NodeKind::Hysteria2 { .. }) {
-                        secondary_has_hy2 = true;
+                    if target.kind.is_unpinned_insecure_hy2() {
+                        secondary_has_legacy_hy2 = true;
                     }
                     stack.push(target);
                 }
@@ -847,8 +882,8 @@ pub fn needs_singbox(
                 {
                     if fastest.id != node.id {
                         has_secondary_node = true;
-                        if matches!(fastest.kind, NodeKind::Hysteria2 { .. }) {
-                            secondary_has_hy2 = true;
+                        if fastest.kind.is_unpinned_insecure_hy2() {
+                            secondary_has_legacy_hy2 = true;
                         }
                         stack.push(fastest);
                     }
@@ -858,10 +893,10 @@ pub fn needs_singbox(
         }
     }
 
-    if primary_is_hy2 && (node.dialer_proxy_id.is_some() || has_secondary_node) {
+    if primary_is_legacy_hy2 && (node.dialer_proxy_id.is_some() || has_secondary_node) {
         return true;
     }
-    if !primary_is_hy2 && secondary_has_hy2 {
+    if !primary_is_legacy_hy2 && secondary_has_legacy_hy2 {
         return true;
     }
 
@@ -999,7 +1034,7 @@ pub fn render_node_configs_with_nodes(
             down_mbps,
             pin_sha256,
             allow_insecure,
-        } => {
+        } if *allow_insecure && pin_sha256.is_none() && node.dialer_proxy_id.is_none() => {
             let http_port = opts.sidecar_socks_port.saturating_add(1);
             let mut tls_obj = json!({
                 "sni": sni.as_deref().unwrap_or(&node.host),
@@ -1352,9 +1387,8 @@ fn build_stream_settings(
         let server_name = sni.or(ws_host).unwrap_or(default_host);
         if sec == "tls" {
             let mut tls = json!({ "serverName": server_name });
-            if allow_insecure {
-                tls["allowInsecure"] = json!(true);
-            }
+            // Note: Xray-core v26.11.9 removed `allowInsecure` (fails startup with PrintRemovedFeatureError).
+            let _ = allow_insecure;
             if !alpn.is_empty() {
                 tls["alpn"] = json!(alpn);
             }
@@ -1626,8 +1660,90 @@ fn build_node_outbound(
                 "port": node.port
             }
         }),
-        NodeKind::Hysteria2 { .. }
-        | NodeKind::AnyTls { .. }
+        NodeKind::Hysteria2 {
+            password,
+            sni,
+            obfs,
+            obfs_password,
+            mport,
+            up_mbps,
+            down_mbps,
+            pin_sha256,
+            allow_insecure: _,
+        } => {
+            let mut tls = json!({
+                "serverName": sni.as_deref().unwrap_or(&node.host),
+                "alpn": ["h3"],
+            });
+            if let Some(pin) = pin_sha256 {
+                if !pin.trim().is_empty() {
+                    tls["pinnedPeerCertSha256"] = json!(pin.trim());
+                }
+            }
+            let mut stream = json!({
+                "network": "hysteria",
+                "hysteriaSettings": {
+                    "version": 2,
+                    "auth": password,
+                },
+                "security": "tls",
+                "tlsSettings": tls,
+            });
+            let mut udp_masks: Vec<serde_json::Value> = Vec::new();
+            if let (Some(o), Some(opw)) = (obfs, obfs_password) {
+                if o.eq_ignore_ascii_case("salamander") && !opw.is_empty() {
+                    udp_masks.push(json!({
+                        "type": "salamander",
+                        "settings": { "password": opw }
+                    }));
+                }
+            }
+            if let Some(mp) = mport {
+                let mp_t = mp.trim();
+                if !mp_t.is_empty() {
+                    udp_masks.push(json!({
+                        "type": "udphop",
+                        "settings": {
+                            "mode": "intervalremote",
+                            "remotePorts": mp_t,
+                            "interval": "30"
+                        }
+                    }));
+                }
+            }
+            let mut finalmask = serde_json::Map::new();
+            if !udp_masks.is_empty() {
+                finalmask.insert("udp".to_owned(), serde_json::Value::Array(udp_masks));
+            }
+            if up_mbps.is_some() || down_mbps.is_some() {
+                let mut qp = json!({ "congestion": "brutal" });
+                if let Some(up) = up_mbps {
+                    if *up > 0 {
+                        qp["brutalUp"] = json!(format!("{up} mbps"));
+                    }
+                }
+                if let Some(down) = down_mbps {
+                    if *down > 0 {
+                        qp["brutalDown"] = json!(format!("{down} mbps"));
+                    }
+                }
+                finalmask.insert("quicParams".to_owned(), qp);
+            }
+            if !finalmask.is_empty() {
+                stream["finalmask"] = serde_json::Value::Object(finalmask);
+            }
+            json!({
+                "tag": tag,
+                "protocol": "hysteria",
+                "settings": {
+                    "version": 2,
+                    "address": node.host,
+                    "port": node.port
+                },
+                "streamSettings": stream
+            })
+        }
+        NodeKind::AnyTls { .. }
         | NodeKind::Tuic { .. }
         | NodeKind::ShadowTls { .. }
         | NodeKind::Hysteria1 { .. }
@@ -2635,7 +2751,7 @@ Surge-SS = ss, jp.surge.example, 8388, encrypt-method=chacha20-ietf-poly1305, pa
         };
         let rendered = render_node_configs(&hy_ipv6, &RenderOptions::default()).unwrap();
         let hy_json = rendered.xray_json.unwrap();
-        assert!(hy_json.contains("\"[2001:db8::1]:443\""));
+        assert!(hy_json.contains("\"2001:db8::1\""));
         assert!(rendered.netd_toml.contains("extra_bypass_ips = [\"2001:db8::1\"]"));
     }
 
@@ -2785,19 +2901,20 @@ Surge-SS = ss, jp.surge.example, 8388, encrypt-method=chacha20-ietf-poly1305, pa
             .iter()
             .any(|r| r["ip"] == json!(DEV_NET_CIDRS) && r["outboundTag"] == "direct"));
 
-        // Hysteria2 emits inline ACL rules for block/direct/BypassCn
+        // Hysteria2 with valid TLS runs natively in Xray-core v26.11.9 with full geosite/geoip/block/direct routing
         let hy = parse_node_uri("hy2://pw@203.0.113.50:443/?sni=hy.example.com#HY").unwrap();
         let mut hy_opts = RenderOptions::default();
         hy_opts.route_mode = RouteMode::BypassCn;
         hy_opts.block_domains = vec!["domain:ads.example.com".to_owned()];
         hy_opts.direct_domains = vec!["full:intra.corp".to_owned()];
         let hy_rendered = render_node_configs_with_nodes(&hy, &[hy.clone()], &hy_opts).unwrap();
+        assert_eq!(hy_rendered.engine, EngineKind::Xray);
         let hv: serde_json::Value = serde_json::from_str(&hy_rendered.xray_json.unwrap()).unwrap();
-        let acl = hv["acl"]["inline"].as_array().unwrap();
-        assert!(acl.iter().any(|x| x == "reject(suffix:ads.example.com)"));
-        assert!(acl.iter().any(|x| x == "direct(intra.corp)"));
-        assert!(acl.iter().any(|x| x == "direct(100.64.0.0/10)"));
-        assert!(acl.iter().any(|x| x == "direct(suffix:cn)"));
+        let hy_rules = hv["routing"]["rules"].as_array().unwrap();
+        assert!(hy_rules.iter().any(|r| r["domain"] == json!(["domain:ads.example.com"]) && r["outboundTag"] == "block"));
+        assert!(hy_rules.iter().any(|r| r["domain"] == json!(["full:intra.corp"]) && r["outboundTag"] == "direct"));
+        assert!(hy_rules.iter().any(|r| r["domain"] == json!(["geosite:cn"]) && r["outboundTag"] == "direct"));
+        assert!(hy_rules.iter().any(|r| r["ip"] == json!(["geoip:cn"]) && r["outboundTag"] == "direct"));
     }
 
     #[test]
@@ -2841,18 +2958,28 @@ Surge-SS = ss, jp.surge.example, 8388, encrypt-method=chacha20-ietf-poly1305, pa
             .unwrap()
             .starts_with("relay-"));
 
-        // 2. Hysteria2 standalone keeps built-in MIT hysteria.exe with mport + bandwidth + pinSHA256
+        // 2a. Hysteria2 with valid TLS or pinSHA256 runs natively in Xray-core v26.11.9 with full geosite/geoip routing
         let hy2 = parse_node_uri(
             "hy2://pw@203.0.113.81:443?mport=20000-30000&upmbps=100&downmbps=500&pinSHA256=DEADBEEF#HyAdv",
         )
         .unwrap();
         let hy_out = render_node_configs(&hy2, &RenderOptions::default()).unwrap();
-        assert_eq!(hy_out.engine, EngineKind::Hysteria2);
+        assert_eq!(hy_out.engine, EngineKind::Xray);
         let hj: serde_json::Value = serde_json::from_str(&hy_out.xray_json.unwrap()).unwrap();
-        assert_eq!(hj["server"], "203.0.113.81:443,20000-30000");
-        assert_eq!(hj["bandwidth"]["up"], "100 mbps");
-        assert_eq!(hj["bandwidth"]["down"], "500 mbps");
-        assert_eq!(hj["tls"]["pinSHA256"], "DEADBEEF");
+        assert_eq!(hj["outbounds"][0]["protocol"], "hysteria");
+        assert_eq!(hj["outbounds"][0]["streamSettings"]["network"], "hysteria");
+        assert_eq!(hj["outbounds"][0]["streamSettings"]["tlsSettings"]["pinnedPeerCertSha256"], "DEADBEEF");
+        assert_eq!(hj["outbounds"][0]["streamSettings"]["finalmask"]["quicParams"]["brutalUp"], "100 mbps");
+        assert_eq!(hj["outbounds"][0]["streamSettings"]["finalmask"]["quicParams"]["brutalDown"], "500 mbps");
+        assert!(hj["outbounds"][0]["streamSettings"]["finalmask"]["udp"].as_array().unwrap().iter().any(|u| u["type"] == "udphop"));
+
+        // 2b. Unpinned insecure=1 Hysteria2 falls back to built-in MIT hysteria.exe
+        let hy2_insec = parse_node_uri("hy2://pw@203.0.113.81:443?insecure=1&upmbps=50#HyInsec").unwrap();
+        let hy_insec_out = render_node_configs(&hy2_insec, &RenderOptions::default()).unwrap();
+        assert_eq!(hy_insec_out.engine, EngineKind::Hysteria2);
+        let hij: serde_json::Value = serde_json::from_str(&hy_insec_out.xray_json.unwrap()).unwrap();
+        assert_eq!(hij["tls"]["insecure"], true);
+        assert_eq!(hij["bandwidth"]["up"], "50 mbps");
 
         // 3. AnyTLS automatically switches to optional sing-box engine + manifest
         let anytls = parse_node_uri("anytls://pw@203.0.113.82:443?sni=any.example.com#Any").unwrap();

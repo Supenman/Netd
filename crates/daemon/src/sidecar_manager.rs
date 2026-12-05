@@ -68,12 +68,17 @@ impl SidecarConfig {
                 ));
             }
         };
-        let expected_cfg = protected_dir.join("sidecars").join("xray.local.json");
+        let legacy_cfg = protected_dir.join("sidecars").join("xray.local.json");
+        let engine_cfg = protected_dir.join("sidecars").join("engine.local.json");
+        let arg_path = Path::new(&self.args[2]);
+        let arg_norm = self.args[2].replace('\\', "/");
         let valid_args = self.args.len() == 3
             && self.args[0] == expected_subcmd
             && self.args[1] == "-c"
-            && (Path::new(&self.args[2]) == expected_cfg
-                || self.args[2].replace('\\', "/") == "sidecars/xray.local.json");
+            && (arg_path == legacy_cfg
+                || arg_path == engine_cfg
+                || arg_norm == "sidecars/xray.local.json"
+                || arg_norm == "sidecars/engine.local.json");
         if !valid_args {
             return Err(io::Error::new(
                 ErrorKind::PermissionDenied,
@@ -171,6 +176,23 @@ impl SidecarSupervisor {
         self.total_restarts = self.total_restarts.saturating_add(1);
         let backoff_secs = 1u64 << recent_count.min(4);
         self.next_restart_at = Some(now + Duration::from_secs(backoff_secs));
+        Ok(())
+    }
+
+    /// Cleanly restarts the managed sidecar after an underlay NIC change (e.g. Wi-Fi <-> Ethernet)
+    /// without counting against the crash-loop restart budget.
+    pub fn restart_for_rebind(&mut self) -> io::Result<()> {
+        log::info!(
+            "restarting sidecar {} (pid {}) to rebind updated physical underlay interface",
+            self.manifest_name,
+            self.process.pid()
+        );
+        let _ = self.process.terminate();
+        let (manifest_name, process) =
+            spawn_verified(&self.protected_dir, &self.config, &self.stderr_log)?;
+        self.manifest_name = manifest_name;
+        self.process = process;
+        self.next_restart_at = None;
         Ok(())
     }
 

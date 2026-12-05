@@ -215,12 +215,108 @@ pub fn build_singbox_config_with_nodes(
             rules.push(json!({ "ip_is_private": true, "outbound": "direct" }));
         }
 
+        let mut rule_sets: Vec<Value> = Vec::new();
+
+        if opts.block_ads {
+            rule_sets.push(json!({
+                "type": "remote",
+                "tag": "geosite-category-ads-all",
+                "format": "binary",
+                "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs",
+                "download_detour": "proxy"
+            }));
+            rules.push(json!({
+                "rule_set": ["geosite-category-ads-all"],
+                "action": "reject"
+            }));
+        }
+
         if opts.route_mode == RouteMode::BypassCn {
+            rule_sets.push(json!({
+                "type": "remote",
+                "tag": "geosite-cn",
+                "format": "binary",
+                "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
+                "download_detour": "proxy"
+            }));
+            rule_sets.push(json!({
+                "type": "remote",
+                "tag": "geoip-cn",
+                "format": "binary",
+                "url": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
+                "download_detour": "proxy"
+            }));
             rules.push(json!({
                 "domain_suffix": [".cn"],
                 "outbound": "direct"
             }));
+            rules.push(json!({
+                "rule_set": ["geosite-cn", "geoip-cn"],
+                "outbound": "direct"
+            }));
         }
+
+        let listen = if opts.allow_lan {
+            "0.0.0.0"
+        } else {
+            "127.0.0.1"
+        };
+        let dns = if opts.route_mode == RouteMode::BypassCn {
+            json!({
+                "servers": [
+                    { "type": "udp", "tag": "dns-remote", "server": opts.dns_server },
+                    { "type": "udp", "tag": "dns-local", "server": "223.5.5.5" }
+                ],
+                "rules": [
+                    { "domain_suffix": [".cn"], "server": "dns-local" },
+                    { "rule_set": ["geosite-cn"], "server": "dns-local" }
+                ],
+                "final": "dns-remote"
+            })
+        } else {
+            json!({
+                "servers": [
+                    { "type": "udp", "tag": "dns-remote", "server": opts.dns_server }
+                ],
+                "final": "dns-remote"
+            })
+        };
+
+        let final_outbound = "proxy";
+
+        let mut route_obj = json!({
+            "rules": rules,
+            "final": final_outbound,
+            "default_domain_resolver": "dns-remote"
+        });
+        if !rule_sets.is_empty() {
+            route_obj["rule_set"] = Value::Array(rule_sets);
+        }
+
+        let mut cfg = json!({
+            "log": { "level": "warn" },
+            "dns": dns,
+            "inbounds": [
+                {
+                    "type": "socks",
+                    "tag": "socks-in",
+                    "listen": listen,
+                    "listen_port": opts.sidecar_socks_port
+                },
+                {
+                    "type": "http",
+                    "tag": "http-in",
+                    "listen": listen,
+                    "listen_port": opts.sidecar_socks_port.saturating_add(1)
+                }
+            ],
+            "outbounds": outbounds,
+            "route": route_obj
+        });
+        if !endpoints.is_empty() {
+            cfg["endpoints"] = Value::Array(endpoints);
+        }
+        return (cfg, bypass_ips);
     }
 
     let listen = if opts.allow_lan {
@@ -228,32 +324,12 @@ pub fn build_singbox_config_with_nodes(
     } else {
         "127.0.0.1"
     };
-    let dns = if opts.route_mode == RouteMode::BypassCn {
-        json!({
-            "servers": [
-                { "type": "udp", "tag": "dns-remote", "server": opts.dns_server },
-                { "type": "udp", "tag": "dns-local", "server": "223.5.5.5" }
-            ],
-            "rules": [
-                { "domain_suffix": [".cn"], "server": "dns-local" }
-            ],
-            "final": "dns-remote"
-        })
-    } else {
-        json!({
-            "servers": [
-                { "type": "udp", "tag": "dns-remote", "server": opts.dns_server }
-            ],
-            "final": "dns-remote"
-        })
-    };
-
-    let final_outbound = if opts.route_mode == RouteMode::Direct {
-        "direct"
-    } else {
-        "proxy"
-    };
-
+    let dns = json!({
+        "servers": [
+            { "type": "udp", "tag": "dns-remote", "server": opts.dns_server }
+        ],
+        "final": "dns-remote"
+    });
     let mut cfg = json!({
         "log": { "level": "warn" },
         "dns": dns,
@@ -274,7 +350,7 @@ pub fn build_singbox_config_with_nodes(
         "outbounds": outbounds,
         "route": {
             "rules": rules,
-            "final": final_outbound,
+            "final": "direct",
             "default_domain_resolver": "dns-remote"
         }
     });
@@ -1221,5 +1297,23 @@ mod tests {
         assert_eq!(endpoints.len(), 1);
         assert_eq!(endpoints[0]["type"], "wireguard");
         assert_eq!(endpoints[0]["peers"][0]["reserved"], json!([1, 2, 3]));
+    }
+
+    #[test]
+    fn singbox_bypass_cn_and_block_ads_emit_srs_rule_sets() {
+        let node = parse_node_uri("anytls://pw@203.0.113.50:443?sni=a.example.com#A").unwrap();
+        let mut opts = RenderOptions::default();
+        opts.route_mode = RouteMode::BypassCn;
+        opts.block_ads = true;
+        let (cfg, _) = build_singbox_config_with_nodes(&node, &[node.clone()], &opts);
+        let rule_sets = cfg["route"]["rule_set"].as_array().unwrap();
+        assert!(rule_sets.iter().any(|r| r["tag"] == "geosite-cn" && r["format"] == "binary"));
+        assert!(rule_sets.iter().any(|r| r["tag"] == "geoip-cn" && r["format"] == "binary"));
+        assert!(rule_sets.iter().any(|r| r["tag"] == "geosite-category-ads-all" && r["format"] == "binary"));
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert!(rules.iter().any(|r| r["rule_set"] == json!(["geosite-category-ads-all"]) && r["action"] == "reject"));
+        assert!(rules.iter().any(|r| r["rule_set"] == json!(["geosite-cn", "geoip-cn"]) && r["outbound"] == "direct"));
+        let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
+        assert!(dns_rules.iter().any(|r| r["rule_set"] == json!(["geosite-cn"]) && r["server"] == "dns-local"));
     }
 }

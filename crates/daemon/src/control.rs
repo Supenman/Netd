@@ -186,11 +186,17 @@ impl Control {
                 .to_path_buf();
             match self.network.underlay_interface_alias(None) {
                 Ok(alias) => {
-                    let xray_cfg = protected_dir.join("sidecars").join("xray.local.json");
-                    if let Err(err) =
-                        crate::sidecar_manager::inject_xray_outbound_interface(&xray_cfg, &alias)
-                    {
-                        log::warn!("failed to bind Xray outbounds to underlay `{alias}`: {err}");
+                    for cfg_name in ["engine.local.json", "xray.local.json"] {
+                        let cfg_path = protected_dir.join("sidecars").join(cfg_name);
+                        if cfg_path.exists() {
+                            if let Err(err) =
+                                crate::sidecar_manager::inject_xray_outbound_interface(&cfg_path, &alias)
+                            {
+                                log::warn!(
+                                    "failed to bind sidecar `{cfg_name}` outbounds to underlay `{alias}`: {err}"
+                                );
+                            }
+                        }
                     }
                 }
                 Err(err) => {
@@ -266,12 +272,14 @@ impl Control {
             .configure_addresses(&mut self.journal, &interface)?;
         let device = self.network.open_device(&interface)?;
         let underlay_if_index = self.network.underlay_interface_index(Some(&interface)).ok();
+        let underlay_alias = self.network.underlay_interface_alias(Some(&interface)).ok();
         self.tunnel = Some(Tunnel::start(
             device,
             config,
             interface.clone(),
             bypass,
             underlay_if_index,
+            underlay_alias,
         )?);
         wait_for_addresses(&self.network, &interface).await?;
         let tunnel = self.tunnel.as_mut().unwrap();
@@ -332,12 +340,47 @@ impl Control {
             Some(driver) => driver.maintain(),
             None => Ok(()),
         };
-        let result = if let Err(error) = driver_result {
+        let result: io::Result<()> = if let Err(error) = driver_result {
             Err(error)
         } else if tunnel.failed() {
             Err(io::Error::other("TUN forwarder exited"))
         } else {
-            tunnel.refresh_routes(&mut self.network, &mut self.journal)
+            match tunnel.refresh_routes(&mut self.network, &mut self.journal) {
+                Ok(Some(new_alias)) => {
+                    let mut rebound = false;
+                    if let Some(protected_dir) = self.config.parent() {
+                        for cfg_name in ["engine.local.json", "xray.local.json"] {
+                            let cfg_path = protected_dir.join("sidecars").join(cfg_name);
+                            if cfg_path.exists() {
+                                match crate::sidecar_manager::inject_xray_outbound_interface(
+                                    &cfg_path,
+                                    &new_alias,
+                                ) {
+                                    Ok(true) => rebound = true,
+                                    Ok(false) => {}
+                                    Err(err) => {
+                                        log::warn!(
+                                            "failed to rebind `{cfg_name}` to new underlay `{new_alias}`: {err}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if rebound {
+                        if let Some(driver) = &mut self.driver {
+                            if let Err(err) = driver.restart() {
+                                log::warn!(
+                                    "failed to restart sidecar after underlay switch to `{new_alias}`: {err}"
+                                );
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                Ok(None) => Ok(()),
+                Err(error) => Err(error),
+            }
         };
         if let Err(error) = result {
             let reason = error.to_string();

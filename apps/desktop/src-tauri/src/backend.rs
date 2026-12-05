@@ -405,8 +405,156 @@ pub fn remove_subscription(id: String) -> Result<ProfileStore, String> {
     Ok(store)
 }
 
+fn pick_adjacent_free_ports() -> Option<u16> {
+    for _ in 0..24 {
+        let l1 = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+        let p1 = l1.local_addr().ok()?.port();
+        if p1 == 0 || p1 >= u16::MAX - 1 {
+            continue;
+        }
+        if let Ok(l2) = std::net::TcpListener::bind(("127.0.0.1", p1 + 1)) {
+            drop(l2);
+            drop(l1);
+            return Some(p1);
+        }
+    }
+    None
+}
+
+/// Measures true end-to-end HTTP 204 latency for UDP-based proxy protocols
+/// (Hysteria2, TUIC, WireGuard, Hysteria1, Masque) by spawning an ephemeral
+/// localhost sidecar on free ports, probing `generate_204`, and tearing it down.
+fn probe_udp_node_via_sidecar_sync(
+    node: &NodeProfile,
+    all_nodes: &[NodeProfile],
+) -> Option<u64> {
+    let socks_port = pick_adjacent_free_ports()?;
+    let http_port = socks_port.saturating_add(1);
+    let opts = RenderOptions {
+        route_mode: RouteMode::Global,
+        sidecar_socks_port: socks_port,
+        ..RenderOptions::default()
+    };
+    let generated = render_node_configs_with_nodes(node, all_nodes, &opts).ok()?;
+    let cfg_json = generated.xray_json?;
+    let (exe_path, subcmd) = match generated.engine {
+        EngineKind::Xray => (find_sidecar_exe("xray.exe")?, "run"),
+        EngineKind::Hysteria2 => (
+            find_sidecar_exe("hysteria.exe")
+                .or_else(|| find_sidecar_exe("hysteria-windows-amd64.exe"))?,
+            "client",
+        ),
+        EngineKind::SingBox => (find_sidecar_exe("sing-box.exe")?, "run"),
+        EngineKind::DirectSocks5 => return None,
+    };
+
+    let tmp_dir = private_user_work_dir("tmp");
+    let _ = fs::create_dir_all(&tmp_dir);
+    let cfg_path = tmp_dir.join(format!("probe-{}-{socks_port}.json", std::process::id()));
+    fs::write(&cfg_path, cfg_json).ok()?;
+
+    let mut cmd = std::process::Command::new(&exe_path);
+    cmd.args([subcmd, "-c", &cfg_path.to_string_lossy()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Some(parent) = exe_path.parent() {
+        cmd.current_dir(parent);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => {
+            let _ = fs::remove_file(&cfg_path);
+            return None;
+        }
+    };
+
+    // Wait briefly for the ephemeral HTTP inbound port to become ready.
+    let deadline = std::time::Instant::now() + Duration::from_millis(1400);
+    let mut ready = false;
+    while std::time::Instant::now() < deadline {
+        if child.try_wait().ok().flatten().is_some() {
+            break;
+        }
+        if std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], http_port)),
+            Duration::from_millis(120),
+        )
+        .is_ok()
+        {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+
+    let latency = if ready {
+        let proxy_url = format!("http://127.0.0.1:{http_port}");
+        netd_profiles::probe_proxy_http_latency_ms(
+            Some(&proxy_url),
+            "https://www.gstatic.com/generate_204",
+        )
+    } else {
+        None
+    };
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_file(&cfg_path);
+    latency
+}
+
 pub async fn ping_all(nodes: Vec<NodeProfile>) -> Vec<PingResult> {
-    let results = ping_all_nodes(&nodes, Duration::from_secs(3)).await;
+    let all_nodes = std::sync::Arc::new(nodes.clone());
+    let tcp_nodes: Vec<NodeProfile> = nodes.iter().filter(|n| !n.is_udp_protocol()).cloned().collect();
+    let udp_nodes: Vec<NodeProfile> = nodes.iter().filter(|n| n.is_udp_protocol()).cloned().collect();
+
+    let mut latency_map: std::collections::HashMap<String, Option<u64>> =
+        std::collections::HashMap::with_capacity(nodes.len());
+
+    let tcp_results = ping_all_nodes(&tcp_nodes, Duration::from_secs(3)).await;
+    for r in tcp_results {
+        latency_map.insert(r.id, r.latency_ms);
+    }
+
+    if !udp_nodes.is_empty() {
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+        let mut handles = Vec::with_capacity(udp_nodes.len());
+        for node in udp_nodes {
+            let permit = sem.clone().acquire_owned().await;
+            let all_ref = all_nodes.clone();
+            handles.push(tokio::spawn(async move {
+                let _permit = permit;
+                let id = node.id.clone();
+                let ms = tokio::task::spawn_blocking(move || {
+                    probe_udp_node_via_sidecar_sync(&node, &all_ref)
+                })
+                .await
+                .ok()
+                .flatten();
+                (id, ms)
+            }));
+        }
+        for h in handles {
+            if let Ok((id, ms)) = h.await {
+                latency_map.insert(id, ms);
+            }
+        }
+    }
+
+    let results: Vec<PingResult> = nodes
+        .iter()
+        .map(|n| PingResult {
+            id: n.id.clone(),
+            latency_ms: latency_map.get(&n.id).copied().flatten(),
+        })
+        .collect();
+
     if let Ok(path) = default_store_path() {
         if let Ok(mut store) = ProfileStore::load(&path) {
             for r in &results {

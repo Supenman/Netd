@@ -3,7 +3,7 @@ use std::sync::Mutex as StdMutex;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -172,6 +172,7 @@ impl Drop for SessionGuard {
 pub struct ForwarderHandle {
     shutdown: watch::Sender<bool>,
     stats: Arc<ForwarderStats>,
+    underlay_if_index: Arc<AtomicU32>,
     task: Option<JoinHandle<io::Result<()>>>,
 }
 
@@ -186,6 +187,11 @@ impl ForwarderHandle {
 
     pub fn connections(&self) -> Vec<ConnectionEntry> {
         self.stats.connections()
+    }
+
+    pub fn set_underlay_if_index(&self, idx: Option<u32>) {
+        self.underlay_if_index
+            .store(idx.unwrap_or(0), Ordering::Relaxed);
     }
 
     pub async fn stop(&mut self) {
@@ -233,6 +239,7 @@ pub fn start_forwarder(
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let config = Arc::new(config.clone());
     let stats = Arc::new(ForwarderStats::default());
+    let underlay_if_index = Arc::new(AtomicU32::new(config.underlay_if_index.unwrap_or(0)));
     let task = tokio::spawn(run_loop(
         device,
         mtu,
@@ -242,11 +249,13 @@ pub fn start_forwarder(
         udp_socket,
         config,
         stats.clone(),
+        underlay_if_index.clone(),
         shutdown_rx,
     ));
     Ok(ForwarderHandle {
         shutdown: shutdown_tx,
         stats,
+        underlay_if_index,
         task: Some(task),
     })
 }
@@ -261,6 +270,7 @@ async fn run_loop(
     udp_socket: UdpSocket,
     config: Arc<ForwarderConfig>,
     stats: Arc<ForwarderStats>,
+    underlay_if_index: Arc<AtomicU32>,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let (mut dev_rx, mut dev_tx) = tokio::io::split(device);
@@ -337,9 +347,10 @@ async fn run_loop(
                 }
                 let cfg = config.clone();
                 let st = stats.clone();
+                let uif = underlay_if_index.clone();
                 sessions.spawn(async move {
                     let _guard = SessionGuard::enter(st.clone());
-                    if let Err(error) = handle_tcp(stream, local_addr, remote_addr, cfg, st).await {
+                    if let Err(error) = handle_tcp(stream, local_addr, remote_addr, cfg, st, uif).await {
                         log::debug!("TCP session closed: {error}");
                     }
                 });
@@ -377,12 +388,14 @@ async fn handle_tcp(
     target: SocketAddr,
     config: Arc<ForwarderConfig>,
     stats: Arc<ForwarderStats>,
+    underlay_if_index: Arc<AtomicU32>,
 ) -> io::Result<()> {
     let owner = netd_netctl::lookup_tcp_owner(local_addr, target);
+    let live_if_idx = underlay_if_index.load(Ordering::Relaxed);
     let bypass_direct = owner
         .as_ref()
         .is_some_and(|p| config.is_bypass_app(&p.path))
-        && config.underlay_if_index.is_some();
+        && live_if_idx != 0;
     let route_label = if bypass_direct {
         Some("direct-app".to_owned())
     } else {
@@ -399,7 +412,7 @@ async fn handle_tcp(
         conn_id,
     };
     let remote = if bypass_direct {
-        let if_idx = config.underlay_if_index.unwrap();
+        let if_idx = live_if_idx;
         let std_stream = tokio::task::spawn_blocking(move || {
             netd_netctl::connect_direct_on_interface(target, if_idx, CONNECT_TIMEOUT)
         })

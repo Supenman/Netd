@@ -271,6 +271,7 @@ pub struct Tunnel {
     exit_lock: Option<WfpExitLock>,
     refresh: Option<Refresh>,
     started_at: Instant,
+    underlay_alias: Option<String>,
     forwarder: ForwarderHandle,
     device_released: oneshot::Receiver<()>,
 }
@@ -292,6 +293,7 @@ impl Tunnel {
         interface: String,
         targets: Vec<BypassTarget>,
         underlay_if_index: Option<u32>,
+        underlay_alias: Option<String>,
     ) -> io::Result<Self> {
         let (device, mtu, device_released) = device;
         let monitor = RouteMonitor::new()?;
@@ -305,6 +307,7 @@ impl Tunnel {
             exit_lock: None,
             refresh: None,
             started_at: Instant::now(),
+            underlay_alias,
             forwarder,
             device_released,
         })
@@ -420,7 +423,7 @@ impl Tunnel {
         &mut self,
         network: &mut WindowsNetwork,
         journal: &mut Journal,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<String>> {
         let now = Instant::now();
         if self.monitor.take_change() {
             let refresh = self.refresh.get_or_insert(Refresh {
@@ -434,11 +437,30 @@ impl Tunnel {
             .as_ref()
             .is_none_or(|refresh| now < refresh.due)
         {
-            return Ok(());
+            return Ok(None);
         }
         let refresh = self.refresh.take().unwrap();
         match self.install_bypasses(network, journal) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                let new_idx = network.underlay_interface_index(Some(&self.interface)).ok();
+                self.forwarder.set_underlay_if_index(new_idx);
+                let new_alias = network.underlay_interface_alias(Some(&self.interface)).ok();
+                if let Some(alias) = new_alias {
+                    let changed = self
+                        .underlay_alias
+                        .as_deref()
+                        .is_none_or(|prev| !prev.eq_ignore_ascii_case(&alias));
+                    if changed {
+                        log::info!(
+                            "physical underlay interface changed: {:?} -> `{alias}`",
+                            self.underlay_alias
+                        );
+                        self.underlay_alias = Some(alias.clone());
+                        return Ok(Some(alias));
+                    }
+                }
+                Ok(None)
+            }
             Err(error) if error.kind() == ErrorKind::NetworkUnreachable => {
                 // Keep tunnel & WFP Kill Switch engaged while Wi-Fi / DHCP recovers after sleep/roaming.
                 let backoff = if now.duration_since(refresh.since) < ROUTE_RETRY_LIMIT {
@@ -450,7 +472,7 @@ impl Tunnel {
                     since: refresh.since,
                     due: now + backoff,
                 });
-                Ok(())
+                Ok(None)
             }
             Err(error) => Err(error),
         }
