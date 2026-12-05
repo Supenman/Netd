@@ -59,12 +59,12 @@ impl SidecarConfig {
         self.validate()?;
         let normalized_manifest = self.manifest.replace('\\', "/");
         let expected_subcmd = match normalized_manifest.as_str() {
-            "sidecars/xray.manifest.json" => "run",
+            "sidecars/xray.manifest.json" | "sidecars/sing-box.manifest.json" => "run",
             "sidecars/hysteria.manifest.json" => "client",
             _ => {
                 return Err(io::Error::new(
                     ErrorKind::PermissionDenied,
-                    "IPC ApplyConfig only allows bundled xray or hysteria sidecar manifests",
+                    "IPC ApplyConfig only allows verified xray, hysteria, or sing-box sidecar manifests",
                 ));
             }
         };
@@ -205,10 +205,11 @@ pub fn read_stderr_tail(path: &Path) -> String {
         .join(" | ")
 }
 
-/// Injects `streamSettings.sockopt.interface = <iface_alias>` into all non-blackhole
-/// outbounds of an Xray JSON config so outbound connections (including `freedom` direct
-/// rules) bind to the physical underlay interface via `IP_UNICAST_IF` / `IPV6_UNICAST_IF`
-/// and never loop back into the Wintun `/1` routes.
+/// Injects the physical underlay interface into sidecar configs so outbound connections
+/// (including `direct` / `freedom` rules) bind to the physical NIC via `IP_UNICAST_IF` /
+/// `IPV6_UNICAST_IF` and never loop back into Wintun `/1` routes:
+/// - sing-box configs (`route` object): sets `route.default_interface = <iface_alias>` and `route.auto_detect_interface = false`
+/// - Xray configs (`outbounds` array): sets `streamSettings.sockopt.interface = <iface_alias>` on all non-blackhole outbounds
 pub fn inject_xray_outbound_interface(cfg_path: &Path, iface_alias: &str) -> io::Result<bool> {
     let trimmed = iface_alias.trim();
     if trimmed.is_empty() || !cfg_path.exists() {
@@ -219,32 +220,37 @@ pub fn inject_xray_outbound_interface(cfg_path: &Path, iface_alias: &str) -> io:
         Ok(v) => v,
         Err(_) => return Ok(false),
     };
-    let Some(outbounds) = doc.get_mut("outbounds").and_then(serde_json::Value::as_array_mut) else {
-        // Non-Xray sidecar configs (e.g. Hysteria2) have no `outbounds` array.
-        return Ok(false);
-    };
     let mut modified = false;
-    for ob in outbounds {
-        let Some(map) = ob.as_object_mut() else {
-            continue;
-        };
-        if map
-            .get("protocol")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|p| p.eq_ignore_ascii_case("blackhole"))
-        {
-            continue;
-        }
-        let stream = map
-            .entry("streamSettings")
-            .or_insert_with(|| serde_json::json!({}));
-        if let Some(stream_obj) = stream.as_object_mut() {
-            let sockopt = stream_obj
-                .entry("sockopt")
+    if let Some(route_obj) = doc.get_mut("route").and_then(serde_json::Value::as_object_mut) {
+        route_obj.insert("default_interface".to_owned(), serde_json::json!(trimmed));
+        route_obj.insert("auto_detect_interface".to_owned(), serde_json::json!(false));
+        modified = true;
+    } else if let Some(outbounds) = doc
+        .get_mut("outbounds")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for ob in outbounds {
+            let Some(map) = ob.as_object_mut() else {
+                continue;
+            };
+            if map
+                .get("protocol")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|p| p.eq_ignore_ascii_case("blackhole"))
+            {
+                continue;
+            }
+            let stream = map
+                .entry("streamSettings")
                 .or_insert_with(|| serde_json::json!({}));
-            if let Some(sockopt_obj) = sockopt.as_object_mut() {
-                sockopt_obj.insert("interface".to_owned(), serde_json::json!(trimmed));
-                modified = true;
+            if let Some(stream_obj) = stream.as_object_mut() {
+                let sockopt = stream_obj
+                    .entry("sockopt")
+                    .or_insert_with(|| serde_json::json!({}));
+                if let Some(sockopt_obj) = sockopt.as_object_mut() {
+                    sockopt_obj.insert("interface".to_owned(), serde_json::json!(trimmed));
+                    modified = true;
+                }
             }
         }
     }
@@ -346,10 +352,22 @@ mod tests {
             max_restarts: 5,
         };
         assert!(valid_ipc.validate_for_ipc(Path::new(r"C:\ProgramData\Netd")).is_ok());
+
+        let valid_sb_ipc = SidecarConfig {
+            manifest: "sidecars/sing-box.manifest.json".to_owned(),
+            args: vec![
+                "run".to_owned(),
+                "-c".to_owned(),
+                r"C:\ProgramData\Netd\sidecars\xray.local.json".to_owned(),
+            ],
+            extra_bypass_ips: Vec::new(),
+            max_restarts: 5,
+        };
+        assert!(valid_sb_ipc.validate_for_ipc(Path::new(r"C:\ProgramData\Netd")).is_ok());
     }
 
     #[test]
-    fn injects_physical_interface_into_xray_outbounds_skipping_blackhole() {
+    fn injects_physical_interface_into_xray_and_singbox_configs() {
         let dir = tempdir().unwrap();
         let cfg = dir.path().join("xray.local.json");
         std::fs::write(
@@ -370,5 +388,24 @@ mod tests {
         assert_eq!(parsed["outbounds"][0]["streamSettings"]["network"], "tcp");
         assert_eq!(parsed["outbounds"][1]["streamSettings"]["sockopt"]["interface"], "Wi-Fi");
         assert!(parsed["outbounds"][2].get("streamSettings").is_none());
+
+        let sb_cfg = dir.path().join("singbox.local.json");
+        std::fs::write(
+            &sb_cfg,
+            r#"{
+              "outbounds": [
+                { "type": "anytls", "tag": "proxy" },
+                { "type": "direct", "tag": "direct" }
+              ],
+              "route": { "rules": [{ "action": "sniff" }], "final": "proxy" }
+            }"#,
+        )
+        .unwrap();
+        assert!(inject_xray_outbound_interface(&sb_cfg, "Ethernet").unwrap());
+        let sb_parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sb_cfg).unwrap()).unwrap();
+        assert_eq!(sb_parsed["route"]["default_interface"], "Ethernet");
+        assert_eq!(sb_parsed["route"]["auto_detect_interface"], false);
+        assert!(sb_parsed["outbounds"][0].get("streamSettings").is_none());
     }
 }

@@ -1,0 +1,1225 @@
+//! sing-box v1.14+ configuration generator for Netd's optional full-protocol extension engine.
+//!
+//! Used automatically when the active node, any enabled route group target, or any
+//! chained `dialer_proxy_id` relay uses a protocol that requires sing-box (`AnyTls`,
+//! `Tuic`, `ShadowTls`, `Hysteria1`, `Ssh`, Shadowsocks with `plugin`/`uot`, or
+//! multi-outbound `Hysteria2`).
+
+use std::collections::HashSet;
+use std::net::IpAddr;
+
+use serde_json::{Map, Value, json};
+
+use crate::parser::{NodeKind, NodeProfile};
+use crate::routing::{DEV_NET_CIDRS, DEV_NET_DOMAINS, GroupAction};
+use crate::{RenderOptions, RouteMode, resolve_host_bypass_ips, sanitize_outbound_tag};
+
+/// Builds a sing-box v1.14+ compliant JSON configuration (new typed DNS servers,
+/// `route.rules` with `{ "action": "sniff" }` and `{ "action": "reject" }`,
+/// `endpoints` for WireGuard, and `detour` chains for `dialer_proxy_id`).
+pub fn build_singbox_config_with_nodes(
+    node: &NodeProfile,
+    all_nodes: &[NodeProfile],
+    opts: &RenderOptions,
+) -> (Value, Vec<IpAddr>) {
+    let mut outbounds: Vec<Value> = Vec::new();
+    let mut endpoints: Vec<Value> = Vec::new();
+    let mut emitted_tags: HashSet<String> = HashSet::new();
+    let mut bypass_ips: Vec<IpAddr> = Vec::new();
+
+    // Emit the primary node (plus any chained dialer_proxy relays).
+    let mut visiting = HashSet::new();
+    let primary_ok = emit_node_with_chain(
+        node,
+        "proxy",
+        all_nodes,
+        &mut outbounds,
+        &mut endpoints,
+        &mut emitted_tags,
+        &mut bypass_ips,
+        &mut visiting,
+    );
+    if !primary_ok {
+        // Fallback direct tag if primary could not be emitted (should not happen).
+        outbounds.push(json!({ "type": "direct", "tag": "proxy" }));
+        emitted_tags.insert("proxy".to_owned());
+    }
+
+    // Build per-group routing rules and lazily materialize secondary node outbounds.
+    let mut group_rules: Vec<Value> = Vec::new();
+    let mut locked_direct_rules: Vec<Value> = Vec::new();
+
+    for g in &opts.route_groups {
+        if !g.enabled || (g.domains.is_empty() && g.ips.is_empty()) {
+            continue;
+        }
+        let target_action = match &g.action {
+            GroupAction::DefaultProxy => GroupRouteTarget::Outbound("proxy".to_owned()),
+            GroupAction::Direct => GroupRouteTarget::Outbound("direct".to_owned()),
+            GroupAction::Block => GroupRouteTarget::Reject,
+            GroupAction::AutoFastest => {
+                let best = pick_fastest_any_node(all_nodes, &opts.node_latencies);
+                match best {
+                    Some(target) if target.id == node.id => {
+                        GroupRouteTarget::Outbound("proxy".to_owned())
+                    }
+                    Some(target) => {
+                        let tag = format!("node-{}", sanitize_outbound_tag(&target.id));
+                        let mut chain_visiting = HashSet::new();
+                        if emit_node_with_chain(
+                            target,
+                            &tag,
+                            all_nodes,
+                            &mut outbounds,
+                            &mut endpoints,
+                            &mut emitted_tags,
+                            &mut bypass_ips,
+                            &mut chain_visiting,
+                        ) {
+                            GroupRouteTarget::Outbound(tag)
+                        } else if g.exit_lock {
+                            GroupRouteTarget::Reject
+                        } else {
+                            GroupRouteTarget::Outbound("proxy".to_owned())
+                        }
+                    }
+                    None => GroupRouteTarget::Outbound("proxy".to_owned()),
+                }
+            }
+            GroupAction::Node(nid) => {
+                if nid == &node.id {
+                    GroupRouteTarget::Outbound("proxy".to_owned())
+                } else if let Some(target) = all_nodes.iter().find(|n| n.id == *nid) {
+                    let tag = format!("node-{}", sanitize_outbound_tag(&target.id));
+                    let mut chain_visiting = HashSet::new();
+                    if emit_node_with_chain(
+                        target,
+                        &tag,
+                        all_nodes,
+                        &mut outbounds,
+                        &mut endpoints,
+                        &mut emitted_tags,
+                        &mut bypass_ips,
+                        &mut chain_visiting,
+                    ) {
+                        GroupRouteTarget::Outbound(tag)
+                    } else if g.exit_lock {
+                        GroupRouteTarget::Reject
+                    } else {
+                        GroupRouteTarget::Outbound("proxy".to_owned())
+                    }
+                } else if g.exit_lock {
+                    GroupRouteTarget::Reject
+                } else {
+                    GroupRouteTarget::Outbound("proxy".to_owned())
+                }
+            }
+        };
+
+        let emit_into = |vec: &mut Vec<Value>| {
+            if !g.domains.is_empty() {
+                if let Some(rule) = build_domain_rule(&g.domains, &target_action) {
+                    vec.push(rule);
+                }
+            }
+            if !g.ips.is_empty() {
+                if let Some(rule) = build_ip_rule(&g.ips, &target_action) {
+                    vec.push(rule);
+                }
+            }
+        };
+
+        emit_into(&mut group_rules);
+        if g.exit_lock {
+            emit_into(&mut locked_direct_rules);
+        }
+    }
+
+    outbounds.push(json!({ "type": "direct", "tag": "direct" }));
+
+    let mut rules: Vec<Value> = vec![json!({ "action": "sniff" })];
+    if opts.route_mode == RouteMode::Direct {
+        rules.extend(locked_direct_rules);
+    } else {
+        // 1. User custom rules take highest precedence (block > proxy > direct).
+        if !opts.block_ips.is_empty() {
+            if let Some(r) = build_ip_rule(&opts.block_ips, &GroupRouteTarget::Reject) {
+                rules.push(r);
+            }
+        }
+        if !opts.block_domains.is_empty() {
+            if let Some(r) = build_domain_rule(&opts.block_domains, &GroupRouteTarget::Reject) {
+                rules.push(r);
+            }
+        }
+        if !opts.proxy_ips.is_empty() {
+            if let Some(r) = build_ip_rule(
+                &opts.proxy_ips,
+                &GroupRouteTarget::Outbound("proxy".to_owned()),
+            ) {
+                rules.push(r);
+            }
+        }
+        if !opts.proxy_domains.is_empty() {
+            if let Some(r) = build_domain_rule(
+                &opts.proxy_domains,
+                &GroupRouteTarget::Outbound("proxy".to_owned()),
+            ) {
+                rules.push(r);
+            }
+        }
+        if !opts.direct_ips.is_empty() {
+            if let Some(r) = build_ip_rule(
+                &opts.direct_ips,
+                &GroupRouteTarget::Outbound("direct".to_owned()),
+            ) {
+                rules.push(r);
+            }
+        }
+        if !opts.direct_domains.is_empty() {
+            if let Some(r) = build_domain_rule(
+                &opts.direct_domains,
+                &GroupRouteTarget::Outbound("direct".to_owned()),
+            ) {
+                rules.push(r);
+            }
+        }
+
+        // 2. Purpose-based Route Groups.
+        rules.extend(group_rules);
+
+        // 3. Private / LAN / Developer networks.
+        if opts.auto_bypass_lan {
+            let dev_doms: Vec<String> = DEV_NET_DOMAINS.iter().map(|s| (*s).to_owned()).collect();
+            if let Some(r) =
+                build_domain_rule(&dev_doms, &GroupRouteTarget::Outbound("direct".to_owned()))
+            {
+                rules.push(r);
+            }
+            let mut dev_cidrs: Vec<String> = Vec::new();
+            let mut has_private = false;
+            for c in DEV_NET_CIDRS {
+                if *c == "geoip:private" {
+                    has_private = true;
+                } else {
+                    dev_cidrs.push((*c).to_owned());
+                }
+            }
+            if has_private {
+                rules.push(json!({ "ip_is_private": true, "outbound": "direct" }));
+            }
+            if !dev_cidrs.is_empty() {
+                rules.push(json!({ "ip_cidr": dev_cidrs, "outbound": "direct" }));
+            }
+        } else {
+            rules.push(json!({ "ip_is_private": true, "outbound": "direct" }));
+        }
+
+        if opts.route_mode == RouteMode::BypassCn {
+            rules.push(json!({
+                "domain_suffix": [".cn"],
+                "outbound": "direct"
+            }));
+        }
+    }
+
+    let listen = if opts.allow_lan {
+        "0.0.0.0"
+    } else {
+        "127.0.0.1"
+    };
+    let dns = if opts.route_mode == RouteMode::BypassCn {
+        json!({
+            "servers": [
+                { "type": "udp", "tag": "dns-remote", "server": opts.dns_server },
+                { "type": "udp", "tag": "dns-local", "server": "223.5.5.5" }
+            ],
+            "rules": [
+                { "domain_suffix": [".cn"], "server": "dns-local" }
+            ],
+            "final": "dns-remote"
+        })
+    } else {
+        json!({
+            "servers": [
+                { "type": "udp", "tag": "dns-remote", "server": opts.dns_server }
+            ],
+            "final": "dns-remote"
+        })
+    };
+
+    let final_outbound = if opts.route_mode == RouteMode::Direct {
+        "direct"
+    } else {
+        "proxy"
+    };
+
+    let mut cfg = json!({
+        "log": { "level": "warn" },
+        "dns": dns,
+        "inbounds": [
+            {
+                "type": "socks",
+                "tag": "socks-in",
+                "listen": listen,
+                "listen_port": opts.sidecar_socks_port
+            },
+            {
+                "type": "http",
+                "tag": "http-in",
+                "listen": listen,
+                "listen_port": opts.sidecar_socks_port.saturating_add(1)
+            }
+        ],
+        "outbounds": outbounds,
+        "route": {
+            "rules": rules,
+            "final": final_outbound,
+            "default_domain_resolver": "dns-remote"
+        }
+    });
+    if !endpoints.is_empty() {
+        cfg["endpoints"] = Value::Array(endpoints);
+    }
+    (cfg, bypass_ips)
+}
+
+#[derive(Debug, Clone)]
+enum GroupRouteTarget {
+    Outbound(String),
+    Reject,
+}
+
+fn pick_fastest_any_node<'a>(
+    nodes: &'a [NodeProfile],
+    latencies: &std::collections::HashMap<String, u64>,
+) -> Option<&'a NodeProfile> {
+    nodes
+        .iter()
+        .min_by_key(|n| latencies.get(&n.id).copied().unwrap_or(u64::MAX))
+}
+
+fn find_relay_node<'a>(relay_ref: &str, all_nodes: &'a [NodeProfile]) -> Option<&'a NodeProfile> {
+    let trimmed = relay_ref.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    all_nodes
+        .iter()
+        .find(|n| n.id == trimmed || n.name.eq_ignore_ascii_case(trimmed))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_node_with_chain(
+    node: &NodeProfile,
+    tag: &str,
+    all_nodes: &[NodeProfile],
+    outbounds: &mut Vec<Value>,
+    endpoints: &mut Vec<Value>,
+    emitted_tags: &mut HashSet<String>,
+    bypass_ips: &mut Vec<IpAddr>,
+    visiting: &mut HashSet<String>,
+) -> bool {
+    if emitted_tags.contains(tag) {
+        return true;
+    }
+    if !visiting.insert(node.id.clone()) {
+        // Cycle guard for chained dialer_proxy_id references.
+        return false;
+    }
+
+    let detour_tag = if let Some(relay_ref) = node.dialer_proxy_id.as_deref() {
+        if let Some(relay) = find_relay_node(relay_ref, all_nodes) {
+            if relay.id != node.id && !visiting.contains(&relay.id) {
+                let rtag = format!("relay-{}", sanitize_outbound_tag(&relay.id));
+                if emit_node_with_chain(
+                    relay,
+                    &rtag,
+                    all_nodes,
+                    outbounds,
+                    endpoints,
+                    emitted_tags,
+                    bypass_ips,
+                    visiting,
+                ) {
+                    Some(rtag)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let emitted = match &node.kind {
+        NodeKind::WireGuard {
+            secret_key,
+            public_key,
+            local_address,
+            mtu,
+            reserved,
+        } => {
+            let addr = local_address.as_deref().unwrap_or("172.16.0.2/32");
+            let mut peer = json!({
+                "address": node.host,
+                "port": node.port,
+                "public_key": public_key,
+                "allowed_ips": ["0.0.0.0/0", "::/0"]
+            });
+            if let Some(r) = reserved {
+                if !r.is_empty() {
+                    peer["reserved"] = json!(r);
+                }
+            }
+            let mut ep = json!({
+                "type": "wireguard",
+                "tag": tag,
+                "private_key": secret_key,
+                "address": [addr],
+                "mtu": mtu.unwrap_or(1420),
+                "peers": [peer]
+            });
+            if let Some(dt) = &detour_tag {
+                ep["detour"] = json!(dt);
+            }
+            endpoints.push(ep);
+            emitted_tags.insert(tag.to_owned());
+            true
+        }
+        NodeKind::ShadowTls {
+            version,
+            password,
+            sni,
+            fingerprint,
+            allow_insecure,
+            inner_method,
+            inner_password,
+        } => {
+            let tls = build_sb_tls(
+                &node.host,
+                sni.as_deref(),
+                &[],
+                fingerprint.as_deref(),
+                *allow_insecure,
+                None,
+                None,
+            );
+            let mut stls = json!({
+                "type": "shadowtls",
+                "server": node.host,
+                "server_port": node.port,
+                "version": version,
+                "password": password,
+                "tls": tls
+            });
+            if let Some(dt) = &detour_tag {
+                stls["detour"] = json!(dt);
+            }
+            if let (Some(method), Some(inner_pw)) = (inner_method, inner_password) {
+                let stls_tag = format!("{tag}-stls");
+                stls["tag"] = json!(stls_tag);
+                outbounds.push(stls);
+                emitted_tags.insert(stls_tag.clone());
+                outbounds.push(json!({
+                    "type": "shadowsocks",
+                    "tag": tag,
+                    "method": method,
+                    "password": inner_pw,
+                    "detour": stls_tag
+                }));
+                emitted_tags.insert(tag.to_owned());
+            } else {
+                stls["tag"] = json!(tag);
+                outbounds.push(stls);
+                emitted_tags.insert(tag.to_owned());
+            }
+            true
+        }
+        _ => {
+            if let Some(ob) = build_single_outbound(node, tag, detour_tag.as_deref()) {
+                outbounds.push(ob);
+                emitted_tags.insert(tag.to_owned());
+                true
+            } else {
+                false
+            }
+        }
+    };
+
+    if emitted {
+        for ip in resolve_host_bypass_ips(&node.host, node.port) {
+            if !bypass_ips.contains(&ip) {
+                bypass_ips.push(ip);
+            }
+        }
+    }
+    visiting.remove(&node.id);
+    emitted
+}
+
+fn build_sb_tls(
+    default_host: &str,
+    sni: Option<&str>,
+    alpn: &[String],
+    fingerprint: Option<&str>,
+    allow_insecure: bool,
+    reality_pubkey: Option<&str>,
+    reality_sid: Option<&str>,
+) -> Value {
+    let mut tls = json!({
+        "enabled": true,
+        "server_name": sni.unwrap_or(default_host)
+    });
+    if allow_insecure {
+        tls["insecure"] = json!(true);
+    }
+    if !alpn.is_empty() {
+        tls["alpn"] = json!(alpn);
+    }
+    if let Some(fp) = fingerprint {
+        if !fp.is_empty() {
+            tls["utls"] = json!({ "enabled": true, "fingerprint": fp });
+        }
+    }
+    if let Some(pk) = reality_pubkey {
+        if !pk.is_empty() {
+            tls["reality"] = json!({
+                "enabled": true,
+                "public_key": pk,
+                "short_id": reality_sid.unwrap_or("")
+            });
+            if tls.get("utls").is_none() {
+                tls["utls"] = json!({ "enabled": true, "fingerprint": "chrome" });
+            }
+        }
+    }
+    tls
+}
+
+fn build_sb_transport(
+    network: Option<&str>,
+    ws_path: Option<&str>,
+    ws_host: Option<&str>,
+    grpc_service_name: Option<&str>,
+) -> Option<Value> {
+    let net = network?.to_ascii_lowercase();
+    match net.as_str() {
+        "ws" => {
+            let mut tr = json!({
+                "type": "ws",
+                "path": ws_path.unwrap_or("/")
+            });
+            if let Some(h) = ws_host {
+                tr["headers"] = json!({ "Host": h });
+            }
+            Some(tr)
+        }
+        "httpupgrade" => {
+            let mut tr = json!({
+                "type": "httpupgrade",
+                "path": ws_path.unwrap_or("/")
+            });
+            if let Some(h) = ws_host {
+                tr["host"] = json!(h);
+            }
+            Some(tr)
+        }
+        "grpc" => Some(json!({
+            "type": "grpc",
+            "service_name": grpc_service_name.unwrap_or("")
+        })),
+        "h2" | "http" => {
+            let mut tr = json!({
+                "type": "http",
+                "path": ws_path.unwrap_or("/")
+            });
+            if let Some(h) = ws_host {
+                tr["host"] = json!([h]);
+            }
+            Some(tr)
+        }
+        _ => None,
+    }
+}
+
+fn parse_singbox_server_ports(mport: &str) -> Vec<String> {
+    mport
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|seg| seg.replace('-', ":"))
+        .collect()
+}
+
+fn build_single_outbound(node: &NodeProfile, tag: &str, detour: Option<&str>) -> Option<Value> {
+    let mut ob = match &node.kind {
+        NodeKind::Vless {
+            uuid,
+            flow,
+            security,
+            sni,
+            network,
+            alpn,
+            public_key,
+            short_id,
+            fingerprint,
+            ws_path,
+            ws_host,
+            grpc_service_name,
+            allow_insecure,
+            ..
+        } => {
+            let mut v = json!({
+                "type": "vless",
+                "tag": tag,
+                "server": node.host,
+                "server_port": node.port,
+                "uuid": uuid
+            });
+            if let Some(f) = flow {
+                if !f.is_empty() {
+                    v["flow"] = json!(f);
+                }
+            }
+            if let Some(sec) = security {
+                if sec.eq_ignore_ascii_case("tls") {
+                    v["tls"] = build_sb_tls(
+                        &node.host,
+                        sni.as_deref().or(ws_host.as_deref()),
+                        alpn,
+                        fingerprint.as_deref(),
+                        *allow_insecure,
+                        None,
+                        None,
+                    );
+                } else if sec.eq_ignore_ascii_case("reality") {
+                    v["tls"] = build_sb_tls(
+                        &node.host,
+                        sni.as_deref(),
+                        alpn,
+                        fingerprint.as_deref(),
+                        *allow_insecure,
+                        public_key.as_deref(),
+                        short_id.as_deref(),
+                    );
+                }
+            }
+            if let Some(tr) = build_sb_transport(
+                network.as_deref(),
+                ws_path.as_deref(),
+                ws_host.as_deref(),
+                grpc_service_name.as_deref(),
+            ) {
+                v["transport"] = tr;
+            }
+            v
+        }
+        NodeKind::Vmess {
+            uuid,
+            alter_id,
+            cipher,
+            security,
+            sni,
+            alpn,
+            network,
+            ws_path,
+            ws_host,
+            grpc_service_name,
+            fingerprint,
+            allow_insecure,
+            ..
+        } => {
+            let mut v = json!({
+                "type": "vmess",
+                "tag": tag,
+                "server": node.host,
+                "server_port": node.port,
+                "uuid": uuid,
+                "alter_id": alter_id,
+                "security": cipher.as_deref().unwrap_or("auto")
+            });
+            if security
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("tls"))
+            {
+                v["tls"] = build_sb_tls(
+                    &node.host,
+                    sni.as_deref().or(ws_host.as_deref()),
+                    alpn,
+                    fingerprint.as_deref(),
+                    *allow_insecure,
+                    None,
+                    None,
+                );
+            }
+            if let Some(tr) = build_sb_transport(
+                network.as_deref(),
+                ws_path.as_deref(),
+                ws_host.as_deref(),
+                grpc_service_name.as_deref(),
+            ) {
+                v["transport"] = tr;
+            }
+            v
+        }
+        NodeKind::Trojan {
+            password,
+            sni,
+            alpn,
+            network,
+            ws_path,
+            ws_host,
+            grpc_service_name,
+            fingerprint,
+            allow_insecure,
+            ..
+        } => {
+            let mut v = json!({
+                "type": "trojan",
+                "tag": tag,
+                "server": node.host,
+                "server_port": node.port,
+                "password": password,
+                "tls": build_sb_tls(
+                    &node.host,
+                    sni.as_deref().or(ws_host.as_deref()),
+                    alpn,
+                    fingerprint.as_deref(),
+                    *allow_insecure,
+                    None,
+                    None,
+                )
+            });
+            if let Some(tr) = build_sb_transport(
+                network.as_deref(),
+                ws_path.as_deref(),
+                ws_host.as_deref(),
+                grpc_service_name.as_deref(),
+            ) {
+                v["transport"] = tr;
+            }
+            v
+        }
+        NodeKind::Shadowsocks {
+            method,
+            password,
+            plugin,
+            plugin_opts,
+            uot,
+        } => {
+            let mut v = json!({
+                "type": "shadowsocks",
+                "tag": tag,
+                "server": node.host,
+                "server_port": node.port,
+                "method": method,
+                "password": password
+            });
+            if let Some(p) = plugin {
+                if !p.is_empty() {
+                    v["plugin"] = json!(p);
+                    if let Some(po) = plugin_opts {
+                        if !po.is_empty() {
+                            v["plugin_opts"] = json!(po);
+                        }
+                    }
+                }
+            }
+            if *uot {
+                v["udp_over_tcp"] = json!(true);
+            }
+            v
+        }
+        NodeKind::Http {
+            username,
+            password,
+            tls,
+            sni,
+            allow_insecure,
+        } => {
+            let mut v = json!({
+                "type": "http",
+                "tag": tag,
+                "server": node.host,
+                "server_port": node.port
+            });
+            if let Some(u) = username {
+                v["username"] = json!(u);
+                v["password"] = json!(password.as_deref().unwrap_or(""));
+            }
+            if *tls {
+                v["tls"] = build_sb_tls(
+                    &node.host,
+                    sni.as_deref(),
+                    &[],
+                    None,
+                    *allow_insecure,
+                    None,
+                    None,
+                );
+            }
+            v
+        }
+        NodeKind::Socks5 {
+            username, password, ..
+        } => {
+            let mut v = json!({
+                "type": "socks",
+                "tag": tag,
+                "server": node.host,
+                "server_port": node.port,
+                "version": "5"
+            });
+            if let Some(u) = username {
+                v["username"] = json!(u);
+                v["password"] = json!(password.as_deref().unwrap_or(""));
+            }
+            v
+        }
+        NodeKind::Hysteria2 {
+            password,
+            sni,
+            obfs,
+            obfs_password,
+            mport,
+            up_mbps,
+            down_mbps,
+            allow_insecure,
+            ..
+        } => {
+            let mut v = json!({
+                "type": "hysteria2",
+                "tag": tag,
+                "server": node.host,
+                "server_port": node.port,
+                "password": password,
+                "tls": build_sb_tls(
+                    &node.host,
+                    sni.as_deref(),
+                    &[],
+                    None,
+                    *allow_insecure,
+                    None,
+                    None,
+                )
+            });
+            if let Some(mp) = mport {
+                let ports = parse_singbox_server_ports(mp);
+                if !ports.is_empty() {
+                    v["server_ports"] = json!(ports);
+                }
+            }
+            if let Some(up) = up_mbps {
+                v["up_mbps"] = json!(up);
+            }
+            if let Some(down) = down_mbps {
+                v["down_mbps"] = json!(down);
+            }
+            if let Some(o) = obfs {
+                if !o.is_empty() {
+                    v["obfs"] = json!({
+                        "type": o,
+                        "password": obfs_password.as_deref().unwrap_or("")
+                    });
+                }
+            }
+            v
+        }
+        NodeKind::AnyTls {
+            password,
+            sni,
+            alpn,
+            fingerprint,
+            allow_insecure,
+            idle_session_check_interval,
+            idle_session_timeout,
+            min_idle_session,
+        } => {
+            let mut v = json!({
+                "type": "anytls",
+                "tag": tag,
+                "server": node.host,
+                "server_port": node.port,
+                "password": password,
+                "tls": build_sb_tls(
+                    &node.host,
+                    sni.as_deref(),
+                    alpn,
+                    fingerprint.as_deref(),
+                    *allow_insecure,
+                    None,
+                    None,
+                )
+            });
+            if let Some(iv) = idle_session_check_interval {
+                v["idle_session_check_interval"] = json!(iv);
+            }
+            if let Some(to) = idle_session_timeout {
+                v["idle_session_timeout"] = json!(to);
+            }
+            if let Some(m) = min_idle_session {
+                v["min_idle_session"] = json!(m);
+            }
+            v
+        }
+        NodeKind::Tuic {
+            uuid,
+            password,
+            sni,
+            alpn,
+            congestion_control,
+            udp_relay_mode,
+            zero_rtt,
+            allow_insecure,
+        } => {
+            let alpn_effective: Vec<String> = if alpn.is_empty() {
+                vec!["h3".to_owned()]
+            } else {
+                alpn.clone()
+            };
+            let mut v = json!({
+                "type": "tuic",
+                "tag": tag,
+                "server": node.host,
+                "server_port": node.port,
+                "uuid": uuid,
+                "password": password,
+                "congestion_control": congestion_control.as_deref().unwrap_or("bbr"),
+                "udp_relay_mode": udp_relay_mode.as_deref().unwrap_or("native"),
+                "zero_rtt_handshake": *zero_rtt,
+                "tls": build_sb_tls(
+                    &node.host,
+                    sni.as_deref(),
+                    &alpn_effective,
+                    None,
+                    *allow_insecure,
+                    None,
+                    None,
+                )
+            });
+            if v["password"].as_str().is_some_and(str::is_empty) {
+                v.as_object_mut().map(|m| m.remove("password"));
+            }
+            v
+        }
+        NodeKind::Hysteria1 {
+            auth,
+            sni,
+            obfs,
+            up_mbps,
+            down_mbps,
+            alpn,
+            allow_insecure,
+        } => {
+            let mut v = json!({
+                "type": "hysteria",
+                "tag": tag,
+                "server": node.host,
+                "server_port": node.port,
+                "auth_str": auth,
+                "up_mbps": up_mbps.unwrap_or(50),
+                "down_mbps": down_mbps.unwrap_or(200),
+                "tls": build_sb_tls(
+                    &node.host,
+                    sni.as_deref(),
+                    alpn,
+                    None,
+                    *allow_insecure,
+                    None,
+                    None,
+                )
+            });
+            if let Some(o) = obfs {
+                if !o.is_empty() {
+                    v["obfs"] = json!(o);
+                }
+            }
+            v
+        }
+        NodeKind::Ssh {
+            username,
+            password,
+            private_key,
+            private_key_passphrase,
+            host_key,
+        } => {
+            let mut v = json!({
+                "type": "ssh",
+                "tag": tag,
+                "server": node.host,
+                "server_port": node.port,
+                "user": username
+            });
+            if let Some(pw) = password {
+                if !pw.is_empty() {
+                    v["password"] = json!(pw);
+                }
+            }
+            if let Some(pk) = private_key {
+                if !pk.is_empty() {
+                    v["private_key"] = json!(pk);
+                }
+            }
+            if let Some(pp) = private_key_passphrase {
+                if !pp.is_empty() {
+                    v["private_key_passphrase"] = json!(pp);
+                }
+            }
+            if !host_key.is_empty() {
+                v["host_key"] = json!(host_key);
+            }
+            v
+        }
+        NodeKind::WireGuard { .. } | NodeKind::ShadowTls { .. } | NodeKind::Masque { .. } => {
+            return None;
+        }
+    };
+    if let Some(dt) = detour {
+        ob["detour"] = json!(dt);
+    }
+    Some(ob)
+}
+
+fn build_domain_rule(raw_rules: &[String], target: &GroupRouteTarget) -> Option<Value> {
+    let mut exact = Vec::new();
+    let mut suffix = Vec::new();
+    let mut keyword = Vec::new();
+    let mut regex = Vec::new();
+    for raw in raw_rules {
+        let s = raw.trim();
+        if s.is_empty() || s.starts_with("geosite:") {
+            continue;
+        }
+        if let Some(v) = s.strip_prefix("full:") {
+            exact.push(v.trim().to_owned());
+        } else if let Some(v) = s.strip_prefix("domain:") {
+            suffix.push(v.trim().to_owned());
+        } else if let Some(v) = s.strip_prefix("keyword:") {
+            keyword.push(v.trim().to_owned());
+        } else if let Some(v) = s.strip_prefix("regexp:") {
+            regex.push(v.trim().to_owned());
+        } else {
+            suffix.push(s.to_owned());
+        }
+    }
+    if exact.is_empty() && suffix.is_empty() && keyword.is_empty() && regex.is_empty() {
+        return None;
+    }
+    let mut rule = Map::new();
+    if !exact.is_empty() {
+        rule.insert("domain".to_owned(), json!(exact));
+    }
+    if !suffix.is_empty() {
+        rule.insert("domain_suffix".to_owned(), json!(suffix));
+    }
+    if !keyword.is_empty() {
+        rule.insert("domain_keyword".to_owned(), json!(keyword));
+    }
+    if !regex.is_empty() {
+        rule.insert("domain_regex".to_owned(), json!(regex));
+    }
+    apply_target(&mut rule, target);
+    Some(Value::Object(rule))
+}
+
+fn build_ip_rule(raw_ips: &[String], target: &GroupRouteTarget) -> Option<Value> {
+    let mut cidrs = Vec::new();
+    let mut is_private = false;
+    for raw in raw_ips {
+        let s = raw.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if s.eq_ignore_ascii_case("geoip:private") {
+            is_private = true;
+        } else if s.starts_with("geoip:") {
+            continue;
+        } else if s.contains('/') {
+            cidrs.push(s.to_owned());
+        } else if let Ok(ip) = s.parse::<IpAddr>() {
+            let prefix = if ip.is_ipv4() { 32 } else { 128 };
+            cidrs.push(format!("{ip}/{prefix}"));
+        }
+    }
+    if cidrs.is_empty() && !is_private {
+        return None;
+    }
+    let mut rule = Map::new();
+    if !cidrs.is_empty() {
+        rule.insert("ip_cidr".to_owned(), json!(cidrs));
+    }
+    if is_private {
+        rule.insert("ip_is_private".to_owned(), json!(true));
+    }
+    apply_target(&mut rule, target);
+    Some(Value::Object(rule))
+}
+
+fn apply_target(rule: &mut Map<String, Value>, target: &GroupRouteTarget) {
+    match target {
+        GroupRouteTarget::Outbound(tag) => {
+            rule.insert("outbound".to_owned(), json!(tag));
+        }
+        GroupRouteTarget::Reject => {
+            rule.insert("action".to_owned(), json!("reject"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_node_uri;
+    use crate::routing::RouteGroup;
+
+    #[test]
+    fn renders_singbox_v114_config_for_anytls_tuic_shadowtls_and_chained_detour() {
+        let relay = parse_node_uri(
+            "vless://11111111-2222-3333-4444-555555555555@198.51.100.10:443?security=tls&sni=relay.example.com#RelayHK",
+        )
+        .unwrap();
+        let mut anytls = parse_node_uri(
+            "anytls://s3cr3t@203.0.113.50:443?sni=any.example.com&alpn=h2,http/1.1&fp=chrome#AnyJP",
+        )
+        .unwrap();
+        anytls.dialer_proxy_id = Some(relay.id.clone());
+
+        let tuic = parse_node_uri(
+            "tuic://aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee:tuicpw@203.0.113.51:8443?sni=tuic.example.com&congestion_control=bbr&udp_relay_mode=native&alpn=h3#TuicUS",
+        )
+        .unwrap();
+
+        let opts = RenderOptions {
+            route_mode: RouteMode::BypassCn,
+            route_groups: vec![RouteGroup {
+                id: "ai".to_owned(),
+                name: "AI".to_owned(),
+                enabled: true,
+                domains: vec!["domain:openai.com".to_owned()],
+                ips: Vec::new(),
+                action: GroupAction::Node(tuic.id.clone()),
+                exit_lock: true,
+            }],
+            block_domains: vec!["full:ads.example.com".to_owned()],
+            ..RenderOptions::default()
+        };
+
+        let all = vec![relay.clone(), anytls.clone(), tuic.clone()];
+        let (cfg, bypass_ips) = build_singbox_config_with_nodes(&anytls, &all, &opts);
+
+        // Verify v1.14 typed DNS servers & rule #0 sniff & reject action
+        assert_eq!(cfg["dns"]["servers"][0]["type"], "udp");
+        assert_eq!(cfg["dns"]["servers"][0]["tag"], "dns-remote");
+        assert_eq!(cfg["route"]["rules"][0]["action"], "sniff");
+        assert_eq!(cfg["route"]["default_domain_resolver"], "dns-remote");
+
+        // Verify chained detour + primary anytls + secondary tuic outbounds
+        let outbounds = cfg["outbounds"].as_array().unwrap();
+        let primary = outbounds.iter().find(|o| o["tag"] == "proxy").unwrap();
+        assert_eq!(primary["type"], "anytls");
+        assert_eq!(primary["password"], "s3cr3t");
+        assert!(primary["detour"].as_str().unwrap().starts_with("relay-"));
+        assert!(outbounds.iter().any(|o| o["type"] == "tuic"));
+        assert!(outbounds.iter().any(|o| o["type"] == "vless"));
+
+        // Verify block rule uses action: "reject"
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert!(rules
+            .iter()
+            .any(|r| r["action"] == "reject" && r["domain"] == json!(["ads.example.com"])));
+
+        // Verify bypass IPs include primary, relay, and secondary TUIC server
+        assert!(bypass_ips.contains(&"198.51.100.10".parse::<IpAddr>().unwrap()));
+        assert!(bypass_ips.contains(&"203.0.113.50".parse::<IpAddr>().unwrap()));
+        assert!(bypass_ips.contains(&"203.0.113.51".parse::<IpAddr>().unwrap()));
+    }
+
+    #[test]
+    fn singbox_preserves_exit_lock_in_direct_mode_and_fails_closed_when_missing() {
+        let ssh = parse_node_uri("ssh://root:pw@203.0.113.60:22#JumpBox").unwrap();
+        let opts = RenderOptions {
+            route_mode: RouteMode::Direct,
+            route_groups: vec![RouteGroup {
+                id: "ai".to_owned(),
+                name: "AI".to_owned(),
+                enabled: true,
+                domains: vec!["domain:claude.ai".to_owned()],
+                ips: Vec::new(),
+                action: GroupAction::Node("missing-node".to_owned()),
+                exit_lock: true,
+            }],
+            ..RenderOptions::default()
+        };
+        let (cfg, _) = build_singbox_config_with_nodes(&ssh, &[ssh.clone()], &opts);
+        assert_eq!(cfg["route"]["final"], "direct");
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert!(rules
+            .iter()
+            .any(|r| r["action"] == "reject" && r["domain_suffix"] == json!(["claude.ai"])));
+    }
+
+    #[test]
+    fn singbox_shadowtls_emits_two_hop_detour_and_wireguard_uses_endpoints() {
+        let stls = NodeProfile {
+            id: "stls-1".to_owned(),
+            name: "STLS".to_owned(),
+            host: "203.0.113.70".to_owned(),
+            port: 443,
+            source_id: None,
+            dialer_proxy_id: None,
+            kind: NodeKind::ShadowTls {
+                version: 3,
+                password: "stls-pw".to_owned(),
+                sni: Some("www.apple.com".to_owned()),
+                fingerprint: Some("chrome".to_owned()),
+                allow_insecure: false,
+                inner_method: Some("2022-blake3-aes-128-gcm".to_owned()),
+                inner_password: Some("inner-key".to_owned()),
+            },
+        };
+        let wg = NodeProfile {
+            id: "wg-1".to_owned(),
+            name: "WG".to_owned(),
+            host: "203.0.113.71".to_owned(),
+            port: 51820,
+            source_id: None,
+            dialer_proxy_id: None,
+            kind: NodeKind::WireGuard {
+                secret_key: "sk".to_owned(),
+                public_key: "pk".to_owned(),
+                local_address: Some("10.0.0.2/32".to_owned()),
+                mtu: Some(1280),
+                reserved: Some(vec![1, 2, 3]),
+            },
+        };
+        let opts = RenderOptions {
+            route_groups: vec![RouteGroup {
+                id: "dev".to_owned(),
+                name: "Dev".to_owned(),
+                enabled: true,
+                domains: vec!["domain:github.com".to_owned()],
+                ips: Vec::new(),
+                action: GroupAction::Node(wg.id.clone()),
+                exit_lock: false,
+            }],
+            ..RenderOptions::default()
+        };
+        let (cfg, _) = build_singbox_config_with_nodes(&stls, &[stls.clone(), wg.clone()], &opts);
+        let outbounds = cfg["outbounds"].as_array().unwrap();
+        assert!(outbounds
+            .iter()
+            .any(|o| o["tag"] == "proxy-stls" && o["type"] == "shadowtls" && o["version"] == 3));
+        assert!(outbounds
+            .iter()
+            .any(|o| o["tag"] == "proxy" && o["type"] == "shadowsocks" && o["detour"] == "proxy-stls"));
+        let endpoints = cfg["endpoints"].as_array().unwrap();
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(endpoints[0]["type"], "wireguard");
+        assert_eq!(endpoints[0]["peers"][0]["reserved"], json!([1, 2, 3]));
+    }
+}

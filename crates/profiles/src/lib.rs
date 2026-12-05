@@ -1,5 +1,6 @@
 pub mod parser;
 pub mod routing;
+pub mod singbox;
 pub mod update;
 pub mod webdav;
 
@@ -213,10 +214,20 @@ impl Default for RenderOptions {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineKind {
+    DirectSocks5,
+    Xray,
+    Hysteria2,
+    SingBox,
+}
+
 #[derive(Debug, Clone)]
 pub struct GeneratedConfigs {
     pub netd_toml: String,
     pub xray_json: Option<String>,
+    pub engine: EngineKind,
 }
 
 pub fn default_store_path() -> io::Result<PathBuf> {
@@ -227,19 +238,43 @@ pub fn default_store_path() -> io::Result<PathBuf> {
 }
 
 impl NodeProfile {
-    /// Generates a standard shareable URI (vless://, trojan://, ss://, socks5://, http://).
+    /// Generates a standard shareable URI across all supported protocols.
     pub fn to_share_uri(&self) -> Option<String> {
         let label = self.name.replace('#', "").replace(' ', "%20");
+        let host_port = format_host_port(&self.host, self.port);
         match &self.kind {
             NodeKind::Vless {
-                uuid, flow, security, sni, network, public_key, short_id,
-                fingerprint, spider_x, ws_path, ws_host, grpc_service_name, allow_insecure,
+                uuid,
+                flow,
+                security,
+                sni,
+                network,
+                encryption,
+                alpn,
+                xhttp_mode,
+                grpc_multi_mode,
+                public_key,
+                short_id,
+                fingerprint,
+                spider_x,
+                ws_path,
+                ws_host,
+                grpc_service_name,
+                allow_insecure,
             } => {
                 let mut params = Vec::new();
+                if let Some(enc) = encryption {
+                    if !enc.is_empty() && enc != "none" {
+                        params.push(format!("encryption={enc}"));
+                    }
+                }
                 if let Some(n) = network { params.push(format!("type={n}")); }
                 if let Some(s) = security { params.push(format!("security={s}")); }
                 if let Some(v) = sni { params.push(format!("sni={v}")); }
+                if !alpn.is_empty() { params.push(format!("alpn={}", alpn.join(","))); }
                 if let Some(v) = flow { params.push(format!("flow={v}")); }
+                if let Some(v) = xhttp_mode { params.push(format!("mode={v}")); }
+                if *grpc_multi_mode { params.push("mode=multi".to_owned()); }
                 if let Some(v) = public_key { params.push(format!("pbk={v}")); }
                 if let Some(v) = short_id { params.push(format!("sid={v}")); }
                 if let Some(v) = fingerprint { params.push(format!("fp={v}")); }
@@ -249,45 +284,263 @@ impl NodeProfile {
                 if let Some(v) = grpc_service_name { params.push(format!("serviceName={v}")); }
                 if *allow_insecure { params.push("allowInsecure=1".to_owned()); }
                 let q = if params.is_empty() { String::new() } else { format!("?{}", params.join("&")) };
-                Some(format!("vless://{uuid}@{}:{}{q}#{label}", self.host, self.port))
+                Some(format!("vless://{uuid}@{host_port}{q}#{label}"))
             }
-            NodeKind::Trojan { password, sni, allow_insecure, .. } => {
+            NodeKind::Vmess {
+                uuid,
+                alter_id,
+                cipher,
+                security,
+                sni,
+                alpn,
+                network,
+                ws_path,
+                ws_host,
+                grpc_service_name,
+                fingerprint,
+                allow_insecure,
+                ..
+            } => {
+                let mut obj = json!({
+                    "v": "2",
+                    "ps": self.name,
+                    "add": self.host,
+                    "port": self.port,
+                    "id": uuid,
+                    "aid": alter_id,
+                    "scy": cipher.as_deref().unwrap_or("auto"),
+                    "net": network.as_deref().unwrap_or("tcp"),
+                    "tls": security.as_deref().unwrap_or(""),
+                });
+                if let Some(v) = sni { obj["sni"] = json!(v); }
+                if !alpn.is_empty() { obj["alpn"] = json!(alpn.join(",")); }
+                if let Some(v) = ws_path { obj["path"] = json!(v); }
+                if let Some(v) = ws_host { obj["host"] = json!(v); }
+                if let Some(v) = grpc_service_name { obj["path"] = json!(v); }
+                if let Some(v) = fingerprint { obj["fp"] = json!(v); }
+                if *allow_insecure { obj["skip-cert-verify"] = json!(true); }
+                let encoded = encode_base64_std(obj.to_string().as_bytes());
+                Some(format!("vmess://{encoded}"))
+            }
+            NodeKind::Trojan {
+                password,
+                sni,
+                alpn,
+                network,
+                ws_path,
+                ws_host,
+                grpc_service_name,
+                fingerprint,
+                allow_insecure,
+                ..
+            } => {
                 let mut params = Vec::new();
+                if let Some(n) = network { params.push(format!("type={n}")); }
                 if let Some(v) = sni { params.push(format!("sni={v}")); }
+                if !alpn.is_empty() { params.push(format!("alpn={}", alpn.join(","))); }
+                if let Some(v) = ws_path { params.push(format!("path={v}")); }
+                if let Some(v) = ws_host { params.push(format!("host={v}")); }
+                if let Some(v) = grpc_service_name { params.push(format!("serviceName={v}")); }
+                if let Some(v) = fingerprint { params.push(format!("fp={v}")); }
                 if *allow_insecure { params.push("allowInsecure=1".to_owned()); }
                 let q = if params.is_empty() { String::new() } else { format!("?{}", params.join("&")) };
-                Some(format!("trojan://{password}@{}:{}{q}#{label}", self.host, self.port))
+                Some(format!("trojan://{password}@{host_port}{q}#{label}"))
             }
-            NodeKind::Shadowsocks { method, password } => {
-                Some(format!("ss://{method}:{password}@{}:{}#{label}", self.host, self.port))
+            NodeKind::Shadowsocks {
+                method,
+                password,
+                plugin,
+                plugin_opts,
+                uot,
+            } => {
+                let mut params = Vec::new();
+                if let Some(p) = plugin {
+                    if !p.is_empty() {
+                        let combined = match plugin_opts {
+                            Some(po) if !po.is_empty() => format!("{p};{po}"),
+                            _ => p.clone(),
+                        };
+                        params.push(format!("plugin={combined}"));
+                    }
+                }
+                if *uot {
+                    params.push("uot=1".to_owned());
+                }
+                let q = if params.is_empty() { String::new() } else { format!("?{}", params.join("&")) };
+                Some(format!("ss://{method}:{password}@{host_port}{q}#{label}"))
             }
-            NodeKind::Socks5 { username, password } => {
+            NodeKind::Socks5 {
+                username,
+                password,
+                tls,
+                sni,
+                allow_insecure,
+            } => {
+                let scheme = if *tls { "socks5+tls" } else { "socks5" };
                 let auth = match (username, password) {
                     (Some(u), Some(p)) => format!("{u}:{p}@"),
                     _ => String::new(),
                 };
-                Some(format!("socks5://{auth}{}:{}#{label}", self.host, self.port))
+                let mut params = Vec::new();
+                if let Some(v) = sni { params.push(format!("sni={v}")); }
+                if *allow_insecure { params.push("insecure=1".to_owned()); }
+                let q = if params.is_empty() { String::new() } else { format!("?{}", params.join("&")) };
+                Some(format!("{scheme}://{auth}{host_port}{q}#{label}"))
             }
-            NodeKind::Http { username, password, tls, .. } => {
+            NodeKind::Http {
+                username,
+                password,
+                tls,
+                sni,
+                allow_insecure,
+            } => {
                 let scheme = if *tls { "https" } else { "http" };
                 let auth = match (username, password) {
                     (Some(u), Some(p)) => format!("{u}:{p}@"),
                     _ => String::new(),
                 };
-                Some(format!("{scheme}://{auth}{}:{}#{label}", self.host, self.port))
+                let mut params = Vec::new();
+                if let Some(v) = sni { params.push(format!("sni={v}")); }
+                if *allow_insecure { params.push("insecure=1".to_owned()); }
+                let q = if params.is_empty() { String::new() } else { format!("?{}", params.join("&")) };
+                Some(format!("{scheme}://{auth}{host_port}{q}#{label}"))
             }
-            NodeKind::Hysteria2 { password, sni, obfs, obfs_password, allow_insecure } => {
+            NodeKind::WireGuard {
+                secret_key,
+                public_key,
+                local_address,
+                mtu,
+                reserved,
+            } => {
+                let mut params = vec![format!("publickey={public_key}")];
+                if let Some(a) = local_address { params.push(format!("address={a}")); }
+                if let Some(m) = mtu { params.push(format!("mtu={m}")); }
+                if let Some(r) = reserved {
+                    if !r.is_empty() {
+                        let rs = r.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
+                        params.push(format!("reserved={rs}"));
+                    }
+                }
+                Some(format!("wireguard://{secret_key}@{host_port}?{}#{label}", params.join("&")))
+            }
+            NodeKind::Hysteria2 {
+                password,
+                sni,
+                obfs,
+                obfs_password,
+                mport,
+                up_mbps,
+                down_mbps,
+                pin_sha256,
+                allow_insecure,
+            } => {
                 let mut params = Vec::new();
                 if let Some(v) = sni { params.push(format!("sni={v}")); }
                 if let Some(v) = obfs { params.push(format!("obfs={v}")); }
                 if let Some(v) = obfs_password { params.push(format!("obfs-password={v}")); }
+                if let Some(v) = mport { params.push(format!("mport={v}")); }
+                if let Some(v) = up_mbps { params.push(format!("upmbps={v}")); }
+                if let Some(v) = down_mbps { params.push(format!("downmbps={v}")); }
+                if let Some(v) = pin_sha256 { params.push(format!("pinSHA256={v}")); }
                 if *allow_insecure { params.push("insecure=1".to_owned()); }
                 let q = if params.is_empty() { String::new() } else { format!("?{}", params.join("&")) };
-                Some(format!("hysteria2://{password}@{}:{}{q}#{label}", self.host, self.port))
+                Some(format!("hysteria2://{password}@{host_port}{q}#{label}"))
             }
-            _ => None,
+            NodeKind::AnyTls {
+                password,
+                sni,
+                alpn,
+                fingerprint,
+                allow_insecure,
+                ..
+            } => {
+                let mut params = Vec::new();
+                if let Some(v) = sni { params.push(format!("sni={v}")); }
+                if !alpn.is_empty() { params.push(format!("alpn={}", alpn.join(","))); }
+                if let Some(v) = fingerprint { params.push(format!("fp={v}")); }
+                if *allow_insecure { params.push("insecure=1".to_owned()); }
+                let q = if params.is_empty() { String::new() } else { format!("?{}", params.join("&")) };
+                Some(format!("anytls://{password}@{host_port}{q}#{label}"))
+            }
+            NodeKind::Tuic {
+                uuid,
+                password,
+                sni,
+                alpn,
+                congestion_control,
+                udp_relay_mode,
+                zero_rtt,
+                allow_insecure,
+            } => {
+                let mut params = Vec::new();
+                if let Some(v) = sni { params.push(format!("sni={v}")); }
+                if !alpn.is_empty() { params.push(format!("alpn={}", alpn.join(","))); }
+                if let Some(v) = congestion_control { params.push(format!("congestion_control={v}")); }
+                if let Some(v) = udp_relay_mode { params.push(format!("udp_relay_mode={v}")); }
+                if *zero_rtt { params.push("reduce_rtt=1".to_owned()); }
+                if *allow_insecure { params.push("allow_insecure=1".to_owned()); }
+                let q = if params.is_empty() { String::new() } else { format!("?{}", params.join("&")) };
+                let auth = if password.is_empty() { uuid.clone() } else { format!("{uuid}:{password}") };
+                Some(format!("tuic://{auth}@{host_port}{q}#{label}"))
+            }
+            NodeKind::Hysteria1 {
+                auth,
+                sni,
+                obfs,
+                up_mbps,
+                down_mbps,
+                alpn,
+                allow_insecure,
+            } => {
+                let mut params = vec![format!("auth={auth}")];
+                if let Some(v) = sni { params.push(format!("peer={v}")); }
+                if let Some(v) = obfs { params.push(format!("obfsParam={v}")); }
+                if let Some(v) = up_mbps { params.push(format!("upmbps={v}")); }
+                if let Some(v) = down_mbps { params.push(format!("downmbps={v}")); }
+                if !alpn.is_empty() { params.push(format!("alpn={}", alpn.join(","))); }
+                if *allow_insecure { params.push("insecure=1".to_owned()); }
+                Some(format!("hysteria://{host_port}?{}#{label}", params.join("&")))
+            }
+            NodeKind::Ssh { username, password, .. } => {
+                let auth = match password {
+                    Some(p) if !p.is_empty() => format!("{username}:{p}@"),
+                    _ => format!("{username}@"),
+                };
+                Some(format!("ssh://{auth}{host_port}#{label}"))
+            }
+            NodeKind::ShadowTls { version, password, sni, allow_insecure, .. } => {
+                let mut params = vec![format!("version={version}")];
+                if let Some(v) = sni { params.push(format!("sni={v}")); }
+                if *allow_insecure { params.push("insecure=1".to_owned()); }
+                Some(format!("shadowtls://{password}@{host_port}?{}#{label}", params.join("&")))
+            }
+            NodeKind::Masque { .. } => None,
         }
     }
+}
+
+fn encode_base64_std(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        let triple = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 impl ProfileStore {
@@ -559,8 +812,98 @@ pub fn render_node_configs(node: &NodeProfile, opts: &RenderOptions) -> io::Resu
     render_node_configs_with_nodes(node, &[], opts)
 }
 
-/// Renders `netd.local.toml` and `xray.local.json` with full awareness of
-/// secondary nodes referenced by purpose-based `RouteGroup`s.
+/// Returns `true` if rendering `node` (together with its chained `dialer_proxy_id`
+/// relays and any enabled `RouteGroup` target nodes) requires the optional `sing-box`
+/// full-protocol extension core rather than the built-in MIT/MPL Xray/Hysteria2 cores.
+pub fn needs_singbox(
+    node: &NodeProfile,
+    all_nodes: &[NodeProfile],
+    opts: &RenderOptions,
+) -> bool {
+    let mut visited = std::collections::HashSet::new();
+    let mut stack: Vec<&NodeProfile> = vec![node];
+    let primary_is_hy2 = matches!(node.kind, NodeKind::Hysteria2 { .. });
+    let mut has_secondary_node = false;
+    let mut secondary_has_hy2 = false;
+
+    for g in &opts.route_groups {
+        if !g.enabled || (g.domains.is_empty() && g.ips.is_empty()) {
+            continue;
+        }
+        match &g.action {
+            GroupAction::Node(nid) if nid != &node.id => {
+                if let Some(target) = all_nodes.iter().find(|n| n.id == *nid) {
+                    has_secondary_node = true;
+                    if matches!(target.kind, NodeKind::Hysteria2 { .. }) {
+                        secondary_has_hy2 = true;
+                    }
+                    stack.push(target);
+                }
+            }
+            GroupAction::AutoFastest => {
+                if let Some(fastest) = all_nodes
+                    .iter()
+                    .min_by_key(|n| opts.node_latencies.get(&n.id).copied().unwrap_or(u64::MAX))
+                {
+                    if fastest.id != node.id {
+                        has_secondary_node = true;
+                        if matches!(fastest.kind, NodeKind::Hysteria2 { .. }) {
+                            secondary_has_hy2 = true;
+                        }
+                        stack.push(fastest);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if primary_is_hy2 && (node.dialer_proxy_id.is_some() || has_secondary_node) {
+        return true;
+    }
+    if !primary_is_hy2 && secondary_has_hy2 {
+        return true;
+    }
+
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur.id.as_str()) {
+            continue;
+        }
+        if cur.kind.requires_singbox() {
+            return true;
+        }
+        if let Some(relay_ref) = cur.dialer_proxy_id.as_deref() {
+            let trimmed = relay_ref.trim();
+            if let Some(relay) = all_nodes
+                .iter()
+                .find(|n| n.id == trimmed || n.name.eq_ignore_ascii_case(trimmed))
+            {
+                if matches!(relay.kind, NodeKind::Hysteria2 { .. }) {
+                    return true;
+                }
+                stack.push(relay);
+            }
+        }
+    }
+    false
+}
+
+fn format_hy2_server(host: &str, port: u16, mport: Option<&str>) -> String {
+    let base_host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    if let Some(mp) = mport.map(str::trim).filter(|s| !s.is_empty()) {
+        format!("{base_host}:{port},{mp}")
+    } else {
+        format!("{base_host}:{port}")
+    }
+}
+
+/// Renders `netd.local.toml` and sidecar config (`xray.local.json`) with full awareness of
+/// secondary nodes referenced by purpose-based `RouteGroup`s, chained `dialer_proxy_id`,
+/// and automatic engine selection (`Xray` / `Hysteria2` / `DirectSocks5` / `SingBox`).
 pub fn render_node_configs_with_nodes(
     node: &NodeProfile,
     all_nodes: &[NodeProfile],
@@ -584,8 +927,45 @@ pub fn render_node_configs_with_nodes(
         ));
     }
     let dns_str = dns_ip.to_string();
+
+    if needs_singbox(node, all_nodes, opts) {
+        let (sb_val, bypass_ips) = singbox::build_singbox_config_with_nodes(node, all_nodes, opts);
+        let sb_json = serde_json::to_string_pretty(&sb_val).map_err(io::Error::other)?;
+        let mut toml = format!(
+            "upstream = \"127.0.0.1:{}\"\ndns_server = \"{}\"\nstrict_dns = {}\nexit_lock = {}\nauto_bypass_lan = {}\n",
+            opts.sidecar_socks_port,
+            escape_toml(&dns_str),
+            opts.strict_dns,
+            opts.exit_lock,
+            opts.auto_bypass_lan,
+        );
+        append_bypass_toml(&mut toml, opts);
+        toml.push_str(&format!(
+            "\n[sidecar]\nmanifest = \"sidecars/sing-box.manifest.json\"\nargs = [\"run\", \"-c\", \"{}\"]\n",
+            escape_toml(&opts.xray_config_path),
+        ));
+        if !bypass_ips.is_empty() {
+            let list = bypass_ips
+                .iter()
+                .map(|ip| format!("\"{ip}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            toml.push_str(&format!("extra_bypass_ips = [{list}]\n"));
+        }
+        return Ok(GeneratedConfigs {
+            netd_toml: toml,
+            xray_json: Some(sb_json),
+            engine: EngineKind::SingBox,
+        });
+    }
+
     match &node.kind {
-        NodeKind::Socks5 { username, password } => {
+        NodeKind::Socks5 {
+            username,
+            password,
+            tls: false,
+            ..
+        } if node.dialer_proxy_id.is_none() => {
             let upstream = format_host_port(&node.host, node.port);
             let mut toml = format!(
                 "upstream = \"{}\"\ndns_server = \"{}\"\nstrict_dns = {}\nexit_lock = {}\nauto_bypass_lan = {}\n",
@@ -606,41 +986,7 @@ pub fn render_node_configs_with_nodes(
             Ok(GeneratedConfigs {
                 netd_toml: toml,
                 xray_json: None,
-            })
-        }
-        NodeKind::Vless { .. }
-        | NodeKind::Vmess { .. }
-        | NodeKind::Trojan { .. }
-        | NodeKind::Shadowsocks { .. }
-        | NodeKind::Http { .. }
-        | NodeKind::WireGuard { .. } => {
-            let (xray_val, bypass_ips) = build_xray_config_with_nodes(node, all_nodes, opts);
-            let xray_json = serde_json::to_string_pretty(&xray_val).map_err(io::Error::other)?;
-            let mut toml = format!(
-                "upstream = \"127.0.0.1:{}\"\ndns_server = \"{}\"\nstrict_dns = {}\nexit_lock = {}\nauto_bypass_lan = {}\n",
-                opts.sidecar_socks_port,
-                escape_toml(&dns_str),
-                opts.strict_dns,
-                opts.exit_lock,
-                opts.auto_bypass_lan,
-            );
-            append_bypass_toml(&mut toml, opts);
-            toml.push_str(&format!(
-                "\n[sidecar]\nmanifest = \"{}\"\nargs = [\"run\", \"-c\", \"{}\"]\n",
-                escape_toml(&opts.sidecar_manifest),
-                escape_toml(&opts.xray_config_path),
-            ));
-            if !bypass_ips.is_empty() {
-                let list = bypass_ips
-                    .iter()
-                    .map(|ip| format!("\"{ip}\""))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                toml.push_str(&format!("extra_bypass_ips = [{list}]\n"));
-            }
-            Ok(GeneratedConfigs {
-                netd_toml: toml,
-                xray_json: Some(xray_json),
+                engine: EngineKind::DirectSocks5,
             })
         }
         NodeKind::Hysteria2 {
@@ -648,16 +994,26 @@ pub fn render_node_configs_with_nodes(
             sni,
             obfs,
             obfs_password,
+            mport,
+            up_mbps,
+            down_mbps,
+            pin_sha256,
             allow_insecure,
         } => {
             let http_port = opts.sidecar_socks_port.saturating_add(1);
+            let mut tls_obj = json!({
+                "sni": sni.as_deref().unwrap_or(&node.host),
+                "insecure": *allow_insecure,
+            });
+            if let Some(pin) = pin_sha256 {
+                if !pin.trim().is_empty() {
+                    tls_obj["pinSHA256"] = json!(pin.trim());
+                }
+            }
             let mut hy = json!({
-                "server": format_host_port(&node.host, node.port),
+                "server": format_hy2_server(&node.host, node.port, mport.as_deref()),
                 "auth": password,
-                "tls": {
-                    "sni": sni.as_deref().unwrap_or(&node.host),
-                    "insecure": *allow_insecure,
-                },
+                "tls": tls_obj,
                 "socks5": {
                     "listen": format!("{}:{}", if opts.allow_lan { "0.0.0.0" } else { "127.0.0.1" }, opts.sidecar_socks_port),
                 },
@@ -665,6 +1021,16 @@ pub fn render_node_configs_with_nodes(
                     "listen": format!("{}:{}", if opts.allow_lan { "0.0.0.0" } else { "127.0.0.1" }, http_port),
                 }
             });
+            if up_mbps.is_some() || down_mbps.is_some() {
+                let mut bw = serde_json::Map::new();
+                if let Some(u) = up_mbps {
+                    bw.insert("up".to_owned(), json!(format!("{u} mbps")));
+                }
+                if let Some(d) = down_mbps {
+                    bw.insert("down".to_owned(), json!(format!("{d} mbps")));
+                }
+                hy["bandwidth"] = serde_json::Value::Object(bw);
+            }
             if let Some(o) = obfs {
                 if !o.is_empty() {
                     hy["obfs"] = json!({
@@ -703,6 +1069,38 @@ pub fn render_node_configs_with_nodes(
             Ok(GeneratedConfigs {
                 netd_toml: toml,
                 xray_json: Some(hy_json),
+                engine: EngineKind::Hysteria2,
+            })
+        }
+        _ => {
+            let (xray_val, bypass_ips) = build_xray_config_with_nodes(node, all_nodes, opts);
+            let xray_json = serde_json::to_string_pretty(&xray_val).map_err(io::Error::other)?;
+            let mut toml = format!(
+                "upstream = \"127.0.0.1:{}\"\ndns_server = \"{}\"\nstrict_dns = {}\nexit_lock = {}\nauto_bypass_lan = {}\n",
+                opts.sidecar_socks_port,
+                escape_toml(&dns_str),
+                opts.strict_dns,
+                opts.exit_lock,
+                opts.auto_bypass_lan,
+            );
+            append_bypass_toml(&mut toml, opts);
+            toml.push_str(&format!(
+                "\n[sidecar]\nmanifest = \"{}\"\nargs = [\"run\", \"-c\", \"{}\"]\n",
+                escape_toml(&opts.sidecar_manifest),
+                escape_toml(&opts.xray_config_path),
+            ));
+            if !bypass_ips.is_empty() {
+                let list = bypass_ips
+                    .iter()
+                    .map(|ip| format!("\"{ip}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                toml.push_str(&format!("extra_bypass_ips = [{list}]\n"));
+            }
+            Ok(GeneratedConfigs {
+                netd_toml: toml,
+                xray_json: Some(xray_json),
+                engine: EngineKind::Xray,
             })
         }
     }
@@ -824,7 +1222,7 @@ fn build_hysteria2_acl(opts: &RenderOptions) -> Vec<String> {
     lines
 }
 
-fn resolve_host_bypass_ips(host: &str, port: u16) -> Vec<IpAddr> {
+pub(crate) fn resolve_host_bypass_ips(host: &str, port: u16) -> Vec<IpAddr> {
     let bare = host.trim().trim_matches(|c| c == '[' || c == ']');
     if let Ok(ip) = bare.parse::<IpAddr>() {
         return if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
@@ -881,6 +1279,9 @@ fn build_stream_settings(
     network: Option<&str>,
     security: Option<&str>,
     sni: Option<&str>,
+    alpn: &[String],
+    xhttp_mode: Option<&str>,
+    grpc_multi_mode: bool,
     public_key: Option<&str>,
     short_id: Option<&str>,
     fingerprint: Option<&str>,
@@ -889,10 +1290,15 @@ fn build_stream_settings(
     ws_host: Option<&str>,
     grpc_service_name: Option<&str>,
     allow_insecure: bool,
+    dialer_proxy: Option<&str>,
 ) -> serde_json::Value {
     let raw_net = network.unwrap_or("tcp");
     let net = if raw_net.eq_ignore_ascii_case("splithttp") || raw_net.eq_ignore_ascii_case("xhttp") {
         "xhttp"
+    } else if raw_net.eq_ignore_ascii_case("h2") || raw_net.eq_ignore_ascii_case("http") {
+        "http"
+    } else if raw_net.eq_ignore_ascii_case("mkcp") || raw_net.eq_ignore_ascii_case("kcp") {
+        "kcp"
     } else {
         raw_net
     };
@@ -914,9 +1320,32 @@ fn build_stream_settings(
         if let Some(h) = ws_host {
             xh["host"] = json!(h);
         }
+        if let Some(m) = xhttp_mode {
+            if !m.is_empty() {
+                xh["mode"] = json!(m);
+            }
+        }
         stream["xhttpSettings"] = xh;
     } else if net == "grpc" {
-        stream["grpcSettings"] = json!({ "serviceName": grpc_service_name.unwrap_or("") });
+        let mut g = json!({ "serviceName": grpc_service_name.unwrap_or("") });
+        if grpc_multi_mode {
+            g["multiMode"] = json!(true);
+        }
+        stream["grpcSettings"] = g;
+    } else if net == "http" {
+        let mut h2 = json!({ "path": ws_path.unwrap_or("/") });
+        if let Some(h) = ws_host {
+            h2["host"] = json!([h]);
+        }
+        stream["httpSettings"] = h2;
+    } else if net == "kcp" {
+        let mut kcp = json!({ "congestion": true });
+        if let Some(seed) = ws_path {
+            if !seed.is_empty() {
+                kcp["seed"] = json!(seed);
+            }
+        }
+        stream["kcpSettings"] = kcp;
     }
     if let Some(sec) = security {
         stream["security"] = json!(sec);
@@ -925,6 +1354,9 @@ fn build_stream_settings(
             let mut tls = json!({ "serverName": server_name });
             if allow_insecure {
                 tls["allowInsecure"] = json!(true);
+            }
+            if !alpn.is_empty() {
+                tls["alpn"] = json!(alpn);
             }
             if let Some(fp) = fingerprint {
                 tls["fingerprint"] = json!(fp);
@@ -940,17 +1372,37 @@ fn build_stream_settings(
             });
         }
     }
+    if let Some(dp) = dialer_proxy {
+        stream["sockopt"] = json!({ "dialerProxy": dp });
+    }
     stream
 }
 
-fn sanitize_outbound_tag(raw: &str) -> String {
+pub(crate) fn sanitize_outbound_tag(raw: &str) -> String {
     raw.chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
         .take(40)
         .collect()
 }
 
-fn build_node_outbound(node: &NodeProfile, tag: &str) -> Option<serde_json::Value> {
+fn attach_xray_dialer_proxy(ob: &mut serde_json::Value, dialer_proxy: Option<&str>) {
+    let Some(dp) = dialer_proxy else { return };
+    if let Some(obj) = ob.as_object_mut() {
+        let stream = obj.entry("streamSettings").or_insert_with(|| json!({}));
+        if let Some(so) = stream.as_object_mut() {
+            let sockopt = so.entry("sockopt").or_insert_with(|| json!({}));
+            if let Some(sk) = sockopt.as_object_mut() {
+                sk.insert("dialerProxy".to_owned(), json!(dp));
+            }
+        }
+    }
+}
+
+fn build_node_outbound(
+    node: &NodeProfile,
+    tag: &str,
+    dialer_proxy: Option<&str>,
+) -> Option<serde_json::Value> {
     if node.host.is_empty()
         || node
             .host
@@ -959,13 +1411,17 @@ fn build_node_outbound(node: &NodeProfile, tag: &str) -> Option<serde_json::Valu
     {
         return None;
     }
-    match &node.kind {
+    let mut ob = match &node.kind {
         NodeKind::Vless {
             uuid,
             flow,
             security,
             sni,
             network,
+            encryption,
+            alpn,
+            xhttp_mode,
+            grpc_multi_mode,
             public_key,
             short_id,
             fingerprint,
@@ -975,7 +1431,11 @@ fn build_node_outbound(node: &NodeProfile, tag: &str) -> Option<serde_json::Valu
             grpc_service_name,
             allow_insecure,
         } => {
-            let mut user = json!({ "id": uuid, "encryption": "none" });
+            let enc = encryption
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("none");
+            let mut user = json!({ "id": uuid, "encryption": enc });
             if let Some(f) = flow {
                 user["flow"] = json!(f);
             }
@@ -984,6 +1444,9 @@ fn build_node_outbound(node: &NodeProfile, tag: &str) -> Option<serde_json::Valu
                 network.as_deref(),
                 security.as_deref(),
                 sni.as_deref(),
+                alpn,
+                xhttp_mode.as_deref(),
+                *grpc_multi_mode,
                 public_key.as_deref(),
                 short_id.as_deref(),
                 fingerprint.as_deref(),
@@ -992,13 +1455,14 @@ fn build_node_outbound(node: &NodeProfile, tag: &str) -> Option<serde_json::Valu
                 ws_host.as_deref(),
                 grpc_service_name.as_deref(),
                 *allow_insecure,
+                dialer_proxy,
             );
-            Some(json!({
+            json!({
                 "tag": tag,
                 "protocol": "vless",
                 "settings": { "vnext": [{ "address": node.host, "port": node.port, "users": [user] }] },
                 "streamSettings": stream
-            }))
+            })
         }
         NodeKind::Vmess {
             uuid,
@@ -1006,6 +1470,8 @@ fn build_node_outbound(node: &NodeProfile, tag: &str) -> Option<serde_json::Valu
             cipher,
             security,
             sni,
+            alpn,
+            grpc_multi_mode,
             network,
             ws_path,
             ws_host,
@@ -1018,6 +1484,9 @@ fn build_node_outbound(node: &NodeProfile, tag: &str) -> Option<serde_json::Valu
                 network.as_deref(),
                 security.as_deref(),
                 sni.as_deref(),
+                alpn,
+                None,
+                *grpc_multi_mode,
                 None,
                 None,
                 fingerprint.as_deref(),
@@ -1026,8 +1495,9 @@ fn build_node_outbound(node: &NodeProfile, tag: &str) -> Option<serde_json::Valu
                 ws_host.as_deref(),
                 grpc_service_name.as_deref(),
                 *allow_insecure,
+                dialer_proxy,
             );
-            Some(json!({
+            json!({
                 "tag": tag,
                 "protocol": "vmess",
                 "settings": {
@@ -1042,11 +1512,13 @@ fn build_node_outbound(node: &NodeProfile, tag: &str) -> Option<serde_json::Valu
                     }]
                 },
                 "streamSettings": stream
-            }))
+            })
         }
         NodeKind::Trojan {
             password,
             sni,
+            alpn,
+            grpc_multi_mode,
             network,
             ws_path,
             ws_host,
@@ -1059,6 +1531,9 @@ fn build_node_outbound(node: &NodeProfile, tag: &str) -> Option<serde_json::Valu
                 network.as_deref(),
                 Some("tls"),
                 sni.as_deref(),
+                alpn,
+                None,
+                *grpc_multi_mode,
                 None,
                 None,
                 fingerprint.as_deref(),
@@ -1067,21 +1542,22 @@ fn build_node_outbound(node: &NodeProfile, tag: &str) -> Option<serde_json::Valu
                 ws_host.as_deref(),
                 grpc_service_name.as_deref(),
                 *allow_insecure,
+                dialer_proxy,
             );
-            Some(json!({
+            json!({
                 "tag": tag,
                 "protocol": "trojan",
                 "settings": { "servers": [{ "address": node.host, "port": node.port, "password": password }] },
                 "streamSettings": stream
-            }))
+            })
         }
-        NodeKind::Shadowsocks { method, password } => Some(json!({
+        NodeKind::Shadowsocks { method, password, .. } => json!({
             "tag": tag,
             "protocol": "shadowsocks",
             "settings": {
                 "servers": [{ "address": node.host, "port": node.port, "method": method, "password": password }]
             }
-        })),
+        }),
         NodeKind::Http { username, password, tls, sni, allow_insecure } => {
             let mut srv = json!({ "address": node.host, "port": node.port });
             if let Some(u) = username {
@@ -1095,21 +1571,30 @@ fn build_node_outbound(node: &NodeProfile, tag: &str) -> Option<serde_json::Valu
             if *tls {
                 out["streamSettings"] = build_stream_settings(
                     &node.host, Some("tcp"), Some("tls"), sni.as_deref(),
-                    None, None, None, None, None, None, None, *allow_insecure,
+                    &[], None, false, None, None, None, None, None, None, None, *allow_insecure,
+                    dialer_proxy,
                 );
             }
-            Some(out)
+            out
         }
-        NodeKind::Socks5 { username, password } => {
+        NodeKind::Socks5 { username, password, tls, sni, allow_insecure } => {
             let mut srv = json!({ "address": node.host, "port": node.port });
             if let Some(u) = username {
                 srv["users"] = json!([{ "user": u, "pass": password.as_deref().unwrap_or("") }]);
             }
-            Some(json!({
+            let mut out = json!({
                 "tag": tag,
                 "protocol": "socks",
                 "settings": { "servers": [srv] }
-            }))
+            });
+            if *tls {
+                out["streamSettings"] = build_stream_settings(
+                    &node.host, Some("tcp"), Some("tls"), sni.as_deref(),
+                    &[], None, false, None, None, None, None, None, None, None, *allow_insecure,
+                    dialer_proxy,
+                );
+            }
+            out
         }
         NodeKind::WireGuard { secret_key, public_key, local_address, mtu, reserved } => {
             let addr = local_address.as_deref().unwrap_or("172.16.0.2/32");
@@ -1127,14 +1612,92 @@ fn build_node_outbound(node: &NodeProfile, tag: &str) -> Option<serde_json::Valu
                     settings["reserved"] = json!(r);
                 }
             }
-            Some(json!({
+            json!({
                 "tag": tag,
                 "protocol": "wireguard",
                 "settings": settings
-            }))
+            })
         }
-        NodeKind::Hysteria2 { .. } => None,
+        NodeKind::Masque { .. } => json!({
+            "tag": tag,
+            "protocol": "masque",
+            "settings": {
+                "address": node.host,
+                "port": node.port
+            }
+        }),
+        NodeKind::Hysteria2 { .. }
+        | NodeKind::AnyTls { .. }
+        | NodeKind::Tuic { .. }
+        | NodeKind::ShadowTls { .. }
+        | NodeKind::Hysteria1 { .. }
+        | NodeKind::Ssh { .. } => return None,
+    };
+    attach_xray_dialer_proxy(&mut ob, dialer_proxy);
+    Some(ob)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_xray_node_with_chain(
+    node: &NodeProfile,
+    tag: &str,
+    all_nodes: &[NodeProfile],
+    outbounds: &mut Vec<serde_json::Value>,
+    emitted_tags: &mut std::collections::HashSet<String>,
+    bypass_ips: &mut Vec<IpAddr>,
+    visiting: &mut std::collections::HashSet<String>,
+) -> bool {
+    if emitted_tags.contains(tag) {
+        return true;
     }
+    if !visiting.insert(node.id.clone()) {
+        return false;
+    }
+    let relay_tag = if let Some(relay_ref) = node.dialer_proxy_id.as_deref() {
+        let trimmed = relay_ref.trim();
+        if let Some(relay) = all_nodes
+            .iter()
+            .find(|n| n.id == trimmed || n.name.eq_ignore_ascii_case(trimmed))
+        {
+            if relay.id != node.id && !visiting.contains(&relay.id) {
+                let rtag = format!("relay-{}", sanitize_outbound_tag(&relay.id));
+                if emit_xray_node_with_chain(
+                    relay,
+                    &rtag,
+                    all_nodes,
+                    outbounds,
+                    emitted_tags,
+                    bypass_ips,
+                    visiting,
+                ) {
+                    Some(rtag)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let ok = if let Some(ob) = build_node_outbound(node, tag, relay_tag.as_deref()) {
+        emitted_tags.insert(tag.to_owned());
+        outbounds.push(ob);
+        for ip in resolve_host_bypass_ips(&node.host, node.port) {
+            if !bypass_ips.contains(&ip) {
+                bypass_ips.push(ip);
+            }
+        }
+        true
+    } else {
+        false
+    };
+    visiting.remove(&node.id);
+    ok
 }
 
 fn build_xray_config_with_nodes(
@@ -1142,13 +1705,28 @@ fn build_xray_config_with_nodes(
     all_nodes: &[NodeProfile],
     opts: &RenderOptions,
 ) -> (serde_json::Value, Vec<IpAddr>) {
-    let primary_outbound = build_node_outbound(node, "proxy")
-        .expect("primary Xray node must be a supported Xray protocol");
-    let mut outbounds = vec![primary_outbound];
+    let mut outbounds = Vec::new();
     let mut emitted_tags = std::collections::HashSet::new();
-    emitted_tags.insert("proxy".to_owned());
+    let mut bypass_ips = Vec::new();
+    let mut visiting = std::collections::HashSet::new();
 
-    let mut bypass_ips = resolve_host_bypass_ips(&node.host, node.port);
+    let primary_ok = emit_xray_node_with_chain(
+        node,
+        "proxy",
+        all_nodes,
+        &mut outbounds,
+        &mut emitted_tags,
+        &mut bypass_ips,
+        &mut visiting,
+    );
+    assert!(primary_ok, "primary Xray node must be a supported Xray protocol");
+    // Ensure "proxy" is outbound[0] (Xray's default outbound) even when a relay was emitted first.
+    if let Some(pos) = outbounds.iter().position(|o| o["tag"] == "proxy") {
+        if pos != 0 {
+            let primary = outbounds.remove(pos);
+            outbounds.insert(0, primary);
+        }
+    }
 
     // Build per-group routing rules and lazily materialize secondary node outbounds.
     let mut group_rules = Vec::new();
@@ -1163,16 +1741,16 @@ fn build_xray_config_with_nodes(
                 return "proxy".to_owned();
             }
             let tag = format!("node-{}", sanitize_outbound_tag(&target.id));
-            if emitted_tags.contains(&tag) {
-                tag
-            } else if let Some(ob) = build_node_outbound(target, &tag) {
-                emitted_tags.insert(tag.clone());
-                outbounds.push(ob);
-                for ip in resolve_host_bypass_ips(&target.host, target.port) {
-                    if !bypass_ips.contains(&ip) {
-                        bypass_ips.push(ip);
-                    }
-                }
+            let mut chain_visiting = std::collections::HashSet::new();
+            if emit_xray_node_with_chain(
+                target,
+                &tag,
+                all_nodes,
+                &mut outbounds,
+                &mut emitted_tags,
+                &mut bypass_ips,
+                &mut chain_visiting,
+            ) {
                 tag
             } else if exit_lock {
                 "block".to_owned()
@@ -1883,12 +2461,12 @@ proxies:
   - { name: "WG-01", type: wireguard, server: 198.51.100.8, port: 51820, private-key: "priv", public-key: "pub", ip: "10.0.0.2/32" }
   - { name: "HTTP-01", type: http, server: 198.51.100.9, port: 8080, username: "u", password: "p" }
   - { name: "HY2-01", type: hysteria2, server: 198.51.100.10, port: 443, password: "pw" }
-  - { name: "TUIC-Skip", type: tuic, server: 198.51.100.11, port: 443 }
+  - { name: "Unknown-Skip", type: snell, server: 198.51.100.11, port: 443 }
 "#;
         let (nodes, skipped) = parse_subscription_with_report(yaml).unwrap();
         assert_eq!(nodes.len(), 5);
         assert_ne!(nodes[0].id, nodes[1].id);
-        assert_eq!(skipped, vec!["tuic"]);
+        assert_eq!(skipped, vec!["snell"]);
 
         let wg_cfg = render_node_configs(&nodes[2], &RenderOptions::default()).unwrap();
         assert!(wg_cfg.xray_json.unwrap().contains("\"wireguard\""));
@@ -2042,11 +2620,16 @@ Surge-SS = ss, jp.surge.example, 8388, encrypt-method=chacha20-ietf-poly1305, pa
             host: "2001:db8::1".to_owned(),
             port: 443,
             source_id: None,
+            dialer_proxy_id: None,
             kind: NodeKind::Hysteria2 {
                 password: "pw".to_owned(),
                 sni: Some("hy.example.com".to_owned()),
                 obfs: None,
                 obfs_password: None,
+                mport: None,
+                up_mbps: None,
+                down_mbps: None,
+                pin_sha256: None,
                 allow_insecure: false,
             },
         };
@@ -2215,6 +2798,76 @@ Surge-SS = ss, jp.surge.example, 8388, encrypt-method=chacha20-ietf-poly1305, pa
         assert!(acl.iter().any(|x| x == "direct(intra.corp)"));
         assert!(acl.iter().any(|x| x == "direct(100.64.0.0/10)"));
         assert!(acl.iter().any(|x| x == "direct(suffix:cn)"));
+    }
+
+    #[test]
+    fn renders_dual_engine_chained_proxy_vless_encryption_and_hy2_advanced() {
+        // 1. Xray chained proxy (dialerProxy) + VLESS Encryption + ALPN + XHTTP mode
+        let relay = parse_node_uri(
+            "trojan://relay-pw@198.51.100.20:443?sni=relay.example.com&alpn=h2,http/1.1#Relay",
+        )
+        .unwrap();
+        let mut exit = parse_node_uri(
+            "vless://11111111-2222-3333-4444-555555555555@203.0.113.80:443?encryption=mlkem768.native.0rtt.KEY&type=xhttp&mode=packet-up&security=tls&sni=exit.example.com&alpn=h2#Exit",
+        )
+        .unwrap();
+        exit.dialer_proxy_id = Some(relay.id.clone());
+
+        let xray_out = render_node_configs_with_nodes(
+            &exit,
+            &[relay.clone(), exit.clone()],
+            &RenderOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(xray_out.engine, EngineKind::Xray);
+        assert!(xray_out.netd_toml.contains("198.51.100.20"));
+        assert!(xray_out.netd_toml.contains("203.0.113.80"));
+        let xj: serde_json::Value = serde_json::from_str(&xray_out.xray_json.unwrap()).unwrap();
+        assert_eq!(xj["outbounds"][0]["tag"], "proxy");
+        assert_eq!(
+            xj["outbounds"][0]["settings"]["vnext"][0]["users"][0]["encryption"],
+            "mlkem768.native.0rtt.KEY"
+        );
+        assert_eq!(
+            xj["outbounds"][0]["streamSettings"]["xhttpSettings"]["mode"],
+            "packet-up"
+        );
+        assert_eq!(
+            xj["outbounds"][0]["streamSettings"]["tlsSettings"]["alpn"],
+            json!(["h2"])
+        );
+        assert!(xj["outbounds"][0]["streamSettings"]["sockopt"]["dialerProxy"]
+            .as_str()
+            .unwrap()
+            .starts_with("relay-"));
+
+        // 2. Hysteria2 standalone keeps built-in MIT hysteria.exe with mport + bandwidth + pinSHA256
+        let hy2 = parse_node_uri(
+            "hy2://pw@203.0.113.81:443?mport=20000-30000&upmbps=100&downmbps=500&pinSHA256=DEADBEEF#HyAdv",
+        )
+        .unwrap();
+        let hy_out = render_node_configs(&hy2, &RenderOptions::default()).unwrap();
+        assert_eq!(hy_out.engine, EngineKind::Hysteria2);
+        let hj: serde_json::Value = serde_json::from_str(&hy_out.xray_json.unwrap()).unwrap();
+        assert_eq!(hj["server"], "203.0.113.81:443,20000-30000");
+        assert_eq!(hj["bandwidth"]["up"], "100 mbps");
+        assert_eq!(hj["bandwidth"]["down"], "500 mbps");
+        assert_eq!(hj["tls"]["pinSHA256"], "DEADBEEF");
+
+        // 3. AnyTLS automatically switches to optional sing-box engine + manifest
+        let anytls = parse_node_uri("anytls://pw@203.0.113.82:443?sni=any.example.com#Any").unwrap();
+        let sb_out = render_node_configs(&anytls, &RenderOptions::default()).unwrap();
+        assert_eq!(sb_out.engine, EngineKind::SingBox);
+        assert!(sb_out.netd_toml.contains("sidecars/sing-box.manifest.json"));
+        let sbj: serde_json::Value = serde_json::from_str(&sb_out.xray_json.unwrap()).unwrap();
+        assert_eq!(sbj["outbounds"][0]["type"], "anytls");
+
+        // 4. Share URI round-trip for AnyTLS, TUIC, and Hy2 advanced
+        assert!(anytls.to_share_uri().unwrap().starts_with("anytls://pw@"));
+        let tuic = parse_node_uri("tuic://11111111-2222-3333-4444-555555555555:pw@203.0.113.83:8443?congestion_control=bbr#T1").unwrap();
+        let tuic_uri = tuic.to_share_uri().unwrap();
+        assert!(tuic_uri.starts_with("tuic://11111111-2222-3333-4444-555555555555:pw@"));
+        assert!(parse_node_uri(&tuic_uri).is_ok());
     }
 }
 

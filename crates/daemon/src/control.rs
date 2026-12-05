@@ -377,14 +377,14 @@ fn validate_sidecar_json_for_ipc(value: &serde_json::Value) -> io::Result<()> {
             "sidecar JSON root must be an object",
         ));
     };
-    if obj.contains_key("api") {
+    if obj.contains_key("api") || obj.contains_key("experimental") {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "sidecar API endpoint is forbidden via IPC",
+            "sidecar API / experimental endpoint is forbidden via IPC",
         ));
     }
     if let Some(log_obj) = obj.get("log").and_then(serde_json::Value::as_object) {
-        for field in ["access", "error"] {
+        for field in ["access", "error", "output"] {
             if let Some(path) = log_obj.get(field).and_then(serde_json::Value::as_str) {
                 let trimmed = path.trim();
                 if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none") {
@@ -402,7 +402,13 @@ fn validate_sidecar_json_for_ipc(value: &serde_json::Value) -> io::Result<()> {
                 for (k, v) in map {
                     if matches!(
                         k.as_str(),
-                        "certificateFile" | "keyFile" | "caFile" | "certFile"
+                        "certificateFile"
+                            | "keyFile"
+                            | "caFile"
+                            | "certFile"
+                            | "certificate_path"
+                            | "key_path"
+                            | "private_key_path"
                     ) {
                         return Err(io::Error::new(
                             io::ErrorKind::PermissionDenied,

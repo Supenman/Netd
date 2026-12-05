@@ -8,6 +8,12 @@ pub enum NodeKind {
     Socks5 {
         username: Option<String>,
         password: Option<String>,
+        #[serde(default)]
+        tls: bool,
+        #[serde(default)]
+        sni: Option<String>,
+        #[serde(default)]
+        allow_insecure: bool,
     },
     Vless {
         uuid: String,
@@ -15,6 +21,14 @@ pub enum NodeKind {
         security: Option<String>,
         sni: Option<String>,
         network: Option<String>,
+        #[serde(default)]
+        encryption: Option<String>,
+        #[serde(default)]
+        alpn: Vec<String>,
+        #[serde(default)]
+        xhttp_mode: Option<String>,
+        #[serde(default)]
+        grpc_multi_mode: bool,
         #[serde(default)]
         public_key: Option<String>,
         #[serde(default)]
@@ -43,6 +57,10 @@ pub enum NodeKind {
         #[serde(default)]
         sni: Option<String>,
         #[serde(default)]
+        alpn: Vec<String>,
+        #[serde(default)]
+        grpc_multi_mode: bool,
+        #[serde(default)]
         network: Option<String>,
         #[serde(default)]
         ws_path: Option<String>,
@@ -59,6 +77,10 @@ pub enum NodeKind {
         password: String,
         sni: Option<String>,
         #[serde(default)]
+        alpn: Vec<String>,
+        #[serde(default)]
+        grpc_multi_mode: bool,
+        #[serde(default)]
         network: Option<String>,
         #[serde(default)]
         ws_path: Option<String>,
@@ -74,6 +96,12 @@ pub enum NodeKind {
     Shadowsocks {
         method: String,
         password: String,
+        #[serde(default)]
+        plugin: Option<String>,
+        #[serde(default)]
+        plugin_opts: Option<String>,
+        #[serde(default)]
+        uot: bool,
     },
     Http {
         #[serde(default)]
@@ -106,8 +134,122 @@ pub enum NodeKind {
         #[serde(default)]
         obfs_password: Option<String>,
         #[serde(default)]
+        mport: Option<String>,
+        #[serde(default)]
+        up_mbps: Option<u32>,
+        #[serde(default)]
+        down_mbps: Option<u32>,
+        #[serde(default)]
+        pin_sha256: Option<String>,
+        #[serde(default)]
         allow_insecure: bool,
     },
+    AnyTls {
+        password: String,
+        #[serde(default)]
+        sni: Option<String>,
+        #[serde(default)]
+        alpn: Vec<String>,
+        #[serde(default)]
+        fingerprint: Option<String>,
+        #[serde(default)]
+        allow_insecure: bool,
+        #[serde(default)]
+        idle_session_check_interval: Option<String>,
+        #[serde(default)]
+        idle_session_timeout: Option<String>,
+        #[serde(default)]
+        min_idle_session: Option<u32>,
+    },
+    Tuic {
+        uuid: String,
+        #[serde(default)]
+        password: String,
+        #[serde(default)]
+        sni: Option<String>,
+        #[serde(default)]
+        alpn: Vec<String>,
+        #[serde(default)]
+        congestion_control: Option<String>,
+        #[serde(default)]
+        udp_relay_mode: Option<String>,
+        #[serde(default)]
+        zero_rtt: bool,
+        #[serde(default)]
+        allow_insecure: bool,
+    },
+    ShadowTls {
+        #[serde(default = "default_shadowtls_version")]
+        version: u8,
+        password: String,
+        #[serde(default)]
+        sni: Option<String>,
+        #[serde(default)]
+        fingerprint: Option<String>,
+        #[serde(default)]
+        allow_insecure: bool,
+        #[serde(default)]
+        inner_method: Option<String>,
+        #[serde(default)]
+        inner_password: Option<String>,
+    },
+    Hysteria1 {
+        auth: String,
+        #[serde(default)]
+        sni: Option<String>,
+        #[serde(default)]
+        obfs: Option<String>,
+        #[serde(default)]
+        up_mbps: Option<u32>,
+        #[serde(default)]
+        down_mbps: Option<u32>,
+        #[serde(default)]
+        alpn: Vec<String>,
+        #[serde(default)]
+        allow_insecure: bool,
+    },
+    Ssh {
+        username: String,
+        #[serde(default)]
+        password: Option<String>,
+        #[serde(default)]
+        private_key: Option<String>,
+        #[serde(default)]
+        private_key_passphrase: Option<String>,
+        #[serde(default)]
+        host_key: Vec<String>,
+    },
+    Masque {
+        private_key: String,
+        public_key: String,
+        #[serde(default)]
+        local_address: Option<String>,
+        #[serde(default)]
+        mtu: Option<u16>,
+        #[serde(default)]
+        sni: Option<String>,
+    },
+}
+
+const fn default_shadowtls_version() -> u8 {
+    3
+}
+
+impl NodeKind {
+    /// Returns true if this protocol requires the optional `sing-box` full-protocol extension engine.
+    pub fn requires_singbox(&self) -> bool {
+        match self {
+            NodeKind::AnyTls { .. }
+            | NodeKind::Tuic { .. }
+            | NodeKind::ShadowTls { .. }
+            | NodeKind::Hysteria1 { .. }
+            | NodeKind::Ssh { .. } => true,
+            NodeKind::Shadowsocks { plugin, uot, .. } => {
+                plugin.as_deref().is_some_and(|p| !p.trim().is_empty()) || *uot
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -118,6 +260,9 @@ pub struct NodeProfile {
     pub port: u16,
     #[serde(default)]
     pub source_id: Option<String>,
+    /// Optional ID (or name) of a relay/front-hop proxy node for chained proxy (`dialerProxy` / `detour`).
+    #[serde(default)]
+    pub dialer_proxy_id: Option<String>,
     #[serde(flatten)]
     pub kind: NodeKind,
 }
@@ -215,6 +360,23 @@ pub fn parse_subscription_text(input: &str) -> io::Result<Vec<NodeProfile>> {
     parse_subscription_with_report(input).map(|(nodes, _)| nodes)
 }
 
+fn parse_alpn_list(raw: Option<&String>) -> Vec<String> {
+    raw.map(|s| {
+        s.trim_matches(|c| c == '[' || c == ']')
+            .split(',')
+            .map(|p| p.trim().trim_matches(|c| c == '"' || c == '\'').to_owned())
+            .filter(|p| !p.is_empty())
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn parse_mbps(raw: Option<&String>) -> Option<u32> {
+    let s = raw?.trim();
+    let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u32>().ok().filter(|&v| v > 0)
+}
+
 pub fn parse_node_uri(uri: &str) -> io::Result<NodeProfile> {
     let uri = uri.trim();
     let (scheme, rest) = uri
@@ -226,7 +388,8 @@ pub fn parse_node_uri(uri: &str) -> io::Result<NodeProfile> {
     };
 
     match scheme.to_ascii_lowercase().as_str() {
-        "socks" | "socks5" => parse_socks5(body, fragment),
+        "socks" | "socks5" => parse_socks5(body, fragment, false),
+        "socks5+tls" | "socks5s" | "socks5-tls" => parse_socks5(body, fragment, true),
         "vless" => parse_vless(body, fragment),
         "vmess" => parse_vmess(body, fragment),
         "trojan" => parse_trojan(body, fragment),
@@ -234,6 +397,11 @@ pub fn parse_node_uri(uri: &str) -> io::Result<NodeProfile> {
         "http" => parse_http(body, fragment, false),
         "https" => parse_http(body, fragment, true),
         "hysteria2" | "hy2" => parse_hysteria2(body, fragment),
+        "hysteria" | "hy" => parse_hysteria1(body, fragment),
+        "anytls" => parse_anytls(body, fragment),
+        "tuic" => parse_tuic(body, fragment),
+        "ssh" => parse_ssh_uri(body, fragment),
+        "shadowtls" => parse_shadowtls_uri(body, fragment),
         "wireguard" | "wg" => parse_wireguard_uri(body, fragment),
         _ => Err(io::Error::new(
             ErrorKind::Unsupported,
@@ -241,7 +409,6 @@ pub fn parse_node_uri(uri: &str) -> io::Result<NodeProfile> {
         )),
     }
 }
-
 
 fn parse_hysteria2(body: &str, fragment: String) -> io::Result<NodeProfile> {
     let (authority_and_path, query) = match body.split_once('?') {
@@ -269,6 +436,14 @@ fn parse_hysteria2(body: &str, fragment: String) -> io::Result<NodeProfile> {
     let sni = params.get("sni").cloned().filter(|s| !s.is_empty());
     let obfs = params.get("obfs").cloned().filter(|s| !s.is_empty());
     let obfs_password = params.get("obfs-password").cloned().filter(|s| !s.is_empty());
+    let mport = params
+        .get("mport")
+        .or_else(|| params.get("ports"))
+        .cloned()
+        .filter(|s| !s.is_empty());
+    let up_mbps = parse_mbps(params.get("upmbps").or_else(|| params.get("up")));
+    let down_mbps = parse_mbps(params.get("downmbps").or_else(|| params.get("down")));
+    let pin_sha256 = params.get("pinsha256").cloned().filter(|s| !s.is_empty());
     let allow_insecure = params
         .get("insecure")
         .or_else(|| params.get("allowinsecure"))
@@ -279,16 +454,196 @@ fn parse_hysteria2(body: &str, fragment: String) -> io::Result<NodeProfile> {
         host,
         port,
         source_id: None,
+        dialer_proxy_id: None,
         kind: NodeKind::Hysteria2 {
             password,
             sni,
             obfs,
             obfs_password,
+            mport,
+            up_mbps,
+            down_mbps,
+            pin_sha256,
             allow_insecure,
         },
     })
 }
 
+fn parse_hysteria1(body: &str, fragment: String) -> io::Result<NodeProfile> {
+    let (authority_and_path, query) = split_query(body);
+    let host_port = authority_and_path.split('/').next().unwrap_or(authority_and_path);
+    let (host, port) = split_host_port(host_port)?;
+    let params = parse_query_params(query);
+    let auth = params
+        .get("auth")
+        .cloned()
+        .unwrap_or_default();
+    let name = if fragment.is_empty() { format!("HY1 {host}:{port}") } else { fragment };
+    Ok(NodeProfile {
+        id: make_id_unique("hysteria1", &host, port, &format!("{name}|{auth}")),
+        name,
+        host,
+        port,
+        source_id: None,
+        dialer_proxy_id: None,
+        kind: NodeKind::Hysteria1 {
+            auth,
+            sni: params.get("peer").or_else(|| params.get("sni")).cloned().filter(|s| !s.is_empty()),
+            obfs: params.get("obfsparam").or_else(|| params.get("obfs")).cloned().filter(|s| !s.is_empty()),
+            up_mbps: parse_mbps(params.get("upmbps").or_else(|| params.get("up"))),
+            down_mbps: parse_mbps(params.get("downmbps").or_else(|| params.get("down"))),
+            alpn: parse_alpn_list(params.get("alpn")),
+            allow_insecure: is_truthy(params.get("insecure").or_else(|| params.get("allowinsecure"))),
+        },
+    })
+}
+
+fn parse_anytls(body: &str, fragment: String) -> io::Result<NodeProfile> {
+    let (main, query) = split_query(body);
+    let authority = main.split('/').next().unwrap_or(main);
+    let (pw_raw, host_port) = authority
+        .rsplit_once('@')
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "AnyTLS URI missing password@host"))?;
+    let password = percent_decode(pw_raw);
+    if password.is_empty() {
+        return Err(io::Error::new(ErrorKind::InvalidData, "AnyTLS password is empty"));
+    }
+    let (host, port) = split_host_port(host_port).or_else(|_| {
+        let bare = host_port.trim().trim_matches(|c| c == '[' || c == ']');
+        if bare.is_empty() {
+            Err(io::Error::new(ErrorKind::InvalidData, "AnyTLS missing host"))
+        } else {
+            Ok((bare.to_owned(), 443u16))
+        }
+    })?;
+    let params = parse_query_params(query);
+    let name = if fragment.is_empty() { format!("AnyTLS {host}:{port}") } else { fragment };
+    Ok(NodeProfile {
+        id: make_id_unique("anytls", &host, port, &format!("{name}|{password}")),
+        name,
+        host,
+        port,
+        source_id: None,
+        dialer_proxy_id: None,
+        kind: NodeKind::AnyTls {
+            password,
+            sni: params.get("sni").or_else(|| params.get("peer")).cloned().filter(|s| !s.is_empty()),
+            alpn: parse_alpn_list(params.get("alpn")),
+            fingerprint: params.get("fp").or_else(|| params.get("fingerprint")).cloned().filter(|s| !s.is_empty()),
+            allow_insecure: is_truthy(params.get("insecure").or_else(|| params.get("allowinsecure"))),
+            idle_session_check_interval: params.get("idle_session_check_interval").cloned(),
+            idle_session_timeout: params.get("idle_session_timeout").cloned(),
+            min_idle_session: params.get("min_idle_session").and_then(|v| v.parse().ok()),
+        },
+    })
+}
+
+fn parse_tuic(body: &str, fragment: String) -> io::Result<NodeProfile> {
+    let (main, query) = split_query(body);
+    let authority = main.split('/').next().unwrap_or(main);
+    let (userinfo, host_port) = authority
+        .rsplit_once('@')
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "TUIC URI missing uuid:password@host"))?;
+    let (uuid_raw, pass_raw) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+    let uuid = percent_decode(uuid_raw);
+    let password = percent_decode(pass_raw);
+    if uuid.is_empty() {
+        return Err(io::Error::new(ErrorKind::InvalidData, "TUIC uuid is empty"));
+    }
+    let (host, port) = split_host_port(host_port)?;
+    let params = parse_query_params(query);
+    let name = if fragment.is_empty() { format!("TUIC {host}:{port}") } else { fragment };
+    Ok(NodeProfile {
+        id: make_id_unique("tuic", &host, port, &format!("{name}|{uuid}")),
+        name,
+        host,
+        port,
+        source_id: None,
+        dialer_proxy_id: None,
+        kind: NodeKind::Tuic {
+            uuid,
+            password,
+            sni: params.get("sni").cloned().filter(|s| !s.is_empty()),
+            alpn: parse_alpn_list(params.get("alpn")),
+            congestion_control: params.get("congestion_control").cloned().filter(|s| !s.is_empty()),
+            udp_relay_mode: params.get("udp_relay_mode").cloned().filter(|s| !s.is_empty()),
+            zero_rtt: is_truthy(params.get("reduce_rtt").or_else(|| params.get("zero_rtt_handshake"))),
+            allow_insecure: is_truthy(params.get("allow_insecure").or_else(|| params.get("insecure")).or_else(|| params.get("allowinsecure"))),
+        },
+    })
+}
+
+fn parse_ssh_uri(body: &str, fragment: String) -> io::Result<NodeProfile> {
+    let (main, query) = split_query(body);
+    let authority = main.split('/').next().unwrap_or(main);
+    let (userinfo, host_port) = authority
+        .rsplit_once('@')
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "SSH URI missing user@host"))?;
+    let (user_raw, pass_opt) = match userinfo.split_once(':') {
+        Some((u, p)) => (u, Some(percent_decode(p))),
+        None => (userinfo, None),
+    };
+    let username = percent_decode(user_raw);
+    let (host, port) = split_host_port(host_port).or_else(|_| {
+        let bare = host_port.trim().trim_matches(|c| c == '[' || c == ']');
+        if bare.is_empty() {
+            Err(io::Error::new(ErrorKind::InvalidData, "SSH missing host"))
+        } else {
+            Ok((bare.to_owned(), 22u16))
+        }
+    })?;
+    let params = parse_query_params(query);
+    let name = if fragment.is_empty() { format!("SSH {host}:{port}") } else { fragment };
+    Ok(NodeProfile {
+        id: make_id_unique("ssh", &host, port, &format!("{name}|{username}")),
+        name,
+        host,
+        port,
+        source_id: None,
+        dialer_proxy_id: None,
+        kind: NodeKind::Ssh {
+            username,
+            password: pass_opt.filter(|s| !s.is_empty()),
+            private_key: params.get("private_key").or_else(|| params.get("pk")).cloned(),
+            private_key_passphrase: params.get("passphrase").cloned(),
+            host_key: parse_alpn_list(params.get("host_key")),
+        },
+    })
+}
+
+fn parse_shadowtls_uri(body: &str, fragment: String) -> io::Result<NodeProfile> {
+    let (main, query) = split_query(body);
+    let authority = main.split('/').next().unwrap_or(main);
+    let (pw_raw, host_port) = authority
+        .rsplit_once('@')
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "ShadowTLS URI missing password@host"))?;
+    let password = percent_decode(pw_raw);
+    let (host, port) = split_host_port(host_port)?;
+    let params = parse_query_params(query);
+    let version = params
+        .get("version")
+        .and_then(|v| v.parse::<u8>().ok())
+        .filter(|&v| (1..=3).contains(&v))
+        .unwrap_or(3);
+    let name = if fragment.is_empty() { format!("ShadowTLS {host}:{port}") } else { fragment };
+    Ok(NodeProfile {
+        id: make_id_unique("shadowtls", &host, port, &format!("{name}|{password}")),
+        name,
+        host,
+        port,
+        source_id: None,
+        dialer_proxy_id: None,
+        kind: NodeKind::ShadowTls {
+            version,
+            password,
+            sni: params.get("sni").or_else(|| params.get("host")).cloned().filter(|s| !s.is_empty()),
+            fingerprint: params.get("fp").cloned(),
+            allow_insecure: is_truthy(params.get("insecure").or_else(|| params.get("allowinsecure"))),
+            inner_method: params.get("method").cloned(),
+            inner_password: params.get("ss_password").cloned(),
+        },
+    })
+}
 
 fn parse_wireguard_uri(body: &str, fragment: String) -> io::Result<NodeProfile> {
     let (before_q, query) = body.split_once('?').unwrap_or((body, ""));
@@ -332,6 +687,7 @@ fn parse_wireguard_uri(body: &str, fragment: String) -> io::Result<NodeProfile> 
         host,
         port,
         source_id: None,
+        dialer_proxy_id: None,
         kind: NodeKind::WireGuard {
             secret_key: private_key,
             public_key,
@@ -393,6 +749,7 @@ fn parse_wireguard_conf(text: &str) -> Option<NodeProfile> {
         host,
         port,
         source_id: None,
+        dialer_proxy_id: None,
         kind: NodeKind::WireGuard {
             secret_key: private_key,
             public_key,
@@ -432,7 +789,14 @@ fn parse_json_subscription_with_report(text: &str) -> (Vec<NodeProfile>, Vec<Str
                 host,
                 port,
                 source_id: None,
-                kind: NodeKind::Shadowsocks { method, password },
+                dialer_proxy_id: None,
+                kind: NodeKind::Shadowsocks {
+                    method,
+                    password,
+                    plugin: s.get("plugin").and_then(|v| v.as_str()).filter(|x| !x.is_empty()).map(str::to_owned),
+                    plugin_opts: s.get("plugin_opts").and_then(|v| v.as_str()).filter(|x| !x.is_empty()).map(str::to_owned),
+                    uot: false,
+                },
             });
         }
         return (nodes, skipped);
@@ -452,10 +816,16 @@ fn parse_json_subscription_with_report(text: &str) -> (Vec<NodeProfile>, Vec<Str
                 continue;
             }
             let name = if tag.is_empty() { format!("{host}:{port}") } else { tag };
+            let dialer_proxy_id = o.get("detour").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_owned);
             let tls = o.get("tls");
             let tls_on = tls.and_then(|t| t.get("enabled")).and_then(|v| v.as_bool()).unwrap_or(false);
             let sni = tls.and_then(|t| t.get("server_name")).and_then(|v| v.as_str()).map(str::to_owned);
             let insecure = tls.and_then(|t| t.get("insecure")).and_then(|v| v.as_bool()).unwrap_or(false);
+            let alpn: Vec<String> = tls
+                .and_then(|t| t.get("alpn"))
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
+                .unwrap_or_default();
             let fp = tls.and_then(|t| t.get("utls")).and_then(|u| u.get("fingerprint")).and_then(|v| v.as_str()).map(str::to_owned);
             let reality = tls.and_then(|t| t.get("reality"));
             let reality_on = reality.and_then(|r| r.get("enabled")).and_then(|v| v.as_bool()).unwrap_or(false);
@@ -490,6 +860,10 @@ fn parse_json_subscription_with_report(text: &str) -> (Vec<NodeProfile>, Vec<Str
                         security,
                         sni,
                         network: net,
+                        encryption: None,
+                        alpn,
+                        xhttp_mode: None,
+                        grpc_multi_mode: false,
                         public_key: pbk,
                         short_id: sid,
                         fingerprint: fp,
@@ -511,6 +885,8 @@ fn parse_json_subscription_with_report(text: &str) -> (Vec<NodeProfile>, Vec<Str
                         cipher: Some(cipher),
                         security,
                         sni,
+                        alpn,
+                        grpc_multi_mode: false,
                         fingerprint: fp,
                         network: net,
                         ws_path,
@@ -525,6 +901,8 @@ fn parse_json_subscription_with_report(text: &str) -> (Vec<NodeProfile>, Vec<Str
                     NodeKind::Trojan {
                         password,
                         sni,
+                        alpn,
+                        grpc_multi_mode: false,
                         fingerprint: fp,
                         network: net,
                         ws_path,
@@ -537,19 +915,98 @@ fn parse_json_subscription_with_report(text: &str) -> (Vec<NodeProfile>, Vec<Str
                     let method = o.get("method").and_then(|v| v.as_str()).unwrap_or("").to_owned();
                     let password = o.get("password").and_then(|v| v.as_str()).unwrap_or("").to_owned();
                     if method.is_empty() { continue; }
-                    NodeKind::Shadowsocks { method, password }
+                    NodeKind::Shadowsocks {
+                        method,
+                        password,
+                        plugin: o.get("plugin").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_owned),
+                        plugin_opts: o.get("plugin_opts").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_owned),
+                        uot: o.get("udp_over_tcp").and_then(|v| v.as_bool()).unwrap_or(false),
+                    }
                 }
                 "hysteria2" => {
                     let password = o.get("password").and_then(|v| v.as_str()).unwrap_or("").to_owned();
                     if password.is_empty() { continue; }
                     let obfs = o.get("obfs").and_then(|ob| ob.get("type")).and_then(|v| v.as_str()).map(str::to_owned);
                     let obfs_password = o.get("obfs").and_then(|ob| ob.get("password")).and_then(|v| v.as_str()).map(str::to_owned);
+                    let mport = o.get("server_ports").and_then(|v| {
+                        v.as_array()
+                            .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(","))
+                            .or_else(|| v.as_str().map(str::to_owned))
+                    }).filter(|s| !s.is_empty());
                     NodeKind::Hysteria2 {
                         password,
                         sni,
                         obfs,
                         obfs_password,
+                        mport,
+                        up_mbps: o.get("up_mbps").and_then(|v| v.as_u64()).map(|n| n as u32),
+                        down_mbps: o.get("down_mbps").and_then(|v| v.as_u64()).map(|n| n as u32),
+                        pin_sha256: None,
                         allow_insecure: insecure,
+                    }
+                }
+                "hysteria" => {
+                    let auth = o.get("auth_str").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                    NodeKind::Hysteria1 {
+                        auth,
+                        sni,
+                        obfs: o.get("obfs").and_then(|v| v.as_str()).map(str::to_owned),
+                        up_mbps: o.get("up_mbps").and_then(|v| v.as_u64()).map(|n| n as u32),
+                        down_mbps: o.get("down_mbps").and_then(|v| v.as_u64()).map(|n| n as u32),
+                        alpn,
+                        allow_insecure: insecure,
+                    }
+                }
+                "anytls" => {
+                    let password = o.get("password").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                    if password.is_empty() { continue; }
+                    NodeKind::AnyTls {
+                        password,
+                        sni,
+                        alpn,
+                        fingerprint: fp,
+                        allow_insecure: insecure,
+                        idle_session_check_interval: o.get("idle_session_check_interval").and_then(|v| v.as_str()).map(str::to_owned),
+                        idle_session_timeout: o.get("idle_session_timeout").and_then(|v| v.as_str()).map(str::to_owned),
+                        min_idle_session: o.get("min_idle_session").and_then(|v| v.as_u64()).map(|n| n as u32),
+                    }
+                }
+                "tuic" => {
+                    let uuid = o.get("uuid").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                    if uuid.is_empty() { continue; }
+                    let password = o.get("password").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                    NodeKind::Tuic {
+                        uuid,
+                        password,
+                        sni,
+                        alpn,
+                        congestion_control: o.get("congestion_control").and_then(|v| v.as_str()).map(str::to_owned),
+                        udp_relay_mode: o.get("udp_relay_mode").and_then(|v| v.as_str()).map(str::to_owned),
+                        zero_rtt: o.get("zero_rtt_handshake").and_then(|v| v.as_bool()).unwrap_or(false),
+                        allow_insecure: insecure,
+                    }
+                }
+                "shadowtls" => {
+                    let password = o.get("password").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                    let version = o.get("version").and_then(|v| v.as_u64()).unwrap_or(3) as u8;
+                    NodeKind::ShadowTls {
+                        version,
+                        password,
+                        sni,
+                        fingerprint: fp,
+                        allow_insecure: insecure,
+                        inner_method: None,
+                        inner_password: None,
+                    }
+                }
+                "ssh" => {
+                    let username = o.get("user").and_then(|v| v.as_str()).unwrap_or("root").to_owned();
+                    NodeKind::Ssh {
+                        username,
+                        password: o.get("password").and_then(|v| v.as_str()).map(str::to_owned),
+                        private_key: o.get("private_key").and_then(|v| v.as_str()).map(str::to_owned),
+                        private_key_passphrase: o.get("private_key_passphrase").and_then(|v| v.as_str()).map(str::to_owned),
+                        host_key: Vec::new(),
                     }
                 }
                 "wireguard" => {
@@ -569,6 +1026,9 @@ fn parse_json_subscription_with_report(text: &str) -> (Vec<NodeProfile>, Vec<Str
                 "socks" => NodeKind::Socks5 {
                     username: o.get("username").and_then(|v| v.as_str()).map(str::to_owned),
                     password: o.get("password").and_then(|v| v.as_str()).map(str::to_owned),
+                    tls: tls_on,
+                    sni,
+                    allow_insecure: insecure,
                 },
                 "http" => NodeKind::Http {
                     username: o.get("username").and_then(|v| v.as_str()).map(str::to_owned),
@@ -590,6 +1050,7 @@ fn parse_json_subscription_with_report(text: &str) -> (Vec<NodeProfile>, Vec<Str
                 host,
                 port,
                 source_id: None,
+                dialer_proxy_id,
                 kind,
             });
         }
@@ -636,7 +1097,21 @@ fn parse_surge_proxy_section(text: &str) -> (Vec<NodeProfile>, Vec<String>) {
                 let method = kv.get("encrypt-method").cloned().unwrap_or_default();
                 let password = kv.get("password").cloned().unwrap_or_default();
                 if method.is_empty() { continue; }
-                NodeKind::Shadowsocks { method, password }
+                let plugin = kv.get("obfs").map(|_| "obfs-local".to_owned());
+                let plugin_opts = kv.get("obfs").map(|o| {
+                    let mut s = format!("obfs={o}");
+                    if let Some(h) = kv.get("obfs-host") {
+                        s.push_str(&format!(";obfs-host={h}"));
+                    }
+                    s
+                });
+                NodeKind::Shadowsocks {
+                    method,
+                    password,
+                    plugin,
+                    plugin_opts,
+                    uot: kv.get("udp-relay").is_some_and(|v| v == "true") && kv.get("uot").is_some_and(|v| v == "true"),
+                }
             }
             "trojan" => {
                 let password = kv.get("password").cloned().unwrap_or_default();
@@ -644,6 +1119,8 @@ fn parse_surge_proxy_section(text: &str) -> (Vec<NodeProfile>, Vec<String>) {
                 NodeKind::Trojan {
                     password,
                     sni,
+                    alpn: parse_alpn_list(kv.get("alpn")),
+                    grpc_multi_mode: false,
                     fingerprint: None,
                     network: kv.get("ws").filter(|v| *v == "true").map(|_| "ws".to_owned()),
                     ws_path: kv.get("ws-path").cloned(),
@@ -661,6 +1138,8 @@ fn parse_surge_proxy_section(text: &str) -> (Vec<NodeProfile>, Vec<String>) {
                     cipher: Some("auto".to_owned()),
                     security: kv.get("tls").filter(|v| *v == "true").map(|_| "tls".to_owned()),
                     sni,
+                    alpn: parse_alpn_list(kv.get("alpn")),
+                    grpc_multi_mode: false,
                     fingerprint: None,
                     network: kv.get("ws").filter(|v| *v == "true").map(|_| "ws".to_owned()),
                     ws_path: kv.get("ws-path").cloned(),
@@ -677,12 +1156,48 @@ fn parse_surge_proxy_section(text: &str) -> (Vec<NodeProfile>, Vec<String>) {
                     sni,
                     obfs: None,
                     obfs_password: None,
+                    mport: kv.get("port-hopping").cloned(),
+                    up_mbps: parse_mbps(kv.get("upload-bandwidth")),
+                    down_mbps: parse_mbps(kv.get("download-bandwidth")),
+                    pin_sha256: None,
                     allow_insecure: insecure,
+                }
+            }
+            "tuic" | "tuic-v5" => {
+                let uuid = kv.get("uuid").cloned().unwrap_or_default();
+                let password = kv.get("password").cloned().unwrap_or_default();
+                if uuid.is_empty() { continue; }
+                NodeKind::Tuic {
+                    uuid,
+                    password,
+                    sni,
+                    alpn: parse_alpn_list(kv.get("alpn")),
+                    congestion_control: kv.get("congestion-controller").cloned(),
+                    udp_relay_mode: kv.get("udp-relay-mode").cloned(),
+                    zero_rtt: kv.get("reduce-rtt").is_some_and(|v| v == "true"),
+                    allow_insecure: insecure,
+                }
+            }
+            "anytls" => {
+                let password = kv.get("password").cloned().unwrap_or_default();
+                if password.is_empty() { continue; }
+                NodeKind::AnyTls {
+                    password,
+                    sni,
+                    alpn: parse_alpn_list(kv.get("alpn")),
+                    fingerprint: None,
+                    allow_insecure: insecure,
+                    idle_session_check_interval: None,
+                    idle_session_timeout: None,
+                    min_idle_session: None,
                 }
             }
             "socks5" | "socks5-tls" => NodeKind::Socks5 {
                 username: kv.get("username").cloned(),
                 password: kv.get("password").cloned(),
+                tls: ty == "socks5-tls",
+                sni,
+                allow_insecure: insecure,
             },
             "http" | "https" => NodeKind::Http {
                 username: kv.get("username").cloned(),
@@ -705,18 +1220,21 @@ fn parse_surge_proxy_section(text: &str) -> (Vec<NodeProfile>, Vec<String>) {
             host,
             port,
             source_id: None,
+            dialer_proxy_id: kv.get("underlying-proxy").cloned(),
             kind,
         });
     }
     (nodes, skipped)
 }
 
-fn parse_socks5(body: &str, fragment: String) -> io::Result<NodeProfile> {
-    let (auth, hostport) = match body.rsplit_once('@') {
+fn parse_socks5(body: &str, fragment: String, tls: bool) -> io::Result<NodeProfile> {
+    let (main, query) = split_query(body);
+    let (auth, hostport) = match main.rsplit_once('@') {
         Some((a, h)) => (Some(a), h),
-        None => (None, body),
+        None => (None, main),
     };
     let (host, port) = split_host_port(hostport)?;
+    let params = parse_query_params(query);
     let (username, password) = match auth {
         Some(a) => match a.split_once(':') {
             Some((u, p)) => (Some(percent_decode(u)), Some(percent_decode(p))),
@@ -728,10 +1246,17 @@ fn parse_socks5(body: &str, fragment: String) -> io::Result<NodeProfile> {
     Ok(NodeProfile {
         id: make_id("socks5", &host, port),
         name,
-        host,
+        host: host.clone(),
         port,
         source_id: None,
-        kind: NodeKind::Socks5 { username, password },
+        dialer_proxy_id: None,
+        kind: NodeKind::Socks5 {
+            username,
+            password,
+            tls: tls || is_truthy(params.get("tls")),
+            sni: params.get("sni").cloned().or_else(|| if tls { Some(host) } else { None }),
+            allow_insecure: is_truthy(params.get("insecure").or_else(|| params.get("allowinsecure"))),
+        },
     })
 }
 
@@ -759,6 +1284,7 @@ fn parse_http(body: &str, fragment: String, tls: bool) -> io::Result<NodeProfile
         host: host.clone(),
         port,
         source_id: None,
+        dialer_proxy_id: None,
         kind: NodeKind::Http {
             username,
             password,
@@ -788,18 +1314,32 @@ fn parse_vless(body: &str, fragment: String) -> io::Result<NodeProfile> {
             None
         }
     });
+    let network = params.get("type").map(|s| s.to_ascii_lowercase());
+    let mode = params.get("mode").cloned();
+    let grpc_multi_mode = network.as_deref() == Some("grpc")
+        && mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("multi"));
+    let xhttp_mode = if matches!(network.as_deref(), Some("xhttp" | "splithttp")) {
+        mode
+    } else {
+        None
+    };
     Ok(NodeProfile {
         id: make_id_unique("vless", &host, port, &name),
         name,
         host,
         port,
         source_id: None,
+        dialer_proxy_id: None,
         kind: NodeKind::Vless {
             uuid: uuid.to_owned(),
             flow: params.get("flow").cloned(),
             security,
             sni: params.get("sni").cloned(),
-            network: params.get("type").cloned(),
+            network,
+            encryption: params.get("encryption").cloned().filter(|s| !s.is_empty() && s != "none"),
+            alpn: parse_alpn_list(params.get("alpn")),
+            xhttp_mode,
+            grpc_multi_mode,
             public_key,
             short_id: params.get("sid").cloned(),
             fingerprint: params.get("fp").cloned(),
@@ -807,7 +1347,7 @@ fn parse_vless(body: &str, fragment: String) -> io::Result<NodeProfile> {
             ws_path: params.get("path").cloned(),
             ws_host: params.get("host").cloned(),
             grpc_service_name: params.get("servicename").cloned(),
-            allow_insecure: is_truthy(params.get("allowinsecure")),
+            allow_insecure: is_truthy(params.get("allowinsecure").or_else(|| params.get("insecure"))),
         },
     })
 }
@@ -852,7 +1392,7 @@ fn parse_vmess(body: &str, fragment: String) -> io::Result<NodeProfile> {
     };
     let ws_path = if matches!(
         network.as_deref(),
-        Some("ws" | "httpupgrade" | "xhttp" | "splithttp")
+        Some("ws" | "httpupgrade" | "xhttp" | "splithttp" | "h2")
     ) {
         path_val
     } else {
@@ -865,12 +1405,15 @@ fn parse_vmess(body: &str, fragment: String) -> io::Result<NodeProfile> {
         host,
         port,
         source_id: None,
+        dialer_proxy_id: None,
         kind: NodeKind::Vmess {
             uuid,
             alter_id,
             cipher: get_str("scy").or_else(|| get_str("security")),
             security,
             sni: get_str("sni").or_else(|| get_str("host")),
+            alpn: parse_alpn_list(get_str("alpn").as_ref()),
+            grpc_multi_mode: get_str("type").is_some_and(|t| t.eq_ignore_ascii_case("multi")),
             network,
             ws_path,
             ws_host: get_str("host"),
@@ -903,21 +1446,24 @@ fn parse_trojan(body: &str, fragment: String) -> io::Result<NodeProfile> {
         host,
         port,
         source_id: None,
+        dialer_proxy_id: None,
         kind: NodeKind::Trojan {
             password: percent_decode(password),
             sni: params.get("sni").or_else(|| params.get("peer")).cloned(),
+            alpn: parse_alpn_list(params.get("alpn")),
+            grpc_multi_mode: params.get("mode").is_some_and(|m| m.eq_ignore_ascii_case("multi")),
             network: params.get("type").map(|s| s.to_ascii_lowercase()),
             ws_path: params.get("path").cloned(),
             ws_host: params.get("host").cloned(),
             grpc_service_name: params.get("servicename").cloned(),
             fingerprint: params.get("fp").cloned(),
-            allow_insecure: is_truthy(params.get("allowinsecure")),
+            allow_insecure: is_truthy(params.get("allowinsecure").or_else(|| params.get("insecure"))),
         },
     })
 }
 
 fn parse_shadowsocks(body: &str, fragment: String) -> io::Result<NodeProfile> {
-    let (main, _) = split_query(body);
+    let (main, query) = split_query(body);
     let (method, password, hostport) = if let Some((userinfo, hp)) = main.rsplit_once('@') {
         let pct_decoded = percent_decode(userinfo);
         let decoded = decode_base64_utf8(&pct_decoded).unwrap_or(pct_decoded);
@@ -940,6 +1486,14 @@ fn parse_shadowsocks(body: &str, fragment: String) -> io::Result<NodeProfile> {
         return Err(io::Error::new(ErrorKind::InvalidData, "ss cipher method is empty"));
     }
     let (host, port) = split_host_port(&hostport)?;
+    let params = parse_query_params(query);
+    let (plugin, plugin_opts) = match params.get("plugin") {
+        Some(raw) if !raw.is_empty() => match raw.split_once(';') {
+            Some((p, opts)) => (Some(p.to_owned()), Some(opts.to_owned())),
+            None => (Some(raw.clone()), None),
+        },
+        _ => (None, None),
+    };
     let name = fallback_name(fragment, &host, port);
     Ok(NodeProfile {
         id: make_id_unique("ss", &host, port, &name),
@@ -947,7 +1501,14 @@ fn parse_shadowsocks(body: &str, fragment: String) -> io::Result<NodeProfile> {
         host,
         port,
         source_id: None,
-        kind: NodeKind::Shadowsocks { method, password },
+        dialer_proxy_id: None,
+        kind: NodeKind::Shadowsocks {
+            method,
+            password,
+            plugin,
+            plugin_opts,
+            uot: is_truthy(params.get("uot")),
+        },
     })
 }
 
@@ -1267,10 +1828,16 @@ fn map_to_node(map: &std::collections::HashMap<String, String>) -> Option<NodePr
         "socks5" => NodeKind::Socks5 {
             username: map.get("username").cloned(),
             password: map.get("password").cloned(),
+            tls: is_truthy(map.get("tls")),
+            sni: map.get("sni").or_else(|| map.get("servername")).cloned(),
+            allow_insecure: is_truthy(map.get("skip-cert-verify")),
         },
         "ss" | "shadowsocks" => NodeKind::Shadowsocks {
             method: map.get("cipher")?.clone(),
             password: map.get("password")?.clone(),
+            plugin: map.get("plugin").cloned().filter(|s| !s.is_empty()),
+            plugin_opts: map.get("plugin-opts").cloned().filter(|s| !s.is_empty()),
+            uot: is_truthy(map.get("udp-over-tcp")),
         },
         "http" | "https" => NodeKind::Http {
             username: map.get("username").cloned(),
@@ -1301,12 +1868,75 @@ fn map_to_node(map: &std::collections::HashMap<String, String>) -> Option<NodePr
                 sni: map.get("sni").cloned().filter(|s| !s.is_empty()),
                 obfs: map.get("obfs").cloned().filter(|s| !s.is_empty()),
                 obfs_password: map.get("obfs-password").cloned().filter(|s| !s.is_empty()),
+                mport: map.get("ports").or_else(|| map.get("mport")).cloned().filter(|s| !s.is_empty()),
+                up_mbps: parse_mbps(map.get("up")),
+                down_mbps: parse_mbps(map.get("down")),
+                pin_sha256: map.get("fingerprint").cloned().filter(|s| !s.is_empty()),
                 allow_insecure: is_truthy(map.get("skip-cert-verify")),
             }
         }
+        "hysteria" | "hy" => NodeKind::Hysteria1 {
+            auth: map.get("auth-str").or_else(|| map.get("auth_str")).or_else(|| map.get("auth")).cloned().unwrap_or_default(),
+            sni: map.get("sni").cloned().filter(|s| !s.is_empty()),
+            obfs: map.get("obfs").cloned().filter(|s| !s.is_empty()),
+            up_mbps: parse_mbps(map.get("up")),
+            down_mbps: parse_mbps(map.get("down")),
+            alpn: parse_alpn_list(map.get("alpn")),
+            allow_insecure: is_truthy(map.get("skip-cert-verify")),
+        },
+        "anytls" => {
+            let password = map.get("password")?.clone();
+            if password.is_empty() {
+                return None;
+            }
+            NodeKind::AnyTls {
+                password,
+                sni: map.get("sni").or_else(|| map.get("servername")).cloned().filter(|s| !s.is_empty()),
+                alpn: parse_alpn_list(map.get("alpn")),
+                fingerprint: map.get("client-fingerprint").cloned(),
+                allow_insecure: is_truthy(map.get("skip-cert-verify")),
+                idle_session_check_interval: map.get("idle-session-check-interval").cloned(),
+                idle_session_timeout: map.get("idle-session-timeout").cloned(),
+                min_idle_session: map.get("min-idle-session").and_then(|v| v.parse().ok()),
+            }
+        }
+        "tuic" => {
+            let uuid = map.get("uuid")?.clone();
+            if uuid.is_empty() {
+                return None;
+            }
+            NodeKind::Tuic {
+                uuid,
+                password: map.get("password").cloned().unwrap_or_default(),
+                sni: map.get("sni").or_else(|| map.get("servername")).cloned().filter(|s| !s.is_empty()),
+                alpn: parse_alpn_list(map.get("alpn")),
+                congestion_control: map.get("congestion-controller").or_else(|| map.get("congestion-control")).cloned(),
+                udp_relay_mode: map.get("udp-relay-mode").cloned(),
+                zero_rtt: is_truthy(map.get("reduce-rtt")),
+                allow_insecure: is_truthy(map.get("skip-cert-verify")),
+            }
+        }
+        "shadowtls" => NodeKind::ShadowTls {
+            version: map.get("version").and_then(|v| v.parse().ok()).unwrap_or(3),
+            password: map.get("password")?.clone(),
+            sni: map.get("sni").or_else(|| map.get("servername")).cloned(),
+            fingerprint: map.get("client-fingerprint").cloned(),
+            allow_insecure: is_truthy(map.get("skip-cert-verify")),
+            inner_method: None,
+            inner_password: None,
+        },
+        "ssh" => NodeKind::Ssh {
+            username: map.get("username").cloned().unwrap_or_else(|| "root".to_owned()),
+            password: map.get("password").cloned(),
+            private_key: map.get("private-key").cloned(),
+            private_key_passphrase: map.get("private-key-passphrase").cloned(),
+            host_key: parse_alpn_list(map.get("host-key")),
+        },
         "trojan" => NodeKind::Trojan {
             password: map.get("password")?.clone(),
             sni: map.get("sni").or_else(|| map.get("servername")).cloned(),
+            alpn: parse_alpn_list(map.get("alpn")),
+            grpc_multi_mode: false,
             network: map.get("network").cloned(),
             ws_path: map.get("path").cloned(),
             ws_host: map.get("host").cloned(),
@@ -1329,6 +1959,10 @@ fn map_to_node(map: &std::collections::HashMap<String, String>) -> Option<NodePr
                 security,
                 sni: map.get("servername").or_else(|| map.get("sni")).cloned(),
                 network: map.get("network").cloned(),
+                encryption: map.get("encryption").cloned().filter(|s| !s.is_empty() && s != "none"),
+                alpn: parse_alpn_list(map.get("alpn")),
+                xhttp_mode: map.get("mode").cloned(),
+                grpc_multi_mode: false,
                 public_key,
                 short_id: map.get("short-id").cloned(),
                 fingerprint: map.get("client-fingerprint").cloned(),
@@ -1349,6 +1983,8 @@ fn map_to_node(map: &std::collections::HashMap<String, String>) -> Option<NodePr
                 None
             },
             sni: map.get("servername").or_else(|| map.get("sni")).cloned(),
+            alpn: parse_alpn_list(map.get("alpn")),
+            grpc_multi_mode: false,
             network: map.get("network").cloned(),
             ws_path: map.get("path").cloned(),
             ws_host: map.get("host").cloned(),
@@ -1364,6 +2000,7 @@ fn map_to_node(map: &std::collections::HashMap<String, String>) -> Option<NodePr
         host,
         port,
         source_id: None,
+        dialer_proxy_id: map.get("dialer-proxy").cloned().filter(|s| !s.is_empty()),
         kind,
     })
 }
@@ -1387,7 +2024,7 @@ ss://YWVzLTI1Ni1nY206c2VjcmV0@203.0.113.12:8388#HK\n";
         assert_eq!(nodes[3].name, "HK");
         assert!(matches!(
             &nodes[3].kind,
-            NodeKind::Shadowsocks { method, password } if method == "aes-256-gcm" && password == "secret"
+            NodeKind::Shadowsocks { method, password, .. } if method == "aes-256-gcm" && password == "secret"
         ));
     }
 
@@ -1514,8 +2151,65 @@ proxies:
         let ss = parse_node_uri("ss://YWVzLTI1Ni1nY206c2VjcmV0MQ%3D%3D@ss.example.com:8388#SS").unwrap();
         assert!(matches!(
             &ss.kind,
-            NodeKind::Shadowsocks { method, password } if method == "aes-256-gcm" && password == "secret1"
+            NodeKind::Shadowsocks { method, password, .. } if method == "aes-256-gcm" && password == "secret1"
         ));
+    }
+
+    #[test]
+    fn parses_full_protocol_suite_uris_and_clash_extensions() {
+        let anytls = parse_node_uri("anytls://pw123@any.example.com:443?sni=s.example.com&alpn=h2,http/1.1&fp=chrome#Any1").unwrap();
+        assert!(anytls.kind.requires_singbox());
+        assert!(matches!(
+            &anytls.kind,
+            NodeKind::AnyTls { password, alpn, .. } if password == "pw123" && alpn == &["h2", "http/1.1"]
+        ));
+
+        let tuic = parse_node_uri("tuic://11111111-2222-3333-4444-555555555555:tpw@tuic.example.com:8443?congestion_control=bbr&udp_relay_mode=native&alpn=h3#Tuic1").unwrap();
+        assert!(tuic.kind.requires_singbox());
+        assert!(matches!(
+            &tuic.kind,
+            NodeKind::Tuic { uuid, password, congestion_control: Some(cc), .. }
+            if uuid == "11111111-2222-3333-4444-555555555555" && password == "tpw" && cc == "bbr"
+        ));
+
+        let hy1 = parse_node_uri("hysteria://hy1.example.com:443?auth=secret&upmbps=50&downmbps=200&obfsParam=ob#Hy1").unwrap();
+        assert!(hy1.kind.requires_singbox());
+        assert!(matches!(
+            &hy1.kind,
+            NodeKind::Hysteria1 { auth, up_mbps: Some(50), down_mbps: Some(200), .. } if auth == "secret"
+        ));
+
+        let hy2 = parse_node_uri("hy2://pw@hy2.example.com:443?mport=20000-30000&upmbps=100&downmbps=500&pinSHA256=AABBCC#Hy2Hop").unwrap();
+        assert!(!hy2.kind.requires_singbox());
+        assert!(matches!(
+            &hy2.kind,
+            NodeKind::Hysteria2 { mport: Some(mp), up_mbps: Some(100), down_mbps: Some(500), pin_sha256: Some(pin), .. }
+            if mp == "20000-30000" && pin == "AABBCC"
+        ));
+
+        let ssh = parse_node_uri("ssh://ops:hunter2@jump.example.com:22#Jump").unwrap();
+        assert!(ssh.kind.requires_singbox());
+        assert!(matches!(&ssh.kind, NodeKind::Ssh { username, password: Some(p), .. } if username == "ops" && p == "hunter2"));
+
+        let vless_enc = parse_node_uri("vless://11111111-2222-3333-4444-555555555555@enc.example.com:443?encryption=mlkem768x25519plus.native.0rtt.KEY&type=xhttp&mode=packet-up&alpn=h2,h3#VlessEnc").unwrap();
+        assert!(!vless_enc.kind.requires_singbox());
+        assert!(matches!(
+            &vless_enc.kind,
+            NodeKind::Vless { encryption: Some(enc), xhttp_mode: Some(mode), alpn, .. }
+            if enc.starts_with("mlkem768") && mode == "packet-up" && alpn == &["h2", "h3"]
+        ));
+
+        let clash = "\
+proxies:
+  - { name: Relay, type: vless, server: 198.51.100.1, port: 443, uuid: 11111111-2222-3333-4444-555555555555, tls: true }
+  - { name: ExitAny, type: anytls, server: 203.0.113.1, port: 443, password: pw, sni: a.example.com, dialer-proxy: Relay }
+  - { name: ExitSSUot, type: ss, server: 203.0.113.2, port: 8388, cipher: aes-256-gcm, password: pw, udp-over-tcp: true }
+";
+        let nodes = parse_subscription_text(clash).unwrap();
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(nodes[1].dialer_proxy_id.as_deref(), Some("Relay"));
+        assert!(nodes[1].kind.requires_singbox());
+        assert!(nodes[2].kind.requires_singbox());
     }
 
     #[test]

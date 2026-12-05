@@ -8,9 +8,9 @@ use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 use netd_profiles::{
-    ExitProbeResult, NodeKind, NodeProfile, PingResult, ProfileStore, RenderOptions, RouteMode,
-    RouteTestResult, RoutingPreferences, SpeedTestResult, WebDavConfig, default_store_path,
-    default_webdav_config_path, fetch_subscription_with_meta, hidden_command,
+    EngineKind, ExitProbeResult, NodeKind, NodeProfile, PingResult, ProfileStore, RenderOptions,
+    RouteMode, RouteTestResult, RoutingPreferences, SpeedTestResult, WebDavConfig,
+    default_store_path, default_webdav_config_path, fetch_subscription_with_meta, hidden_command,
     measure_download_speed, parse_subscription_with_report, ping_all_nodes,
     probe_exit_connectivity, render_node_configs_with_nodes, tcp_ping_ms, test_route_target,
     webdav_download_json, webdav_upload_json,
@@ -36,6 +36,7 @@ pub struct SysProxyStatus {
 pub struct EnvironmentStatus {
     pub wintun_ready: bool,
     pub xray_ready: bool,
+    pub singbox_ready: bool,
     pub config_ready: bool,
 }
 
@@ -265,6 +266,15 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
             .map_err(|e| e.to_string())??;
     }
     let tun_preferred = store.routing.takeover_mode == "tun";
+    if tun_preferred && rendered.engine == EngineKind::SingBox {
+        let sb_manifest = PathBuf::from(r"C:\ProgramData\Netd\sidecars\sing-box.manifest.json");
+        if !sb_manifest.is_file() {
+            return Err(
+                "当前节点（或路由组/链式代理）需要 sing-box 扩展核心；请前往「设置 → 服务与环境」点击「安装扩展核心 (sing-box)」"
+                    .to_owned(),
+            );
+        }
+    }
     match send_command(Command::ApplyConfig {
         netd_toml: rendered.netd_toml,
         xray_json: rendered.xray_json,
@@ -442,10 +452,14 @@ pub fn speed_test_sync() -> SpeedTestResult {
 
 pub fn environment_status() -> EnvironmentStatus {
     let data = PathBuf::from(r"C:\ProgramData\Netd");
+    let local_sb = private_user_work_dir("sidecars").join("sing-box.exe").is_file();
+    let progdata_sb = data.join("sidecars").join("sing-box.exe").is_file()
+        && data.join("sidecars").join("sing-box.manifest.json").is_file();
     EnvironmentStatus {
         wintun_ready: data.join("wintun.dll").is_file(),
         xray_ready: data.join("sidecars").join("xray.exe").is_file()
             && data.join("sidecars").join("xray.manifest.json").is_file(),
+        singbox_ready: progdata_sb || local_sb,
         config_ready: data.join("netd.local.toml").is_file(),
     }
 }
@@ -567,7 +581,7 @@ pub fn setup_all_elevated() -> Result<String, String> {
         }
     }
 
-    // Step 2: Prefer offline bundled Xray-core v25.3.6 next to exe; fallback to curl download
+    // Step 2: Prefer offline bundled Xray-core v26.11.9 next to exe; fallback to curl download
     if !env.xray_ready {
         let bundled_sidecars = exe_dir.join("sidecars");
         if bundled_sidecars.join("xray.exe").is_file() {
@@ -583,7 +597,7 @@ pub fn setup_all_elevated() -> Result<String, String> {
             let extract_dir = stage.join("xray_ext");
             let _ = fs::create_dir_all(&extract_dir);
             curl_download_file(
-                "https://github.com/XTLS/Xray-core/releases/download/v25.3.6/Xray-windows-64.zip",
+                "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-windows-64.zip",
                 &zip,
                 active_proxy.as_deref(),
             )?;
@@ -610,7 +624,7 @@ pub fn setup_all_elevated() -> Result<String, String> {
             let sha256 = sha256_file_certutil(&xray_exe)?;
             let manifest = serde_json::json!({
                 "name": "xray-core",
-                "version": "25.3.6",
+                "version": "26.11.9",
                 "license": "MPL-2.0",
                 "executable_rel_path": "sidecars/xray.exe",
                 "sha256": sha256,
@@ -674,6 +688,132 @@ pub fn setup_all_elevated() -> Result<String, String> {
     Ok("Wintun、Xray 与 NetdService 已部署完成！".to_owned())
 }
 
+fn find_file_recursive(dir: &std::path::Path, target_name: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(target_name))
+            {
+                return Some(path);
+            }
+        } else if path.is_dir() {
+            if let Some(found) = find_file_recursive(&path, target_name) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// On-demand installer for the optional `sing-box` v1.14.7 extension core (GPL-3.0).
+/// Installs immediately to `%LOCALAPPDATA%\Netd\sidecars\sing-box.exe` for zero-UAC
+/// System Proxy usage, and also deploys a SHA-256 verified manifest to
+/// `C:\ProgramData\Netd\sidecars\` so TUN mode (`NetdService`) can launch it safely.
+pub fn install_singbox_sync(local_path: Option<String>) -> Result<String, String> {
+    const SINGBOX_VERSION: &str = "1.14.7";
+    let user_sidecars = private_user_work_dir("sidecars");
+    fs::create_dir_all(&user_sidecars).map_err(|e| format!("创建扩展核心目录失败: {e}"))?;
+    let user_exe = user_sidecars.join("sing-box.exe");
+
+    let stage = private_user_work_dir("singbox-stage");
+    let _ = fs::remove_dir_all(&stage);
+    fs::create_dir_all(&stage).map_err(|e| format!("创建临时目录失败: {e}"))?;
+
+    if let Some(raw_local) = local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let src = PathBuf::from(raw_local.trim_matches('"'));
+        if !src.is_file() {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(format!("未找到本地文件: {}", src.display()));
+        }
+        fs::copy(&src, &user_exe).map_err(|e| format!("复制本地 sing-box.exe 失败: {e}"))?;
+    } else {
+        let active_proxy = sysproxy_status().ok().and_then(|sp| {
+            if sp.enabled {
+                sp.server
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| if s.contains("://") { s } else { format!("http://{s}") })
+            } else {
+                None
+            }
+        });
+        let zip = stage.join("sing-box.zip");
+        let extract_dir = stage.join("ext");
+        let _ = fs::create_dir_all(&extract_dir);
+        let url = format!(
+            "https://github.com/SagerNet/sing-box/releases/download/v{SINGBOX_VERSION}/sing-box-{SINGBOX_VERSION}-windows-amd64.zip"
+        );
+        curl_download_file(&url, &zip, active_proxy.as_deref())?;
+        let st = hidden_command("tar.exe")
+            .args(["-xf", &zip.to_string_lossy(), "-C", &extract_dir.to_string_lossy()])
+            .status()
+            .map_err(|e| format!("解压 sing-box 失败: {e}"))?;
+        if !st.success() {
+            let _ = fs::remove_dir_all(&stage);
+            return Err("解压 sing-box 压缩包失败".to_owned());
+        }
+        let found = find_file_recursive(&extract_dir, "sing-box.exe")
+            .ok_or_else(|| "压缩包中未找到 sing-box.exe".to_owned())?;
+        fs::copy(&found, &user_exe).map_err(|e| format!("写入 sing-box.exe 失败: {e}"))?;
+    }
+
+    let sha256 = sha256_file_certutil(&user_exe)?;
+    let manifest = serde_json::json!({
+        "name": "sing-box",
+        "version": SINGBOX_VERSION,
+        "license": "GPL-3.0-or-later",
+        "executable_rel_path": "sidecars/sing-box.exe",
+        "sha256": sha256,
+    });
+    let manifest_stage = stage.join("sing-box.manifest.json");
+    fs::write(
+        &manifest_stage,
+        serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("生成 sing-box.manifest.json 失败: {e}"))?;
+
+    // Also deploy to C:\ProgramData\Netd\sidecars for TUN mode NetdService verification
+    let ps1 = stage.join("deploy-singbox.ps1");
+    let exe_esc = user_exe.display().to_string().replace('\'', "''");
+    let mf_esc = manifest_stage.display().to_string().replace('\'', "''");
+    let ps_lines = [
+        "$ErrorActionPreference = 'Stop'",
+        "$wasRunning = $false",
+        "$svc = Get-Service -Name 'NetdService' -ErrorAction SilentlyContinue",
+        "if ($svc -and $svc.Status -eq 'Running') { $wasRunning = $true; Stop-Service -Name 'NetdService' -Force -ErrorAction SilentlyContinue }",
+        "New-Item -ItemType Directory -Path 'C:\\ProgramData\\Netd\\sidecars' -Force | Out-Null",
+        "icacls 'C:\\ProgramData\\Netd' /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null",
+        &format!("Copy-Item -LiteralPath '{exe_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\sing-box.exe' -Force"),
+        &format!("Copy-Item -LiteralPath '{mf_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\sing-box.manifest.json' -Force"),
+        "if ($wasRunning) { Start-Service -Name 'NetdService' -ErrorAction SilentlyContinue }",
+    ];
+    fs::write(&ps1, ps_lines.join("\r\n")).map_err(|e| format!("生成部署脚本失败: {e}"))?;
+
+    let ps1_esc = ps1.display().to_string().replace('\'', "''");
+    let run_cmd = format!(
+        "$p = Start-Process powershell.exe -Verb RunAs -PassThru -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','\"{ps1_esc}\"'; exit $p.ExitCode"
+    );
+    let elevated_ok = hidden_command("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &run_cmd])
+        .status()
+        .is_ok_and(|s| s.success());
+    let _ = fs::remove_dir_all(&stage);
+
+    if elevated_ok {
+        Ok(format!(
+            "sing-box v{SINGBOX_VERSION} 扩展核心已安装并完成 TUN 权限校验（SHA-256: {}...）",
+            &sha256[..12]
+        ))
+    } else {
+        Ok(format!(
+            "sing-box v{SINGBOX_VERSION} 已安装到用户目录（系统代理模式立即可用；如需 TUN 模式请授权 UAC 重新安装）"
+        ))
+    }
+}
+
 
 
 struct LocalCoreHandle {
@@ -714,6 +854,10 @@ pub fn is_local_core_running() -> bool {
 }
 
 fn find_sidecar_exe(filename: &str) -> Option<PathBuf> {
+    let user_sc = private_user_work_dir("sidecars").join(filename);
+    if user_sc.is_file() {
+        return Some(user_sc);
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let p = dir.join("sidecars").join(filename);
@@ -734,7 +878,7 @@ fn find_sidecar_exe(filename: &str) -> Option<PathBuf> {
 }
 
 pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
-    // 1. Validate node, locate binary, and render config BEFORE stopping any running core.
+    // 1. Validate node and render config BEFORE stopping any running core.
     let active_id = store
         .active_id
         .as_deref()
@@ -745,20 +889,9 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         .find(|n| n.id == active_id)
         .ok_or_else(|| "当前选中节点不存在".to_owned())?;
 
-    let is_hy2 = matches!(node.kind, NodeKind::Hysteria2 { .. });
-    let exe_name = if is_hy2 { "hysteria.exe" } else { "xray.exe" };
-    let exe_path = find_sidecar_exe(exe_name)
-        .or_else(|| if is_hy2 { find_sidecar_exe("hysteria-windows-amd64.exe") } else { None })
-        .ok_or_else(|| format!("未找到内置代理内核 {exe_name}，请使用安装包安装或检查 sidecars 目录"))?;
-
-    let local_dir = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Netd")
-        .join("local-core");
+    let local_dir = private_user_work_dir("local-core");
     fs::create_dir_all(&local_dir).map_err(|e| format!("创建本地内核目录失败: {e}"))?;
 
-    let cfg_path = local_dir.join(if is_hy2 { "hysteria.local.json" } else { "xray.local.json" });
     let routing = &store.routing;
     let opts = RenderOptions {
         dns_server: routing.dns_server.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "1.1.1.1".to_owned()),
@@ -783,7 +916,6 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         bypass_cidrs: routing.bypass_cidrs.clone(),
         route_groups: routing.route_groups.clone(),
         node_latencies: routing.node_latencies.clone(),
-        xray_config_path: cfg_path.to_string_lossy().into_owned(),
         ..RenderOptions::default()
     };
     let generated = render_node_configs_with_nodes(node, &store.nodes, &opts)
@@ -792,6 +924,30 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         .xray_json
         .ok_or_else(|| "当前节点协议暂不支持系统代理直出，请改用 TUN 模式".to_owned())?;
     let http_port = opts.sidecar_socks_port.saturating_add(1);
+
+    let (exe_path, cfg_path, subcmd) = match generated.engine {
+        EngineKind::SingBox => {
+            let exe = find_sidecar_exe("sing-box.exe").ok_or_else(|| {
+                "当前节点（或路由组/链式代理）需要 sing-box 扩展核心；请前往「设置 → 服务与环境」一键安装扩展核心 (sing-box) 或本地导入"
+                    .to_owned()
+            })?;
+            (exe, local_dir.join("sing-box.local.json"), "run")
+        }
+        EngineKind::Hysteria2 => {
+            let exe = find_sidecar_exe("hysteria.exe")
+                .or_else(|| find_sidecar_exe("hysteria-windows-amd64.exe"))
+                .ok_or_else(|| "未找到内置代理内核 hysteria.exe，请使用安装包安装或检查 sidecars 目录".to_owned())?;
+            (exe, local_dir.join("hysteria.local.json"), "client")
+        }
+        EngineKind::Xray => {
+            let exe = find_sidecar_exe("xray.exe")
+                .ok_or_else(|| "未找到内置代理内核 xray.exe，请使用安装包安装或检查 sidecars 目录".to_owned())?;
+            (exe, local_dir.join("xray.local.json"), "run")
+        }
+        EngineKind::DirectSocks5 => {
+            return Err("当前节点协议暂不支持系统代理直出，请改用 TUN 模式".to_owned());
+        }
+    };
 
     // 2. Serialize stop -> write -> spawn -> JobObject bind -> port probe under the lock.
     let mut guard = local_core_slot()
@@ -804,11 +960,7 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
     fs::write(&cfg_path, cfg_json).map_err(|e| format!("写入本地内核配置失败: {e}"))?;
 
     let mut cmd = hidden_command(&exe_path.to_string_lossy());
-    if is_hy2 {
-        cmd.args(["client", "-c", &cfg_path.to_string_lossy()]);
-    } else {
-        cmd.args(["run", "-c", &cfg_path.to_string_lossy()]);
-    }
+    cmd.args([subcmd, "-c", &cfg_path.to_string_lossy()]);
     if let Some(sidecar_dir) = exe_path.parent() {
         cmd.current_dir(sidecar_dir);
     }
@@ -1281,6 +1433,12 @@ pub fn proto_label(kind: &NodeKind) -> &'static str {
         NodeKind::WireGuard { .. } => "WireGuard",
         NodeKind::Hysteria2 { .. } => "Hysteria2",
         NodeKind::Socks5 { .. } => "SOCKS5",
+        NodeKind::AnyTls { .. } => "AnyTLS",
+        NodeKind::Tuic { .. } => "TUIC",
+        NodeKind::ShadowTls { .. } => "ShadowTLS",
+        NodeKind::Hysteria1 { .. } => "Hysteria1",
+        NodeKind::Ssh { .. } => "SSH",
+        NodeKind::Masque { .. } => "MASQUE",
     }
 }
 
@@ -1294,6 +1452,12 @@ pub fn proto_key(kind: &NodeKind) -> &'static str {
         NodeKind::WireGuard { .. } => "wireguard",
         NodeKind::Hysteria2 { .. } => "hysteria2",
         NodeKind::Socks5 { .. } => "socks5",
+        NodeKind::AnyTls { .. } => "any_tls",
+        NodeKind::Tuic { .. } => "tuic",
+        NodeKind::ShadowTls { .. } => "shadow_tls",
+        NodeKind::Hysteria1 { .. } => "hysteria1",
+        NodeKind::Ssh { .. } => "ssh",
+        NodeKind::Masque { .. } => "masque",
     }
 }
 

@@ -7,7 +7,7 @@
     actTab: "conns",
     sTab: "general",
     diag: null,
-    env: { wintun_ready: true, xray_ready: true, config_ready: true },
+    env: { wintun_ready: true, xray_ready: true, singbox_ready: false, config_ready: true },
     store: { nodes: [], subscriptions: [], pinned_ids: [], active_id: null, routing: { bypass_cn: true, strict_dns: false, exit_lock: false, auto_bypass_lan: true, allow_lan: false, auto_connect: false, auto_failover: false, sub_auto_update_hours: 0, dns_server: "1.1.1.1", direct_domains: [], proxy_domains: [], theme: "light" } },
     autostart: false,
     sysproxy: null,
@@ -105,6 +105,12 @@
       ["http", { key: "http", label: "HTTP" }],
       ["wireguard", { key: "wireguard", label: "WireGuard" }],
       ["hysteria2", { key: "hysteria2", label: "Hysteria2" }],
+      ["any_tls", { key: "any_tls", label: "AnyTLS" }],
+      ["tuic", { key: "tuic", label: "TUIC" }],
+      ["shadow_tls", { key: "shadow_tls", label: "ShadowTLS" }],
+      ["hysteria1", { key: "hysteria1", label: "Hysteria1" }],
+      ["ssh", { key: "ssh", label: "SSH" }],
+      ["masque", { key: "masque", label: "MASQUE" }],
       ["socks5", { key: "socks5", label: "SOCKS5" }],
     ]);
     return map.get(k) || { key: k || "other", label: (k || "node").toUpperCase() };
@@ -411,7 +417,7 @@
     }
 
     const pp = $("proto-pills");
-    const protos = [["all", "全部协议"], ["vless", "VLESS"], ["vmess", "VMess"], ["trojan", "Trojan"], ["hysteria2", "Hysteria2"], ["shadowsocks", "SS"], ["wireguard", "WireGuard"], ["http", "HTTP"], ["socks5", "SOCKS5"]];
+    const protos = [["all", "全部协议"], ["vless", "VLESS"], ["vmess", "VMess"], ["trojan", "Trojan"], ["hysteria2", "Hysteria2"], ["any_tls", "AnyTLS"], ["tuic", "TUIC"], ["shadow_tls", "ShadowTLS"], ["shadowsocks", "SS"], ["hysteria1", "Hysteria1"], ["ssh", "SSH"], ["wireguard", "WireGuard"], ["masque", "MASQUE"], ["http", "HTTP"], ["socks5", "SOCKS5"]];
     pp.innerHTML = protos.map(([k, l]) => `<button class="pill-chip ${state.protoFilter === k ? "active" : ""}" data-proto="${k}">${l}</button>`).join("") +
       `<button class="pill-chip ${state.sortLatency ? "active" : ""}" id="chip-sort-lat">按延迟排序</button>` +
       `<button class="pill-chip ${state.onlyPinned ? "active" : ""}" id="chip-only-pin">★ 仅收藏</button>` +
@@ -634,10 +640,11 @@
     renderBypassAppsList();
     renderRouteGroups();
     $("env-badges").innerHTML = [
-      ["Wintun", state.env.wintun_ready],
-      ["Xray", state.env.xray_ready],
-      ["配置", state.env.config_ready],
-    ].map(([k, ok]) => `<span class="${ok ? "tag-proxy" : "chip-warn"}">${k}：${ok ? "就绪" : "缺失"}</span>`).join("");
+      ["Wintun", state.env.wintun_ready, "缺失"],
+      ["Xray", state.env.xray_ready, "缺失"],
+      ["sing-box 扩展", !!state.env.singbox_ready, "按需安装"],
+      ["配置", state.env.config_ready, "缺失"],
+    ].map(([k, ok, miss]) => `<span class="${ok ? "tag-proxy" : (miss === "按需安装" ? "tag-direct" : "chip-warn")}">${k}：${ok ? "就绪" : miss}</span>`).join("");
   }
 
   function renderAll() {
@@ -838,6 +845,28 @@
     }
   }
 
+  async function doInstallSingbox(localPath) {
+    if (state.busySingbox) return;
+    state.busySingbox = true;
+    const btn = $("btn-install-singbox");
+    const origText = btn ? btn.textContent : "";
+    if (btn) { btn.disabled = true; btn.textContent = "安装中…"; }
+    toast(localPath ? "正在校验并导入本地 sing-box.exe…" : "正在从 GitHub 下载 sing-box v1.14.7 扩展核心…");
+    try {
+      const msg = await invoke("install_singbox", { localPath: localPath || null });
+      toast(msg);
+      $("singbox-local-row")?.classList.add("hidden");
+      if ($("input-singbox-path")) $("input-singbox-path").value = "";
+      await bootstrap();
+      await pollDiag();
+    } catch (e) {
+      toast(String(e), true);
+    } finally {
+      state.busySingbox = false;
+      if (btn) { btn.disabled = false; btn.textContent = origText || "安装扩展核心 (sing-box)"; }
+    }
+  }
+
   function switchPage(page) {
     state.page = page;
     document.querySelectorAll(".nav-tab").forEach((t) => t.classList.toggle("active", t.dataset.page === page));
@@ -931,6 +960,7 @@
       state.env = {
         wintun_ready: !!d.wintun_ready,
         xray_ready: !!d.xray_ready,
+        singbox_ready: !!state.env.singbox_ready,
         config_ready: !!d.config_ready,
       };
       if (triggerFailover) {
@@ -1117,6 +1147,16 @@
   $("btn-gen-health").addEventListener("click", doHealthCheck);
   $("btn-maint-health").addEventListener("click", doHealthCheck);
   $("btn-maint-setup").addEventListener("click", doSetupAll);
+  $("btn-install-singbox")?.addEventListener("click", () => doInstallSingbox(null));
+  $("btn-toggle-sb-local")?.addEventListener("click", () => {
+    $("singbox-local-row")?.classList.toggle("hidden");
+    $("input-singbox-path")?.focus();
+  });
+  $("btn-import-singbox")?.addEventListener("click", () => {
+    const p = $("input-singbox-path")?.value.trim();
+    if (!p) { toast("请先输入 sing-box.exe 的本地路径", true); return; }
+    doInstallSingbox(p);
+  });
 
   $("btn-sp-on").addEventListener("click", async () => { try { state.sysproxy = await invoke("set_sysproxy", { enable: true, addr: $("input-sysproxy").value.trim() }); toast("已接管系统代理"); renderSettings(); } catch (e) { toast(String(e)); } });
   $("btn-sp-off").addEventListener("click", async () => { try { state.sysproxy = await invoke("set_sysproxy", { enable: false, addr: "" }); toast("已还原系统代理"); renderSettings(); } catch (e) { toast(String(e)); } });
@@ -1323,6 +1363,19 @@
     });
   }
 
+  function populateDialerSelect(excludeId, currentVal) {
+    const sel = $("ed-node-dialer");
+    if (!sel) return;
+    const opts = ['<option value="">直连落地（不使用中转）</option>'];
+    for (const item of (state.store.nodes || [])) {
+      if (excludeId && item.id === excludeId) continue;
+      const p = protoInfo(item).label;
+      opts.push(`<option value="${escapeHtml(item.id)}">[${escapeHtml(p)}] ${escapeHtml(item.name)}</option>`);
+    }
+    sel.innerHTML = opts.join("");
+    sel.value = currentVal || "";
+  }
+
   let editingNode = null;
   function openNodeEditor(nodeId) {
     createMode = false;
@@ -1341,6 +1394,7 @@
     $("ed-insecure-wrap").classList.toggle("hidden", !hasInsecure);
     if (hasSni) $("ed-node-sni").value = n.sni || "";
     if (hasInsecure) setSwitch($("ed-node-insecure"), !!n.allow_insecure);
+    populateDialerSelect(n.id, n.dialer_proxy_id || "");
     const net = n.network ? ` · 传输 ${n.network}` : "";
     $("ed-node-proto-info").textContent = `协议 ${protoInfo(n).label}${net}`;
     $("node-modal-backdrop").classList.remove("hidden");
@@ -1358,6 +1412,7 @@
     setSwitch($("ed-node-insecure"), !cur);
   });
   $("btn-node-save").addEventListener("click", async () => {
+    const dialerProxyId = $("ed-node-dialer")?.value.trim() || null;
     if (createMode) {
       const proto = $("ed-node-proto").value;
       const name = $("ed-node-name").value.trim();
@@ -1374,16 +1429,32 @@
       } else if (proto === "trojan") {
         if (!secret) { toast("请填写 Trojan 密码", true); return; }
         kind = { protocol: "trojan", password: secret, sni, allow_insecure: allowInsecure };
+      } else if (proto === "hysteria2") {
+        if (!secret) { toast("请填写 Hysteria2 密码", true); return; }
+        kind = { protocol: "hysteria2", password: secret, sni, allow_insecure: allowInsecure };
+      } else if (proto === "any_tls") {
+        if (!secret) { toast("请填写 AnyTLS 密码", true); return; }
+        kind = { protocol: "any_tls", password: secret, sni, allow_insecure: allowInsecure };
+      } else if (proto === "tuic") {
+        if (!secret) { toast("请填写 TUIC UUID（可附 :密码）", true); return; }
+        const [uuid, pw = ""] = secret.split(":", 2);
+        kind = { protocol: "tuic", uuid, password: pw, sni, congestion_control: "bbr", udp_relay_mode: "native", allow_insecure: allowInsecure };
+      } else if (proto === "hysteria1") {
+        if (!secret) { toast("请填写 Hysteria1 认证密码", true); return; }
+        kind = { protocol: "hysteria1", auth: secret, sni, up_mbps: 50, down_mbps: 200, allow_insecure: allowInsecure };
+      } else if (proto === "ssh") {
+        const user = $("ed-node-method").value.trim() || "root";
+        kind = { protocol: "ssh", username: user, password: secret || null };
       } else if (proto === "shadowsocks") {
         if (!secret) { toast("请填写 Shadowsocks 密码", true); return; }
         kind = { protocol: "shadowsocks", method: $("ed-node-method").value.trim() || "aes-256-gcm", password: secret };
       } else if (proto === "http") {
         kind = { protocol: "http", tls: !!sni, sni, allow_insecure: allowInsecure };
       } else {
-        kind = { protocol: "socks5" };
+        kind = { protocol: "socks5", tls: !!sni, sni, allow_insecure: allowInsecure };
       }
       try {
-        state.store = await invoke("add_node", { node: { id: "", name, host, port, ...kind } });
+        state.store = await invoke("add_node", { node: { id: "", name, host, port, dialer_proxy_id: dialerProxyId, ...kind } });
         toast(`已新建节点：${name}`);
         closeNodeEditor();
         renderAll();
@@ -1398,6 +1469,7 @@
     editingNode.name = name;
     editingNode.host = host;
     editingNode.port = port;
+    editingNode.dialer_proxy_id = dialerProxyId;
     if ("sni" in editingNode) {
       const sni = $("ed-node-sni").value.trim();
       editingNode.sni = sni || null;
@@ -1486,11 +1558,21 @@
   let createMode = false;
   function updateCreateProtoFields() {
     const proto = $("ed-node-proto").value;
-    $("ed-method-wrap").classList.toggle("hidden", proto !== "shadowsocks");
-    $("ed-sni-wrap").classList.toggle("hidden", !(proto === "vless" || proto === "trojan" || proto === "http"));
-    $("ed-insecure-wrap").classList.toggle("hidden", !(proto === "vless" || proto === "trojan" || proto === "http"));
+    const isMethodRow = proto === "shadowsocks" || proto === "ssh";
+    $("ed-method-wrap").classList.toggle("hidden", !isMethodRow);
+    if ($("ed-method-label")) {
+      $("ed-method-label").textContent = proto === "ssh" ? "SSH 用户名" : "加密方式（SS）";
+    }
+    if (proto === "ssh" && $("ed-node-method").value === "aes-256-gcm") {
+      $("ed-node-method").value = "root";
+    } else if (proto === "shadowsocks" && $("ed-node-method").value === "root") {
+      $("ed-node-method").value = "aes-256-gcm";
+    }
+    const tlsProto = ["vless", "trojan", "hysteria2", "any_tls", "tuic", "hysteria1", "http", "socks5"].includes(proto);
+    $("ed-sni-wrap").classList.toggle("hidden", !tlsProto);
+    $("ed-insecure-wrap").classList.toggle("hidden", !tlsProto);
     $("ed-secret-wrap").classList.toggle("hidden", proto === "socks5" || proto === "http");
-    $("ed-secret-label").textContent = proto === "vless" ? "UUID" : "密码";
+    $("ed-secret-label").textContent = proto === "vless" ? "UUID" : (proto === "tuic" ? "UUID[:密码]" : "密码");
   }
   $("ed-node-proto").addEventListener("change", updateCreateProtoFields);
   $("btn-add-node").addEventListener("click", () => {
@@ -1505,6 +1587,7 @@
     $("ed-node-secret").value = "";
     $("ed-node-sni").value = "";
     setSwitch($("ed-node-insecure"), false);
+    populateDialerSelect(null, "");
     $("ed-node-proto-info").textContent = "新建后自动加入节点库";
     updateCreateProtoFields();
     $("node-modal-backdrop").classList.remove("hidden");

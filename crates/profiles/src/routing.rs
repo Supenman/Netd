@@ -602,8 +602,8 @@ pub fn detect_rule_shadows(
         }
         // Check node binding health.
         if let GroupAction::Node(nid) = &g.action {
-            match nodes.iter().find(|n| n.id == *nid) {
-                None => warnings.push(RuleShadowWarning {
+            if nodes.iter().find(|n| n.id == *nid).is_none() {
+                warnings.push(RuleShadowWarning {
                     severity: if g.exit_lock { "error" } else { "warning" }.to_owned(),
                     affected: format!("路由组 · {}", g.name),
                     shadowed_by: "节点不存在".to_owned(),
@@ -612,21 +612,7 @@ pub fn detect_rule_shadows(
                     } else {
                         format!("路由组「{}」绑定的节点已删除，将自动回退到默认主节点", g.name)
                     },
-                }),
-                Some(n) if matches!(n.kind, crate::NodeKind::Hysteria2 { .. }) => {
-                    warnings.push(RuleShadowWarning {
-                        severity: if g.exit_lock { "error" } else { "warning" }.to_owned(),
-                        affected: format!("路由组 · {}", g.name),
-                        shadowed_by: format!("节点 {} (Hysteria2)", n.name),
-                        message: format!(
-                            "路由组「{}」绑定了 Hysteria2 节点「{}」，Xray 多出站暂不支持 Hysteria2 二级分流{}",
-                            g.name,
-                            n.name,
-                            if g.exit_lock { "（出口锁将阻断该组流量）" } else { "（将回退主节点）" }
-                        ),
-                    });
-                }
-                _ => {}
+                });
             }
         }
 

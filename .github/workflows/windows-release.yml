@@ -49,7 +49,7 @@ jobs:
       - name: Build Tauri v2 Swiss Precision desktop UI
         run: cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml --release --target x86_64-pc-windows-msvc
 
-      - name: Bundle official Wintun 0.14.1 & Xray-core v25.3.6 (SHA-256 verified)
+      - name: Bundle official Wintun 0.14.1, Xray-core v26.11.9 & Hysteria2 v2.14.0 (SHA-256 verified)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -68,9 +68,9 @@ jobs:
           }
           Copy-Item $dll "$deps\wintun.dll" -Force
 
-          # 2. Xray-core v25.3.6 (MPL-2.0) + geoip.dat + geosite.dat
+          # 2. Xray-core v26.11.9 (MPL-2.0) + geoip.dat + geosite.dat
           $xrayZip = "$deps\Xray-windows-64.zip"
-          Invoke-WebRequest -Uri "https://github.com/XTLS/Xray-core/releases/download/v25.3.6/Xray-windows-64.zip" -OutFile $xrayZip
+          Invoke-WebRequest -Uri "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-windows-64.zip" -OutFile $xrayZip
           Expand-Archive -Path $xrayZip -DestinationPath "$deps\xray-ext" -Force
           foreach ($f in @("xray.exe", "geoip.dat", "geosite.dat")) {
             if (Test-Path "$deps\xray-ext\$f") {
@@ -80,7 +80,7 @@ jobs:
           $xraySha = (Get-FileHash "$sidecars\xray.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
           @{
             name = "xray-core"
-            version = "25.3.6"
+            version = "26.11.9"
             license = "MPL-2.0"
             executable_rel_path = "sidecars/xray.exe"
             sha256 = $xraySha

@@ -550,12 +550,21 @@
             <div class="maint-actions">
               <button class="btn-jade sm" id="btn-maint-health">一键网络体检</button>
               <button class="btn-soft sm" id="btn-maint-setup">一键安装 / 修复组件</button>
+              <button class="btn-soft sm" id="btn-install-singbox">安装扩展核心 (sing-box)</button>
+              <button class="btn-soft sm" id="btn-toggle-sb-local">本地导入 sing-box</button>
               <button class="btn-soft sm" id="btn-backup">备份配置</button>
               <button class="btn-soft sm" id="btn-restore">从备份恢复</button>
               <button class="btn-soft sm" id="btn-open-dir">打开配置目录</button>
               <button class="btn-soft sm" id="btn-check-upd">检查更新</button>
               <button class="btn-soft sm" id="btn-support">导出诊断包</button>
               <button class="btn-danger sm" id="btn-recover">重置并恢复网络</button>
+            </div>
+            <div class="import-row hidden" id="singbox-local-row" style="margin-top:8px">
+              <input type="text" id="input-singbox-path" class="mono" placeholder="输入本机 sing-box.exe 完整路径（如 D:\Tools\sing-box.exe）" />
+              <button class="btn-jade sm" id="btn-import-singbox">校验并导入</button>
+            </div>
+            <div class="hw-desc" style="margin-top:6px">
+              内置 Xray-core v26.11.9 + Hysteria2 v2.14.0 开箱即用；AnyTLS / TUIC / ShadowTLS / Hysteria1 / SSH 等扩展协议按需启用 sing-box 核心
             </div>
             <div class="upd-banner hidden" id="upd-banner">
               <div class="flex-1">
@@ -598,7 +607,12 @@
               <select id="ed-node-proto" class="swiss-select">
                 <option value="vless">VLESS</option>
                 <option value="trojan">Trojan</option>
+                <option value="hysteria2">Hysteria2</option>
+                <option value="any_tls">AnyTLS (扩展核心)</option>
+                <option value="tuic">TUIC v5 (扩展核心)</option>
                 <option value="shadowsocks">Shadowsocks (SS)</option>
+                <option value="hysteria1">Hysteria1 (扩展核心)</option>
+                <option value="ssh">SSH 隧道 (扩展核心)</option>
                 <option value="socks5">SOCKS5</option>
                 <option value="http">HTTP / HTTPS</option>
               </select>
@@ -609,7 +623,7 @@
             </div>
           </div>
           <div class="field-row hidden" id="ed-method-wrap">
-            <label>加密方式（SS）</label>
+            <label id="ed-method-label">加密方式（SS）</label>
             <input type="text" id="ed-node-method" class="mono" value="aes-256-gcm" placeholder="aes-256-gcm / chacha20-ietf-poly1305" />
           </div>
           <div class="field-row"><label>节点名称</label><input type="text" id="ed-node-name" /></div>
@@ -618,6 +632,12 @@
             <div class="field-row" style="max-width:120px"><label>端口</label><input type="number" id="ed-node-port" class="mono" min="1" max="65535" /></div>
           </div>
           <div class="field-row" id="ed-sni-wrap"><label>SNI / 伪装域名</label><input type="text" id="ed-node-sni" class="mono" placeholder="留空则默认使用服务器地址" /></div>
+          <div class="field-row" id="ed-dialer-wrap">
+            <label>前置中转节点 / 链式代理（dialerProxy / detour）</label>
+            <select id="ed-node-dialer" class="swiss-select">
+              <option value="">直连落地（不使用中转）</option>
+            </select>
+          </div>
           <div class="hw-row" id="ed-insecure-wrap">
             <span class="hw-label" style="font-size:13px">跳过 TLS 证书校验 (allowInsecure)</span>
             <button class="hw-switch sm" id="ed-node-insecure" role="switch" aria-checked="false">

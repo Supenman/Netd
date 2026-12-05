@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-    [string]$Version = "25.3.6",
+    [string]$Version = "26.11.9",
     [string]$DataDir = "C:\ProgramData\Netd"
 )
 

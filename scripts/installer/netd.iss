@@ -1,5 +1,6 @@
 ; Netd Windows 11 x64 Installer (Inno Setup 6)
-; Bundles Wintun 0.14.1 & Xray-core v25.3.6 offline out-of-the-box.
+; Bundles Wintun 0.14.1, Xray-core v26.11.9 (MPL-2.0) & Hysteria2 v2.14.0 (MIT) offline.
+; Optional sing-box extension is NOT bundled (on-demand user install via setup-singbox.ps1).
 ; Supports seamless in-place upgrade without file-in-use restart prompts.
 
 #define MyAppName "Netd"
@@ -47,6 +48,7 @@ Source: "..\service\uninstall-service.ps1"; DestDir: "{app}\scripts"; Flags: ign
 Source: "..\service\apply-config.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "..\service\setup-wintun.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "..\service\setup-xray.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
+Source: "..\service\setup-singbox.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 

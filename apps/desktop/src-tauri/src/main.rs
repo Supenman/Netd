@@ -372,6 +372,13 @@ async fn setup_all() -> Result<String, String> {
 }
 
 #[tauri::command]
+async fn install_singbox(local_path: Option<String>) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || backend::install_singbox_sync(local_path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn set_autostart(on: bool) -> Result<bool, String> {
     tokio::task::spawn_blocking(move || backend::autostart_set(on))
         .await
@@ -692,6 +699,7 @@ fn main() {
             probe_exit,
             run_speed_test,
             setup_all,
+            install_singbox,
             set_autostart,
             set_sysproxy,
             exempt_uwp,

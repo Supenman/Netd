@@ -1,0 +1,86 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    On-demand installer for the optional sing-box full-protocol extension sidecar (GPL-3.0).
+    Not bundled in Netd's MIT installer; downloaded or imported strictly at the user's request.
+#>
+[CmdletBinding()]
+param(
+    [string]$Version = "1.14.7",
+    [string]$DataDir = "C:\ProgramData\Netd",
+    [string]$LocalExePath = "",
+    [string]$ProxyUrl = ""
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+$sidecarDir = Join-Path $DataDir "sidecars"
+$wasRunning = $false
+$svc = Get-Service -Name "NetdService" -ErrorAction SilentlyContinue
+if ($svc -and $svc.Status -eq "Running") {
+    $wasRunning = $true
+    Stop-Service -Name "NetdService" -Force -ErrorAction SilentlyContinue
+}
+
+New-Item -ItemType Directory -Path $sidecarDir -Force | Out-Null
+& icacls.exe $DataDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
+
+$dstExe = Join-Path $sidecarDir "sing-box.exe"
+$tmp = Join-Path $env:TEMP ("netd-singbox-" + [Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+
+try {
+    if ($LocalExePath -and (Test-Path -LiteralPath $LocalExePath -PathType Leaf)) {
+        Write-Host "Installing sing-box from local binary: $LocalExePath"
+        Copy-Item -LiteralPath $LocalExePath -Destination $dstExe -Force
+    } else {
+        $url = "https://github.com/SagerNet/sing-box/releases/download/v$Version/sing-box-$Version-windows-amd64.zip"
+        $zip = Join-Path $tmp "sing-box.zip"
+        Write-Host "Downloading optional sing-box v$Version (GPL-3.0) from $url..."
+        $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+        if ($curl) {
+            $curlArgs = @("-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "2", "--connect-timeout", "15", "--max-time", "120")
+            if ($ProxyUrl) {
+                $curlArgs += @("-x", $ProxyUrl)
+            }
+            $curlArgs += @("-o", $zip, "--", $url)
+            & curl.exe @curlArgs
+            if ($LASTEXITCODE -ne 0) {
+                Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+            }
+        } else {
+            Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+        }
+        Expand-Archive -Path $zip -DestinationPath $tmp -Force
+        $found = Get-ChildItem -Path $tmp -Filter "sing-box.exe" -Recurse | Select-Object -First 1
+        if (-not $found) {
+            throw "sing-box.exe missing in downloaded archive."
+        }
+        Copy-Item -LiteralPath $found.FullName -Destination $dstExe -Force
+    }
+
+    if (-not (Test-Path -LiteralPath $dstExe)) {
+        throw "sing-box.exe installation failed."
+    }
+
+    $sha256 = (Get-FileHash -LiteralPath $dstExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    $manifest = @{
+        name                = "sing-box"
+        version             = $Version
+        license             = "GPL-3.0-or-later"
+        executable_rel_path = "sidecars/sing-box.exe"
+        sha256              = $sha256
+    } | ConvertTo-Json -Depth 2
+
+    $manifestPath = Join-Path $sidecarDir "sing-box.manifest.json"
+    [IO.File]::WriteAllText($manifestPath, $manifest, [Text.UTF8Encoding]::new($false))
+    Write-Host "Installed sing-box v$Version (SHA-256: $sha256) and wrote $manifestPath"
+} finally {
+    Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    if ($wasRunning) {
+        Start-Service -Name "NetdService" -ErrorAction SilentlyContinue
+    }
+}
