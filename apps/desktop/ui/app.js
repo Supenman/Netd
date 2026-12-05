@@ -7,6 +7,8 @@
     actTab: "conns",
     sTab: "general",
     diag: null,
+    diagLoaded: false,
+    localCoreRunning: false,
     env: { wintun_ready: true, xray_ready: true, singbox_ready: false, config_ready: true },
     store: { nodes: [], subscriptions: [], pinned_ids: [], active_id: null, routing: { bypass_cn: true, strict_dns: false, exit_lock: false, auto_bypass_lan: true, allow_lan: false, auto_connect: false, auto_failover: false, sub_auto_update_hours: 0, dns_server: "1.1.1.1", direct_domains: [], proxy_domains: [], theme: "light" } },
     autostart: false,
@@ -253,15 +255,28 @@
   function renderHome() {
     const phase = state.diag?.phase || null;
     const active = isPhaseActive(phase);
-    const needsSetup = !state.env.wintun_ready || !state.env.xray_ready || !phase;
+    const spActive = !!state.sysproxy?.journal_active;
+    const portActive = !active && !spActive && !!state.localCoreRunning;
+    const engaged = active || spActive || portActive;
+    const prefTake = active
+      ? "tun"
+      : spActive
+        ? "sysproxy"
+        : portActive
+          ? "port"
+          : (["sysproxy", "port", "tun"].includes(state.store.routing?.takeover_mode)
+              ? state.store.routing.takeover_mode
+              : "sysproxy");
+
+    const needsSetup = state.diagLoaded && (
+      !state.env.xray_ready
+      || (prefTake === "tun" && (!state.env.wintun_ready || !phase))
+    );
     $("setup-banner").classList.toggle("hidden", !needsSetup);
     $("pill-miss-wintun").classList.toggle("hidden", state.env.wintun_ready);
     $("pill-miss-xray").classList.toggle("hidden", state.env.xray_ready);
-    $("pill-miss-svc").classList.toggle("hidden", !!phase);
+    $("pill-miss-svc").classList.toggle("hidden", !!phase || prefTake !== "tun");
 
-    const spActive = !!state.sysproxy?.journal_active;
-    const engaged = active || spActive;
-    const prefTake = (state.store.routing?.takeover_mode === "sysproxy" || (!active && spActive)) ? "sysproxy" : "tun";
     setSwitch($("hero-power-switch"), engaged);
     $("hero-title").textContent = state.busyPower
       ? "正在切换接管"
@@ -269,9 +284,11 @@
         ? "TUN 已连接"
         : spActive
           ? "系统代理已开启"
-          : phase
-            ? "未接管 · 待机"
-            : "服务未运行";
+          : portActive
+            ? "仅本地端口运行中"
+            : (prefTake === "tun" && !phase && state.diagLoaded)
+              ? "TUN 服务未运行"
+              : "未接管 · 待机";
     const activeNode = (state.store.nodes || []).find((n) => n.id === state.store.active_id);
     const engineTag = state.diag?.engine ? ` · ${state.diag.engine}` : "";
     const relayNode = activeNode?.dialer_proxy_id
@@ -282,9 +299,11 @@
       ? (state.diag?.last_error ? `已保护 · 提示：${state.diag.last_error}` : `Wintun TUN · 全系统接管${engineTag}${chainTag}`)
       : spActive
         ? `WinINet 系统代理 · ${state.sysproxy?.server || "127.0.0.1:10809"}${engineTag}${chainTag}`
-        : phase
-          ? (state.diag?.last_error ? `待机 · ${state.diag.last_error}` : "点击左侧开关开启保护")
-          : "请先初始化运行组件";
+        : portActive
+          ? `本地端口 · SOCKS5 :10808 / HTTP :10809${engineTag}${chainTag}`
+          : (prefTake === "tun" && !phase && state.diagLoaded)
+            ? "请先初始化 TUN 运行组件"
+            : (state.diag?.last_error ? `待机 · ${state.diag.last_error}` : "点击左侧开关开启保护");
     $("home-takeover-seg")?.querySelectorAll("[data-take]").forEach((b) => {
       b.classList.toggle("active", b.dataset.take === prefTake);
     });
@@ -524,13 +543,14 @@
     }));
     grid.querySelectorAll("[data-ping]").forEach((b) => b.addEventListener("click", async (e) => {
       e.stopPropagation();
-      const ms = await invoke("ping_node", { host: b.dataset.host, port: Number(b.dataset.port) });
+      const ms = await invoke("ping_node", { id: b.dataset.ping, host: b.dataset.host, port: Number(b.dataset.port) });
       recordLatency(b.dataset.ping, ms);
       renderAll();
     }));
   }
 
   function renderActivity() {
+    $("act-tun-hint")?.classList.toggle("hidden", state.actTab !== "conns" || isPhaseActive(state.diag?.phase));
     const activeCnt = state.conns.filter((c) => c.active).length;
     const closedCnt = state.conns.length - activeCnt;
     const total = state.diag ? (state.diag.rx_bytes + state.diag.tx_bytes) : 0;
@@ -621,7 +641,9 @@
     setSwitch($("sw-block-ads"), !!r.block_ads);
 
     const isDark = (r.theme || "light") === "dark";
-    document.documentElement.setAttribute("data-theme", isDark ? "dark" : "light");
+    const themeStr = isDark ? "dark" : "light";
+    document.documentElement.setAttribute("data-theme", themeStr);
+    try { localStorage.setItem("netd.theme", themeStr); } catch {}
     $("btn-theme-light").classList.toggle("active", !isDark);
     $("btn-theme-dark").classList.toggle("active", isDark);
 
@@ -665,6 +687,15 @@
   }
 
   // Actions
+  async function refreshQuickState() {
+    if (!invoke) return;
+    try {
+      const q = await invoke("get_quick_state");
+      state.sysproxy = q.sysproxy;
+      state.localCoreRunning = !!q.local_core_running;
+    } catch {}
+  }
+
   async function doSetTakeover(mode) {
     if (state.busyPower) return;
     if (mode === "tun" && !state.diag) { toast("守护服务离线，请先点击右上角「一键安装并启动」", true); return; }
@@ -681,21 +712,26 @@
         state.store = await invoke("switch_node", { id: state.store.active_id, routing: state.store.routing });
       }
       const msg = await invoke("set_takeover_mode", { mode });
+      if (mode !== "off") {
+        state.store.routing = { ...(state.store.routing || {}), takeover_mode: mode };
+      }
       toast(msg);
-      await bootstrap();
+      await refreshQuickState();
       await pollDiag();
     } catch (e) { toast(String(e), true); }
     state.busyPower = false;
-    renderHome();
+    renderAll();
   }
 
   async function doTogglePower() {
     const tunOn = isPhaseActive(state.diag?.phase);
     const spOn = !!state.sysproxy?.journal_active;
-    if (tunOn || spOn) {
+    const portOn = !tunOn && !spOn && !!state.localCoreRunning;
+    if (tunOn || spOn || portOn) {
       await doSetTakeover("off");
     } else {
-      const pref = state.store.routing?.takeover_mode === "tun" ? "tun" : "sysproxy";
+      const m = state.store.routing?.takeover_mode;
+      const pref = (m === "tun" || m === "port") ? m : "sysproxy";
       await doSetTakeover(pref);
     }
   }
@@ -725,7 +761,9 @@
     try {
       state.store = await invoke("switch_node", { id, routing: state.store.routing });
       const n = (state.store.nodes || []).find((x) => x.id === id);
-      toast(`已切换到 ${n ? n.name : "新节点"}（免 UAC 生效）`);
+      const engaged = isPhaseActive(state.diag?.phase) || !!state.sysproxy?.journal_active || !!state.localCoreRunning;
+      const name = n ? n.name : "新节点";
+      toast(engaged ? `已切换到 ${name}（免 UAC 热生效）` : `已选中 ${name}（待机中，拨动总览开关即可连接）`);
       renderAll();
     } catch (e) { toast(`切换失败：${e}`); }
   }
@@ -979,6 +1017,7 @@
       state.rxSpeed = 0;
       state.txSpeed = 0;
     } finally {
+      state.diagLoaded = true;
       pollDiagBusy = false;
     }
     renderHome();
@@ -1003,10 +1042,12 @@
       state.store = b.store;
       state.autostart = b.settings.autostart;
       state.sysproxy = b.settings.sysproxy;
+      state.localCoreRunning = !!b.local_core_running;
       state.gitProxy = b.settings.git_proxy;
       state.uwpText = b.uwp_text;
       state.webdav = b.webdav;
       state.lanIp = b.lan_ip;
+      invoke("set_close_to_tray", { enabled: state.closeToTray }).catch(() => {});
       $("input-direct-domains").value = (state.store.routing.direct_domains || []).join(", ");
       $("input-proxy-domains").value = (state.store.routing.proxy_domains || []).join(", ");
       if ($("input-bypass-cidrs")) $("input-bypass-cidrs").value = (state.store.routing.bypass_cidrs || []).join(", ");
@@ -1069,8 +1110,9 @@
     else if (e.ctrlKey && e.key.toLowerCase() === "f") { e.preventDefault(); switchPage("nodes"); $("node-search").focus(); }
     else if (e.ctrlKey && e.key === "1") { e.preventDefault(); switchPage("home"); }
     else if (e.ctrlKey && e.key === "2") { e.preventDefault(); switchPage("nodes"); }
-    else if (e.ctrlKey && e.key === "3") { e.preventDefault(); switchPage("activity"); }
-    else if (e.ctrlKey && e.key === "4") { e.preventDefault(); switchPage("settings"); }
+    else if (e.ctrlKey && e.key === "3") { e.preventDefault(); switchPage("rules"); }
+    else if (e.ctrlKey && e.key === "4") { e.preventDefault(); switchPage("activity"); }
+    else if (e.ctrlKey && e.key === "5") { e.preventDefault(); switchPage("settings"); }
     else if (e.ctrlKey && e.key.toLowerCase() === "r") { e.preventDefault(); pollDiag(); toast("已刷新实时状态"); }
     else if (e.key === "Escape") { closeCmd(); closeSubModal(); closeNodeEditor(); }
   });
@@ -1080,6 +1122,7 @@
   $("btn-probe-exit").addEventListener("click", doProbeExit);
   $("btn-speed-test").addEventListener("click", doSpeedTest);
   $("btn-goto-nodes").addEventListener("click", () => switchPage("nodes"));
+  $("btn-act-switch-tun")?.addEventListener("click", () => doSetTakeover("tun"));
   $("btn-home-fastest").addEventListener("click", () => doPingAll(true));
   $("btn-home-ping").addEventListener("click", () => doPingAll(false));
   $("sw-home-dns").addEventListener("click", () => doApplyRouting({ strict_dns: !state.store.routing.strict_dns }));
@@ -1093,11 +1136,16 @@
   $("home-takeover-seg")?.querySelectorAll("[data-take]").forEach((b) => {
     b.addEventListener("click", () => {
       const target = b.dataset.take;
-      const engaged = isPhaseActive(state.diag?.phase) || !!state.sysproxy?.journal_active;
+      const engaged = isPhaseActive(state.diag?.phase) || !!state.sysproxy?.journal_active || !!state.localCoreRunning;
       if (engaged) {
         doSetTakeover(target);
       } else {
-        doSaveRouting({ takeover_mode: target }, target === "sysproxy" ? "已设为系统代理模式（拨动开关生效）" : "已设为 TUN 网卡模式（拨动开关生效）");
+        const msg = target === "sysproxy"
+          ? "已设为系统代理模式（拨动开关生效）"
+          : target === "port"
+            ? "已设为仅本地端口模式（拨动开关生效）"
+            : "已设为 TUN 网卡模式（拨动开关生效）";
+        doSaveRouting({ takeover_mode: target }, msg);
       }
     });
   });
@@ -1173,8 +1221,8 @@
     finally { if (btn) { btn.disabled = false; btn.textContent = "更新 GeoIP / GeoSite"; } }
   });
 
-  $("btn-sp-on").addEventListener("click", async () => { try { state.sysproxy = await invoke("set_sysproxy", { enable: true, addr: $("input-sysproxy").value.trim() }); toast("已接管系统代理"); renderSettings(); } catch (e) { toast(String(e)); } });
-  $("btn-sp-off").addEventListener("click", async () => { try { state.sysproxy = await invoke("set_sysproxy", { enable: false, addr: "" }); toast("已还原系统代理"); renderSettings(); } catch (e) { toast(String(e)); } });
+  $("btn-sp-on").addEventListener("click", () => doSetTakeover("sysproxy"));
+  $("btn-sp-off").addEventListener("click", () => doSetTakeover("off"));
   $("btn-uwp").addEventListener("click", async () => { try { state.uwpText = await invoke("exempt_uwp"); toast("UWP 回环豁免已更新"); renderSettings(); } catch (e) { toast(String(e)); } });
   $("preset-ai").addEventListener("click", () => togglePreset("ai"));
   $("preset-dev").addEventListener("click", () => togglePreset("dev"));
@@ -1685,6 +1733,7 @@
   $("sw-close-tray").addEventListener("click", () => {
     state.closeToTray = !state.closeToTray;
     localStorage.setItem("netd.closeToTray", state.closeToTray ? "1" : "0");
+    invoke?.("set_close_to_tray", { enabled: state.closeToTray }).catch(() => {});
     toast(state.closeToTray ? "关闭窗口时将最小化到托盘" : "关闭窗口时将直接退出 Netd");
     renderSettings();
   });

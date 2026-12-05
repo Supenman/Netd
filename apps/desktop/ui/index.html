@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Netd</title>
+  <script src="theme-init.js"></script>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -31,6 +32,7 @@
         <nav class="nav-tabs" id="nav-tabs">
           <button class="nav-tab active" data-page="home"><span>总览</span><i class="tab-dot"></i></button>
           <button class="nav-tab" data-page="nodes"><span>节点</span><i class="tab-dot"></i></button>
+          <button class="nav-tab" data-page="rules"><span>规则</span><i class="tab-dot"></i></button>
           <button class="nav-tab" data-page="activity"><span>连接</span><i class="tab-dot"></i></button>
           <button class="nav-tab" data-page="settings"><span>设置</span><i class="tab-dot"></i></button>
         </nav>
@@ -80,6 +82,7 @@
                 <span class="takeover-lbl">流量接管</span>
                 <div class="seg-group raised-active sm-seg" id="home-takeover-seg">
                   <button class="seg-btn active" data-take="sysproxy" title="浏览器与日常应用即开即用，免 UAC">系统代理</button>
+                  <button class="seg-btn" data-take="port" title="仅启动本地 SOCKS5 :10808 / HTTP :10809 端口，不改动系统代理（适合 SwitchyOmega / 终端）">仅本地端口</button>
                   <button class="seg-btn" data-take="tun" title="不认系统代理的应用（终端/游戏/Docker）要开它">TUN 网卡</button>
                 </div>
               </div>
@@ -252,129 +255,8 @@
         <div class="nodes-grid" id="nodes-grid"></div>
       </section>
 
-      <!-- PAGE 3: 连接 -->
-      <section class="page" id="page-activity">
-        <div class="activity-toolbar">
-          <div class="seg-group dark-active">
-            <button class="seg-btn active" id="tab-conns">实时连接</button>
-            <button class="seg-btn" id="tab-logs">运行日志</button>
-          </div>
-          <div class="input-icon-wrap flex-1">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7.5"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-            <input type="text" id="act-search" placeholder="过滤域名、IP 或规则…" />
-          </div>
-          <button class="btn-soft" id="btn-only-active">仅看活跃 <i class="mini-dot" id="dot-only-active"></i></button>
-          <button class="btn-soft" id="btn-sort-traffic">按流量排序</button>
-          <button class="btn-soft hidden" id="btn-copy-logs">复制日志</button>
-        </div>
-        <div class="nodes-subbar" id="act-subfilters"></div>
-
-        <div class="stat-strip">
-          <div class="card stat-card"><span class="stat-k">活跃会话</span><strong class="stat-v mono" id="stat-active">0</strong></div>
-          <div class="card stat-card"><span class="stat-k">活跃 / 已关闭</span><strong class="stat-v mono" id="stat-ratio">0 / 0</strong></div>
-          <div class="card stat-card"><span class="stat-k">本次累计</span><strong class="stat-v mono" id="stat-total">0 B</strong></div>
-        </div>
-
-        <div class="card table-card" id="activity-list"></div>
-      </section>
-
-      <!-- PAGE 4: 设置 -->
-      <section class="page" id="page-settings">
-        <div class="settings-tabs-wrap">
-          <div class="seg-group dark-active" id="settings-tabs">
-            <button class="seg-btn active" data-stab="general">常规</button>
-            <button class="seg-btn" data-stab="network">网络与分流</button>
-            <button class="seg-btn" data-stab="devsync">开发与同步</button>
-            <button class="seg-btn" data-stab="maint">维护与诊断</button>
-          </div>
-        </div>
-
-        <!-- Settings Tab 1: 常规 (Exact 2-Column Swiss Hardware Layout!) -->
-        <div class="stab-panel active" id="stab-general">
-          <div class="settings-2col">
-            <div class="settings-col">
-              <div class="card settings-card">
-                <h3 class="card-heading">基础与启动</h3>
-                <div class="hw-row">
-                  <span class="hw-label">开机静默自启</span>
-                  <button class="hw-switch sm" id="sw-autostart" role="switch" aria-checked="false">
-                    <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
-                  </button>
-                </div>
-                <div class="hairline"></div>
-                <div class="hw-row">
-                  <span class="hw-label">启动时自动连接</span>
-                  <button class="hw-switch sm" id="sw-autoconnect" role="switch" aria-checked="false">
-                    <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
-                  </button>
-                </div>
-                <div class="hairline"></div>
-                <div class="hw-row">
-                  <span class="hw-label">异常自动切换备用节点</span>
-                  <button class="hw-switch sm" id="sw-failover" role="switch" aria-checked="false">
-                    <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
-                  </button>
-                </div>
-                <div class="hairline"></div>
-                <div class="hw-row">
-                  <span class="hw-label">关闭窗口时最小化到托盘</span>
-                  <button class="hw-switch sm" id="sw-close-tray" role="switch" aria-checked="true">
-                    <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
-                  </button>
-                </div>
-              </div>
-
-              <div class="card settings-card compact">
-                <div class="hw-row">
-                  <span class="hw-label">外观主题</span>
-                  <div class="seg-group raised-active">
-                    <button class="seg-btn active" id="btn-theme-light">浅色仪表</button>
-                    <button class="seg-btn" id="btn-theme-dark">深色暗夜</button>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <div class="settings-col">
-              <div class="card settings-card">
-                <h3 class="card-heading">隧道与安全</h3>
-                <div class="hw-row">
-                  <span class="hw-label">防 DNS 泄漏 (WFP)</span>
-                  <button class="hw-switch sm" id="sw-set-dns" role="switch" aria-checked="false">
-                    <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
-                  </button>
-                </div>
-                <div class="hairline"></div>
-                <div class="hw-row">
-                  <span class="hw-label">出口锁定 (Kill-Switch)</span>
-                  <button class="hw-switch sm" id="sw-set-lock" role="switch" aria-checked="false">
-                    <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
-                  </button>
-                </div>
-                <div class="hairline"></div>
-                <div class="hw-row">
-                  <span class="hw-label">局域网直连</span>
-                  <button class="hw-switch sm" id="sw-set-lan" role="switch" aria-checked="true">
-                    <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
-                  </button>
-                </div>
-                <div class="hairline"></div>
-                <div class="hw-row">
-                  <span class="hw-label">DNS 解析</span>
-                  <div class="seg-group raised-active" id="dns-seg">
-                    <button class="seg-btn mono active" data-dns="1.1.1.1">1.1.1.1</button>
-                    <button class="seg-btn mono" data-dns="8.8.8.8">8.8.8.8</button>
-                    <button class="seg-btn mono" data-dns="9.9.9.9">9.9.9.9</button>
-                  </div>
-                </div>
-                <button class="btn-outline-full" id="btn-gen-health">一键四项网络体检</button>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <!-- Settings Tab 2: 网络与分流 -->
-        <div class="stab-panel" id="stab-network">
+      <!-- PAGE: 规则与路由组 -->
+      <section class="page" id="page-rules">
           <div class="card settings-card">
             <div class="hw-row">
               <div>
@@ -495,6 +377,134 @@
             <div class="import-row">
               <input type="text" id="input-bypass-cidrs" placeholder="Wintun 底层直连 CIDR 网段（逗号分隔，如 10.20.0.0/16, 172.30.0.0/16）" />
               <button class="btn-soft sm" id="btn-save-bypass-cidrs">保存网段</button>
+            </div>
+          </div>
+      </section>
+
+      <!-- PAGE 3: 连接 -->
+      <section class="page" id="page-activity">
+        <div class="activity-toolbar">
+          <div class="seg-group dark-active">
+            <button class="seg-btn active" id="tab-conns">实时连接</button>
+            <button class="seg-btn" id="tab-logs">运行日志</button>
+          </div>
+          <div class="input-icon-wrap flex-1">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7.5"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input type="text" id="act-search" placeholder="过滤域名、IP 或规则…" />
+          </div>
+          <button class="btn-soft" id="btn-only-active">仅看活跃 <i class="mini-dot" id="dot-only-active"></i></button>
+          <button class="btn-soft" id="btn-sort-traffic">按流量排序</button>
+          <button class="btn-soft hidden" id="btn-copy-logs">复制日志</button>
+        </div>
+        <div class="nodes-subbar" id="act-subfilters"></div>
+
+        <div class="upd-banner hidden" id="act-tun-hint" style="margin-bottom:10px">
+          <div class="flex-1">
+            <strong>逐进程连接监控仅在 TUN 网卡模式下可用</strong>
+            <div class="hw-desc">当前未处于 TUN 接管模式（系统代理 / 仅本地端口模式可正常在「总览」查看实时速率与流量）</div>
+          </div>
+          <button class="btn-jade sm" id="btn-act-switch-tun">切换到 TUN 模式</button>
+        </div>
+
+        <div class="stat-strip">
+          <div class="card stat-card"><span class="stat-k">活跃会话</span><strong class="stat-v mono" id="stat-active">0</strong></div>
+          <div class="card stat-card"><span class="stat-k">活跃 / 已关闭</span><strong class="stat-v mono" id="stat-ratio">0 / 0</strong></div>
+          <div class="card stat-card"><span class="stat-k">本次累计</span><strong class="stat-v mono" id="stat-total">0 B</strong></div>
+        </div>
+
+        <div class="card table-card" id="activity-list"></div>
+      </section>
+
+      <!-- PAGE 4: 设置 -->
+      <section class="page" id="page-settings">
+        <div class="settings-tabs-wrap">
+          <div class="seg-group dark-active" id="settings-tabs">
+            <button class="seg-btn active" data-stab="general">常规</button>
+            <button class="seg-btn" data-stab="devsync">开发与同步</button>
+            <button class="seg-btn" data-stab="maint">维护与诊断</button>
+          </div>
+        </div>
+
+        <!-- Settings Tab 1: 常规 (Exact 2-Column Swiss Hardware Layout!) -->
+        <div class="stab-panel active" id="stab-general">
+          <div class="settings-2col">
+            <div class="settings-col">
+              <div class="card settings-card">
+                <h3 class="card-heading">基础与启动</h3>
+                <div class="hw-row">
+                  <span class="hw-label">开机静默自启</span>
+                  <button class="hw-switch sm" id="sw-autostart" role="switch" aria-checked="false">
+                    <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
+                  </button>
+                </div>
+                <div class="hairline"></div>
+                <div class="hw-row">
+                  <span class="hw-label">启动时自动连接</span>
+                  <button class="hw-switch sm" id="sw-autoconnect" role="switch" aria-checked="false">
+                    <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
+                  </button>
+                </div>
+                <div class="hairline"></div>
+                <div class="hw-row">
+                  <span class="hw-label">异常自动切换备用节点</span>
+                  <button class="hw-switch sm" id="sw-failover" role="switch" aria-checked="false">
+                    <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
+                  </button>
+                </div>
+                <div class="hairline"></div>
+                <div class="hw-row">
+                  <span class="hw-label">关闭窗口时最小化到托盘</span>
+                  <button class="hw-switch sm" id="sw-close-tray" role="switch" aria-checked="true">
+                    <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="card settings-card compact">
+                <div class="hw-row">
+                  <span class="hw-label">外观主题</span>
+                  <div class="seg-group raised-active">
+                    <button class="seg-btn active" id="btn-theme-light">浅色仪表</button>
+                    <button class="seg-btn" id="btn-theme-dark">深色暗夜</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-col">
+              <div class="card settings-card">
+                <h3 class="card-heading">隧道与安全</h3>
+                <div class="hw-row">
+                  <span class="hw-label">防 DNS 泄漏 (WFP)</span>
+                  <button class="hw-switch sm" id="sw-set-dns" role="switch" aria-checked="false">
+                    <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
+                  </button>
+                </div>
+                <div class="hairline"></div>
+                <div class="hw-row">
+                  <span class="hw-label">出口锁定 (Kill-Switch)</span>
+                  <button class="hw-switch sm" id="sw-set-lock" role="switch" aria-checked="false">
+                    <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
+                  </button>
+                </div>
+                <div class="hairline"></div>
+                <div class="hw-row">
+                  <span class="hw-label">局域网直连</span>
+                  <button class="hw-switch sm" id="sw-set-lan" role="switch" aria-checked="true">
+                    <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
+                  </button>
+                </div>
+                <div class="hairline"></div>
+                <div class="hw-row">
+                  <span class="hw-label">DNS 解析</span>
+                  <div class="seg-group raised-active" id="dns-seg">
+                    <button class="seg-btn mono active" data-dns="1.1.1.1">1.1.1.1</button>
+                    <button class="seg-btn mono" data-dns="8.8.8.8">8.8.8.8</button>
+                    <button class="seg-btn mono" data-dns="9.9.9.9">9.9.9.9</button>
+                  </div>
+                </div>
+                <button class="btn-outline-full" id="btn-gen-health">一键四项网络体检</button>
+              </div>
             </div>
           </div>
         </div>

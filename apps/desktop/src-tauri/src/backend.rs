@@ -156,6 +156,7 @@ pub async fn fetch_diagnostics() -> Result<Diagnostics, String> {
         Ok(_) => return Err("意外的响应类型".to_owned()),
         Err(err) => {
             if let Some((engine, uptime_secs, tx_bytes, rx_bytes)) = local_core_metrics() {
+                let env = environment_status();
                 return Ok(Diagnostics {
                     phase: Phase::Idle,
                     uptime_secs,
@@ -169,9 +170,9 @@ pub async fn fetch_diagnostics() -> Result<Diagnostics, String> {
                     active_sessions: 0,
                     tx_bytes,
                     rx_bytes,
-                    wintun_ready: false,
+                    wintun_ready: env.wintun_ready,
                     xray_ready: true,
-                    config_ready: true,
+                    config_ready: env.config_ready,
                 });
             }
             return Err(err);
@@ -365,13 +366,21 @@ pub async fn maybe_auto_connect_on_startup() {
     if !store.routing.auto_connect {
         return;
     }
-    let Some(active_id) = store.active_id.clone() else { return; };
-    let Ok(Response::Ok { phase }) = send_command(Command::Status).await else { return; };
-    if phase != Phase::Idle {
+    if store.active_id.is_none() {
         return;
     }
-    let _ = switch_node_now(active_id, store.routing).await;
-    let _ = netd_start().await;
+    let mode = match store.routing.takeover_mode.as_str() {
+        "tun" => "tun",
+        "port" => "port",
+        _ => "sysproxy",
+    };
+    if mode == "tun" {
+        let Ok(Response::Ok { phase }) = send_command(Command::Status).await else { return; };
+        if phase != Phase::Idle {
+            return;
+        }
+    }
+    let _ = apply_takeover_mode(mode).await;
 }
 
 pub fn import_text(text: String) -> Result<ProfileStore, String> {
@@ -601,8 +610,47 @@ pub async fn ping_all(nodes: Vec<NodeProfile>) -> Vec<PingResult> {
     results
 }
 
-pub async fn ping_one(host: String, port: u16) -> Option<u64> {
-    tcp_ping_ms(&host, port, Duration::from_secs(3)).await.ok()
+pub async fn ping_one(id: Option<String>, host: String, port: u16) -> Option<u64> {
+    if let Some(ref node_id) = id {
+        if let Ok(store) = load_profiles() {
+            if let Some(node) = store.nodes.iter().find(|n| n.id == *node_id).cloned() {
+                if node.is_udp_protocol() {
+                    let all_nodes = store.nodes;
+                    let ms = tokio::task::spawn_blocking(move || {
+                        probe_udp_node_via_sidecar_sync(&node, &all_nodes)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Ok(path) = default_store_path() {
+                        if let Ok(mut s) = ProfileStore::load(&path) {
+                            if let Some(v) = ms {
+                                s.routing.node_latencies.insert(node_id.clone(), v);
+                            } else {
+                                s.routing.node_latencies.remove(node_id);
+                            }
+                            let _ = s.save(&path);
+                        }
+                    }
+                    return ms;
+                }
+            }
+        }
+    }
+    let ms = tcp_ping_ms(&host, port, Duration::from_secs(3)).await.ok();
+    if let Some(ref node_id) = id {
+        if let Ok(path) = default_store_path() {
+            if let Ok(mut s) = ProfileStore::load(&path) {
+                if let Some(v) = ms {
+                    s.routing.node_latencies.insert(node_id.clone(), v);
+                } else {
+                    s.routing.node_latencies.remove(node_id);
+                }
+                let _ = s.save(&path);
+            }
+        }
+    }
+    ms
 }
 
 pub fn rule_shadows_sync() -> Result<Vec<netd_profiles::RuleShadowWarning>, String> {
@@ -1383,6 +1431,24 @@ pub async fn apply_takeover_mode(mode: &str) -> Result<String, String> {
             let _ = save_routing_prefs(store.routing);
             Ok("已开启系统代理（127.0.0.1:10809 · 浏览器即时生效）".to_owned())
         }
+        "port" => {
+            if let Ok(d) = fetch_diagnostics().await {
+                if d.phase == Phase::Active {
+                    let _ = netd_stop().await;
+                }
+            }
+            let store_for_core = store.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = sysproxy_disable();
+                start_local_core_for_store(&store_for_core)?;
+                Ok::<(), String>(())
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            store.routing.takeover_mode = "port".to_owned();
+            let _ = save_routing_prefs(store.routing);
+            Ok("已开启仅本地端口模式（SOCKS5 :10808 / HTTP :10809，不改系统代理）".to_owned())
+        }
         "tun" => {
             stop_local_core();
             let _ = tokio::task::spawn_blocking(sysproxy_disable).await;
@@ -1395,6 +1461,24 @@ pub async fn apply_takeover_mode(mode: &str) -> Result<String, String> {
             Ok("已开启 TUN 虚拟网卡全系统接管".to_owned())
         }
         other => Err(format!("未知接管模式: {other}")),
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct QuickTakeoverState {
+    pub sysproxy: SysProxyStatus,
+    pub local_core_running: bool,
+}
+
+pub fn quick_takeover_state() -> QuickTakeoverState {
+    QuickTakeoverState {
+        sysproxy: sysproxy_status().unwrap_or(SysProxyStatus {
+            enabled: false,
+            server: None,
+            override_list: None,
+            journal_active: false,
+        }),
+        local_core_running: is_local_core_running(),
     }
 }
 

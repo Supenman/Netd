@@ -21,11 +21,16 @@ struct HealthItem {
     detail: String,
 }
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static CLOSE_TO_TRAY: AtomicBool = AtomicBool::new(true);
+
 #[derive(Debug, Clone, Serialize)]
 struct AppBootstrap {
     env: backend::EnvironmentStatus,
     store: ProfileStore,
     settings: backend::SettingsSnapshot,
+    local_core_running: bool,
     uwp_text: String,
     webdav: WebDavConfig,
     lan_ip: Option<String>,
@@ -41,10 +46,12 @@ struct TrayMenuHandles {
     status_hdr: MenuItem<tauri::Wry>,
     take_off: CheckMenuItem<tauri::Wry>,
     take_sysproxy: CheckMenuItem<tauri::Wry>,
+    take_port: CheckMenuItem<tauri::Wry>,
     take_tun: CheckMenuItem<tauri::Wry>,
     mode_rule: CheckMenuItem<tauri::Wry>,
     mode_global: CheckMenuItem<tauri::Wry>,
     mode_direct: CheckMenuItem<tauri::Wry>,
+    nodes_submenu: Submenu<tauri::Wry>,
 }
 
 fn make_tray_rgba(state: &str) -> Image<'static> {
@@ -59,9 +66,35 @@ fn make_tray_rgba(state: &str) -> Image<'static> {
     Image::new_owned(raw.to_vec(), 32, 32)
 }
 
+fn rebuild_tray_nodes_submenu(app: &AppHandle, sub: &Submenu<tauri::Wry>, store: &ProfileStore) {
+    if let Ok(existing) = sub.items() {
+        for item in existing {
+            let _ = sub.remove(&item);
+        }
+    }
+    let mut ordered = store.nodes.clone();
+    ordered.sort_by(|a, b| {
+        let pa = store.pinned_ids.contains(&a.id);
+        let pb = store.pinned_ids.contains(&b.id);
+        pb.cmp(&pa)
+    });
+    for n in ordered.into_iter().take(8) {
+        let is_active = store.active_id.as_deref() == Some(n.id.as_str());
+        let label = if is_active {
+            format!("● {} [{}]", n.name, n.protocol_label())
+        } else {
+            format!("{} [{}]", n.name, n.protocol_label())
+        };
+        if let Ok(item) = MenuItem::with_id(app, format!("node:{}", n.id), label, true, None::<&str>) {
+            let _ = sub.append(&item);
+        }
+    }
+}
+
 fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
     let tun_on = diag_opt.is_some_and(|d| d.phase == Phase::Active);
     let sp_on = backend::sysproxy_status().ok().is_some_and(|s| s.journal_active);
+    let port_on = !tun_on && !sp_on && backend::is_local_core_running();
     let store = backend::load_profiles().unwrap_or_default();
     let rmode = match store.routing.routing_mode.as_str() {
         "direct" => "direct",
@@ -69,10 +102,11 @@ fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
         "rule" => "rule",
         _ => if store.routing.bypass_cn { "rule" } else { "global" },
     };
-    let visual = if diag_opt.is_none() && !sp_on {
-        "offline"
-    } else if tun_on || sp_on {
+    let engaged = tun_on || sp_on || port_on;
+    let visual = if engaged {
         "active"
+    } else if diag_opt.is_none() && store.routing.takeover_mode == "tun" {
+        "offline"
     } else {
         "idle"
     };
@@ -80,7 +114,9 @@ fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
         "TUN 虚拟网卡"
     } else if sp_on {
         "系统代理"
-    } else if diag_opt.is_none() {
+    } else if port_on {
+        "仅本地端口"
+    } else if diag_opt.is_none() && store.routing.takeover_mode == "tun" {
         "服务离线"
     } else {
         "未接管"
@@ -97,12 +133,14 @@ fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
     }
     if let Some(h) = app.try_state::<TrayMenuHandles>() {
         let _ = h.status_hdr.set_text(format!("状态：{take_lbl} · {mode_lbl}"));
-        let _ = h.take_off.set_checked(!tun_on && !sp_on);
+        let _ = h.take_off.set_checked(!engaged);
         let _ = h.take_sysproxy.set_checked(!tun_on && sp_on);
+        let _ = h.take_port.set_checked(port_on);
         let _ = h.take_tun.set_checked(tun_on);
         let _ = h.mode_rule.set_checked(rmode == "rule");
         let _ = h.mode_global.set_checked(rmode == "global");
         let _ = h.mode_direct.set_checked(rmode == "direct");
+        rebuild_tray_nodes_submenu(app, &h.nodes_submenu, &store);
     }
 }
 
@@ -154,6 +192,7 @@ async fn get_bootstrap() -> Result<AppBootstrap, String> {
             env: settings.env_status.clone(),
             store,
             settings,
+            local_core_running: backend::is_local_core_running(),
             uwp_text,
             webdav: backend::load_webdav_config(),
             lan_ip: backend::detect_lan_ipv4(),
@@ -162,6 +201,18 @@ async fn get_bootstrap() -> Result<AppBootstrap, String> {
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_quick_state() -> Result<backend::QuickTakeoverState, String> {
+    tokio::task::spawn_blocking(backend::quick_takeover_state)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_close_to_tray(enabled: bool) {
+    CLOSE_TO_TRAY.store(enabled, Ordering::Relaxed);
 }
 
 #[tauri::command]
@@ -237,8 +288,8 @@ async fn switch_node(id: String, routing: RoutingPreferences) -> Result<ProfileS
 }
 
 #[tauri::command]
-async fn ping_node(host: String, port: u16) -> Option<u64> {
-    backend::ping_one(host, port).await
+async fn ping_node(id: Option<String>, host: String, port: u16) -> Option<u64> {
+    backend::ping_one(id, host, port).await
 }
 
 #[tauri::command]
@@ -565,6 +616,7 @@ fn main() {
             let sep0 = PredefinedMenuItem::separator(app)?;
             let take_off = CheckMenuItem::with_id(app, "take_off", "未接管（待机）", true, true, None::<&str>)?;
             let take_sysproxy = CheckMenuItem::with_id(app, "take_sysproxy", "系统代理（WinINet）", true, false, None::<&str>)?;
+            let take_port = CheckMenuItem::with_id(app, "take_port", "仅本地端口 (:10808 / :10809)", true, false, None::<&str>)?;
             let take_tun = CheckMenuItem::with_id(app, "take_tun", "TUN 虚拟网卡", true, false, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
             let mode_rule = CheckMenuItem::with_id(app, "mode_rule", "规则模式", true, true, None::<&str>)?;
@@ -572,34 +624,10 @@ fn main() {
             let mode_direct = CheckMenuItem::with_id(app, "mode_direct", "直连模式", true, false, None::<&str>)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
             let fastest = MenuItem::with_id(app, "fastest", "自动测速并切最快节点", true, None::<&str>)?;
-            let node_submenu = {
-                let sub = Submenu::with_id(app, "nodes_submenu", "切换节点", true)?;
-                if let Ok(store) = backend::load_profiles() {
-                    let mut ordered = store.nodes.clone();
-                    ordered.sort_by(|a, b| {
-                        let pa = store.pinned_ids.contains(&a.id);
-                        let pb = store.pinned_ids.contains(&b.id);
-                        pb.cmp(&pa)
-                    });
-                    for n in ordered.into_iter().take(8) {
-                        let is_active = store.active_id.as_deref() == Some(n.id.as_str());
-                        let label = if is_active {
-                            format!("● {} [{}]", n.name, n.protocol_label())
-                        } else {
-                            format!("{} [{}]", n.name, n.protocol_label())
-                        };
-                        let item = MenuItem::with_id(
-                            app,
-                            format!("node:{}", n.id),
-                            label,
-                            true,
-                            None::<&str>,
-                        )?;
-                        let _ = sub.append(&item);
-                    }
-                }
-                sub
-            };
+            let nodes_submenu = Submenu::with_id(app, "nodes_submenu", "切换节点", true)?;
+            if let Ok(store) = backend::load_profiles() {
+                rebuild_tray_nodes_submenu(app.handle(), &nodes_submenu, &store);
+            }
             let show = MenuItem::with_id(app, "show", "打开 Netd 主界面", true, None::<&str>)?;
             let open_settings = MenuItem::with_id(app, "open_settings", "打开设置", true, None::<&str>)?;
             let sep3 = PredefinedMenuItem::separator(app)?;
@@ -608,19 +636,21 @@ fn main() {
                 app,
                 &[
                     &status_hdr, &sep0,
-                    &take_off, &take_sysproxy, &take_tun, &sep1,
+                    &take_off, &take_sysproxy, &take_port, &take_tun, &sep1,
                     &mode_rule, &mode_global, &mode_direct, &sep2,
-                    &node_submenu, &fastest, &show, &open_settings, &sep3, &quit,
+                    &nodes_submenu, &fastest, &show, &open_settings, &sep3, &quit,
                 ],
             )?;
             app.manage(TrayMenuHandles {
                 status_hdr,
                 take_off,
                 take_sysproxy,
+                take_port,
                 take_tun,
                 mode_rule,
                 mode_global,
                 mode_direct,
+                nodes_submenu,
             });
 
             TrayIconBuilder::with_id("main-tray")
@@ -633,7 +663,7 @@ fn main() {
                         show_main_window(app);
                         let _ = app.emit("netd://open-settings", ());
                     }
-                    "take_off" | "take_sysproxy" | "take_tun" => {
+                    "take_off" | "take_sysproxy" | "take_port" | "take_tun" => {
                         let target = ev.id().as_ref().strip_prefix("take_").unwrap_or("off").to_owned();
                         let h = app.clone();
                         tauri::async_runtime::spawn(async move {
@@ -704,8 +734,13 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+                if CLOSE_TO_TRAY.load(Ordering::Relaxed) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                } else {
+                    backend::stop_local_core();
+                    backend::restore_sysproxy_if_active();
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -715,6 +750,8 @@ fn main() {
             win_hide,
             win_quit,
             get_bootstrap,
+            get_quick_state,
+            set_close_to_tray,
             get_diagnostics,
             get_connections,
             get_logs,
