@@ -272,23 +272,27 @@
           : phase
             ? "未接管 · 待机"
             : "服务未运行";
+    const activeNode = (state.store.nodes || []).find((n) => n.id === state.store.active_id);
+    const engineTag = state.diag?.engine ? ` · ${state.diag.engine}` : "";
+    const relayNode = activeNode?.dialer_proxy_id
+      ? (state.store.nodes || []).find((x) => x.id === activeNode.dialer_proxy_id || x.name === activeNode.dialer_proxy_id)
+      : null;
+    const chainTag = relayNode ? ` · 链式 ${relayNode.name} → 落地` : "";
     $("hero-sub").textContent = active
-      ? (state.diag?.last_error ? `已保护 · 提示：${state.diag.last_error}` : "Wintun TUN · 全系统接管")
+      ? (state.diag?.last_error ? `已保护 · 提示：${state.diag.last_error}` : `Wintun TUN · 全系统接管${engineTag}${chainTag}`)
       : spActive
-        ? `WinINet 系统代理 · ${state.sysproxy?.server || "127.0.0.1:10809"}`
+        ? `WinINet 系统代理 · ${state.sysproxy?.server || "127.0.0.1:10809"}${engineTag}${chainTag}`
         : phase
           ? (state.diag?.last_error ? `待机 · ${state.diag.last_error}` : "点击左侧开关开启保护")
           : "请先初始化运行组件";
     $("home-takeover-seg")?.querySelectorAll("[data-take]").forEach((b) => {
       b.classList.toggle("active", b.dataset.take === prefTake);
     });
-    $("hero-timer").textContent = active ? fmtUptime(state.diag.uptime_secs) : "00:00:00";
+    $("hero-timer").textContent = engaged && state.diag?.uptime_secs ? fmtUptime(state.diag.uptime_secs) : "00:00:00";
 
     const mapCard = document.querySelector(".hero-map-card");
-    mapCard.classList.toggle("connected", active);
-    $("map-pulse").classList.toggle("hidden", !active);
-
-    const activeNode = (state.store.nodes || []).find((n) => n.id === state.store.active_id);
+    mapCard.classList.toggle("connected", engaged);
+    $("map-pulse").classList.toggle("hidden", !engaged);
     const reg = activeNode ? detectRegion(activeNode.name) : "日本";
     const mapCoords = new Map([
       ["香港", { lbl: "香港", x: 224, y: 126, cx: 230, cy: 105 }],
@@ -475,7 +479,9 @@
           <button class="star-btn ${isPin ? "pinned" : ""}" data-pin="${safeId}" title="置顶收藏">${isPin ? "★" : "☆"}</button>
         </div>
         <div class="node-card-mid">
-          <span class="proto-pill">${pi.label}</span>
+          <div>
+            <span class="proto-pill">${pi.label}</span>${n.dialer_proxy_id ? `<span class="proto-pill" title="链式代理中转">链式</span>` : ""}
+          </div>
           <div>
             <button class="copy-btn" data-share="${safeId}" title="复制节点分享链接">分享</button>
             <button class="copy-btn" data-edit="${safeId}" title="编辑节点">编辑</button>
@@ -1157,6 +1163,15 @@
     if (!p) { toast("请先输入 sing-box.exe 的本地路径", true); return; }
     doInstallSingbox(p);
   });
+  $("btn-update-geodata")?.addEventListener("click", async () => {
+    const btn = $("btn-update-geodata");
+    if (btn) { btn.disabled = true; btn.textContent = "正在更新规则库…"; }
+    try {
+      const msg = await invoke("update_geodata");
+      toast(msg);
+    } catch (e) { toast(String(e), true); }
+    finally { if (btn) { btn.disabled = false; btn.textContent = "更新 GeoIP / GeoSite"; } }
+  });
 
   $("btn-sp-on").addEventListener("click", async () => { try { state.sysproxy = await invoke("set_sysproxy", { enable: true, addr: $("input-sysproxy").value.trim() }); toast("已接管系统代理"); renderSettings(); } catch (e) { toast(String(e)); } });
   $("btn-sp-off").addEventListener("click", async () => { try { state.sysproxy = await invoke("set_sysproxy", { enable: false, addr: "" }); toast("已还原系统代理"); renderSettings(); } catch (e) { toast(String(e)); } });
@@ -1394,6 +1409,28 @@
     $("ed-insecure-wrap").classList.toggle("hidden", !hasInsecure);
     if (hasSni) $("ed-node-sni").value = n.sni || "";
     if (hasInsecure) setSwitch($("ed-node-insecure"), !!n.allow_insecure);
+    const hasReality = ("public_key" in n && "short_id" in n);
+    const hasAlpn = ("alpn" in n);
+    const hasXhttp = ("xhttp_mode" in n);
+    const hasHy2 = (n.protocol === "hysteria2");
+    $("ed-adv-wrap")?.classList.toggle("hidden", !(hasReality || hasAlpn || hasXhttp || hasHy2));
+    $("ed-reality-wrap")?.classList.toggle("hidden", !hasReality);
+    $("ed-alpn-wrap")?.classList.toggle("hidden", !(hasAlpn || hasXhttp));
+    $("ed-xhttp-wrap")?.classList.toggle("hidden", !hasXhttp);
+    $("ed-hy2-wrap")?.classList.toggle("hidden", !hasHy2);
+    $("ed-hy2-bw-wrap")?.classList.toggle("hidden", !hasHy2);
+    if (hasReality) {
+      $("ed-node-pbk").value = n.public_key || "";
+      $("ed-node-sid").value = n.short_id || "";
+    }
+    if (hasAlpn) $("ed-node-alpn").value = Array.isArray(n.alpn) ? n.alpn.join(",") : "";
+    if (hasXhttp) $("ed-node-xhttp").value = n.xhttp_mode || "";
+    if (hasHy2) {
+      $("ed-node-mport").value = n.mport || "";
+      $("ed-node-pin").value = n.pin_sha256 || "";
+      $("ed-node-up").value = n.up_mbps || "";
+      $("ed-node-down").value = n.down_mbps || "";
+    }
     populateDialerSelect(n.id, n.dialer_proxy_id || "");
     const net = n.network ? ` · 传输 ${n.network}` : "";
     $("ed-node-proto-info").textContent = `协议 ${protoInfo(n).label}${net}`;
@@ -1476,6 +1513,25 @@
     }
     if ("allow_insecure" in editingNode) {
       editingNode.allow_insecure = $("ed-node-insecure").getAttribute("aria-checked") === "true";
+    }
+    if ("public_key" in editingNode && "short_id" in editingNode) {
+      editingNode.public_key = $("ed-node-pbk").value.trim() || null;
+      editingNode.short_id = $("ed-node-sid").value.trim() || null;
+    }
+    if ("alpn" in editingNode) {
+      const rawAlpn = $("ed-node-alpn").value.trim();
+      editingNode.alpn = rawAlpn ? rawAlpn.split(",").map((x) => x.trim()).filter(Boolean) : [];
+    }
+    if ("xhttp_mode" in editingNode) {
+      editingNode.xhttp_mode = $("ed-node-xhttp").value.trim() || null;
+    }
+    if (editingNode.protocol === "hysteria2") {
+      editingNode.mport = $("ed-node-mport").value.trim() || null;
+      editingNode.pin_sha256 = $("ed-node-pin").value.trim() || null;
+      const up = Number($("ed-node-up").value);
+      const dn = Number($("ed-node-down").value);
+      editingNode.up_mbps = up > 0 ? up : null;
+      editingNode.down_mbps = dn > 0 ? dn : null;
     }
     try {
       state.store = await invoke("update_node", { node: editingNode, routing: state.store.routing });

@@ -33,7 +33,10 @@ use ip::{AddressKey, DnsKey, parse_key, parse_value, read_value};
 pub use ip::RouteKey;
 pub use monitor::RouteMonitor;
 pub use packet::PacketDevice;
-pub use proc::{ProcessInfo, connect_direct_on_interface, lookup_tcp_owner};
+pub use proc::{
+    ProcessInfo, bind_udp_direct_on_interface, connect_direct_on_interface, lookup_tcp_owner,
+    lookup_udp_owner,
+};
 pub use wfp::{WfpDnsGuard, WfpExitLock};
 
 const OFFICIAL_WINTUN_AMD64_SHA256: &str =

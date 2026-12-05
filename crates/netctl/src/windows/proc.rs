@@ -1,5 +1,5 @@
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::os::windows::io::{FromRawSocket, OwnedHandle, RawSocket};
 use std::path::Path;
 use std::ptr::null_mut;
@@ -8,15 +8,18 @@ use std::time::Duration;
 use windows_sys::Win32::{
     Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR},
     NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
-        MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
+        GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
+        MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_UDP6ROW_OWNER_PID,
+        MIB_UDP6TABLE_OWNER_PID, MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID,
+        TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
     },
     Networking::WinSock::{
         AF_INET, AF_INET6, FD_SET, FIONBIO, IN_ADDR, IN_ADDR_0, IN6_ADDR, IN6_ADDR_0,
-        INVALID_SOCKET, IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP, IPV6_UNICAST_IF,
-        SOCK_STREAM, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_IN6_0, SOCKET_ERROR,
-        SOL_SOCKET, SO_ERROR, TIMEVAL, WSAEWOULDBLOCK, WSAGetLastError, closesocket, connect,
-        getsockopt, ioctlsocket, select, setsockopt, socket,
+        INVALID_SOCKET, IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP, IPPROTO_UDP,
+        IPV6_UNICAST_IF, SOCK_DGRAM, SOCK_STREAM, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6,
+        SOCKADDR_IN6_0, SOCKET_ERROR, SOL_SOCKET, SO_ERROR, TIMEVAL, WSAEWOULDBLOCK,
+        WSAGetLastError, bind, closesocket, connect, getsockopt, ioctlsocket, select, setsockopt,
+        socket,
     },
     System::Threading::{
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -367,4 +370,231 @@ pub fn connect_direct_on_interface(
     let stream = unsafe { TcpStream::from_raw_socket(sock as RawSocket) };
     let _ = stream.set_nodelay(true);
     Ok(stream)
+}
+
+/// Resolves the Windows process owning a local UDP socket via
+/// `GetExtendedUdpTable(UDP_TABLE_OWNER_PID)` + `QueryFullProcessImageNameW`.
+pub fn lookup_udp_owner(local: SocketAddr) -> Option<ProcessInfo> {
+    let pid = match local.ip() {
+        IpAddr::V4(lip) => lookup_udp4_pid(lip, local.port())?,
+        IpAddr::V6(lip) => lookup_udp6_pid(lip, local.port())?,
+    };
+    if pid == 0 {
+        return None;
+    }
+    let path = query_process_image_path(pid)?;
+    let name = Path::new(&path)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.clone());
+    Some(ProcessInfo { pid, name, path })
+}
+
+fn lookup_udp4_pid(local_ip: Ipv4Addr, local_port: u16) -> Option<u32> {
+    let mut size: u32 = 0;
+    // SAFETY: querying required buffer size.
+    let status = unsafe {
+        GetExtendedUdpTable(
+            null_mut(),
+            &mut size,
+            0,
+            u32::from(AF_INET),
+            UDP_TABLE_OWNER_PID,
+            0,
+        )
+    };
+    if status != ERROR_INSUFFICIENT_BUFFER && status != NO_ERROR {
+        return None;
+    }
+    let mut buf = vec![0u8; (size as usize).saturating_add(4096)];
+    let mut buf_size = buf.len() as u32;
+    // SAFETY: buf is large enough to hold MIB_UDPTABLE_OWNER_PID.
+    let status = unsafe {
+        GetExtendedUdpTable(
+            buf.as_mut_ptr().cast(),
+            &mut buf_size,
+            0,
+            u32::from(AF_INET),
+            UDP_TABLE_OWNER_PID,
+            0,
+        )
+    };
+    if status != NO_ERROR || (buf_size as usize) < size_of::<MIB_UDPTABLE_OWNER_PID>() {
+        return None;
+    }
+    let local_ip_ne = u32::from_ne_bytes(local_ip.octets());
+    let local_port_be = u32::from(local_port.to_be());
+
+    // SAFETY: GetExtendedUdpTable populated dwNumEntries MIB_UDPROW_OWNER_PID rows.
+    unsafe {
+        let table = &*(buf.as_ptr().cast::<MIB_UDPTABLE_OWNER_PID>());
+        let count = table.dwNumEntries as usize;
+        let rows_ptr = std::ptr::addr_of!(table.table).cast::<MIB_UDPROW_OWNER_PID>();
+        let max_rows = (buf_size as usize - size_of::<u32>()) / size_of::<MIB_UDPROW_OWNER_PID>();
+        let rows = std::slice::from_raw_parts(rows_ptr, count.min(max_rows));
+        let mut fallback = None;
+        for row in rows {
+            if (row.dwLocalPort & 0xFFFF) == local_port_be {
+                if row.dwLocalAddr == local_ip_ne {
+                    return Some(row.dwOwningPid);
+                }
+                if row.dwLocalAddr == 0 && fallback.is_none() {
+                    fallback = Some(row.dwOwningPid);
+                }
+            }
+        }
+        fallback
+    }
+}
+
+fn lookup_udp6_pid(local_ip: Ipv6Addr, local_port: u16) -> Option<u32> {
+    let mut size: u32 = 0;
+    // SAFETY: querying required buffer size.
+    let status = unsafe {
+        GetExtendedUdpTable(
+            null_mut(),
+            &mut size,
+            0,
+            u32::from(AF_INET6),
+            UDP_TABLE_OWNER_PID,
+            0,
+        )
+    };
+    if status != ERROR_INSUFFICIENT_BUFFER && status != NO_ERROR {
+        return None;
+    }
+    let mut buf = vec![0u8; (size as usize).saturating_add(4096)];
+    let mut buf_size = buf.len() as u32;
+    // SAFETY: buf is large enough to hold MIB_UDP6TABLE_OWNER_PID.
+    let status = unsafe {
+        GetExtendedUdpTable(
+            buf.as_mut_ptr().cast(),
+            &mut buf_size,
+            0,
+            u32::from(AF_INET6),
+            UDP_TABLE_OWNER_PID,
+            0,
+        )
+    };
+    if status != NO_ERROR || (buf_size as usize) < size_of::<MIB_UDP6TABLE_OWNER_PID>() {
+        return None;
+    }
+    let local_octets = local_ip.octets();
+    let local_port_be = u32::from(local_port.to_be());
+
+    // SAFETY: GetExtendedUdpTable populated dwNumEntries MIB_UDP6ROW_OWNER_PID rows.
+    unsafe {
+        let table = &*(buf.as_ptr().cast::<MIB_UDP6TABLE_OWNER_PID>());
+        let count = table.dwNumEntries as usize;
+        let rows_ptr = std::ptr::addr_of!(table.table).cast::<MIB_UDP6ROW_OWNER_PID>();
+        let max_rows = (buf_size as usize - size_of::<u32>()) / size_of::<MIB_UDP6ROW_OWNER_PID>();
+        let rows = std::slice::from_raw_parts(rows_ptr, count.min(max_rows));
+        let mut fallback = None;
+        for row in rows {
+            if (row.dwLocalPort & 0xFFFF) == local_port_be {
+                if row.ucLocalAddr == local_octets {
+                    return Some(row.dwOwningPid);
+                }
+                if row.ucLocalAddr == [0u8; 16] && fallback.is_none() {
+                    fallback = Some(row.dwOwningPid);
+                }
+            }
+        }
+        fallback
+    }
+}
+
+/// Binds a non-blocking UDP socket pinned to the physical underlay interface via
+/// `IP_UNICAST_IF` / `IPV6_UNICAST_IF` so per-app bypassed UDP datagrams never
+/// loop back into the Wintun `/1` routes.
+pub fn bind_udp_direct_on_interface(is_ipv6: bool, iface_index: u32) -> io::Result<UdpSocket> {
+    let family = if is_ipv6 {
+        i32::from(AF_INET6)
+    } else {
+        i32::from(AF_INET)
+    };
+    // SAFETY: WinSock is initialized by Tokio/std networking in the daemon.
+    let sock = unsafe { socket(family, SOCK_DGRAM, IPPROTO_UDP) };
+    if sock == INVALID_SOCKET {
+        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+    }
+
+    let opt_res = if is_ipv6 {
+        let idx_ne = iface_index;
+        unsafe {
+            setsockopt(
+                sock,
+                IPPROTO_IPV6,
+                IPV6_UNICAST_IF,
+                std::ptr::from_ref(&idx_ne).cast(),
+                size_of::<u32>() as i32,
+            )
+        }
+    } else {
+        let idx_be = iface_index.to_be();
+        unsafe {
+            setsockopt(
+                sock,
+                IPPROTO_IP,
+                IP_UNICAST_IF,
+                std::ptr::from_ref(&idx_be).cast(),
+                size_of::<u32>() as i32,
+            )
+        }
+    };
+    if opt_res == SOCKET_ERROR {
+        let err = io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
+        unsafe { closesocket(sock) };
+        return Err(err);
+    }
+
+    let bind_res = if is_ipv6 {
+        let sa = SOCKADDR_IN6 {
+            sin6_family: AF_INET6,
+            sin6_port: 0,
+            sin6_flowinfo: 0,
+            sin6_addr: IN6_ADDR {
+                u: IN6_ADDR_0 { Byte: [0u8; 16] },
+            },
+            Anonymous: SOCKADDR_IN6_0 { sin6_scope_id: 0 },
+        };
+        unsafe {
+            bind(
+                sock,
+                std::ptr::from_ref(&sa).cast::<SOCKADDR>(),
+                size_of::<SOCKADDR_IN6>() as i32,
+            )
+        }
+    } else {
+        let sa = SOCKADDR_IN {
+            sin_family: AF_INET,
+            sin_port: 0,
+            sin_addr: IN_ADDR {
+                S_un: IN_ADDR_0 { S_addr: 0 },
+            },
+            sin_zero: [0; 8],
+        };
+        unsafe {
+            bind(
+                sock,
+                std::ptr::from_ref(&sa).cast::<SOCKADDR>(),
+                size_of::<SOCKADDR_IN>() as i32,
+            )
+        }
+    };
+    if bind_res == SOCKET_ERROR {
+        let err = io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
+        unsafe { closesocket(sock) };
+        return Err(err);
+    }
+
+    let mut nonblocking: u32 = 1;
+    if unsafe { ioctlsocket(sock, FIONBIO, &mut nonblocking) } == SOCKET_ERROR {
+        let err = io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
+        unsafe { closesocket(sock) };
+        return Err(err);
+    }
+
+    // SAFETY: sock is a bound non-blocking UDP socket owned solely by us.
+    Ok(unsafe { UdpSocket::from_raw_socket(sock as RawSocket) })
 }

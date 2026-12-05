@@ -9,7 +9,7 @@ use netd_profiles::{
 use netd_protocol::{ConnectionEntry, Diagnostics, LogEntry, Phase};
 use serde::Serialize;
 use tauri::image::Image;
-use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::Emitter;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, WindowEvent};
@@ -379,6 +379,13 @@ async fn install_singbox(local_path: Option<String>) -> Result<String, String> {
 }
 
 #[tauri::command]
+async fn update_geodata() -> Result<String, String> {
+    tokio::task::spawn_blocking(backend::update_geodata_sync)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn set_autostart(on: bool) -> Result<bool, String> {
     tokio::task::spawn_blocking(move || backend::autostart_set(on))
         .await
@@ -565,6 +572,34 @@ fn main() {
             let mode_direct = CheckMenuItem::with_id(app, "mode_direct", "直连模式", true, false, None::<&str>)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
             let fastest = MenuItem::with_id(app, "fastest", "自动测速并切最快节点", true, None::<&str>)?;
+            let node_submenu = {
+                let sub = Submenu::with_id(app, "nodes_submenu", "切换节点", true)?;
+                if let Ok(store) = backend::load_profiles() {
+                    let mut ordered = store.nodes.clone();
+                    ordered.sort_by(|a, b| {
+                        let pa = store.pinned_ids.contains(&a.id);
+                        let pb = store.pinned_ids.contains(&b.id);
+                        pb.cmp(&pa)
+                    });
+                    for n in ordered.into_iter().take(8) {
+                        let is_active = store.active_node_id.as_deref() == Some(n.id.as_str());
+                        let label = if is_active {
+                            format!("● {} [{}]", n.name, n.protocol_label())
+                        } else {
+                            format!("{} [{}]", n.name, n.protocol_label())
+                        };
+                        let item = MenuItem::with_id(
+                            app,
+                            format!("node:{}", n.id),
+                            label,
+                            true,
+                            None::<&str>,
+                        )?;
+                        let _ = sub.append(&item);
+                    }
+                }
+                sub
+            };
             let show = MenuItem::with_id(app, "show", "打开 Netd 主界面", true, None::<&str>)?;
             let open_settings = MenuItem::with_id(app, "open_settings", "打开设置", true, None::<&str>)?;
             let sep3 = PredefinedMenuItem::separator(app)?;
@@ -575,7 +610,7 @@ fn main() {
                     &status_hdr, &sep0,
                     &take_off, &take_sysproxy, &take_tun, &sep1,
                     &mode_rule, &mode_global, &mode_direct, &sep2,
-                    &fastest, &show, &open_settings, &sep3, &quit,
+                    &node_submenu, &fastest, &show, &open_settings, &sep3, &quit,
                 ],
             )?;
             app.manage(TrayMenuHandles {
@@ -639,6 +674,18 @@ fn main() {
                         backend::restore_sysproxy_if_active();
                         app.exit(0);
                     }
+                    other if other.starts_with("node:") => {
+                        let node_id = other.trim_start_matches("node:").to_owned();
+                        let h = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Ok(store) = backend::load_profiles() {
+                                let _ = backend::switch_node_now(node_id, store.routing).await;
+                                let diag = backend::fetch_diagnostics().await.ok();
+                                sync_tray_state(&h, diag.as_ref());
+                                let _ = h.emit("netd://sync", ());
+                            }
+                        });
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, ev| {
@@ -700,6 +747,7 @@ fn main() {
             run_speed_test,
             setup_all,
             install_singbox,
+            update_geodata,
             set_autostart,
             set_sysproxy,
             exempt_uwp,

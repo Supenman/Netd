@@ -133,9 +133,9 @@ pub async fn send_command(command: Command) -> Result<Response, String> {
 }
 
 pub async fn fetch_diagnostics() -> Result<Diagnostics, String> {
-    match send_command(Command::Diagnostics).await? {
-        Response::Diagnostics { diagnostics } => Ok(diagnostics),
-        Response::Ok { phase } => Ok(Diagnostics {
+    let mut diag = match send_command(Command::Diagnostics).await {
+        Ok(Response::Diagnostics { diagnostics }) => diagnostics,
+        Ok(Response::Ok { phase }) => Diagnostics {
             phase,
             uptime_secs: 0,
             bypass_routes: 0,
@@ -151,10 +151,41 @@ pub async fn fetch_diagnostics() -> Result<Diagnostics, String> {
             wintun_ready: false,
             xray_ready: false,
             config_ready: false,
-        }),
-        Response::Error { message } => Err(message),
-        _ => Err("意外的响应类型".to_owned()),
+        },
+        Ok(Response::Error { message }) => return Err(message),
+        Ok(_) => return Err("意外的响应类型".to_owned()),
+        Err(err) => {
+            if let Some((engine, uptime_secs, tx_bytes, rx_bytes)) = local_core_metrics() {
+                return Ok(Diagnostics {
+                    phase: Phase::Idle,
+                    uptime_secs,
+                    bypass_routes: 0,
+                    pending_journal_changes: 0,
+                    last_error: None,
+                    strict_dns: false,
+                    exit_lock: false,
+                    sidecar_restarts: 0,
+                    engine: Some(engine),
+                    active_sessions: 0,
+                    tx_bytes,
+                    rx_bytes,
+                    wintun_ready: false,
+                    xray_ready: true,
+                    config_ready: true,
+                });
+            }
+            return Err(err);
+        }
+    };
+    if diag.phase != Phase::Active {
+        if let Some((engine, uptime_secs, tx_bytes, rx_bytes)) = local_core_metrics() {
+            diag.engine = Some(engine);
+            diag.uptime_secs = uptime_secs;
+            diag.tx_bytes = tx_bytes;
+            diag.rx_bytes = rx_bytes;
+        }
     }
+    Ok(diag)
 }
 
 pub async fn netd_start() -> Result<Phase, String> {
@@ -891,10 +922,19 @@ pub fn install_singbox_sync(local_path: Option<String>) -> Result<String, String
         let zip = stage.join("sing-box.zip");
         let extract_dir = stage.join("ext");
         let _ = fs::create_dir_all(&extract_dir);
+        const SINGBOX_ZIP_SHA256: &str =
+            "61b1041bf371c8c275fca15987419110a1a4f4fae3221d89b40c6b4b84cb9924";
         let url = format!(
             "https://github.com/SagerNet/sing-box/releases/download/v{SINGBOX_VERSION}/sing-box-{SINGBOX_VERSION}-windows-amd64.zip"
         );
         curl_download_file(&url, &zip, active_proxy.as_deref())?;
+        let zip_hash = sha256_file_certutil(&zip)?;
+        if zip_hash != SINGBOX_ZIP_SHA256 {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(format!(
+                "sing-box v{SINGBOX_VERSION} 压缩包 SHA-256 校验失败: 预期 {SINGBOX_ZIP_SHA256}, 实际 {zip_hash}"
+            ));
+        }
         let st = hidden_command("tar.exe")
             .args(["-xf", &zip.to_string_lossy(), "-C", &extract_dir.to_string_lossy()])
             .status()
@@ -967,6 +1007,8 @@ pub fn install_singbox_sync(local_path: Option<String>) -> Result<String, String
 struct LocalCoreHandle {
     child: std::process::Child,
     _job: Option<netd_sidecar::JobObject>,
+    engine: String,
+    started_at: std::time::Instant,
 }
 
 static LOCAL_CORE_CHILD: OnceLock<Mutex<Option<LocalCoreHandle>>> = OnceLock::new();
@@ -978,6 +1020,105 @@ fn local_core_slot() -> &'static Mutex<Option<LocalCoreHandle>> {
 
 fn sysproxy_op_lock() -> &'static Mutex<()> {
     SYSPROXY_OP_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+#[cfg(windows)]
+fn read_process_io_bytes(child: &std::process::Child) -> (u64, u64) {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+    unsafe extern "system" {
+        fn GetProcessIoCounters(
+            h_process: *mut core::ffi::c_void,
+            lp_io_counters: *mut IoCounters,
+        ) -> i32;
+    }
+    let mut counters = IoCounters::default();
+    let ok = unsafe { GetProcessIoCounters(child.as_raw_handle(), &mut counters) };
+    if ok != 0 {
+        // Each proxied byte traverses the local sidecar twice (client <-> core <-> remote).
+        (
+            counters.write_transfer_count / 2,
+            counters.read_transfer_count / 2,
+        )
+    } else {
+        (0, 0)
+    }
+}
+
+#[cfg(not(windows))]
+fn read_process_io_bytes(_child: &std::process::Child) -> (u64, u64) {
+    (0, 0)
+}
+
+/// Returns `(engine_name, uptime_secs, tx_bytes, rx_bytes)` when the local
+/// System Proxy sidecar is alive.
+pub fn local_core_metrics() -> Option<(String, u64, u64, u64)> {
+    let mut guard = local_core_slot().lock().ok()?;
+    if let Some(ref mut handle) = *guard {
+        if handle.child.try_wait().ok().flatten().is_none() {
+            let (tx, rx) = read_process_io_bytes(&handle.child);
+            return Some((
+                handle.engine.clone(),
+                handle.started_at.elapsed().as_secs(),
+                tx,
+                rx,
+            ));
+        }
+        *guard = None;
+    }
+    None
+}
+
+/// Downloads the latest `geoip.dat` and `geosite.dat` from `Loyalsoldier/v2ray-rules-dat`
+/// into `%LOCALAPPDATA%\Netd\sidecars\` (and elevates once to sync `C:\ProgramData\Netd\sidecars\`
+/// if the TUN service directory exists).
+pub fn update_geodata_sync() -> Result<String, String> {
+    let active_proxy = active_http_proxy();
+    let user_sidecars = private_user_work_dir("sidecars");
+    fs::create_dir_all(&user_sidecars).map_err(|e| format!("创建规则库目录失败: {e}"))?;
+    let stage = private_user_work_dir("geo-stage");
+    let _ = fs::remove_dir_all(&stage);
+    fs::create_dir_all(&stage).map_err(|e| format!("创建临时目录失败: {e}"))?;
+
+    for name in ["geoip.dat", "geosite.dat"] {
+        let url = format!(
+            "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/{name}"
+        );
+        let dst = stage.join(name);
+        curl_download_file(&url, &dst, active_proxy.as_deref())?;
+        let meta = fs::metadata(&dst).map_err(|e| format!("读取 {name} 大小失败: {e}"))?;
+        if meta.len() < 64 * 1024 {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(format!("下载的 {name} 文件过小（{} 字节），已中止更新", meta.len()));
+        }
+        fs::copy(&dst, user_sidecars.join(name))
+            .map_err(|e| format!("写入用户目录 {name} 失败: {e}"))?;
+    }
+
+    let pd_sidecars = PathBuf::from(r"C:\ProgramData\Netd\sidecars");
+    if pd_sidecars.is_dir() {
+        let geoip_esc = stage.join("geoip.dat").to_string_lossy().replace('\'', "''");
+        let geosite_esc = stage.join("geosite.dat").to_string_lossy().replace('\'', "''");
+        let script = [
+            "$ErrorActionPreference = 'Stop'",
+            &format!("Copy-Item -LiteralPath '{geoip_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\geoip.dat' -Force"),
+            &format!("Copy-Item -LiteralPath '{geosite_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\geosite.dat' -Force"),
+        ]
+        .join("\r\n");
+        let _ = run_elevated_ps_script(&script);
+    }
+
+    let _ = fs::remove_dir_all(&stage);
+    Ok("已更新最新 GeoIP / GeoSite 规则库，下次切换节点或重启代理生效".to_owned())
 }
 
 pub fn stop_local_core() {
@@ -1182,7 +1323,19 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         return Err(format!("本地代理内核未能监听 127.0.0.1:{http_port}{extra}"));
     }
 
-    *guard = Some(LocalCoreHandle { child, _job: job });
+    let engine_label = match generated.engine {
+        EngineKind::Xray => "xray",
+        EngineKind::Hysteria2 => "hysteria2",
+        EngineKind::SingBox => "sing-box",
+        EngineKind::DirectSocks5 => "socks5",
+    }
+    .to_owned();
+    *guard = Some(LocalCoreHandle {
+        child,
+        _job: job,
+        engine: engine_label,
+        started_at: std::time::Instant::now(),
+    });
     Ok(())
 }
 

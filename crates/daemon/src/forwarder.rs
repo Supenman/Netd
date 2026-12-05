@@ -297,8 +297,15 @@ async fn run_loop(
 
     let udp_cfg = config.clone();
     let udp_stats = stats.clone();
+    let udp_uif = underlay_if_index.clone();
     let udp_stop = shutdown.clone();
-    let mut udp_task = tokio::spawn(run_udp_loop(udp_socket, udp_cfg, udp_stats, udp_stop));
+    let mut udp_task = tokio::spawn(run_udp_loop(
+        udp_socket,
+        udp_cfg,
+        udp_stats,
+        udp_uif,
+        udp_stop,
+    ));
 
     let mut sessions = JoinSet::new();
     let result = loop {
@@ -616,6 +623,7 @@ async fn run_udp_loop(
     udp_socket: UdpSocket,
     config: Arc<ForwarderConfig>,
     stats: Arc<ForwarderStats>,
+    underlay_if_index: Arc<AtomicU32>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let (mut udp_rx, udp_tx) = udp_socket.split();
@@ -678,11 +686,15 @@ async fn run_udp_loop(
 
                 let cfg = config.clone();
                 let st = stats.clone();
+                let uif = underlay_if_index.clone();
                 let tx = udp_tx.clone();
                 let stop = shutdown.clone();
                 tasks.spawn(async move {
                     let _guard = SessionGuard::enter(st.clone());
-                    if let Err(error) = handle_udp_nat(local_addr, pkt_rx, tx, cfg, st, stop).await {
+                    if let Err(error) =
+                        handle_udp_nat(local_addr, remote_addr, pkt_rx, tx, cfg, st, uif, stop)
+                            .await
+                    {
                         log::debug!("UDP NAT session closed: {error}");
                     }
                 });
@@ -694,14 +706,81 @@ async fn run_udp_loop(
     while tasks.join_next().await.is_some() {}
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_udp_nat(
     local_addr: SocketAddr,
+    first_remote: SocketAddr,
     mut pkt_rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
     udp_tx: Arc<Mutex<netstack_smoltcp::udp::WriteHalf>>,
     config: Arc<ForwarderConfig>,
     stats: Arc<ForwarderStats>,
+    underlay_if_index: Arc<AtomicU32>,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
+    let owner = netd_netctl::lookup_udp_owner(local_addr);
+    let live_if_idx = underlay_if_index.load(Ordering::Relaxed);
+    let bypass_direct = owner
+        .as_ref()
+        .is_some_and(|p| config.is_bypass_app(&p.path))
+        && live_if_idx != 0;
+    let route_label = if bypass_direct {
+        Some("direct-app".to_owned())
+    } else {
+        Some("proxy".to_owned())
+    };
+    let conn_id = stats.open_connection(
+        "udp",
+        first_remote,
+        owner.as_ref().map(|p| p.name.clone()),
+        route_label,
+    );
+    let _conn_guard = ConnCloseGuard {
+        stats: stats.clone(),
+        conn_id,
+    };
+
+    if bypass_direct {
+        let is_v6 = first_remote.is_ipv6();
+        let std_sock = netd_netctl::bind_udp_direct_on_interface(is_v6, live_if_idx)?;
+        let socket = TokioUdpSocket::from_std(std_sock)?;
+        let mut remote_buf = vec![0u8; 65535];
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow_and_update() {
+                        break;
+                    }
+                }
+                next_pkt = tokio::time::timeout(UDP_TIMEOUT, pkt_rx.recv()) => {
+                    let Some((dst, payload)) = (match next_pkt {
+                        Ok(Some(item)) => Some(item),
+                        Ok(None) | Err(_) => None,
+                    }) else {
+                        break;
+                    };
+                    if dst.is_ipv6() != is_v6 {
+                        continue;
+                    }
+                    socket.send_to(&payload, dst).await?;
+                    stats.record_tx(payload.len() as u64);
+                }
+                recv_res = socket.recv_from(&mut remote_buf) => {
+                    let (n, src_addr) = match recv_res {
+                        Ok(v) => v,
+                        Err(error) if error.raw_os_error() == Some(10054) => continue,
+                        Err(error) => return Err(error),
+                    };
+                    let msg: UdpMsg = (remote_buf[..n].to_vec(), src_addr, local_addr);
+                    if udp_tx.lock().await.send(msg).await.is_err() {
+                        break;
+                    }
+                    stats.record_rx(n as u64);
+                }
+            }
+        }
+        return Ok(());
+    }
+
     let (mut control, relay) = tokio::time::timeout(
         CONNECT_TIMEOUT,
         socks5::udp_associate(config.upstream, config.auth()),

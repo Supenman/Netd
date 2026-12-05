@@ -54,6 +54,13 @@ try {
         } else {
             Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
         }
+        if ($Version -eq "1.14.7") {
+            $expectedZipSha256 = "61b1041bf371c8c275fca15987419110a1a4f4fae3221d89b40c6b4b84cb9924"
+            $actualZipSha256 = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualZipSha256 -ne $expectedZipSha256) {
+                throw "sing-box v$Version archive SHA-256 mismatch: expected $expectedZipSha256, got $actualZipSha256"
+            }
+        }
         Expand-Archive -Path $zip -DestinationPath $tmp -Force
         $found = Get-ChildItem -Path $tmp -Filter "sing-box.exe" -Recurse | Select-Object -First 1
         if (-not $found) {

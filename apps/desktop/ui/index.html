@@ -552,6 +552,7 @@
               <button class="btn-soft sm" id="btn-maint-setup">一键安装 / 修复组件</button>
               <button class="btn-soft sm" id="btn-install-singbox">安装扩展核心 (sing-box)</button>
               <button class="btn-soft sm" id="btn-toggle-sb-local">本地导入 sing-box</button>
+              <button class="btn-soft sm" id="btn-update-geodata">更新 GeoIP / GeoSite</button>
               <button class="btn-soft sm" id="btn-backup">备份配置</button>
               <button class="btn-soft sm" id="btn-restore">从备份恢复</button>
               <button class="btn-soft sm" id="btn-open-dir">打开配置目录</button>
@@ -643,6 +644,24 @@
             <button class="hw-switch sm" id="ed-node-insecure" role="switch" aria-checked="false">
               <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
             </button>
+          </div>
+          <div id="ed-adv-wrap" class="hidden" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border-subtle)">
+            <div class="field-2col hidden" id="ed-reality-wrap">
+              <div class="field-row"><label>Reality Public Key</label><input type="text" id="ed-node-pbk" class="mono" placeholder="pbk" /></div>
+              <div class="field-row"><label>Reality Short ID</label><input type="text" id="ed-node-sid" class="mono" placeholder="sid" /></div>
+            </div>
+            <div class="field-2col hidden" id="ed-alpn-wrap">
+              <div class="field-row"><label>ALPN（逗号分隔）</label><input type="text" id="ed-node-alpn" class="mono" placeholder="h2,http/1.1" /></div>
+              <div class="field-row hidden" id="ed-xhttp-wrap"><label>XHTTP Mode</label><input type="text" id="ed-node-xhttp" class="mono" placeholder="auto / packet-up / stream-up" /></div>
+            </div>
+            <div class="field-2col hidden" id="ed-hy2-wrap">
+              <div class="field-row"><label>Hy2 端口跳跃 (mport)</label><input type="text" id="ed-node-mport" class="mono" placeholder="20000-30000" /></div>
+              <div class="field-row"><label>Cert Pin SHA-256</label><input type="text" id="ed-node-pin" class="mono" placeholder="留空不固定" /></div>
+            </div>
+            <div class="field-2col hidden" id="ed-hy2-bw-wrap">
+              <div class="field-row"><label>Hy2 上行 (Mbps)</label><input type="number" id="ed-node-up" class="mono" min="0" placeholder="0=默认" /></div>
+              <div class="field-row"><label>Hy2 下行 (Mbps)</label><input type="number" id="ed-node-down" class="mono" min="0" placeholder="0=默认" /></div>
+            </div>
           </div>
           <div class="modal-foot">
             <span class="hw-desc" id="ed-node-proto-info"></span>
