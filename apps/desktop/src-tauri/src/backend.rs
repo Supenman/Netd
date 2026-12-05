@@ -327,7 +327,7 @@ fn enrich_connection_rules(conns: &mut [ConnectionEntry]) {
             .as_deref()
             .filter(|h| !h.is_empty())
             .unwrap_or_else(|| c.destination.rsplit_once(':').map_or(c.destination.as_str(), |(h, _)| h));
-        let res = test_route_target(target, &store.routing, &store.nodes);
+        let res = test_route_target(target, &store.routing, &store.nodes, store.active_id.as_deref());
         c.rule = Some(res.matched_rule);
     }
 }
