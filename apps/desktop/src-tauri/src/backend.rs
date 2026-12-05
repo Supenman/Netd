@@ -1464,7 +1464,7 @@ pub async fn apply_takeover_mode(mode: &str) -> Result<String, String> {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct QuickTakeoverState {
     pub sysproxy: SysProxyStatus,
     pub local_core_running: bool,
@@ -1475,7 +1475,6 @@ pub fn quick_takeover_state() -> QuickTakeoverState {
         sysproxy: sysproxy_status().unwrap_or(SysProxyStatus {
             enabled: false,
             server: None,
-            override_list: None,
             journal_active: false,
         }),
         local_core_running: is_local_core_running(),
