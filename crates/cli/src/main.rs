@@ -384,6 +384,10 @@ async fn run_daemon_command(command: Command, json_mode: bool) -> ExitCode {
                 }
             }
         }
+        Ok(Response::ConnectionsKilled { count }) => {
+            println!("killed {count} connection(s)");
+            ExitCode::SUCCESS
+        }
         Ok(Response::Logs { entries }) => match serde_json::to_string_pretty(&entries) {
             Ok(json) => {
                 println!("{json}");

@@ -10,6 +10,7 @@ const AUTH_USERPASS: u8 = 0x02;
 const CMD_CONNECT: u8 = 0x01;
 const CMD_UDP_ASSOCIATE: u8 = 0x03;
 const ATYP_IPV4: u8 = 0x01;
+const ATYP_DOMAIN: u8 = 0x03;
 const ATYP_IPV6: u8 = 0x04;
 
 async fn handshake(
@@ -122,6 +123,73 @@ pub async fn connect(
     stream.write_all(&req).await?;
     let _ = read_reply_addr(&mut stream, false).await?;
     Ok(stream)
+}
+
+fn write_domain(buf: &mut Vec<u8>, domain: &str, port: u16) -> io::Result<()> {
+    let bytes = domain.as_bytes();
+    if bytes.is_empty() || bytes.len() > 255 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "SOCKS5 domain target must be 1..=255 bytes",
+        ));
+    }
+    buf.push(ATYP_DOMAIN);
+    buf.push(bytes.len() as u8);
+    buf.extend_from_slice(bytes);
+    buf.extend_from_slice(&port.to_be_bytes());
+    Ok(())
+}
+
+/// SOCKS5 CONNECT to a domain-name target (ATYP 0x03) so the sidecar core resolves
+/// and routes by hostname (used by FakeIP mode).
+pub async fn connect_domain(
+    upstream: SocketAddr,
+    credentials: Option<(&str, &str)>,
+    domain: &str,
+    port: u16,
+) -> io::Result<TcpStream> {
+    let mut stream = handshake(upstream, credentials).await?;
+    let mut req = Vec::with_capacity(8 + domain.len());
+    req.extend_from_slice(&[SOCKS_VERSION, CMD_CONNECT, 0x00]);
+    write_domain(&mut req, domain, port)?;
+    stream.write_all(&req).await?;
+    let _ = read_reply_addr(&mut stream, false).await?;
+    Ok(stream)
+}
+
+/// Encodes a SOCKS5 UDP datagram addressed to a domain-name target (ATYP 0x03).
+pub fn encode_udp_datagram_domain(domain: &str, port: u16, payload: &[u8]) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(8 + domain.len() + payload.len());
+    buf.extend_from_slice(&[0x00, 0x00, 0x00]);
+    write_domain(&mut buf, domain, port)?;
+    buf.extend_from_slice(payload);
+    Ok(buf)
+}
+
+/// Source address of a relayed SOCKS5 UDP reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UdpSource {
+    Ip(SocketAddr),
+    Domain(String, u16),
+}
+
+/// Like [`decode_udp_datagram`] but also accepts domain-name (ATYP 0x03) sources,
+/// which some cores return for replies to domain-addressed datagrams.
+pub fn decode_udp_datagram_any(packet: &[u8]) -> io::Result<(UdpSource, &[u8])> {
+    if packet.len() >= 5 && packet[2] == 0x00 && packet[3] == ATYP_DOMAIN {
+        let len = usize::from(packet[4]);
+        if packet.len() < 5 + len + 2 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "truncated SOCKS5 domain UDP packet",
+            ));
+        }
+        let domain = String::from_utf8_lossy(&packet[5..5 + len]).to_ascii_lowercase();
+        let port = u16::from_be_bytes([packet[5 + len], packet[6 + len]]);
+        return Ok((UdpSource::Domain(domain, port), &packet[7 + len..]));
+    }
+    let (addr, payload) = decode_udp_datagram(packet)?;
+    Ok((UdpSource::Ip(addr), payload))
 }
 
 pub async fn udp_associate(

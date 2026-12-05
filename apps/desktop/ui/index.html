@@ -394,14 +394,15 @@
           </div>
           <button class="btn-soft" id="btn-only-active">仅看活跃 <i class="mini-dot" id="dot-only-active"></i></button>
           <button class="btn-soft" id="btn-sort-traffic">按流量排序</button>
+          <button class="btn-soft" id="btn-kill-all-conns" title="断开当前所有活跃连接">断开全部</button>
           <button class="btn-soft hidden" id="btn-copy-logs">复制日志</button>
         </div>
         <div class="nodes-subbar" id="act-subfilters"></div>
 
         <div class="upd-banner hidden" id="act-tun-hint" style="margin-bottom:10px">
           <div class="flex-1">
-            <strong>逐进程连接监控仅在 TUN 网卡模式下可用</strong>
-            <div class="hw-desc">当前未处于 TUN 接管模式（系统代理 / 仅本地端口模式可正常在「总览」查看实时速率与流量）</div>
+            <strong>当前为代理端口模式（已展示内核连接记录）</strong>
+            <div class="hw-desc">如需按 Windows 进程名追踪、逐连接实时流量统计或 FakeIP，可切换到 TUN 网卡模式</div>
           </div>
           <button class="btn-jade sm" id="btn-act-switch-tun">切换到 TUN 模式</button>
         </div>
@@ -446,10 +447,18 @@
                 </div>
                 <div class="hairline"></div>
                 <div class="hw-row">
-                  <span class="hw-label">异常自动切换备用节点</span>
+                  <span class="hw-label">后台自动测速与故障切换</span>
                   <button class="hw-switch sm" id="sw-failover" role="switch" aria-checked="false">
                     <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
                   </button>
+                </div>
+                <div class="hw-row" style="padding-top:2px">
+                  <span class="hw-desc">巡检间隔</span>
+                  <div class="seg-group raised-active" id="failover-interval-seg">
+                    <button class="seg-btn mono" data-fint="60">1 分</button>
+                    <button class="seg-btn mono active" data-fint="300">5 分</button>
+                    <button class="seg-btn mono" data-fint="900">15 分</button>
+                  </div>
                 </div>
                 <div class="hairline"></div>
                 <div class="hw-row">
@@ -496,12 +505,27 @@
                 </div>
                 <div class="hairline"></div>
                 <div class="hw-row">
-                  <span class="hw-label">DNS 解析</span>
+                  <div>
+                    <span class="hw-label">FakeIP 加速 <span class="hw-desc">(仅 TUN)</span></span>
+                    <div class="hw-desc">198.18.0.0/15 虚拟 IP，降低首包延迟并精准按域名分流</div>
+                  </div>
+                  <button class="hw-switch sm" id="sw-fake-ip" role="switch" aria-checked="false">
+                    <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
+                  </button>
+                </div>
+                <div class="hairline"></div>
+                <div class="hw-row">
+                  <span class="hw-label">加密 DNS 解析</span>
                   <div class="seg-group raised-active" id="dns-seg">
                     <button class="seg-btn mono active" data-dns="1.1.1.1">1.1.1.1</button>
-                    <button class="seg-btn mono" data-dns="8.8.8.8">8.8.8.8</button>
-                    <button class="seg-btn mono" data-dns="9.9.9.9">9.9.9.9</button>
+                    <button class="seg-btn mono" data-dns="https://1.1.1.1/dns-query">DoH</button>
+                    <button class="seg-btn mono" data-dns="tls://1.1.1.1">DoT</button>
+                    <button class="seg-btn mono" data-dns="quic://dns.adguard-dns.com">DoQ</button>
                   </div>
+                </div>
+                <div class="hw-row" style="gap:6px;padding-top:2px">
+                  <input type="text" id="dns-custom-input" class="mono flex-1" placeholder="自定义 IP 或 https:// / tls:// / quic:// 上游" />
+                  <button class="btn-soft sm" id="btn-dns-custom-apply">应用</button>
                 </div>
                 <button class="btn-outline-full" id="btn-gen-health">一键四项网络体检</button>
               </div>

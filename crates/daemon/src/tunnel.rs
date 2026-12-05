@@ -2,6 +2,7 @@ use std::fs::File;
 use std::io::{self, ErrorKind, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use netd_netctl::{Journal, PacketDevice, RouteKey, RouteMonitor, WfpDnsGuard, WfpExitLock, WindowsNetwork};
@@ -9,6 +10,7 @@ use serde::Deserialize;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
+use crate::fakeip::FakeIpPool;
 use crate::forwarder::{ForwarderConfig, ForwarderHandle, TrafficSnapshot, start_forwarder};
 use crate::sidecar_manager::SidecarConfig;
 use crate::socks5;
@@ -35,6 +37,12 @@ pub struct Config {
     bypass_cidrs: Vec<String>,
     #[serde(default)]
     auto_bypass_lan: bool,
+    #[serde(default)]
+    fake_ip: bool,
+    #[serde(default)]
+    fake_ip_excludes: Vec<String>,
+    #[serde(default)]
+    dns_proxy: Option<SocketAddr>,
     pub sidecar: Option<SidecarConfig>,
 }
 
@@ -115,6 +123,11 @@ impl Config {
     }
 
     fn forwarder_config(&self, underlay_if_index: Option<u32>) -> ForwarderConfig {
+        let fake_ip = if self.fake_ip {
+            Some(Arc::new(FakeIpPool::new(&self.fake_ip_excludes)))
+        } else {
+            None
+        };
         ForwarderConfig {
             upstream: self.upstream,
             dns_server: self.dns_server,
@@ -125,6 +138,8 @@ impl Config {
                 .map(|(user, pass)| (user.clone(), pass.clone())),
             bypass_apps: self.dns_bypass_apps.clone(),
             underlay_if_index,
+            dns_proxy: self.dns_proxy,
+            fake_ip,
         }
     }
 
@@ -349,6 +364,10 @@ impl Tunnel {
         self.forwarder.connections()
     }
 
+    pub fn kill_connections(&self, id: Option<u64>) -> usize {
+        self.forwarder.kill_connections(id)
+    }
+
     pub fn enable_strict_dns(&mut self, bypass_apps: &[String]) -> io::Result<()> {
         if self.dns_guard.is_none() {
             self.dns_guard = Some(WfpDnsGuard::enable(&self.interface, bypass_apps)?);
@@ -540,6 +559,9 @@ mod tests {
             dns_bypass_apps: Vec::new(),
             bypass_cidrs: Vec::new(),
             auto_bypass_lan: false,
+            fake_ip: false,
+            fake_ip_excludes: Vec::new(),
+            dns_proxy: None,
             sidecar: None,
         };
         assert_eq!(
@@ -589,6 +611,9 @@ mod tests {
             dns_bypass_apps: Vec::new(),
             bypass_cidrs: Vec::new(),
             auto_bypass_lan: false,
+            fake_ip: false,
+            fake_ip_excludes: Vec::new(),
+            dns_proxy: None,
             sidecar: None,
         };
         assert_eq!(
@@ -624,6 +649,9 @@ mod tests {
             dns_bypass_apps: Vec::new(),
             bypass_cidrs: Vec::new(),
             auto_bypass_lan: false,
+            fake_ip: false,
+            fake_ip_excludes: Vec::new(),
+            dns_proxy: None,
             sidecar: None,
         };
         let error = config.bypass_targets().await.unwrap_err();

@@ -46,6 +46,13 @@ impl Control {
                 connections: self.tunnel.as_ref().map_or_else(Vec::new, Tunnel::connections),
             };
         }
+        if let Command::KillConnections { id } = request.command {
+            let count = self
+                .tunnel
+                .as_ref()
+                .map_or(0, |tunnel| tunnel.kill_connections(id));
+            return Response::ConnectionsKilled { count };
+        }
         if request.command == Command::Logs {
             return Response::Logs {
                 entries: crate::events::recent_logs(),
@@ -67,7 +74,10 @@ impl Control {
                 self.apply_config(&netd_toml, xray_json.as_deref(), restart_if_active)
                     .await
             }
-            Command::Diagnostics | Command::Connections | Command::Logs => unreachable!(),
+            Command::Diagnostics
+            | Command::Connections
+            | Command::KillConnections { .. }
+            | Command::Logs => unreachable!(),
         };
         match result {
             Ok(()) => {

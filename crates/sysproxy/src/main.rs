@@ -171,7 +171,9 @@ async fn query_netd_phase() -> io::Result<Phase> {
     {
         Response::Ok { phase } => Ok(phase),
         Response::Diagnostics { diagnostics } => Ok(diagnostics.phase),
-        Response::Connections { .. } | Response::Logs { .. } => Ok(Phase::Active),
+        Response::Connections { .. }
+        | Response::ConnectionsKilled { .. }
+        | Response::Logs { .. } => Ok(Phase::Active),
         Response::Error { message } => Err(io::Error::other(message)),
     }
 }

@@ -236,6 +236,11 @@ async fn get_connections() -> Result<Vec<ConnectionEntry>, String> {
 }
 
 #[tauri::command]
+async fn kill_connections(id: Option<u64>) -> Result<usize, String> {
+    backend::kill_connections(id).await
+}
+
+#[tauri::command]
 async fn get_logs() -> Result<Vec<LogEntry>, String> {
     backend::fetch_logs().await
 }
@@ -581,6 +586,7 @@ fn main() {
     backend::stop_local_core();
                         backend::restore_sysproxy_if_active();
     backend::spawn_background_subscription_updater();
+    backend::spawn_background_auto_failover();
 
     let minimized = std::env::args().any(|a| a == "--minimized");
 
@@ -754,6 +760,7 @@ fn main() {
             set_close_to_tray,
             get_diagnostics,
             get_connections,
+            kill_connections,
             get_logs,
             toggle_power,
             set_takeover_mode,

@@ -261,26 +261,31 @@ pub fn build_singbox_config_with_nodes(
         } else {
             "127.0.0.1"
         };
-        let dns = if opts.route_mode == RouteMode::BypassCn {
+        let dns = build_singbox_dns(opts, opts.route_mode == RouteMode::BypassCn);
+
+        let mut inbounds = vec![
             json!({
-                "servers": [
-                    { "type": "udp", "tag": "dns-remote", "server": opts.dns_server },
-                    { "type": "udp", "tag": "dns-local", "server": "223.5.5.5" }
-                ],
-                "rules": [
-                    { "domain_suffix": [".cn"], "server": "dns-local" },
-                    { "rule_set": ["geosite-cn"], "server": "dns-local" }
-                ],
-                "final": "dns-remote"
-            })
-        } else {
+                "type": "socks",
+                "tag": "socks-in",
+                "listen": listen,
+                "listen_port": opts.sidecar_socks_port
+            }),
             json!({
-                "servers": [
-                    { "type": "udp", "tag": "dns-remote", "server": opts.dns_server }
-                ],
-                "final": "dns-remote"
-            })
-        };
+                "type": "http",
+                "tag": "http-in",
+                "listen": listen,
+                "listen_port": opts.sidecar_socks_port.saturating_add(1)
+            }),
+        ];
+        if let Some(dns_port) = opts.dns_proxy_port.filter(|p| *p != 0) {
+            inbounds.push(json!({
+                "type": "direct",
+                "tag": "dns-in",
+                "listen": "127.0.0.1",
+                "listen_port": dns_port
+            }));
+            rules.insert(0, json!({ "inbound": ["dns-in"], "action": "hijack-dns" }));
+        }
 
         let final_outbound = "proxy";
 
@@ -296,23 +301,15 @@ pub fn build_singbox_config_with_nodes(
         let mut cfg = json!({
             "log": { "level": "warn" },
             "dns": dns,
-            "inbounds": [
-                {
-                    "type": "socks",
-                    "tag": "socks-in",
-                    "listen": listen,
-                    "listen_port": opts.sidecar_socks_port
-                },
-                {
-                    "type": "http",
-                    "tag": "http-in",
-                    "listen": listen,
-                    "listen_port": opts.sidecar_socks_port.saturating_add(1)
-                }
-            ],
+            "inbounds": inbounds,
             "outbounds": outbounds,
             "route": route_obj
         });
+        if let Some(ctrl) = opts.singbox_clash_api.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cfg["experimental"] = json!({
+                "clash_api": { "external_controller": ctrl }
+            });
+        }
         if !endpoints.is_empty() {
             cfg["endpoints"] = Value::Array(endpoints);
         }
@@ -324,29 +321,34 @@ pub fn build_singbox_config_with_nodes(
     } else {
         "127.0.0.1"
     };
-    let dns = json!({
-        "servers": [
-            { "type": "udp", "tag": "dns-remote", "server": opts.dns_server }
-        ],
-        "final": "dns-remote"
-    });
+    let dns = build_singbox_dns(opts, false);
+    let mut inbounds = vec![
+        json!({
+            "type": "socks",
+            "tag": "socks-in",
+            "listen": listen,
+            "listen_port": opts.sidecar_socks_port
+        }),
+        json!({
+            "type": "http",
+            "tag": "http-in",
+            "listen": listen,
+            "listen_port": opts.sidecar_socks_port.saturating_add(1)
+        }),
+    ];
+    if let Some(dns_port) = opts.dns_proxy_port.filter(|p| *p != 0) {
+        inbounds.push(json!({
+            "type": "direct",
+            "tag": "dns-in",
+            "listen": "127.0.0.1",
+            "listen_port": dns_port
+        }));
+        rules.insert(0, json!({ "inbound": ["dns-in"], "action": "hijack-dns" }));
+    }
     let mut cfg = json!({
         "log": { "level": "warn" },
         "dns": dns,
-        "inbounds": [
-            {
-                "type": "socks",
-                "tag": "socks-in",
-                "listen": listen,
-                "listen_port": opts.sidecar_socks_port
-            },
-            {
-                "type": "http",
-                "tag": "http-in",
-                "listen": listen,
-                "listen_port": opts.sidecar_socks_port.saturating_add(1)
-            }
-        ],
+        "inbounds": inbounds,
         "outbounds": outbounds,
         "route": {
             "rules": rules,
@@ -354,10 +356,112 @@ pub fn build_singbox_config_with_nodes(
             "default_domain_resolver": "dns-remote"
         }
     });
+    if let Some(ctrl) = opts.singbox_clash_api.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cfg["experimental"] = json!({
+            "clash_api": { "external_controller": ctrl }
+        });
+    }
     if !endpoints.is_empty() {
         cfg["endpoints"] = Value::Array(endpoints);
     }
     (cfg, bypass_ips)
+}
+
+fn build_singbox_dns(opts: &RenderOptions, split_cn: bool) -> Value {
+    let parsed = crate::parse_dns_upstream(&opts.dns_server).ok();
+    let needs_bootstrap = parsed
+        .as_ref()
+        .is_some_and(crate::DnsUpstream::needs_bootstrap);
+    let remote_server = match parsed.as_ref() {
+        Some(crate::DnsUpstream::Doh { host, port, path, .. }) => {
+            let mut obj = json!({
+                "type": "https",
+                "tag": "dns-remote",
+                "server": host,
+                "server_port": port,
+                "path": path,
+                "detour": "proxy"
+            });
+            if needs_bootstrap {
+                obj["domain_resolver"] = json!("dns-bootstrap");
+            }
+            obj
+        }
+        Some(crate::DnsUpstream::Dot { host, port }) => {
+            let mut obj = json!({
+                "type": "tls",
+                "tag": "dns-remote",
+                "server": host,
+                "server_port": port,
+                "detour": "proxy"
+            });
+            if needs_bootstrap {
+                obj["domain_resolver"] = json!("dns-bootstrap");
+            }
+            obj
+        }
+        Some(crate::DnsUpstream::Doq { host, port }) => {
+            let mut obj = json!({
+                "type": "quic",
+                "tag": "dns-remote",
+                "server": host,
+                "server_port": port,
+                "detour": "proxy"
+            });
+            if needs_bootstrap {
+                obj["domain_resolver"] = json!("dns-bootstrap");
+            }
+            obj
+        }
+        _ => json!({
+            "type": "udp",
+            "tag": "dns-remote",
+            "server": opts.dns_server
+        }),
+    };
+
+    let mut servers = vec![remote_server];
+    if needs_bootstrap {
+        servers.push(json!({
+            "type": "udp",
+            "tag": "dns-bootstrap",
+            "server": "1.1.1.1",
+            "detour": "proxy"
+        }));
+    }
+    if split_cn {
+        let encrypted = parsed
+            .as_ref()
+            .is_some_and(|d| !matches!(d, crate::DnsUpstream::Plain(_)));
+        if encrypted {
+            servers.push(json!({
+                "type": "https",
+                "tag": "dns-local",
+                "server": "223.5.5.5",
+                "server_port": 443,
+                "path": "/dns-query"
+            }));
+        } else {
+            servers.push(json!({
+                "type": "udp",
+                "tag": "dns-local",
+                "server": "223.5.5.5"
+            }));
+        }
+        json!({
+            "servers": servers,
+            "rules": [
+                { "domain_suffix": [".cn"], "server": "dns-local" },
+                { "rule_set": ["geosite-cn"], "server": "dns-local" }
+            ],
+            "final": "dns-remote"
+        })
+    } else {
+        json!({
+            "servers": servers,
+            "final": "dns-remote"
+        })
+    }
 }
 
 #[derive(Debug, Clone)]

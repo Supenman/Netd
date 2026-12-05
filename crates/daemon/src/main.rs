@@ -1,6 +1,7 @@
 mod control;
 mod core_driver;
 mod events;
+mod fakeip;
 mod forwarder;
 mod ipc;
 mod security;

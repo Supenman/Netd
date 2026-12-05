@@ -48,6 +48,10 @@ pub enum Command {
         #[serde(default)]
         restart_if_active: bool,
     },
+    KillConnections {
+        #[serde(default)]
+        id: Option<u64>,
+    },
 }
 
 impl FromStr for Command {
@@ -126,6 +130,8 @@ pub struct ConnectionEntry {
     pub host: Option<String>,
     #[serde(default)]
     pub route: Option<String>,
+    #[serde(default)]
+    pub rule: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -134,6 +140,7 @@ pub enum Response {
     Ok { phase: Phase },
     Diagnostics { diagnostics: Diagnostics },
     Connections { connections: Vec<ConnectionEntry> },
+    ConnectionsKilled { count: usize },
     Logs { entries: Vec<LogEntry> },
     Error { message: String },
 }

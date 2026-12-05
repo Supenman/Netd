@@ -8,12 +8,12 @@ use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 use netd_profiles::{
-    EngineKind, ExitProbeResult, NodeKind, NodeProfile, PingResult, ProfileStore, RenderOptions,
-    RouteMode, RouteTestResult, RoutingPreferences, SpeedTestResult, WebDavConfig,
-    default_store_path, default_webdav_config_path, fetch_subscription_with_meta, hidden_command,
-    parse_subscription_with_report, ping_all_nodes,
-    render_node_configs_with_nodes, tcp_ping_ms, test_route_target,
-    webdav_download_json, webdav_upload_json,
+    EngineKind, ExitProbeResult, GroupAction, NodeKind, NodeProfile, PingResult, ProfileStore,
+    RenderOptions, RouteMode, RouteTestResult, RoutingPreferences, SpeedTestResult, WebDavConfig,
+    default_store_path, default_webdav_config_path, extract_clash_route_groups,
+    fetch_subscription_with_meta, hidden_command, parse_subscription_with_report, ping_all_nodes,
+    render_node_configs_with_nodes, tcp_ping_ms, test_route_target, webdav_download_json,
+    webdav_upload_json,
 };
 use netd_protocol::{
     Command, ConnectionEntry, Diagnostics, LogEntry, PIPE_PATH, Phase, Request, Response, request,
@@ -111,6 +111,100 @@ pub fn spawn_background_subscription_updater() {
         }
         if changed {
             let _ = store.save(&path);
+        }
+    });
+}
+
+/// Periodic background health-check & automatic failover loop.
+/// When `routing.auto_failover` is enabled and proxy is active, probes the current
+/// active node on `failover_interval_secs` (default 300s). If unreachable, probes
+/// peers and switches automatically to the fastest reachable node; also refreshes
+/// cached latencies when any enabled RouteGroup uses `AutoFastest`.
+pub fn spawn_background_auto_failover() {
+    std::thread::spawn(|| {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return;
+        };
+        let mut last_check = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(600))
+            .unwrap_or_else(std::time::Instant::now);
+        loop {
+            std::thread::sleep(Duration::from_secs(30));
+            let Ok(path) = default_store_path() else {
+                continue;
+            };
+            let Ok(store) = ProfileStore::load(&path) else {
+                continue;
+            };
+            if !store.routing.auto_failover || store.nodes.len() < 2 {
+                continue;
+            }
+            let interval_secs = u64::from(store.routing.failover_interval_secs.max(30));
+            if last_check.elapsed() < Duration::from_secs(interval_secs) {
+                continue;
+            }
+            let Some(active_id) = store.active_id.clone() else {
+                continue;
+            };
+            let Some(active_node) = store.nodes.iter().find(|n| n.id == active_id).cloned() else {
+                continue;
+            };
+
+            let tun_active = rt
+                .block_on(fetch_diagnostics())
+                .is_ok_and(|d| d.phase == Phase::Active);
+            let local_active = is_local_core_running();
+            if !tun_active && !local_active {
+                continue;
+            }
+            last_check = std::time::Instant::now();
+
+            let active_ms = rt.block_on(ping_one(
+                Some(active_node.id.clone()),
+                active_node.host.clone(),
+                active_node.port,
+            ));
+            let has_auto_group = store
+                .routing
+                .route_groups
+                .iter()
+                .any(|g| g.enabled && matches!(g.action, GroupAction::AutoFastest));
+
+            if active_ms.is_some() && !has_auto_group {
+                if let Some(ms) = active_ms {
+                    if let Ok(mut fresh) = ProfileStore::load(&path) {
+                        fresh.routing.node_latencies.insert(active_id, ms);
+                        let _ = fresh.save(&path);
+                    }
+                }
+                continue;
+            }
+
+            let results = rt.block_on(ping_all(store.nodes.clone()));
+            let Ok(mut fresh) = ProfileStore::load(&path) else {
+                continue;
+            };
+            for r in &results {
+                if let Some(ms) = r.latency_ms {
+                    fresh.routing.node_latencies.insert(r.id.clone(), ms);
+                } else {
+                    fresh.routing.node_latencies.remove(&r.id);
+                }
+            }
+            let _ = fresh.save(&path);
+
+            if active_ms.is_none() {
+                if let Some(best) = results
+                    .iter()
+                    .find(|r| r.id != active_id && r.latency_ms.is_some())
+                {
+                    let routing = fresh.routing.clone();
+                    let _ = rt.block_on(switch_node_now(best.id.clone(), routing));
+                }
+            }
         }
     });
 }
@@ -216,12 +310,57 @@ pub async fn netd_recover() -> Result<Phase, String> {
     }
 }
 
-pub async fn fetch_connections() -> Result<Vec<ConnectionEntry>, String> {
-    match send_command(Command::Connections).await? {
-        Response::Connections { connections } => Ok(connections),
-        Response::Error { message } => Err(message),
-        _ => Ok(Vec::new()),
+fn enrich_connection_rules(conns: &mut [ConnectionEntry]) {
+    let Ok(store) = load_profiles() else {
+        return;
+    };
+    for c in conns.iter_mut() {
+        if c.rule.is_some() {
+            continue;
+        }
+        if c.route.as_deref() == Some("direct-app") {
+            c.rule = Some("应用直连绕过".to_owned());
+            continue;
+        }
+        let target = c
+            .host
+            .as_deref()
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| c.destination.rsplit_once(':').map_or(c.destination.as_str(), |(h, _)| h));
+        let res = test_route_target(target, &store.routing, &store.nodes);
+        c.rule = Some(res.matched_rule);
     }
+}
+
+pub async fn fetch_connections() -> Result<Vec<ConnectionEntry>, String> {
+    let mut conns = match send_command(Command::Connections).await {
+        Ok(Response::Connections { connections }) => connections,
+        Ok(Response::Error { message }) if !is_local_core_running() => return Err(message),
+        _ => Vec::new(),
+    };
+    if conns.is_empty() && is_local_core_running() {
+        conns = tokio::task::spawn_blocking(local_core_connections)
+            .await
+            .unwrap_or_default();
+    }
+    enrich_connection_rules(&mut conns);
+    Ok(conns)
+}
+
+pub async fn kill_connections(id: Option<u64>) -> Result<usize, String> {
+    if let Ok(Response::ConnectionsKilled { count }) =
+        send_command(Command::KillConnections { id }).await
+    {
+        if count > 0 || !is_local_core_running() {
+            return Ok(count);
+        }
+    }
+    if is_local_core_running() {
+        return tokio::task::spawn_blocking(move || local_core_kill_connections(id))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(0)
 }
 
 pub async fn fetch_logs() -> Result<Vec<LogEntry>, String> {
@@ -281,6 +420,9 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
         bypass_cidrs: routing.bypass_cidrs,
         route_groups: routing.route_groups,
         node_latencies: routing.node_latencies,
+        fake_ip: routing.fake_ip,
+        fake_ip_excludes: routing.fake_ip_excludes,
+        dns_proxy_port: Some(10553),
         ..RenderOptions::default()
     };
     let rendered = render_node_configs_with_nodes(&node, &store.nodes, &opts)
@@ -1057,17 +1199,252 @@ struct LocalCoreHandle {
     _job: Option<netd_sidecar::JobObject>,
     engine: String,
     started_at: std::time::Instant,
+    access_log_path: Option<PathBuf>,
+    clash_api: Option<String>,
 }
 
 static LOCAL_CORE_CHILD: OnceLock<Mutex<Option<LocalCoreHandle>>> = OnceLock::new();
+static LOCAL_CLASH_CONN_IDS: OnceLock<Mutex<std::collections::HashMap<u64, String>>> =
+    OnceLock::new();
 static SYSPROXY_OP_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn local_core_slot() -> &'static Mutex<Option<LocalCoreHandle>> {
     LOCAL_CORE_CHILD.get_or_init(|| Mutex::new(None))
 }
 
+fn clash_conn_ids_slot() -> &'static Mutex<std::collections::HashMap<u64, String>> {
+    LOCAL_CLASH_CONN_IDS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
 fn sysproxy_op_lock() -> &'static Mutex<()> {
     SYSPROXY_OP_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn fnv1a_u64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    if h == 0 { 1 } else { h }
+}
+
+fn http_loopback_request(addr: &str, method: &str, path: &str) -> Option<String> {
+    let sock_addr: std::net::SocketAddr = addr.parse().ok()?;
+    let mut stream = TcpStream::connect_timeout(&sock_addr, Duration::from_millis(400)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+    let req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf);
+    let raw = String::from_utf8_lossy(&buf);
+    let (_, body) = raw.split_once("\r\n\r\n")?;
+    Some(body.to_owned())
+}
+
+fn parse_xray_access_log_connections(path: &std::path::Path) -> Vec<ConnectionEntry> {
+    let Ok(bytes) = fs::read(path) else {
+        return Vec::new();
+    };
+    let tail_start = bytes.len().saturating_sub(32 * 1024);
+    let text = String::from_utf8_lossy(&bytes[tail_start..]);
+    let mut out: Vec<ConnectionEntry> = Vec::new();
+    for (idx, line) in text.lines().rev().enumerate() {
+        if out.len() >= 64 {
+            break;
+        }
+        let Some((_, after_acc)) = line.split_once(" accepted ") else {
+            continue;
+        };
+        let mut tokens = after_acc.split_whitespace();
+        let Some(target_tok) = tokens.next() else {
+            continue;
+        };
+        let (proto, addr_part) = if let Some(rest) = target_tok.strip_prefix("tcp:") {
+            ("tcp", rest)
+        } else if let Some(rest) = target_tok.strip_prefix("udp:") {
+            ("udp", rest)
+        } else {
+            ("tcp", target_tok)
+        };
+        let host_only = addr_part
+            .rsplit_once(':')
+            .map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']'))
+            .unwrap_or(addr_part);
+        let route = after_acc
+            .rsplit_once("->")
+            .and_then(|(_, rhs)| rhs.split(']').next())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| Some("proxy".to_owned()));
+        let host = if host_only.parse::<std::net::IpAddr>().is_err() && !host_only.is_empty() {
+            Some(host_only.to_owned())
+        } else {
+            None
+        };
+        out.push(ConnectionEntry {
+            id: 900_000 + (idx as u64),
+            protocol: proto.to_owned(),
+            destination: addr_part.to_owned(),
+            active: idx < 12,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            process_name: Some("local-proxy".to_owned()),
+            host,
+            route,
+            rule: None,
+        });
+    }
+    out.reverse();
+    out
+}
+
+fn fetch_clash_api_connections(addr: &str) -> Vec<ConnectionEntry> {
+    let Some(body) = http_loopback_request(addr, "GET", "/connections") else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.get("connections").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut id_map = std::collections::HashMap::new();
+    let mut out = Vec::with_capacity(arr.len().min(64));
+    for item in arr.iter().take(64) {
+        let uuid = item.get("id").and_then(serde_json::Value::as_str).unwrap_or("");
+        let id = fnv1a_u64(uuid);
+        if !uuid.is_empty() {
+            id_map.insert(id, uuid.to_owned());
+        }
+        let meta = item.get("metadata");
+        let proto = meta
+            .and_then(|m| m.get("network"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("tcp")
+            .to_owned();
+        let host = meta
+            .and_then(|m| m.get("host"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let dst_ip = meta
+            .and_then(|m| m.get("destinationIP"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let dst_port = meta
+            .and_then(|m| m.get("destinationPort"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let dest_host = if !dst_ip.is_empty() {
+            dst_ip
+        } else {
+            host.as_deref().unwrap_or("?")
+        };
+        let destination = if dst_port.is_empty() {
+            dest_host.to_owned()
+        } else {
+            format!("{dest_host}:{dst_port}")
+        };
+        let route = item
+            .get("chains")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let rule = item
+            .get("rule")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|r| {
+                let payload = item
+                    .get("rulePayload")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if payload.is_empty() {
+                    r.to_owned()
+                } else {
+                    format!("{r} ({payload})")
+                }
+            });
+        let proc_name = meta
+            .and_then(|m| m.get("processPath"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .and_then(|p| std::path::Path::new(p).file_name())
+            .map(|f| f.to_string_lossy().into_owned());
+        out.push(ConnectionEntry {
+            id,
+            protocol: proto,
+            destination,
+            active: true,
+            tx_bytes: item.get("upload").and_then(serde_json::Value::as_u64).unwrap_or(0),
+            rx_bytes: item.get("download").and_then(serde_json::Value::as_u64).unwrap_or(0),
+            process_name: proc_name,
+            host,
+            route,
+            rule,
+        });
+    }
+    if let Ok(mut guard) = clash_conn_ids_slot().lock() {
+        *guard = id_map;
+    }
+    out
+}
+
+pub fn local_core_connections() -> Vec<ConnectionEntry> {
+    let (clash_api, access_log) = {
+        let Ok(guard) = local_core_slot().lock() else {
+            return Vec::new();
+        };
+        match guard.as_ref() {
+            Some(h) => (h.clash_api.clone(), h.access_log_path.clone()),
+            None => (None, None),
+        }
+    };
+    if let Some(addr) = clash_api {
+        let list = fetch_clash_api_connections(&addr);
+        if !list.is_empty() {
+            return list;
+        }
+    }
+    if let Some(path) = access_log {
+        return parse_xray_access_log_connections(&path);
+    }
+    Vec::new()
+}
+
+pub fn local_core_kill_connections(id: Option<u64>) -> Result<usize, String> {
+    let clash_api = {
+        let guard = local_core_slot()
+            .lock()
+            .map_err(|_| "本地代理内核锁异常".to_owned())?;
+        guard.as_ref().and_then(|h| h.clash_api.clone())
+    };
+    if let Some(addr) = clash_api {
+        if let Some(cid) = id {
+            let uuid = clash_conn_ids_slot()
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&cid).cloned());
+            if let Some(u) = uuid {
+                let _ = http_loopback_request(&addr, "DELETE", &format!("/connections/{u}"));
+                return Ok(1);
+            }
+            return Ok(0);
+        } else {
+            let _ = http_loopback_request(&addr, "DELETE", "/connections");
+            return Ok(1);
+        }
+    }
+    // For Xray/Hysteria2 in local-core mode, closing all connections resets the local core cleanly.
+    if id.is_none() {
+        let store = load_profiles()?;
+        start_local_core_for_store(&store)?;
+        return Ok(1);
+    }
+    Ok(0)
 }
 
 #[cfg(windows)]
@@ -1237,6 +1614,9 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
 
     let local_dir = private_user_work_dir("local-core");
     fs::create_dir_all(&local_dir).map_err(|e| format!("创建本地内核目录失败: {e}"))?;
+    let access_log_path = local_dir.join("xray.access.log");
+    let _ = fs::write(&access_log_path, b"");
+    let clash_api_addr = "127.0.0.1:19090".to_owned();
 
     let routing = &store.routing;
     let opts = RenderOptions {
@@ -1262,6 +1642,8 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         bypass_cidrs: routing.bypass_cidrs.clone(),
         route_groups: routing.route_groups.clone(),
         node_latencies: routing.node_latencies.clone(),
+        xray_access_log: Some(access_log_path.to_string_lossy().into_owned()),
+        singbox_clash_api: Some(clash_api_addr.clone()),
         ..RenderOptions::default()
     };
     let generated = render_node_configs_with_nodes(node, &store.nodes, &opts)
@@ -1392,6 +1774,16 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         _job: job,
         engine: engine_label,
         started_at: std::time::Instant::now(),
+        access_log_path: if generated.engine == EngineKind::Xray {
+            Some(access_log_path)
+        } else {
+            None
+        },
+        clash_api: if generated.engine == EngineKind::SingBox {
+            Some(clash_api_addr)
+        } else {
+            None
+        },
     });
     Ok(())
 }
@@ -2065,10 +2457,26 @@ fn upsert_nodes_into(store: &mut ProfileStore, nodes: Vec<NodeProfile>) {
     }
 }
 
+fn merge_clash_route_groups(store: &mut ProfileStore, raw_text: &str) -> usize {
+    let groups = extract_clash_route_groups(raw_text, &store.nodes);
+    let count = groups.len();
+    for g in groups {
+        if let Some(existing) = store.routing.route_groups.iter_mut().find(|x| x.id == g.id) {
+            existing.domains = g.domains;
+            existing.ips = g.ips;
+            existing.name = g.name;
+        } else {
+            store.routing.route_groups.push(g);
+        }
+    }
+    count
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ImportOutcome {
     pub store: ProfileStore,
     pub imported_count: usize,
+    pub imported_groups: usize,
     pub skipped_protocols: Vec<String>,
 }
 
@@ -2078,10 +2486,12 @@ pub fn import_text_report(text: String) -> Result<ImportOutcome, String> {
     let path = default_store_path().map_err(|e| e.to_string())?;
     let mut store = ProfileStore::load(&path).unwrap_or_default();
     upsert_nodes_into(&mut store, nodes);
+    let imported_groups = merge_clash_route_groups(&mut store, &text);
     store.save(&path).map_err(|e| e.to_string())?;
     Ok(ImportOutcome {
         store,
         imported_count,
+        imported_groups,
         skipped_protocols: skipped,
     })
 }
@@ -2101,10 +2511,12 @@ pub fn import_url_report(url: String) -> Result<ImportOutcome, String> {
     }
     store.nodes.retain(|n| n.source_id.as_deref() != Some(sub.id.as_str()));
     upsert_nodes_into(&mut store, nodes);
+    let imported_groups = merge_clash_route_groups(&mut store, &fetched.body);
     store.save(&path).map_err(|e| e.to_string())?;
     Ok(ImportOutcome {
         store,
         imported_count,
+        imported_groups,
         skipped_protocols: skipped,
     })
 }
@@ -2136,10 +2548,12 @@ pub fn refresh_one_subscription(id: String) -> Result<ImportOutcome, String> {
     }
     store.nodes.retain(|n| n.source_id.as_deref() != Some(sub.id.as_str()));
     upsert_nodes_into(&mut store, nodes);
+    let imported_groups = merge_clash_route_groups(&mut store, &fetched.body);
     store.save(&path).map_err(|e| e.to_string())?;
     Ok(ImportOutcome {
         store,
         imported_count,
+        imported_groups,
         skipped_protocols: skipped,
     })
 }

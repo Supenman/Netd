@@ -18,8 +18,9 @@ use tokio::net::TcpStream;
 
 pub use probe::*;
 pub use parser::{
-    ClashImportedRules, NodeKind, NodeProfile, extract_clash_rules, parse_node_uri,
-    parse_subscription_text, parse_subscription_with_report,
+    ClashImportedRules, ClashProxyGroup, NodeKind, NodeProfile, extract_clash_proxy_groups,
+    extract_clash_route_groups, extract_clash_rules, parse_node_uri, parse_subscription_text,
+    parse_subscription_with_report,
 };
 pub use routing::{
     DEV_NET_CIDRS, DEV_NET_DOMAINS, GroupAction, RouteGroup, RouteTestResult, RuleShadowWarning,
@@ -102,10 +103,20 @@ pub struct RoutingPreferences {
     pub node_latencies: std::collections::HashMap<String, u64>,
     #[serde(default = "default_mcp_policy")]
     pub mcp_write_policy: String,
+    #[serde(default)]
+    pub fake_ip: bool,
+    #[serde(default)]
+    pub fake_ip_excludes: Vec<String>,
+    #[serde(default = "default_failover_interval")]
+    pub failover_interval_secs: u32,
 }
 
 const fn default_true() -> bool {
     true
+}
+
+const fn default_failover_interval() -> u32 {
+    300
 }
 
 fn default_mcp_policy() -> String {
@@ -140,6 +151,9 @@ impl Default for RoutingPreferences {
             route_groups: default_route_groups(),
             node_latencies: std::collections::HashMap::new(),
             mcp_write_policy: default_mcp_policy(),
+            fake_ip: false,
+            fake_ip_excludes: Vec::new(),
+            failover_interval_secs: default_failover_interval(),
         }
     }
 }
@@ -187,6 +201,17 @@ pub struct RenderOptions {
     pub bypass_cidrs: Vec<String>,
     pub route_groups: Vec<RouteGroup>,
     pub node_latencies: std::collections::HashMap<String, u64>,
+    pub fake_ip: bool,
+    pub fake_ip_excludes: Vec<String>,
+    /// Optional loopback UDP port where Xray/sing-box exposes its DNS proxy inbound
+    /// so TUN DNS queries use the sidecar's encrypted DoH/DoT/DoQ + split DNS engine.
+    pub dns_proxy_port: Option<u16>,
+    /// Optional Xray access log file path for live connection observability in
+    /// System Proxy / Local Port mode.
+    pub xray_access_log: Option<String>,
+    /// Optional sing-box Clash API controller address (e.g. `127.0.0.1:19090`) for
+    /// live connection listing & per-connection termination in System Proxy / Local Port mode.
+    pub singbox_clash_api: Option<String>,
 }
 
 impl Default for RenderOptions {
@@ -212,6 +237,11 @@ impl Default for RenderOptions {
             bypass_cidrs: Vec::new(),
             route_groups: Vec::new(),
             node_latencies: std::collections::HashMap::new(),
+            fake_ip: false,
+            fake_ip_excludes: Vec::new(),
+            dns_proxy_port: None,
+            xray_access_log: None,
+            singbox_clash_api: None,
         }
     }
 }
@@ -957,6 +987,189 @@ fn format_hy2_server(host: &str, port: u16, mport: Option<&str>) -> String {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DnsUpstream {
+    Plain(IpAddr),
+    Doh {
+        url: String,
+        host: String,
+        port: u16,
+        path: String,
+    },
+    Dot {
+        host: String,
+        port: u16,
+    },
+    Doq {
+        host: String,
+        port: u16,
+    },
+}
+
+impl DnsUpstream {
+    pub(crate) fn fallback_ip(&self) -> IpAddr {
+        match self {
+            Self::Plain(ip) => *ip,
+            Self::Doh { host, .. } | Self::Dot { host, .. } | Self::Doq { host, .. } => {
+                host.trim_matches(|c| c == '[' || c == ']')
+                    .parse::<IpAddr>()
+                    .unwrap_or_else(|_| IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)))
+            }
+        }
+    }
+
+    pub(crate) fn xray_address(&self) -> String {
+        match self {
+            Self::Plain(ip) => ip.to_string(),
+            Self::Doh { url, .. } => url.clone(),
+            Self::Dot { host, port } => {
+                if *port == 853 {
+                    format!("tls://{host}")
+                } else {
+                    format!("tls://{host}:{port}")
+                }
+            }
+            Self::Doq { host, port } => {
+                if *port == 853 {
+                    format!("quic://{host}")
+                } else {
+                    format!("quic://{host}:{port}")
+                }
+            }
+        }
+    }
+
+    pub(crate) fn needs_bootstrap(&self) -> bool {
+        match self {
+            Self::Plain(_) => false,
+            Self::Doh { host, .. } | Self::Dot { host, .. } | Self::Doq { host, .. } => {
+                host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>().is_err()
+            }
+        }
+    }
+}
+
+fn split_host_port_default(authority: &str, default_port: u16) -> io::Result<(String, u16)> {
+    let a = authority.trim();
+    if a.is_empty() || a.chars().any(|c| c.is_whitespace() || c.is_control() || c == '"' || c == '\\') {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "invalid DNS host"));
+    }
+    if let Some(rest) = a.strip_prefix('[') {
+        let (h, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "unclosed IPv6 bracket in DNS"))?;
+        let port = if let Some(p) = tail.strip_prefix(':') {
+            p.parse::<u16>()
+                .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "invalid DNS port"))?
+        } else if tail.is_empty() {
+            default_port
+        } else {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "invalid DNS authority"));
+        };
+        return Ok((h.to_owned(), port));
+    }
+    if let Some((h, p)) = a.rsplit_once(':') {
+        if !h.is_empty() && !h.contains(':') {
+            let port = p
+                .parse::<u16>()
+                .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "invalid DNS port"))?;
+            return Ok((h.to_owned(), port));
+        }
+    }
+    Ok((a.to_owned(), default_port))
+}
+
+/// Parses either a plain IPv4/IPv6 address or an encrypted DNS URL
+/// (`https://...`, `tls://...`, `quic://...`).
+pub(crate) fn parse_dns_upstream(raw: &str) -> io::Result<DnsUpstream> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "dns_server cannot be empty"));
+    }
+    if let Ok(ip) = s.parse::<IpAddr>() {
+        return Ok(DnsUpstream::Plain(ip));
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        let after = &s["https://".len()..];
+        let (auth, path) = match after.find('/') {
+            Some(idx) => (&after[..idx], after[idx..].to_owned()),
+            None => (after, "/dns-query".to_owned()),
+        };
+        let (host, port) = split_host_port_default(auth, 443)?;
+        return Ok(DnsUpstream::Doh {
+            url: s.to_owned(),
+            host,
+            port,
+            path: if path.is_empty() { "/dns-query".to_owned() } else { path },
+        });
+    }
+    if lower.starts_with("tls://") {
+        let after = &s["tls://".len()..];
+        let auth = after.split('/').next().unwrap_or(after);
+        let (host, port) = split_host_port_default(auth, 853)?;
+        return Ok(DnsUpstream::Dot { host, port });
+    }
+    if lower.starts_with("quic://") {
+        let after = &s["quic://".len()..];
+        let auth = after.split('/').next().unwrap_or(after);
+        let (host, port) = split_host_port_default(auth, 853)?;
+        return Ok(DnsUpstream::Doq { host, port });
+    }
+    Err(io::Error::new(
+        ErrorKind::InvalidInput,
+        "dns_server must be an IP address or https:// / tls:// / quic:// URL",
+    ))
+}
+
+fn append_runtime_toml(
+    toml: &mut String,
+    node: &NodeProfile,
+    all_nodes: &[NodeProfile],
+    opts: &RenderOptions,
+    supports_dns_proxy: bool,
+) {
+    append_bypass_toml(toml, opts);
+    if opts.fake_ip {
+        toml.push_str("fake_ip = true\n");
+        let mut excludes: Vec<String> = Vec::new();
+        let mut push_host = |h: &str| {
+            let trimmed = h.trim().trim_matches(|c| c == '[' || c == ']');
+            if !trimmed.is_empty()
+                && trimmed.parse::<IpAddr>().is_err()
+                && !excludes.iter().any(|e| e.eq_ignore_ascii_case(trimmed))
+            {
+                excludes.push(trimmed.to_owned());
+            }
+        };
+        push_host(&node.host);
+        if let Some(relay_ref) = node.dialer_proxy_id.as_deref() {
+            if let Some(relay) = all_nodes
+                .iter()
+                .find(|n| n.id == relay_ref || n.name.eq_ignore_ascii_case(relay_ref))
+            {
+                push_host(&relay.host);
+            }
+        }
+        for e in &opts.fake_ip_excludes {
+            push_host(e);
+        }
+        if !excludes.is_empty() {
+            let list = excludes
+                .iter()
+                .map(|e| format!("\"{}\"", escape_toml(e)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            toml.push_str(&format!("fake_ip_excludes = [{list}]\n"));
+        }
+    }
+    if supports_dns_proxy {
+        if let Some(port) = opts.dns_proxy_port.filter(|p| *p != 0) {
+            toml.push_str(&format!("dns_proxy = \"127.0.0.1:{port}\"\n"));
+        }
+    }
+}
+
 /// Renders `netd.local.toml` and sidecar config (`xray.local.json`) with full awareness of
 /// secondary nodes referenced by purpose-based `RouteGroup`s, chained `dialer_proxy_id`,
 /// and automatic engine selection (`Xray` / `Hysteria2` / `DirectSocks5` / `SingBox`).
@@ -965,12 +1178,7 @@ pub fn render_node_configs_with_nodes(
     all_nodes: &[NodeProfile],
     opts: &RenderOptions,
 ) -> io::Result<GeneratedConfigs> {
-    let dns_ip: IpAddr = opts.dns_server.trim().parse().map_err(|_| {
-        io::Error::new(
-            ErrorKind::InvalidInput,
-            "dns_server must be a valid IPv4 or IPv6 address",
-        )
-    })?;
+    let dns_upstream = parse_dns_upstream(&opts.dns_server)?;
     if node.host.is_empty()
         || node
             .host
@@ -982,7 +1190,7 @@ pub fn render_node_configs_with_nodes(
             "node.host contains forbidden characters",
         ));
     }
-    let dns_str = dns_ip.to_string();
+    let dns_str = dns_upstream.fallback_ip().to_string();
 
     if needs_singbox(node, all_nodes, opts) {
         let (sb_val, bypass_ips) = singbox::build_singbox_config_with_nodes(node, all_nodes, opts);
@@ -995,7 +1203,7 @@ pub fn render_node_configs_with_nodes(
             opts.exit_lock,
             opts.auto_bypass_lan,
         );
-        append_bypass_toml(&mut toml, opts);
+        append_runtime_toml(&mut toml, node, all_nodes, opts, true);
         toml.push_str(&format!(
             "\n[sidecar]\nmanifest = \"sidecars/sing-box.manifest.json\"\nargs = [\"run\", \"-c\", \"{}\"]\n",
             escape_toml(&opts.xray_config_path),
@@ -1038,7 +1246,7 @@ pub fn render_node_configs_with_nodes(
                     escape_toml(p)
                 ));
             }
-            append_bypass_toml(&mut toml, opts);
+            append_runtime_toml(&mut toml, node, all_nodes, opts, false);
             Ok(GeneratedConfigs {
                 netd_toml: toml,
                 xray_json: None,
@@ -1108,7 +1316,7 @@ pub fn render_node_configs_with_nodes(
                 opts.exit_lock,
                 opts.auto_bypass_lan,
             );
-            append_bypass_toml(&mut toml, opts);
+            append_runtime_toml(&mut toml, node, all_nodes, opts, false);
             toml.push_str(&format!(
                 "\n[sidecar]\nmanifest = \"sidecars/hysteria.manifest.json\"\nargs = [\"client\", \"-c\", \"{}\"]\n",
                 escape_toml(&opts.xray_config_path),
@@ -1139,7 +1347,7 @@ pub fn render_node_configs_with_nodes(
                 opts.exit_lock,
                 opts.auto_bypass_lan,
             );
-            append_bypass_toml(&mut toml, opts);
+            append_runtime_toml(&mut toml, node, all_nodes, opts, true);
             toml.push_str(&format!(
                 "\n[sidecar]\nmanifest = \"{}\"\nargs = [\"run\", \"-c\", \"{}\"]\n",
                 escape_toml(&opts.sidecar_manifest),
@@ -2053,38 +2261,73 @@ fn build_xray_config_with_nodes(
     } else {
         "IPIfNonMatch"
     };
-    let dns = if opts.route_mode == RouteMode::BypassCn {
+    let parsed_dns = parse_dns_upstream(&opts.dns_server).ok();
+    let remote_dns_addr = parsed_dns
+        .as_ref()
+        .map(DnsUpstream::xray_address)
+        .unwrap_or_else(|| opts.dns_server.clone());
+    let mut dns_servers: Vec<serde_json::Value> = Vec::new();
+    if opts.route_mode == RouteMode::BypassCn {
+        let cn_addr = if parsed_dns.as_ref().is_some_and(|d| !matches!(d, DnsUpstream::Plain(_))) {
+            "https+local://223.5.5.5/dns-query"
+        } else {
+            "223.5.5.5"
+        };
+        dns_servers.push(json!({ "address": cn_addr, "domains": ["geosite:cn"] }));
+    }
+    dns_servers.push(json!(remote_dns_addr));
+    if parsed_dns.as_ref().is_some_and(DnsUpstream::needs_bootstrap) {
+        dns_servers.push(json!("1.1.1.1"));
+    }
+    let dns = json!({ "servers": dns_servers });
+
+    let mut inbounds = vec![
         json!({
-            "servers": [
-                { "address": "223.5.5.5", "domains": ["geosite:cn"] },
-                opts.dns_server
-            ]
-        })
-    } else {
+            "tag": "socks-in",
+            "listen": if opts.allow_lan { "0.0.0.0" } else { "127.0.0.1" },
+            "port": opts.sidecar_socks_port,
+            "protocol": "socks",
+            "settings": { "auth": "noauth", "udp": true, "ip": "127.0.0.1" },
+            "sniffing": sniffing
+        }),
         json!({
-            "servers": [opts.dns_server]
-        })
+            "tag": "http-in",
+            "listen": if opts.allow_lan { "0.0.0.0" } else { "127.0.0.1" },
+            "port": opts.sidecar_socks_port.saturating_add(1),
+            "protocol": "http",
+            "settings": { "allowTransparent": false },
+            "sniffing": sniffing
+        }),
+    ];
+
+    if let Some(dns_port) = opts.dns_proxy_port.filter(|p| *p != 0) {
+        inbounds.push(json!({
+            "tag": "dns-in",
+            "listen": "127.0.0.1",
+            "port": dns_port,
+            "protocol": "dokodemo-door",
+            "settings": { "address": "1.1.1.1", "port": 53, "network": "udp" }
+        }));
+        outbounds.push(json!({ "tag": "dns-out", "protocol": "dns" }));
+        rules.insert(
+            0,
+            json!({
+                "type": "field",
+                "inboundTag": ["dns-in"],
+                "outboundTag": "dns-out"
+            }),
+        );
+    }
+
+    let log_obj = match opts.xray_access_log.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(path) => json!({ "access": path, "loglevel": "warning" }),
+        None => json!({ "loglevel": "warning" }),
     };
 
     let cfg = json!({
-        "log": { "loglevel": "warning" },
+        "log": log_obj,
         "dns": dns,
-        "inbounds": [
-            {
-                "listen": if opts.allow_lan { "0.0.0.0" } else { "127.0.0.1" },
-                "port": opts.sidecar_socks_port,
-                "protocol": "socks",
-                "settings": { "auth": "noauth", "udp": true, "ip": "127.0.0.1" },
-                "sniffing": sniffing
-            },
-            {
-                "listen": if opts.allow_lan { "0.0.0.0" } else { "127.0.0.1" },
-                "port": opts.sidecar_socks_port.saturating_add(1),
-                "protocol": "http",
-                "settings": { "allowTransparent": false },
-                "sniffing": sniffing
-            }
-        ],
+        "inbounds": inbounds,
         "outbounds": outbounds,
         "routing": {
             "domainStrategy": domain_strategy,
@@ -2767,6 +3010,87 @@ Surge-SS = ss, jp.surge.example, 8388, encrypt-method=chacha20-ietf-poly1305, pa
         let tuic_uri = tuic.to_share_uri().unwrap();
         assert!(tuic_uri.starts_with("tuic://11111111-2222-3333-4444-555555555555:pw@"));
         assert!(parse_node_uri(&tuic_uri).is_ok());
+    }
+
+    #[test]
+    fn renders_encrypted_dns_fakeip_dns_proxy_and_observability_for_xray_and_singbox() {
+        let vless = parse_node_uri("vless://11111111-2222-3333-4444-555555555555@edge.example.com:443?security=tls#V1").unwrap();
+        let opts = RenderOptions {
+            dns_server: "https://dns.google/dns-query".to_owned(),
+            route_mode: RouteMode::BypassCn,
+            fake_ip: true,
+            fake_ip_excludes: vec!["corp.internal".to_owned()],
+            dns_proxy_port: Some(10553),
+            xray_access_log: Some("C:\\tmp\\xray.access.log".to_owned()),
+            ..RenderOptions::default()
+        };
+        let xray_out = render_node_configs(&vless, &opts).unwrap();
+        assert!(xray_out.netd_toml.contains("dns_server = \"1.1.1.1\""));
+        assert!(xray_out.netd_toml.contains("fake_ip = true"));
+        assert!(xray_out.netd_toml.contains("edge.example.com"));
+        assert!(xray_out.netd_toml.contains("corp.internal"));
+        assert!(xray_out.netd_toml.contains("dns_proxy = \"127.0.0.1:10553\""));
+        let xj: serde_json::Value = serde_json::from_str(&xray_out.xray_json.unwrap()).unwrap();
+        assert_eq!(xj["log"]["access"], "C:\\tmp\\xray.access.log");
+        assert_eq!(xj["dns"]["servers"][0]["address"], "https+local://223.5.5.5/dns-query");
+        assert_eq!(xj["dns"]["servers"][1], "https://dns.google/dns-query");
+        assert_eq!(xj["dns"]["servers"][2], "1.1.1.1");
+        assert!(xj["inbounds"].as_array().unwrap().iter().any(|i| i["tag"] == "dns-in" && i["port"] == 10553));
+        assert_eq!(xj["routing"]["rules"][0]["outboundTag"], "dns-out");
+
+        let anytls = parse_node_uri("anytls://pw@203.0.113.82:443?sni=any.example.com#Any").unwrap();
+        let sb_opts = RenderOptions {
+            dns_server: "quic://dns.adguard-dns.com".to_owned(),
+            route_mode: RouteMode::BypassCn,
+            dns_proxy_port: Some(10553),
+            singbox_clash_api: Some("127.0.0.1:19090".to_owned()),
+            ..RenderOptions::default()
+        };
+        let sb_out = render_node_configs(&anytls, &sb_opts).unwrap();
+        let sbj: serde_json::Value = serde_json::from_str(&sb_out.xray_json.unwrap()).unwrap();
+        assert_eq!(sbj["dns"]["servers"][0]["type"], "quic");
+        assert_eq!(sbj["dns"]["servers"][0]["server"], "dns.adguard-dns.com");
+        assert_eq!(sbj["dns"]["servers"][0]["domain_resolver"], "dns-bootstrap");
+        assert_eq!(sbj["route"]["rules"][0]["action"], "hijack-dns");
+        assert_eq!(sbj["experimental"]["clash_api"]["external_controller"], "127.0.0.1:19090");
+    }
+
+    #[test]
+    fn extracts_clash_proxy_groups_into_netd_route_groups() {
+        let yaml = "\
+proxies:
+  - {name: US-01, type: ss, server: us.example.com, port: 443, cipher: aes-256-gcm, password: pw}
+  - {name: JP-01, type: ss, server: jp.example.com, port: 443, cipher: aes-256-gcm, password: pw}
+proxy-groups:
+  - name: AutoFast
+    type: url-test
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    proxies:
+      - US-01
+      - JP-01
+  - name: OpenAI
+    type: select
+    proxies:
+      - US-01
+      - AutoFast
+  - {name: Media, type: fallback, proxies: [JP-01, US-01]}
+rules:
+  - DOMAIN-SUFFIX,openai.com,OpenAI
+  - DOMAIN-SUFFIX,netflix.com,Media
+  - IP-CIDR,198.51.100.0/24,AutoFast,no-resolve
+";
+        let nodes = parse_subscription_text(yaml).unwrap();
+        let groups = extract_clash_route_groups(yaml, &nodes);
+        assert_eq!(groups.len(), 3);
+        let openai = groups.iter().find(|g| g.name == "OpenAI").unwrap();
+        assert!(openai.domains.contains(&"domain:openai.com".to_owned()));
+        assert!(matches!(openai.action, GroupAction::Node(_)));
+        let media = groups.iter().find(|g| g.name == "Media").unwrap();
+        assert!(matches!(media.action, GroupAction::AutoFastest));
+        let auto = groups.iter().find(|g| g.name == "AutoFast").unwrap();
+        assert!(auto.ips.contains(&"198.51.100.0/24".to_owned()));
+        assert!(matches!(auto.action, GroupAction::AutoFastest));
     }
 }
 

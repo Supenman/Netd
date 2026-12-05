@@ -560,6 +560,7 @@
     $("dot-only-active").classList.toggle("on", state.onlyActiveConns);
 
     $("btn-copy-logs").classList.toggle("hidden", state.actTab !== "logs");
+    $("btn-kill-all-conns")?.classList.toggle("hidden", state.actTab !== "conns");
     const sf = $("act-subfilters");
     if (state.actTab === "conns") {
       sf.innerHTML = [["all", "全部协议"], ["tcp", "TCP"], ["udp", "UDP"]]
@@ -577,7 +578,7 @@
       let rows = [...state.conns].reverse().filter((c) => {
         if (state.onlyActiveConns && !c.active) return false;
         if (state.actProtoFilter !== "all" && c.protocol.toLowerCase() !== state.actProtoFilter) return false;
-        if (q && !`${c.protocol} ${c.destination} ${c.process_name || ""} ${c.host || ""} ${c.route || ""}`.toLowerCase().includes(q)) return false;
+        if (q && !`${c.protocol} ${c.destination} ${c.process_name || ""} ${c.host || ""} ${c.route || ""} ${c.rule || ""}`.toLowerCase().includes(q)) return false;
         return true;
       });
       if (state.sortConnsTraffic) rows.sort((a, b) => (b.rx_bytes + b.tx_bytes) - (a.rx_bytes + a.tx_bytes));
@@ -589,7 +590,13 @@
         const ipOnly = String(c.destination || "").replace(/:\d+$/, "");
         const ruleTarget = c.host || ipOnly;
         const procBadge = c.process_name ? `<span class="conn-proc" title="${escapeHtml(c.process_name)}">${escapeHtml(c.process_name)}</span>` : "";
-        const routeBadge = c.route === "direct-app" ? `<span class="tag-direct">应用直连</span>` : "";
+        const routeBadge = c.route === "direct-app"
+          ? `<span class="tag-direct">应用直连</span>`
+          : c.route === "fakeip"
+            ? `<span class="tag-proxy">FakeIP</span>`
+            : "";
+        const ruleBadge = c.rule ? `<span class="conn-proc" title="命中规则：${escapeHtml(c.rule)}">${escapeHtml(c.rule)}</span>` : "";
+        const killBtn = c.active ? `<button class="conn-act-btn blk" data-kill="${c.id}" title="断开此连接">断开</button>` : "";
         const destHtml = c.host
           ? `<span class="conn-dest mono">${escapeHtml(c.host)}<span class="conn-host-sub">${escapeHtml(c.destination)}</span></span>`
           : `<span class="conn-dest mono">${escapeHtml(c.destination)}</span>`;
@@ -597,10 +604,12 @@
           ${procBadge}
           ${destHtml}
           ${routeBadge}
+          ${ruleBadge}
           <span class="conn-acts">
             <button class="conn-act-btn" data-qrule="proxy" data-host="${escapeHtml(ruleTarget)}">代理</button>
             <button class="conn-act-btn" data-qrule="direct" data-host="${escapeHtml(ruleTarget)}">直连</button>
             <button class="conn-act-btn blk" data-qrule="block" data-host="${escapeHtml(ruleTarget)}">拦截</button>
+            ${killBtn}
           </span>
           <span class="${c.active ? "tag-proxy" : "tag-direct"}">${c.active ? "活跃" : "已关闭"}</span>
           <span class="conn-proto">${escapeHtml(c.protocol.toUpperCase())}</span>
@@ -610,6 +619,14 @@
       }).join("");
       box.querySelectorAll("[data-qrule]").forEach((b) => b.addEventListener("click", () => {
         quickRouteHost(b.dataset.host, b.dataset.qrule);
+      }));
+      box.querySelectorAll("[data-kill]").forEach((b) => b.addEventListener("click", async () => {
+        try {
+          const n = await invoke("kill_connections", { id: Number(b.dataset.kill) });
+          toast(n > 0 ? "已断开该连接" : "该连接已关闭");
+          state.conns = await invoke("get_connections");
+          renderActivity();
+        } catch (err) { toast(String(err), true); }
       }));
     } else {
       const rows = [...state.logs].reverse().filter((l) => {
@@ -637,6 +654,7 @@
     setSwitch($("sw-set-dns"), !!r.strict_dns);
     setSwitch($("sw-set-lock"), !!r.exit_lock);
     setSwitch($("sw-set-lan"), !!r.auto_bypass_lan);
+    setSwitch($("sw-fake-ip"), !!r.fake_ip);
     setSwitch($("sw-allow-lan"), !!r.allow_lan);
     setSwitch($("sw-block-ads"), !!r.block_ads);
 
@@ -649,6 +667,10 @@
 
     const dns = r.dns_server || "1.1.1.1";
     $("dns-seg").querySelectorAll("[data-dns]").forEach((b) => b.classList.toggle("active", b.dataset.dns === dns));
+    const dnsInput = $("dns-custom-input");
+    if (dnsInput && document.activeElement !== dnsInput) dnsInput.value = dns;
+    const fint = Number(r.failover_interval_secs || 300);
+    $("failover-interval-seg")?.querySelectorAll("[data-fint]").forEach((b) => b.classList.toggle("active", Number(b.dataset.fint) === fint));
     $("sub-refresh-seg").querySelectorAll("[data-hours]").forEach((b) => b.classList.toggle("active", Number(b.dataset.hours) === Number(r.sub_auto_update_hours || 0)));
 
     $("lan-share-desc").textContent = r.allow_lan ? `已开放局域网代理：${state.lanIp || "0.0.0.0"}:10808` : "允许同局域网设备连接本机代理端口";
@@ -1183,20 +1205,35 @@
   $("act-search").addEventListener("input", renderActivity);
   $("btn-only-active").addEventListener("click", () => { state.onlyActiveConns = !state.onlyActiveConns; localStorage.setItem("netd.onlyActiveConns", state.onlyActiveConns ? "1" : "0"); renderActivity(); });
   $("btn-sort-traffic").addEventListener("click", () => { state.sortConnsTraffic = !state.sortConnsTraffic; renderActivity(); });
+  $("btn-kill-all-conns")?.addEventListener("click", async () => {
+    try {
+      const n = await invoke("kill_connections", { id: null });
+      toast(n > 0 ? `已断开 ${n} 条活跃连接` : "当前无活跃连接需要断开");
+      state.conns = await invoke("get_connections");
+      renderActivity();
+    } catch (err) { toast(String(err), true); }
+  });
 
   $("settings-tabs").querySelectorAll("[data-stab]").forEach((b) => b.addEventListener("click", () => switchSettingsTab(b.dataset.stab)));
   $("sw-autostart").addEventListener("click", async () => {
     try { state.autostart = await invoke("set_autostart", { on: !state.autostart }); toast(state.autostart ? "已开启开机静默自启" : "已关闭开机自启"); renderSettings(); } catch (e) { toast(String(e)); }
   });
   $("sw-autoconnect").addEventListener("click", () => doSaveRouting({ auto_connect: !state.store.routing.auto_connect }, "已更新启动自动连接"));
-  $("sw-failover").addEventListener("click", () => doSaveRouting({ auto_failover: !state.store.routing.auto_failover }, "已更新故障自动切换"));
+  $("sw-failover").addEventListener("click", () => doSaveRouting({ auto_failover: !state.store.routing.auto_failover }, "已更新后台自动测速与故障切换"));
+  $("failover-interval-seg")?.querySelectorAll("[data-fint]").forEach((b) => b.addEventListener("click", () => doSaveRouting({ failover_interval_secs: Number(b.dataset.fint) }, "已更新自动巡检间隔")));
   $("btn-theme-light").addEventListener("click", () => doSaveRouting({ theme: "light" }));
   $("btn-theme-dark").addEventListener("click", () => doSaveRouting({ theme: "dark" }));
   $("sw-set-dns").addEventListener("click", () => doApplyRouting({ strict_dns: !state.store.routing.strict_dns }));
   $("sw-set-lock").addEventListener("click", () => doApplyRouting({ exit_lock: !state.store.routing.exit_lock }));
   $("sw-set-lan").addEventListener("click", () => doApplyRouting({ auto_bypass_lan: !state.store.routing.auto_bypass_lan }));
+  $("sw-fake-ip")?.addEventListener("click", () => doApplyRouting({ fake_ip: !state.store.routing.fake_ip }));
   $("sw-allow-lan").addEventListener("click", () => doApplyRouting({ allow_lan: !state.store.routing.allow_lan }));
   $("dns-seg").querySelectorAll("[data-dns]").forEach((b) => b.addEventListener("click", () => doApplyRouting({ dns_server: b.dataset.dns })));
+  $("btn-dns-custom-apply")?.addEventListener("click", () => {
+    const val = ($("dns-custom-input")?.value || "").trim();
+    if (!val) { toast("请输入 IP 地址或 https:// / tls:// / quic:// DNS 地址", true); return; }
+    doApplyRouting({ dns_server: val });
+  });
   $("sub-refresh-seg").querySelectorAll("[data-hours]").forEach((b) => b.addEventListener("click", () => doSaveRouting({ sub_auto_update_hours: Number(b.dataset.hours) }, "已更新订阅自动刷新周期")));
   $("btn-gen-health").addEventListener("click", doHealthCheck);
   $("btn-maint-health").addEventListener("click", doHealthCheck);
@@ -1344,7 +1381,8 @@
 
 
   function formatImportToast(out) {
-    const base = `导入 ${out.imported_count} 个节点（共 ${out.store.nodes.length} 个）`;
+    const grp = out.imported_groups ? `、${out.imported_groups} 个策略组` : "";
+    const base = `导入 ${out.imported_count} 个节点${grp}（共 ${out.store.nodes.length} 个）`;
     if (out.skipped_protocols && out.skipped_protocols.length) {
       return `${base} · 跳过暂不支持协议：${out.skipped_protocols.join(", ")}`;
     }

@@ -2331,3 +2331,303 @@ pub fn extract_clash_rules(text: &str) -> ClashImportedRules {
     }
     out
 }
+
+/// A parsed entry from a Clash / mihomo YAML `proxy-groups:` section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClashProxyGroup {
+    pub name: String,
+    pub group_type: String,
+    pub proxies: Vec<String>,
+    pub url: Option<String>,
+    pub interval: Option<u32>,
+}
+
+/// Parses a Clash / mihomo YAML `proxy-groups:` section (supports both block-style
+/// and inline `{name: ..., type: ..., proxies: [...]}` entries).
+pub fn extract_clash_proxy_groups(text: &str) -> Vec<ClashProxyGroup> {
+    let mut groups: Vec<ClashProxyGroup> = Vec::new();
+    let mut in_section = false;
+    let mut current: Option<ClashProxyGroup> = None;
+    let mut in_proxies_list = false;
+    let mut item_indent: Option<usize> = None;
+
+    let flush = |cur: &mut Option<ClashProxyGroup>, out: &mut Vec<ClashProxyGroup>| {
+        if let Some(g) = cur.take() {
+            if !g.name.is_empty() {
+                out.push(g);
+            }
+        }
+    };
+
+    for raw_line in text.trim_start_matches('\u{feff}').lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw_line.len() - raw_line.trim_start().len();
+        if indent == 0 {
+            flush(&mut current, &mut groups);
+            in_proxies_list = false;
+            item_indent = None;
+            in_section = trimmed == "proxy-groups:"
+                || trimmed.starts_with("proxy-groups:#")
+                || trimmed.starts_with("proxy-groups: ");
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+
+        // Start of a new group item (`- ...` at the top group indentation level)
+        if let Some(after_dash) = trimmed.strip_prefix('-') {
+            let is_top_item = match item_indent {
+                None => true,
+                Some(ind) => indent <= ind,
+            };
+            if is_top_item {
+                flush(&mut current, &mut groups);
+                in_proxies_list = false;
+                item_indent = Some(indent);
+                let rest = after_dash.trim();
+                if rest.starts_with('{') && rest.ends_with('}') {
+                    if let Some(g) = parse_inline_clash_group(rest) {
+                        groups.push(g);
+                    }
+                    continue;
+                }
+                let mut g = ClashProxyGroup {
+                    name: String::new(),
+                    group_type: "select".to_owned(),
+                    proxies: Vec::new(),
+                    url: None,
+                    interval: None,
+                };
+                if let Some((k, v)) = rest.split_once(':') {
+                    apply_group_kv(&mut g, k.trim(), v.trim(), &mut in_proxies_list);
+                }
+                current = Some(g);
+                continue;
+            }
+            if in_proxies_list {
+                if let Some(g) = current.as_mut() {
+                    let val = strip_unquoted_inline_comment(after_dash.trim())
+                        .trim()
+                        .trim_matches(|c| c == '\'' || c == '"');
+                    if !val.is_empty() {
+                        g.proxies.push(val.to_owned());
+                    }
+                }
+                continue;
+            }
+        }
+
+        if let Some(g) = current.as_mut() {
+            if let Some((k, v)) = trimmed.split_once(':') {
+                in_proxies_list = false;
+                apply_group_kv(g, k.trim(), v.trim(), &mut in_proxies_list);
+            }
+        }
+    }
+    flush(&mut current, &mut groups);
+    groups
+}
+
+fn apply_group_kv(g: &mut ClashProxyGroup, key: &str, raw_val: &str, in_proxies_list: &mut bool) {
+    let val = strip_unquoted_inline_comment(raw_val)
+        .trim()
+        .trim_matches(|c| c == '\'' || c == '"');
+    match key {
+        "name" => g.name = val.to_owned(),
+        "type" => g.group_type = val.to_ascii_lowercase(),
+        "url" => {
+            if !val.is_empty() {
+                g.url = Some(val.to_owned());
+            }
+        }
+        "interval" => g.interval = val.parse::<u32>().ok(),
+        "proxies" => {
+            let v = raw_val.trim();
+            if v.starts_with('[') && v.ends_with(']') {
+                for item in v[1..v.len() - 1].split(',') {
+                    let p = item.trim().trim_matches(|c| c == '\'' || c == '"');
+                    if !p.is_empty() {
+                        g.proxies.push(p.to_owned());
+                    }
+                }
+            } else {
+                *in_proxies_list = true;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_inline_clash_group(raw: &str) -> Option<ClashProxyGroup> {
+    let inner = raw.trim().strip_prefix('{')?.strip_suffix('}')?;
+    let mut g = ClashProxyGroup {
+        name: String::new(),
+        group_type: "select".to_owned(),
+        proxies: Vec::new(),
+        url: None,
+        interval: None,
+    };
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0i32;
+    let mut in_quote: Option<char> = None;
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '\'' | '"' => {
+                if in_quote == Some(ch) {
+                    in_quote = None;
+                } else if in_quote.is_none() {
+                    in_quote = Some(ch);
+                }
+            }
+            '[' | '{' if in_quote.is_none() => depth += 1,
+            ']' | '}' if in_quote.is_none() => depth -= 1,
+            ',' if in_quote.is_none() && depth == 0 => {
+                parts.push(&inner[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&inner[start..]);
+    let mut dummy = false;
+    for part in parts {
+        if let Some((k, v)) = part.split_once(':') {
+            apply_group_kv(&mut g, k.trim(), v.trim(), &mut dummy);
+        }
+    }
+    if g.name.is_empty() { None } else { Some(g) }
+}
+
+/// Converts Clash `proxy-groups:` + `rules:` targeting those groups into Netd
+/// purpose-based [`crate::RouteGroup`]s, mapping `url-test`/`fallback`/`load-balance`
+/// to `GroupAction::AutoFastest` and matching node names to `GroupAction::Node`.
+pub fn extract_clash_route_groups(text: &str, nodes: &[NodeProfile]) -> Vec<crate::RouteGroup> {
+    let proxy_groups = extract_clash_proxy_groups(text);
+    if proxy_groups.is_empty() {
+        return Vec::new();
+    }
+    let auto_group_names: std::collections::HashSet<String> = proxy_groups
+        .iter()
+        .filter(|g| matches!(g.group_type.as_str(), "url-test" | "fallback" | "load-balance"))
+        .map(|g| g.name.to_ascii_lowercase())
+        .collect();
+
+    // Collect rules grouped by their exact Clash target group name.
+    let mut group_domains: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let mut group_ips: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let mut in_rules = false;
+    for raw_line in text.trim_start_matches('\u{feff}').lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw_line.len() - raw_line.trim_start().len();
+        if indent == 0 {
+            in_rules = trimmed == "rules:" || trimmed.starts_with("rules:#") || trimmed.starts_with("rules: ");
+            continue;
+        }
+        if !in_rules {
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix('-') else {
+            continue;
+        };
+        let entry = strip_unquoted_inline_comment(rest.trim())
+            .trim()
+            .trim_matches(|c| c == '\'' || c == '"');
+        let parts: Vec<&str> = entry.split(',').map(str::trim).collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let rtype = parts[0].to_ascii_uppercase();
+        let val = parts[1];
+        let target_key = parts[2].to_ascii_lowercase();
+        if val.is_empty() || matches!(target_key.as_str(), "direct" | "reject" | "reject-drop" | "block") {
+            continue;
+        }
+        match rtype.as_str() {
+            "DOMAIN-SUFFIX" => {
+                let v = group_domains.entry(target_key).or_default();
+                let r = format!("domain:{val}");
+                if !v.contains(&r) {
+                    v.push(r);
+                }
+            }
+            "DOMAIN" => {
+                let v = group_domains.entry(target_key).or_default();
+                let r = format!("full:{val}");
+                if !v.contains(&r) {
+                    v.push(r);
+                }
+            }
+            "DOMAIN-KEYWORD" => {
+                let v = group_domains.entry(target_key).or_default();
+                let r = format!("keyword:{val}");
+                if !v.contains(&r) {
+                    v.push(r);
+                }
+            }
+            "IP-CIDR" | "IP-CIDR6" => {
+                let v = group_ips.entry(target_key).or_default();
+                let r = val.to_owned();
+                if !v.contains(&r) {
+                    v.push(r);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    for pg in &proxy_groups {
+        let key = pg.name.to_ascii_lowercase();
+        let domains = group_domains.remove(&key).unwrap_or_default();
+        let ips = group_ips.remove(&key).unwrap_or_default();
+        if domains.is_empty() && ips.is_empty() {
+            continue;
+        }
+        let action = if matches!(pg.group_type.as_str(), "url-test" | "fallback" | "load-balance") {
+            crate::GroupAction::AutoFastest
+        } else {
+            let first = pg.proxies.first().map(String::as_str).unwrap_or("");
+            if first.eq_ignore_ascii_case("DIRECT") {
+                crate::GroupAction::Direct
+            } else if first.eq_ignore_ascii_case("REJECT") || first.eq_ignore_ascii_case("BLOCK") {
+                crate::GroupAction::Block
+            } else if auto_group_names.contains(&first.to_ascii_lowercase()) {
+                crate::GroupAction::AutoFastest
+            } else if let Some(node) = nodes.iter().find(|n| n.name.eq_ignore_ascii_case(first)) {
+                crate::GroupAction::Node(node.id.clone())
+            } else {
+                crate::GroupAction::DefaultProxy
+            }
+        };
+        let slug: String = pg
+            .name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_owned();
+        let id = if slug.is_empty() {
+            format!("clash-grp-{}", out.len() + 1)
+        } else {
+            format!("clash-{slug}")
+        };
+        out.push(crate::RouteGroup {
+            id,
+            name: pg.name.clone(),
+            domains,
+            ips,
+            action,
+            enabled: true,
+            exit_lock: false,
+        });
+    }
+    out
+}

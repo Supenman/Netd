@@ -12,13 +12,15 @@ use netd_protocol::ConnectionEntry;
 use netstack_smoltcp::{StackBuilder, TcpListener, TcpStream, UdpSocket, udp::UdpMsg};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket as TokioUdpSocket;
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
+use crate::fakeip::{self, FakeIpPool};
 use crate::socks5;
 
 const UDP_TIMEOUT: Duration = Duration::from_secs(30);
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+const DNS_PROXY_TIMEOUT: Duration = Duration::from_secs(4);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SESSIONS: usize = 1024;
 const DNS_PORT: u16 = 53;
@@ -30,6 +32,11 @@ pub struct ForwarderConfig {
     pub credentials: Option<(String, String)>,
     pub bypass_apps: Vec<String>,
     pub underlay_if_index: Option<u32>,
+    /// Loopback DNS inbound exposed by the sidecar core (split DNS / DoH / cache).
+    /// `A`/`AAAA` queries go here first; others (and failures) use DNS-over-TCP via SOCKS5.
+    pub dns_proxy: Option<SocketAddr>,
+    /// FakeIP pool (TUN-only). `None` disables FakeIP.
+    pub fake_ip: Option<Arc<FakeIpPool>>,
 }
 
 impl ForwarderConfig {
@@ -46,6 +53,16 @@ impl ForwarderConfig {
             !e.is_empty() && e.eq_ignore_ascii_case(&norm)
         })
     }
+
+    /// `Some(Some(host))` for a mapped FakeIP, `Some(None)` for a stale FakeIP
+    /// (pool reset / evicted), `None` for a real address.
+    fn fake_host(&self, ip: IpAddr) -> Option<Option<String>> {
+        let pool = self.fake_ip.as_ref()?;
+        if !fakeip::is_fake_ip(ip) {
+            return None;
+        }
+        Some(pool.lookup(ip))
+    }
 }
 
 const MAX_TRACKED_CONNECTIONS: usize = 64;
@@ -57,6 +74,7 @@ pub struct ForwarderStats {
     rx_bytes: AtomicU64,
     next_conn_id: AtomicU64,
     connections: StdMutex<VecDeque<ConnectionEntry>>,
+    kill_switches: StdMutex<HashMap<u64, Arc<Notify>>>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -90,17 +108,39 @@ impl ForwarderStats {
             .unwrap_or_default()
     }
 
+    /// Force-closes live connections. `None` closes every live connection.
+    /// Returns how many connections were signalled.
+    pub fn kill_connections(&self, id: Option<u64>) -> usize {
+        let Ok(map) = self.kill_switches.lock() else {
+            return 0;
+        };
+        let mut n = 0;
+        for (cid, notify) in map.iter() {
+            if id.is_none_or(|want| want == *cid) {
+                notify.notify_one();
+                n += 1;
+            }
+        }
+        n
+    }
+
     fn open_connection(
         &self,
         protocol: &str,
         destination: SocketAddr,
         process_name: Option<String>,
         route: Option<String>,
-    ) -> u64 {
+        host: Option<String>,
+    ) -> (u64, Arc<Notify>) {
         let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed) + 1;
         if let Ok(mut q) = self.connections.lock() {
             if q.len() >= MAX_TRACKED_CONNECTIONS {
-                q.pop_front();
+                // Prefer evicting closed entries so live ones stay killable/visible.
+                if let Some(pos) = q.iter().position(|e| !e.active) {
+                    q.remove(pos);
+                } else {
+                    q.pop_front();
+                }
             }
             q.push_back(ConnectionEntry {
                 id,
@@ -110,11 +150,16 @@ impl ForwarderStats {
                 tx_bytes: 0,
                 rx_bytes: 0,
                 process_name,
-                host: None,
+                host,
                 route,
+                rule: None,
             });
         }
-        id
+        let notify = Arc::new(Notify::new());
+        if let Ok(mut map) = self.kill_switches.lock() {
+            map.insert(id, notify.clone());
+        }
+        (id, notify)
     }
 
     fn set_conn_host(&self, id: u64, host: String) {
@@ -150,6 +195,9 @@ impl ForwarderStats {
             if let Some(entry) = q.iter_mut().rev().find(|e| e.id == id) {
                 entry.active = false;
             }
+        }
+        if let Ok(mut map) = self.kill_switches.lock() {
+            map.remove(&id);
         }
     }
 }
@@ -187,6 +235,10 @@ impl ForwarderHandle {
 
     pub fn connections(&self) -> Vec<ConnectionEntry> {
         self.stats.connections()
+    }
+
+    pub fn kill_connections(&self, id: Option<u64>) -> usize {
+        self.stats.kill_connections(id)
     }
 
     pub fn set_underlay_if_index(&self, idx: Option<u32>) {
@@ -397,6 +449,15 @@ async fn handle_tcp(
     stats: Arc<ForwarderStats>,
     underlay_if_index: Arc<AtomicU32>,
 ) -> io::Result<()> {
+    let fake_domain = match config.fake_host(target.ip()) {
+        Some(Some(host)) => Some(host),
+        Some(None) => {
+            log::debug!("dropping TCP flow to unmapped FakeIP {target}");
+            return Ok(());
+        }
+        None => None,
+    };
+
     let owner = netd_netctl::lookup_tcp_owner(local_addr, target);
     let live_if_idx = underlay_if_index.load(Ordering::Relaxed);
     let bypass_direct = owner
@@ -405,27 +466,43 @@ async fn handle_tcp(
         && live_if_idx != 0;
     let route_label = if bypass_direct {
         Some("direct-app".to_owned())
+    } else if fake_domain.is_some() {
+        Some("fakeip".to_owned())
     } else {
         Some("proxy".to_owned())
     };
-    let conn_id = stats.open_connection(
+    let (conn_id, kill_notify) = stats.open_connection(
         "tcp",
         target,
         owner.as_ref().map(|p| p.name.clone()),
         route_label,
+        fake_domain.clone(),
     );
     let _conn_guard = ConnCloseGuard {
         stats: stats.clone(),
         conn_id,
     };
     let remote = if bypass_direct {
+        let connect_target = if let Some(host) = fake_domain.as_deref() {
+            let real_ip = resolve_real_ipv4(host, &config).await?;
+            SocketAddr::new(IpAddr::V4(real_ip), target.port())
+        } else {
+            target
+        };
         let if_idx = live_if_idx;
         let std_stream = tokio::task::spawn_blocking(move || {
-            netd_netctl::connect_direct_on_interface(target, if_idx, CONNECT_TIMEOUT)
+            netd_netctl::connect_direct_on_interface(connect_target, if_idx, CONNECT_TIMEOUT)
         })
         .await
         .map_err(io::Error::other)??;
         tokio::net::TcpStream::from_std(std_stream)?
+    } else if let Some(host) = fake_domain.as_deref() {
+        tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            socks5::connect_domain(config.upstream, config.auth(), host, target.port()),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 FakeIP TCP connect timed out"))??
     } else {
         tokio::time::timeout(
             CONNECT_TIMEOUT,
@@ -434,7 +511,7 @@ async fn handle_tcp(
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 TCP connect timed out"))??
     };
-    pump_bidirectional_tracked(local, remote, stats, Some(conn_id)).await
+    pump_bidirectional_tracked(local, remote, stats, Some(conn_id), Some(kill_notify)).await
 }
 
 /// Extracts the destination hostname from a TLS ClientHello SNI extension or an
@@ -537,7 +614,7 @@ where
     L: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     R: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    pump_bidirectional_tracked(local, remote, stats, None).await
+    pump_bidirectional_tracked(local, remote, stats, None, None).await
 }
 
 const HALF_CLOSE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -547,6 +624,7 @@ async fn pump_bidirectional_tracked<L, R>(
     remote: R,
     stats: Arc<ForwarderStats>,
     conn_id: Option<u64>,
+    kill_notify: Option<Arc<Notify>>,
 ) -> io::Result<()>
 where
     L: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -599,21 +677,39 @@ where
     tokio::pin!(client_to_remote);
     tokio::pin!(remote_to_client);
 
+    let killed = async {
+        match kill_notify.as_ref() {
+            Some(n) => n.notified().await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(killed);
+
     tokio::select! {
+        biased;
+        _ = &mut killed => Ok(()),
         tx_res = &mut client_to_remote => {
             tx_res?;
             // Local side finished cleanly (half-close); allow remote a bounded window to finish.
-            match tokio::time::timeout(HALF_CLOSE_TIMEOUT, &mut remote_to_client).await {
-                Ok(rx_res) => rx_res,
-                Err(_) => Ok(()),
+            tokio::select! {
+                biased;
+                _ = &mut killed => Ok(()),
+                res = tokio::time::timeout(HALF_CLOSE_TIMEOUT, &mut remote_to_client) => match res {
+                    Ok(rx_res) => rx_res,
+                    Err(_) => Ok(()),
+                },
             }
         }
         rx_res = &mut remote_to_client => {
             rx_res?;
             // Remote side finished cleanly (half-close); allow local a bounded window to finish.
-            match tokio::time::timeout(HALF_CLOSE_TIMEOUT, &mut client_to_remote).await {
-                Ok(tx_res) => tx_res,
-                Err(_) => Ok(()),
+            tokio::select! {
+                biased;
+                _ = &mut killed => Ok(()),
+                res = tokio::time::timeout(HALF_CLOSE_TIMEOUT, &mut client_to_remote) => match res {
+                    Ok(tx_res) => tx_res,
+                    Err(_) => Ok(()),
+                },
             }
         }
     }
@@ -645,6 +741,19 @@ async fn run_udp_loop(
                     break;
                 };
                 if remote_addr.port() == DNS_PORT {
+                    if let Some(resp) = config.fake_ip.as_ref().and_then(|pool| pool.answer(&payload)) {
+                        let tx = udp_tx.clone();
+                        let st = stats.clone();
+                        let qlen = payload.len() as u64;
+                        tasks.spawn(async move {
+                            st.record_tx(qlen);
+                            let rlen = resp.len() as u64;
+                            if tx.lock().await.send((resp, remote_addr, local_addr)).await.is_ok() {
+                                st.record_rx(rlen);
+                            }
+                        });
+                        continue;
+                    }
                     if tasks.len() >= MAX_SESSIONS {
                         continue;
                     }
@@ -653,8 +762,8 @@ async fn run_udp_loop(
                     let tx = udp_tx.clone();
                     tasks.spawn(async move {
                         let _guard = SessionGuard::enter(st.clone());
-                        if let Err(error) = handle_dns_over_tcp(payload, local_addr, remote_addr, tx, cfg, st).await {
-                            log::debug!("DNS-over-TCP closed: {error}");
+                        if let Err(error) = handle_dns_query(payload, local_addr, remote_addr, tx, cfg, st).await {
+                            log::debug!("DNS query closed: {error}");
                         }
                     });
                     continue;
@@ -717,6 +826,11 @@ async fn handle_udp_nat(
     underlay_if_index: Arc<AtomicU32>,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
+    let first_fake_host = match config.fake_host(first_remote.ip()) {
+        Some(Some(host)) => Some(host),
+        Some(None) => None,
+        None => None,
+    };
     let owner = netd_netctl::lookup_udp_owner(local_addr);
     let live_if_idx = underlay_if_index.load(Ordering::Relaxed);
     let bypass_direct = owner
@@ -725,14 +839,17 @@ async fn handle_udp_nat(
         && live_if_idx != 0;
     let route_label = if bypass_direct {
         Some("direct-app".to_owned())
+    } else if first_fake_host.is_some() {
+        Some("fakeip".to_owned())
     } else {
         Some("proxy".to_owned())
     };
-    let conn_id = stats.open_connection(
+    let (conn_id, kill_notify) = stats.open_connection(
         "udp",
         first_remote,
         owner.as_ref().map(|p| p.name.clone()),
         route_label,
+        first_fake_host,
     );
     let _conn_guard = ConnCloseGuard {
         stats: stats.clone(),
@@ -744,8 +861,11 @@ async fn handle_udp_nat(
         let std_sock = netd_netctl::bind_udp_direct_on_interface(is_v6, live_if_idx)?;
         let socket = TokioUdpSocket::from_std(std_sock)?;
         let mut remote_buf = vec![0u8; 65535];
+        let mut real_to_fake: HashMap<SocketAddr, SocketAddr> = HashMap::new();
         loop {
             tokio::select! {
+                biased;
+                _ = kill_notify.notified() => break,
                 _ = shutdown.changed() => {
                     if *shutdown.borrow_and_update() {
                         break;
@@ -758,11 +878,23 @@ async fn handle_udp_nat(
                     }) else {
                         break;
                     };
-                    if dst.is_ipv6() != is_v6 {
+                    let send_dst = match config.fake_host(dst.ip()) {
+                        Some(Some(host)) => match resolve_real_ipv4(&host, &config).await {
+                            Ok(real_ip) => {
+                                let real = SocketAddr::new(IpAddr::V4(real_ip), dst.port());
+                                real_to_fake.insert(real, dst);
+                                real
+                            }
+                            Err(_) => continue,
+                        },
+                        Some(None) => continue,
+                        None => dst,
+                    };
+                    if send_dst.is_ipv6() != is_v6 {
                         continue;
                     }
-                    socket.send_to(&payload, dst).await?;
-                    stats.record_tx(payload.len() as u64);
+                    socket.send_to(&payload, send_dst).await?;
+                    stats.record_conn_tx(conn_id, payload.len() as u64);
                 }
                 recv_res = socket.recv_from(&mut remote_buf) => {
                     let (n, src_addr) = match recv_res {
@@ -770,11 +902,12 @@ async fn handle_udp_nat(
                         Err(error) if error.raw_os_error() == Some(10054) => continue,
                         Err(error) => return Err(error),
                     };
-                    let msg: UdpMsg = (remote_buf[..n].to_vec(), src_addr, local_addr);
+                    let mapped_src = real_to_fake.get(&src_addr).copied().unwrap_or(src_addr);
+                    let msg: UdpMsg = (remote_buf[..n].to_vec(), mapped_src, local_addr);
                     if udp_tx.lock().await.send(msg).await.is_err() {
                         break;
                     }
-                    stats.record_rx(n as u64);
+                    stats.record_conn_rx(conn_id, n as u64);
                 }
             }
         }
@@ -798,9 +931,12 @@ async fn handle_udp_nat(
 
     let mut remote_buf = vec![0u8; 65535];
     let mut control_buf = [0u8; 16];
+    let mut last_fake_for_port: HashMap<u16, SocketAddr> = HashMap::new();
 
     loop {
         tokio::select! {
+            biased;
+            _ = kill_notify.notified() => break,
             _ = shutdown.changed() => {
                 if *shutdown.borrow_and_update() {
                     break;
@@ -819,9 +955,19 @@ async fn handle_udp_nat(
                 }) else {
                     break;
                 };
-                let framed = socks5::encode_udp_datagram(dst, &payload);
+                let framed = match config.fake_host(dst.ip()) {
+                    Some(Some(host)) => {
+                        last_fake_for_port.insert(dst.port(), dst);
+                        match socks5::encode_udp_datagram_domain(&host, dst.port(), &payload) {
+                            Ok(f) => f,
+                            Err(_) => continue,
+                        }
+                    }
+                    Some(None) => continue,
+                    None => socks5::encode_udp_datagram(dst, &payload),
+                };
                 socket.send(&framed).await?;
-                stats.record_tx(payload.len() as u64);
+                stats.record_conn_tx(conn_id, payload.len() as u64);
             }
             recv_res = socket.recv(&mut remote_buf) => {
                 let n = match recv_res {
@@ -830,11 +976,33 @@ async fn handle_udp_nat(
                     Err(error) if error.raw_os_error() == Some(10054) => continue,
                     Err(error) => return Err(error),
                 };
-                if let Ok((src_addr, payload)) = socks5::decode_udp_datagram(&remote_buf[..n]) {
+                if let Ok((src, payload)) = socks5::decode_udp_datagram_any(&remote_buf[..n]) {
+                    let src_addr = match src {
+                        socks5::UdpSource::Ip(addr) => {
+                            if let Some(fake) = last_fake_for_port.get(&addr.port()) {
+                                if !fakeip::is_fake_ip(addr.ip()) {
+                                    *fake
+                                } else {
+                                    addr
+                                }
+                            } else {
+                                addr
+                            }
+                        }
+                        socks5::UdpSource::Domain(host, port) => {
+                            if let Some(ip) = config.fake_ip.as_ref().and_then(|p| p.existing(&host)) {
+                                SocketAddr::new(IpAddr::V4(ip), port)
+                            } else if let Some(fake) = last_fake_for_port.get(&port) {
+                                *fake
+                            } else {
+                                continue;
+                            }
+                        }
+                    };
                     let msg: UdpMsg = (payload.to_vec(), src_addr, local_addr);
                     let mut sink = udp_tx.lock().await;
                     sink.send(msg).await?;
-                    stats.record_rx(payload.len() as u64);
+                    stats.record_conn_rx(conn_id, payload.len() as u64);
                 }
             }
         }
@@ -842,18 +1010,40 @@ async fn handle_udp_nat(
     Ok(())
 }
 
-async fn handle_dns_over_tcp(
-    query: Vec<u8>,
-    local_addr: SocketAddr,
-    remote_addr: SocketAddr,
-    udp_tx: Arc<Mutex<netstack_smoltcp::udp::WriteHalf>>,
-    config: Arc<ForwarderConfig>,
-    stats: Arc<ForwarderStats>,
-) -> io::Result<()> {
-    if query.is_empty() || query.len() > u16::MAX as usize {
-        return Ok(());
-    }
+/// Resolves a FakeIP hostname to a real IPv4 address for per-app direct-bypass sockets.
+async fn resolve_real_ipv4(host: &str, config: &ForwarderConfig) -> io::Result<Ipv4Addr> {
+    let query = fakeip::build_a_query(0x4e44, host)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid hostname"))?;
+    let resp = if let Some(proxy) = config.dns_proxy {
+        match query_dns_udp_proxy(proxy, &query).await {
+            Ok(r) => r,
+            Err(_) => query_dns_over_tcp(&query, config).await?,
+        }
+    } else {
+        query_dns_over_tcp(&query, config).await?
+    };
+    fakeip::first_a_record(&resp)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no A record for {host}")))
+}
 
+async fn query_dns_udp_proxy(proxy: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
+    let bind_addr = if proxy.is_ipv4() {
+        "127.0.0.1:0"
+    } else {
+        "[::1]:0"
+    };
+    let sock = TokioUdpSocket::bind(bind_addr).await?;
+    sock.connect(proxy).await?;
+    sock.send(query).await?;
+    let mut buf = vec![0u8; 4096];
+    let n = tokio::time::timeout(DNS_PROXY_TIMEOUT, sock.recv(&mut buf))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "local DNS proxy timed out"))??;
+    buf.truncate(n);
+    Ok(buf)
+}
+
+async fn query_dns_over_tcp(query: &[u8], config: &ForwarderConfig) -> io::Result<Vec<u8>> {
     let dns_target = SocketAddr::new(config.dns_server, DNS_PORT);
     let mut remote = tokio::time::timeout(
         DNS_TIMEOUT,
@@ -864,9 +1054,8 @@ async fn handle_dns_over_tcp(
 
     let mut framed = Vec::with_capacity(2 + query.len());
     framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
-    framed.extend_from_slice(&query);
+    framed.extend_from_slice(query);
     remote.write_all(&framed).await?;
-    stats.record_tx(query.len() as u64);
 
     let mut len_buf = [0u8; 2];
     tokio::time::timeout(DNS_TIMEOUT, remote.read_exact(&mut len_buf))
@@ -874,12 +1063,39 @@ async fn handle_dns_over_tcp(
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS-over-TCP reply timed out"))??;
     let resp_len = usize::from(u16::from_be_bytes(len_buf));
     if resp_len == 0 || resp_len > 65535 {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let mut resp = vec![0u8; resp_len];
     tokio::time::timeout(DNS_TIMEOUT, remote.read_exact(&mut resp))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS-over-TCP body timed out"))??;
+    Ok(resp)
+}
+
+async fn handle_dns_query(
+    query: Vec<u8>,
+    local_addr: SocketAddr,
+    remote_addr: SocketAddr,
+    udp_tx: Arc<Mutex<netstack_smoltcp::udp::WriteHalf>>,
+    config: Arc<ForwarderConfig>,
+    stats: Arc<ForwarderStats>,
+) -> io::Result<()> {
+    if query.is_empty() || query.len() > u16::MAX as usize {
+        return Ok(());
+    }
+    stats.record_tx(query.len() as u64);
+
+    let resp = if let Some(proxy) = config.dns_proxy {
+        match query_dns_udp_proxy(proxy, &query).await {
+            Ok(r) if !r.is_empty() => r,
+            _ => query_dns_over_tcp(&query, &config).await?,
+        }
+    } else {
+        query_dns_over_tcp(&query, &config).await?
+    };
+    if resp.is_empty() {
+        return Ok(());
+    }
 
     let mut sink = udp_tx.lock().await;
     sink.send((resp.clone(), remote_addr, local_addr)).await?;
