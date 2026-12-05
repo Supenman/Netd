@@ -11,8 +11,8 @@ use netd_profiles::{
     EngineKind, ExitProbeResult, NodeKind, NodeProfile, PingResult, ProfileStore, RenderOptions,
     RouteMode, RouteTestResult, RoutingPreferences, SpeedTestResult, WebDavConfig,
     default_store_path, default_webdav_config_path, fetch_subscription_with_meta, hidden_command,
-    measure_download_speed, parse_subscription_with_report, ping_all_nodes,
-    probe_exit_connectivity, render_node_configs_with_nodes, tcp_ping_ms, test_route_target,
+    parse_subscription_with_report, ping_all_nodes,
+    render_node_configs_with_nodes, tcp_ping_ms, test_route_target,
     webdav_download_json, webdav_upload_json,
 };
 use netd_protocol::{
@@ -1108,13 +1108,22 @@ pub fn update_geodata_sync() -> Result<String, String> {
     if pd_sidecars.is_dir() {
         let geoip_esc = stage.join("geoip.dat").to_string_lossy().replace('\'', "''");
         let geosite_esc = stage.join("geosite.dat").to_string_lossy().replace('\'', "''");
+        let ps1 = stage.join("sync-geo.ps1");
         let script = [
             "$ErrorActionPreference = 'Stop'",
             &format!("Copy-Item -LiteralPath '{geoip_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\geoip.dat' -Force"),
             &format!("Copy-Item -LiteralPath '{geosite_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\geosite.dat' -Force"),
         ]
         .join("\r\n");
-        let _ = run_elevated_ps_script(&script);
+        if fs::write(&ps1, script).is_ok() {
+            let ps1_esc = ps1.to_string_lossy().replace('\'', "''");
+            let elevate_cmd = format!(
+                "$p = Start-Process powershell.exe -Verb RunAs -PassThru -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','\"{ps1_esc}\"'; exit $p.ExitCode"
+            );
+            let _ = hidden_command("powershell.exe")
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &elevate_cmd])
+                .status();
+        }
     }
 
     let _ = fs::remove_dir_all(&stage);

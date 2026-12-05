@@ -113,6 +113,32 @@ jobs:
           if (-not $iscc) { $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
           & $iscc scripts\installer\netd.iss
 
+      - name: Optional Authenticode code signing
+        if: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 != '' }}
+        shell: pwsh
+        env:
+          SIGN_PFX_B64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          SIGN_PFX_PASS: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pfx = Join-Path $env:RUNNER_TEMP "netd-sign.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGN_PFX_B64))
+          try {
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+            if (-not $signtool) { throw "signtool.exe not found" }
+            $targets = @(
+              "target\x86_64-pc-windows-msvc\release\netd.exe",
+              "target\x86_64-pc-windows-msvc\release\netd-cli.exe",
+              "target\x86_64-pc-windows-msvc\release\netd-sysproxy.exe",
+              "apps\desktop\target\release\netd-desktop.exe"
+            ) + (Get-ChildItem "target\installer\Netd-Setup-*.exe").FullName
+            foreach ($f in $targets) {
+              & $signtool.FullName sign /fd SHA256 /f $pfx /p $env:SIGN_PFX_PASS /tr http://timestamp.digicert.com /td SHA256 $f
+            }
+          } finally {
+            Remove-Item $pfx -Force -ErrorAction SilentlyContinue
+          }
+
       - name: Package portable ZIP and SHA256SUMS
         shell: pwsh
         run: |

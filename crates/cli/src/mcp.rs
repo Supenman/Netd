@@ -292,10 +292,14 @@ async fn handle_message(msg: &Value) -> Option<Value> {
                                 json!({
                                     "id": n.id,
                                     "name": n.name,
+                                    "protocol": n.protocol_label(),
                                     "host": n.host,
                                     "port": n.port,
                                     "active": store.active_id.as_deref() == Some(n.id.as_str()),
                                     "latency_ms": store.routing.node_latencies.get(&n.id).copied(),
+                                    "is_udp": n.is_udp_protocol(),
+                                    "requires_singbox": n.kind.requires_singbox(),
+                                    "dialer_proxy_id": n.dialer_proxy_id,
                                 })
                             })
                             .collect();

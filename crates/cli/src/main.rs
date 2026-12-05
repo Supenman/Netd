@@ -12,6 +12,8 @@ Usage:
   netd-cli [--json] <start|stop|status|recover|diagnostics|connections|logs>
   netd-cli [--json] nodes
   netd-cli [--json] switch <node-id-or-name>
+  netd-cli [--json] chain <node-id-or-name> <relay-id-or-name|none>
+  netd-cli [--json] singbox-status
   netd-cli [--json] mode <rule|global|direct>
   netd-cli [--json] route <test <target> | groups | lock <group> | unlock <group> | shadows>
   netd-cli [--json] mcp-policy <deny|allow>
@@ -91,10 +93,14 @@ async fn main() -> ExitCode {
                     json!({
                         "id": n.id,
                         "name": n.name,
+                        "protocol": n.protocol_label(),
                         "host": n.host,
                         "port": n.port,
                         "active": active == Some(n.id.as_str()),
                         "latency_ms": lat,
+                        "is_udp": n.is_udp_protocol(),
+                        "requires_singbox": n.kind.requires_singbox(),
+                        "dialer_proxy_id": n.dialer_proxy_id,
                     })
                 })
                 .collect();
@@ -106,9 +112,14 @@ async fn main() -> ExitCode {
                         .as_u64()
                         .map(|m| format!("{m}ms"))
                         .unwrap_or_else(|| "-".to_owned());
+                    let chain = n["dialer_proxy_id"]
+                        .as_str()
+                        .map(|c| format!(" [via:{c}]"))
+                        .unwrap_or_default();
                     format!(
-                        "{mark} {} ({}) {}:{} [{}]",
+                        "{mark} {} [{}] ({}) {}:{} [{}]{chain}",
                         n["name"].as_str().unwrap_or(""),
+                        n["protocol"].as_str().unwrap_or(""),
                         n["id"].as_str().unwrap_or(""),
                         n["host"].as_str().unwrap_or(""),
                         n["port"].as_u64().unwrap_or(0),
@@ -121,6 +132,68 @@ async fn main() -> ExitCode {
                 json_mode,
                 &json!({ "active_id": store.active_id, "nodes": list }),
                 if human.is_empty() { "(no nodes imported)" } else { &human },
+            );
+        }
+        ["chain", node_ref, relay_ref] => {
+            let Ok((path, mut store)) = ops::load_store() else {
+                return print_err(json_mode, "failed to load profile store");
+            };
+            let Some(node_idx) = store
+                .nodes
+                .iter()
+                .position(|n| n.id == *node_ref || n.name.eq_ignore_ascii_case(node_ref))
+            else {
+                return print_err(json_mode, &format!("node not found: {node_ref}"));
+            };
+            let new_relay = if relay_ref.eq_ignore_ascii_case("none") || relay_ref.is_empty() {
+                None
+            } else {
+                let Some(relay) = store
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == *relay_ref || n.name.eq_ignore_ascii_case(relay_ref))
+                else {
+                    return print_err(json_mode, &format!("relay node not found: {relay_ref}"));
+                };
+                if relay.id == store.nodes[node_idx].id {
+                    return print_err(json_mode, "a node cannot chain to itself");
+                }
+                Some(relay.id.clone())
+            };
+            store.nodes[node_idx].dialer_proxy_id = new_relay.clone();
+            let node_name = store.nodes[node_idx].name.clone();
+            let node_id = store.nodes[node_idx].id.clone();
+            if let Err(e) = store.save(&path) {
+                return print_err(json_mode, &format!("failed to save profile store: {e}"));
+            }
+            return print_out(
+                json_mode,
+                &json!({ "node_id": node_id, "node_name": node_name, "dialer_proxy_id": new_relay }),
+                &match new_relay {
+                    Some(ref r) => format!("chained `{node_name}` via `{r}`"),
+                    None => format!("cleared relay chain on `{node_name}`"),
+                },
+            );
+        }
+        ["singbox-status"] => {
+            let user_exe = std::env::var_os("LOCALAPPDATA")
+                .map(|d| std::path::PathBuf::from(d).join("Netd").join("sidecars").join("sing-box.exe"))
+                .is_some_and(|p| p.is_file());
+            let svc_exe = std::path::Path::new(r"C:\ProgramData\Netd\sidecars\sing-box.exe").is_file();
+            let svc_manifest = std::path::Path::new(r"C:\ProgramData\Netd\sidecars\sing-box.manifest.json").is_file();
+            let tun_ready = svc_exe && svc_manifest;
+            let human = format!(
+                "sing-box extension core: sysproxy={}, tun={} (install via: scripts\\service\\setup-singbox.ps1)",
+                if user_exe || svc_exe { "ready" } else { "not-installed" },
+                if tun_ready { "ready" } else { "not-installed" }
+            );
+            return print_out(
+                json_mode,
+                &json!({
+                    "sysproxy_ready": user_exe || svc_exe,
+                    "tun_ready": tun_ready,
+                }),
+                &human,
             );
         }
         ["switch", target] => {

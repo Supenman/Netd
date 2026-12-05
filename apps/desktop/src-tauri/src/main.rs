@@ -582,7 +582,7 @@ fn main() {
                         pb.cmp(&pa)
                     });
                     for n in ordered.into_iter().take(8) {
-                        let is_active = store.active_node_id.as_deref() == Some(n.id.as_str());
+                        let is_active = store.active_id.as_deref() == Some(n.id.as_str());
                         let label = if is_active {
                             format!("● {} [{}]", n.name, n.protocol_label())
                         } else {
