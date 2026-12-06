@@ -8,12 +8,13 @@ use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 use netd_profiles::{
-    EngineKind, ExitProbeResult, GroupAction, NodeKind, NodeProfile, PingResult, ProfileStore,
+    ClashProxyGroup, EngineKind, ExitProbeResult, GroupAction, NodeKind, NodeProfile, PingResult,
+    ProfileStore, RouteGroup, SubscriptionTraffic,
     RenderOptions, RouteMode, RouteTestResult, RoutingPreferences, SpeedTestResult, WebDavConfig,
     default_store_path, default_webdav_config_path, extract_clash_route_groups,
-    fetch_subscription_with_meta, hidden_command, parse_subscription_with_report, ping_all_nodes,
+    fetch_subscription_with_meta, hidden_command, inspect_clash_routes, parse_subscription_with_report, ping_all_nodes,
     render_node_configs_with_nodes, tcp_ping_ms, test_route_target, webdav_download_json,
-    webdav_upload_json,
+    validate_route_groups, webdav_upload_json,
 };
 use netd_protocol::{
     Command, ConnectionEntry, Diagnostics, LogEntry, PIPE_PATH, Phase, Request, Response, request,
@@ -310,41 +311,57 @@ pub async fn netd_recover() -> Result<Phase, String> {
     }
 }
 
-fn enrich_connection_rules(conns: &mut [ConnectionEntry]) {
-    let Ok(store) = load_profiles() else {
-        return;
-    };
-    for c in conns.iter_mut() {
-        if c.rule.is_some() {
-            continue;
-        }
-        if c.route.as_deref() == Some("direct-app") {
-            c.rule = Some("应用直连绕过".to_owned());
-            continue;
-        }
-        let target = c
-            .host
-            .as_deref()
-            .filter(|h| !h.is_empty())
-            .unwrap_or_else(|| c.destination.rsplit_once(':').map_or(c.destination.as_str(), |(h, _)| h));
-        let res = test_route_target(target, &store.routing, &store.nodes, store.active_id.as_deref());
-        c.rule = Some(res.matched_rule);
-    }
+#[derive(serde::Serialize)]
+pub struct DesktopConnection {
+    #[serde(flatten)]
+    connection: ConnectionEntry,
+    estimated_rule: Option<String>,
+    outbound: Option<String>,
 }
 
-pub async fn fetch_connections() -> Result<Vec<ConnectionEntry>, String> {
-    let mut conns = match send_command(Command::Connections).await {
+fn estimated_connection_rule(connection: &ConnectionEntry, store: &ProfileStore) -> Option<String> {
+    if connection.rule.is_some()
+        || connection.route.as_deref().is_some_and(|route| route == "direct-app" || route.starts_with("app-group:"))
+    {
+        return None;
+    }
+    let destination = &connection.destination;
+    let host = connection.host.as_deref().filter(|host| !host.is_empty());
+    let target = if let Some(host) = host {
+        if let Some(port) = destination.rsplit_once(':').and_then(|(_, port)| port.parse::<u16>().ok())
+            .filter(|_| destination.parse::<std::net::IpAddr>().is_err())
+        {
+            format!("{host}:{port}")
+        } else {
+            host.to_owned()
+        }
+    } else {
+        if matches!(destination.split(':').next(), Some("" | "?")) && !destination.starts_with("::") {
+            return None;
+        }
+        destination.clone()
+    };
+    Some(test_route_target(&target, &store.routing, &store.nodes, store.active_id.as_deref()).matched_rule)
+}
+
+pub async fn fetch_connections() -> Result<Vec<DesktopConnection>, String> {
+    let mut connections = match send_command(Command::Connections).await {
         Ok(Response::Connections { connections }) => connections,
         Ok(Response::Error { message }) if !is_local_core_running() => return Err(message),
         _ => Vec::new(),
     };
-    if conns.is_empty() && is_local_core_running() {
-        conns = tokio::task::spawn_blocking(local_core_connections)
+    let use_local_core = connections.is_empty() && is_local_core_running();
+    if use_local_core {
+        connections = tokio::task::spawn_blocking(local_core_connections)
             .await
             .unwrap_or_default();
     }
-    enrich_connection_rules(&mut conns);
-    Ok(conns)
+    let store = load_profiles().ok();
+    Ok(connections.into_iter().map(|connection| {
+        let outbound = if use_local_core { connection.route.clone() } else { None };
+        let estimated_rule = store.as_ref().and_then(|store| estimated_connection_rule(&connection, store));
+        DesktopConnection { connection, estimated_rule, outbound }
+    }).collect())
 }
 
 pub async fn kill_connections(id: Option<u64>) -> Result<usize, String> {
@@ -377,6 +394,7 @@ pub fn load_profiles() -> Result<ProfileStore, String> {
 }
 
 pub fn save_routing_prefs(prefs: RoutingPreferences) -> Result<ProfileStore, String> {
+    validate_route_groups(&prefs.route_groups).map_err(|e| e.to_string())?;
     let path = default_store_path().map_err(|e| format!("解析配置路径失败: {e}"))?;
     let mut store = ProfileStore::load(&path).map_err(|e| format!("加载配置失败: {e}"))?;
     store.routing = prefs;
@@ -385,6 +403,7 @@ pub fn save_routing_prefs(prefs: RoutingPreferences) -> Result<ProfileStore, Str
 }
 
 pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<ProfileStore, String> {
+    validate_route_groups(&routing.route_groups).map_err(|e| e.to_string())?;
     let path = default_store_path().map_err(|e| format!("解析配置路径失败: {e}"))?;
     let mut store = ProfileStore::load(&path).map_err(|e| format!("加载配置失败: {e}"))?;
     let node = store
@@ -395,7 +414,6 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
         .ok_or_else(|| "未找到目标节点".to_owned())?;
     store.active_id = Some(id);
     store.routing = routing.clone();
-    store.save(&path).map_err(|e| format!("保存配置失败: {e}"))?;
 
     let opts = RenderOptions {
         dns_server: routing.dns_server.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "1.1.1.1".to_owned()),
@@ -427,6 +445,17 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
     };
     let rendered = render_node_configs_with_nodes(&node, &store.nodes, &opts)
         .map_err(|e| format!("渲染节点配置失败: {e}"))?;
+    let tun_preferred = store.routing.takeover_mode == "tun";
+    if tun_preferred && rendered.engine == EngineKind::SingBox {
+        let sb_manifest = PathBuf::from(r"C:\ProgramData\Netd\sidecars\sing-box.manifest.json");
+        if !sb_manifest.is_file() {
+            return Err(
+                "当前节点（或路由组/链式代理）需要 sing-box 扩展核心；请前往「设置 → 服务与环境」点击「安装扩展核心 (sing-box)」"
+                    .to_owned(),
+            );
+        }
+    }
+    store.save(&path).map_err(|e| format!("保存配置失败: {e}"))?;
     if let Some(dir) = path.parent() {
         let _ = fs::write(dir.join("netd.draft.toml"), &rendered.netd_toml);
         if let Some(ref xray_json) = rendered.xray_json {
@@ -438,16 +467,6 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
         tokio::task::spawn_blocking(move || start_local_core_for_store(&store_clone))
             .await
             .map_err(|e| e.to_string())??;
-    }
-    let tun_preferred = store.routing.takeover_mode == "tun";
-    if tun_preferred && rendered.engine == EngineKind::SingBox {
-        let sb_manifest = PathBuf::from(r"C:\ProgramData\Netd\sidecars\sing-box.manifest.json");
-        if !sb_manifest.is_file() {
-            return Err(
-                "当前节点（或路由组/链式代理）需要 sing-box 扩展核心；请前往「设置 → 服务与环境」点击「安装扩展核心 (sing-box)」"
-                    .to_owned(),
-            );
-        }
     }
     match send_command(Command::ApplyConfig {
         netd_toml: rendered.netd_toml,
@@ -482,11 +501,10 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
 }
 
 pub async fn apply_routing_now(routing: RoutingPreferences) -> Result<ProfileStore, String> {
-    let store = save_routing_prefs(routing.clone())?;
-    if let Some(active_id) = store.active_id.clone() {
+    if let Some(active_id) = load_profiles()?.active_id {
         return switch_node_now(active_id, routing).await;
     }
-    Ok(store)
+    save_routing_prefs(routing)
 }
 
 pub fn test_route_sync(target: String) -> Result<RouteTestResult, String> {
@@ -1243,6 +1261,32 @@ fn http_loopback_request(addr: &str, method: &str, path: &str) -> Option<String>
     Some(body.to_owned())
 }
 
+fn xray_logged_outbound(accepted: &str) -> Option<&str> {
+    let (_, tags) = accepted.split_once(" [")?;
+    let (tags, _) = tags.split_once(']')?;
+    let outbound = tags
+        .split_once(" ==> ")
+        .or_else(|| tags.split_once(" -> "))
+        .or_else(|| tags.split_once(" >> "))
+        .map_or(tags, |(_, outbound)| outbound)
+        .trim();
+    (!outbound.is_empty()).then_some(outbound)
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use super::xray_logged_outbound;
+
+    #[test]
+    fn reads_xray_outbound_without_fabricating_a_default() {
+        for tags in ["[in ==> exit]", "[in -> exit]", "[in >> exit]", "[exit]"] {
+            let line = format!("tcp:[2001:db8::1]:443 {tags} email:example");
+            assert_eq!(xray_logged_outbound(&line), Some("exit"));
+        }
+        assert_eq!(xray_logged_outbound("tcp:example.test:443"), None);
+    }
+}
+
 fn parse_xray_access_log_connections(path: &std::path::Path) -> Vec<ConnectionEntry> {
     let Ok(bytes) = fs::read(path) else {
         return Vec::new();
@@ -1272,12 +1316,7 @@ fn parse_xray_access_log_connections(path: &std::path::Path) -> Vec<ConnectionEn
             .rsplit_once(':')
             .map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']'))
             .unwrap_or(addr_part);
-        let route = after_acc
-            .rsplit_once("->")
-            .and_then(|(_, rhs)| rhs.split(']').next())
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .or_else(|| Some("proxy".to_owned()));
+        let route = xray_logged_outbound(after_acc).map(str::to_owned);
         let host = if host_only.parse::<std::net::IpAddr>().is_err() && !host_only.is_empty() {
             Some(host_only.to_owned())
         } else {
@@ -1344,6 +1383,8 @@ fn fetch_clash_api_connections(addr: &str) -> Vec<ConnectionEntry> {
         };
         let destination = if dst_port.is_empty() {
             dest_host.to_owned()
+        } else if dest_host.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{dest_host}]:{dst_port}")
         } else {
             format!("{dest_host}:{dst_port}")
         };
@@ -1352,6 +1393,7 @@ fn fetch_clash_api_connections(addr: &str) -> Vec<ConnectionEntry> {
             .and_then(serde_json::Value::as_array)
             .and_then(|a| a.first())
             .and_then(serde_json::Value::as_str)
+            .filter(|tag| !tag.is_empty())
             .map(str::to_owned);
         let rule = item
             .get("rule")
@@ -1640,6 +1682,7 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         proxy_ips: routing.proxy_ips.clone(),
         bypass_apps: routing.bypass_apps.clone(),
         bypass_cidrs: routing.bypass_cidrs.clone(),
+        enable_app_routes: false,
         route_groups: routing.route_groups.clone(),
         node_latencies: routing.node_latencies.clone(),
         xray_access_log: Some(access_log_path.to_string_lossy().into_owned()),
@@ -1844,12 +1887,16 @@ pub async fn apply_takeover_mode(mode: &str) -> Result<String, String> {
         "tun" => {
             stop_local_core();
             let _ = tokio::task::spawn_blocking(sysproxy_disable).await;
-            if let Some(ref active_id) = store.active_id {
-                let _ = switch_node_now(active_id.clone(), store.routing.clone()).await;
-            }
-            netd_start().await?;
             store.routing.takeover_mode = "tun".to_owned();
-            let _ = save_routing_prefs(store.routing);
+            if let Some(active_id) = store.active_id {
+                switch_node_now(active_id, store.routing).await?;
+                if !fetch_diagnostics().await.is_ok_and(|d| d.phase == Phase::Active) {
+                    netd_start().await?;
+                }
+            } else {
+                netd_start().await?;
+                save_routing_prefs(store.routing)?;
+            }
             Ok("已开启 TUN 虚拟网卡全系统接管".to_owned())
         }
         other => Err(format!("未知接管模式: {other}")),
@@ -2457,13 +2504,14 @@ fn upsert_nodes_into(store: &mut ProfileStore, nodes: Vec<NodeProfile>) {
     }
 }
 
-fn merge_clash_route_groups(store: &mut ProfileStore, raw_text: &str) -> usize {
-    let groups = extract_clash_route_groups(raw_text, &store.nodes);
+fn merge_clash_route_groups(store: &mut ProfileStore, groups: Vec<RouteGroup>) -> usize {
     let count = groups.len();
     for g in groups {
         if let Some(existing) = store.routing.route_groups.iter_mut().find(|x| x.id == g.id) {
             existing.domains = g.domains;
             existing.ips = g.ips;
+            existing.apps = g.apps;
+            existing.ports = g.ports;
             existing.name = g.name;
         } else {
             store.routing.route_groups.push(g);
@@ -2480,45 +2528,147 @@ pub struct ImportOutcome {
     pub skipped_protocols: Vec<String>,
 }
 
-pub fn import_text_report(text: String) -> Result<ImportOutcome, String> {
-    let (nodes, skipped) = parse_subscription_with_report(&text).map_err(|e| e.to_string())?;
-    let imported_count = nodes.len();
-    let path = default_store_path().map_err(|e| e.to_string())?;
-    let mut store = ProfileStore::load(&path).unwrap_or_default();
-    upsert_nodes_into(&mut store, nodes);
-    let imported_groups = merge_clash_route_groups(&mut store, &text);
-    store.save(&path).map_err(|e| e.to_string())?;
-    Ok(ImportOutcome {
-        store,
-        imported_count,
-        imported_groups,
-        skipped_protocols: skipped,
-    })
+struct PreparedImport {
+    text: String,
+    nodes: Vec<NodeProfile>,
+    skipped_protocols: Vec<String>,
+    subscription: Option<(String, Option<SubscriptionTraffic>)>,
 }
 
-pub fn import_url_report(url: String) -> Result<ImportOutcome, String> {
-    let fetched = fetch_subscription_with_meta(&url).map_err(|e| e.to_string())?;
-    let (mut nodes, skipped) =
-        parse_subscription_with_report(&fetched.body).map_err(|e| e.to_string())?;
-    let imported_count = nodes.len();
-    let path = default_store_path().map_err(|e| e.to_string())?;
-    let mut store = ProfileStore::load(&path).unwrap_or_default();
-    let sub = store
-        .upsert_subscription_meta("", &url, fetched.traffic)
-        .map_err(|e| e.to_string())?;
-    for n in &mut nodes {
-        n.source_id = Some(sub.id.clone());
+#[derive(PartialEq, serde::Serialize)]
+struct ImportRoutes {
+    source_groups: Vec<ClashProxyGroup>,
+    groups: Vec<ImportRoute>,
+    skipped_rules: Vec<String>,
+    has_rule_providers: bool,
+}
+
+#[derive(PartialEq, serde::Serialize)]
+struct ImportRoute {
+    group: RouteGroup,
+    existing: Option<RouteGroup>,
+    exit: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+pub struct ImportPreview {
+    ticket: u32,
+    node_count: usize,
+    skipped_protocols: Vec<String>,
+    routes: Option<ImportRoutes>,
+}
+
+static PENDING_IMPORT: Mutex<Option<(ImportPreview, PreparedImport)>> = Mutex::new(None);
+static IMPORT_TICKET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+impl PreparedImport {
+    fn add_nodes(&self, store: &mut ProfileStore, include_routes: Option<bool>) -> Result<(), String> {
+        let mut nodes = self.nodes.clone();
+        if let Some((url, traffic)) = &self.subscription {
+            let sub = store
+                .upsert_subscription_meta("", url, traffic.clone())
+                .map_err(|e| e.to_string())?;
+            if let Some(setting) = include_routes {
+                if let Some(saved) = store.subscriptions.iter_mut().find(|s| s.id == sub.id) {
+                    saved.import_route_groups = setting;
+                }
+            }
+            for node in &mut nodes {
+                node.source_id = Some(sub.id.clone());
+            }
+            store.nodes.retain(|n| n.source_id.as_deref() != Some(sub.id.as_str()));
+        }
+        upsert_nodes_into(store, nodes);
+        if store.active_id.as_ref().is_some_and(|id| !store.nodes.iter().any(|n| &n.id == id)) {
+            store.active_id = store.nodes.first().map(|node| node.id.clone());
+        }
+        Ok(())
     }
-    store.nodes.retain(|n| n.source_id.as_deref() != Some(sub.id.as_str()));
-    upsert_nodes_into(&mut store, nodes);
-    let imported_groups = merge_clash_route_groups(&mut store, &fetched.body);
+
+    fn routes(&self, store: &ProfileStore) -> Option<ImportRoutes> {
+        let report = inspect_clash_routes(&self.text, &store.nodes);
+        if report.source_groups.is_empty() && report.skipped_rules.is_empty()
+            && !report.has_rule_providers
+        {
+            return None;
+        }
+        let groups = report.groups.into_iter().map(|group| {
+            let existing = store.routing.route_groups.iter().find(|g| g.id == group.id).cloned();
+            let effective = existing.as_ref().unwrap_or(&group);
+            let exit = match &effective.action {
+                GroupAction::Node(id) => store.nodes.iter().find(|n| &n.id == id).map(|n| n.name.clone()),
+                _ => None,
+            };
+            ImportRoute { group, existing, exit }
+        }).collect();
+        Some(ImportRoutes {
+            source_groups: report.source_groups,
+            groups,
+            skipped_rules: report.skipped_rules,
+            has_rule_providers: report.has_rule_providers,
+        })
+    }
+}
+
+pub fn prepare_import(input: String, is_url: bool) -> Result<serde_json::Value, String> {
+    let (body, subscription) = if is_url {
+        let fetched = fetch_subscription_with_meta(&input).map_err(|e| e.to_string())?;
+        (fetched.body, Some((input, fetched.traffic)))
+    } else {
+        (input, None)
+    };
+    let (nodes, skipped_protocols) = parse_subscription_with_report(&body).map_err(|e| e.to_string())?;
+    let prepared = PreparedImport {
+        text: body,
+        nodes,
+        skipped_protocols,
+        subscription,
+    };
+    let path = default_store_path().map_err(|e| e.to_string())?;
+    let mut store = ProfileStore::load(&path).map_err(|e| e.to_string())?;
+    prepared.add_nodes(&mut store, None)?;
+    let ticket = IMPORT_TICKET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let preview = ImportPreview {
+        ticket,
+        node_count: prepared.nodes.len(),
+        skipped_protocols: prepared.skipped_protocols.clone(),
+        routes: prepared.routes(&store),
+    };
+    let response = serde_json::to_value(&preview).map_err(|e| e.to_string())?;
+    *PENDING_IMPORT.lock().map_err(|e| e.to_string())? = Some((preview, prepared));
+    Ok(response)
+}
+
+pub fn finish_import(ticket: u32, include_routes: Option<bool>) -> Result<Option<ImportOutcome>, String> {
+    let mut pending = PENDING_IMPORT.lock().map_err(|e| e.to_string())?;
+    let (preview, prepared) = pending.as_ref().filter(|(preview, _)| preview.ticket == ticket)
+        .ok_or_else(|| "导入预览已失效，请重新导入".to_owned())?;
+    let Some(include_routes) = include_routes else {
+        *pending = None;
+        return Ok(None);
+    };
+    let path = default_store_path().map_err(|e| e.to_string())?;
+    let mut store = ProfileStore::load(&path).map_err(|e| e.to_string())?;
+    prepared.add_nodes(&mut store, Some(include_routes))?;
+    let imported_groups = if include_routes {
+        let routes = prepared.routes(&store);
+        if routes != preview.routes {
+            return Err("预览后相关配置已更改，请重新预览".to_owned());
+        }
+        let groups = routes.map(|r| r.groups.into_iter().map(|r| r.group).collect()).unwrap_or_default();
+        merge_clash_route_groups(&mut store, groups)
+    } else {
+        0
+    };
     store.save(&path).map_err(|e| e.to_string())?;
-    Ok(ImportOutcome {
+    let outcome = ImportOutcome {
         store,
-        imported_count,
+        imported_count: prepared.nodes.len(),
         imported_groups,
-        skipped_protocols: skipped,
-    })
+        skipped_protocols: prepared.skipped_protocols.clone(),
+    };
+    *pending = None;
+    Ok(Some(outcome))
 }
 
 pub fn update_subscription(id: String, name: String, url: String) -> Result<ProfileStore, String> {
@@ -2548,7 +2698,12 @@ pub fn refresh_one_subscription(id: String) -> Result<ImportOutcome, String> {
     }
     store.nodes.retain(|n| n.source_id.as_deref() != Some(sub.id.as_str()));
     upsert_nodes_into(&mut store, nodes);
-    let imported_groups = merge_clash_route_groups(&mut store, &fetched.body);
+    let imported_groups = if sub.import_route_groups {
+        let groups = extract_clash_route_groups(&fetched.body, &store.nodes);
+        merge_clash_route_groups(&mut store, groups)
+    } else {
+        0
+    };
     store.save(&path).map_err(|e| e.to_string())?;
     Ok(ImportOutcome {
         store,

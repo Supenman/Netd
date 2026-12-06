@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.5.1-rc.1 (2026-12-06)
+
+- Preview Clash imports before saving. Choose nodes only or include convertible rules and see changes to group exits, replaced rules, and skipped entries.
+- Route TUN connections by executable name or path and route by destination port or port range in TUN, System Proxy, and Local Port modes.
+- Show reported rules and outbound tags separately from routing estimates in the Connections view.
+- Run soak and Phase 3 validation from the unified acceptance script, and exit with an error when checks fail.
+
+Windows 11 hardware validation is pending. See the acceptance instructions in `README.md`.
+
 ## v1.3.0 (2026-12-04)
 
 - **Purpose-based Route Groups & Per-Group Exit Lock**: Added multi-outbound Xray rendering for purpose-based route groups (`AI 服务`, `流媒体`, `开发与云`, `社交与通讯`, plus custom groups), automatic `extra_bypass_ips` for secondary nodes, and fail-closed per-group **Exit Lock** (preserved even in Direct mode; routes to `block` if the assigned node is unavailable).

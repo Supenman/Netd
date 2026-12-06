@@ -25,12 +25,36 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SESSIONS: usize = 1024;
 const DNS_PORT: u16 = 53;
 
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppRoute {
+    pub port: u16,
+    pub name: String,
+    pub apps: Vec<String>,
+}
+
+impl AppRoute {
+    fn matches(&self, process: &netd_netctl::ProcessInfo) -> bool {
+        let path = process.path.replace('/', "\\").to_lowercase();
+        let name = process.name.to_lowercase();
+        self.apps.iter().any(|app| {
+            let selector = app.trim().replace('/', "\\").to_lowercase();
+            if selector.contains('\\') {
+                selector == path
+            } else {
+                selector == name
+            }
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct ForwarderConfig {
     pub upstream: SocketAddr,
     pub dns_server: IpAddr,
     pub credentials: Option<(String, String)>,
     pub bypass_apps: Vec<String>,
+    pub app_routes: Vec<AppRoute>,
     pub underlay_if_index: Option<u32>,
     /// Loopback DNS inbound exposed by the sidecar core (split DNS / DoH / cache).
     /// `A`/`AAAA` queries go here first; others (and failures) use DNS-over-TCP via SOCKS5.
@@ -52,6 +76,14 @@ impl ForwarderConfig {
             let e = entry.trim().replace('/', "\\");
             !e.is_empty() && e.eq_ignore_ascii_case(&norm)
         })
+    }
+
+    fn proxy_for(&self, owner: Option<&netd_netctl::ProcessInfo>) -> (SocketAddr, Option<(&str, &str)>, Option<&AppRoute>) {
+        if let Some(route) = owner.and_then(|owner| self.app_routes.iter().find(|route| route.matches(owner))) {
+            (SocketAddr::from((Ipv4Addr::LOCALHOST, route.port)), None, Some(route))
+        } else {
+            (self.upstream, self.auth(), None)
+        }
     }
 
     /// `Some(Some(host))` for a mapped FakeIP, `Some(None)` for a stale FakeIP
@@ -464,8 +496,11 @@ async fn handle_tcp(
         .as_ref()
         .is_some_and(|p| config.is_bypass_app(&p.path))
         && live_if_idx != 0;
+    let (upstream, auth, app_route) = config.proxy_for(owner.as_ref());
     let route_label = if bypass_direct {
         Some("direct-app".to_owned())
+    } else if let Some(route) = app_route {
+        Some(format!("app-group:{}", route.name))
     } else if fake_domain.is_some() {
         Some("fakeip".to_owned())
     } else {
@@ -499,14 +534,14 @@ async fn handle_tcp(
     } else if let Some(host) = fake_domain.as_deref() {
         tokio::time::timeout(
             CONNECT_TIMEOUT,
-            socks5::connect_domain(config.upstream, config.auth(), host, target.port()),
+            socks5::connect_domain(upstream, auth, host, target.port()),
         )
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 FakeIP TCP connect timed out"))??
     } else {
         tokio::time::timeout(
             CONNECT_TIMEOUT,
-            socks5::connect(config.upstream, config.auth(), target),
+            socks5::connect(upstream, auth, target),
         )
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 TCP connect timed out"))??
@@ -837,8 +872,11 @@ async fn handle_udp_nat(
         .as_ref()
         .is_some_and(|p| config.is_bypass_app(&p.path))
         && live_if_idx != 0;
+    let (upstream, auth, app_route) = config.proxy_for(owner.as_ref());
     let route_label = if bypass_direct {
         Some("direct-app".to_owned())
+    } else if let Some(route) = app_route {
+        Some(format!("app-group:{}", route.name))
     } else if first_fake_host.is_some() {
         Some("fakeip".to_owned())
     } else {
@@ -916,7 +954,7 @@ async fn handle_udp_nat(
 
     let (mut control, relay) = tokio::time::timeout(
         CONNECT_TIMEOUT,
-        socks5::udp_associate(config.upstream, config.auth()),
+        socks5::udp_associate(upstream, auth),
     )
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 UDP associate timed out"))??;
@@ -1106,6 +1144,46 @@ async fn handle_dns_query(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_route_selects_first_matching_executable_and_preserves_default_auth() {
+        let config = ForwarderConfig {
+            upstream: "192.0.2.1:1080".parse().unwrap(),
+            dns_server: "192.0.2.53".parse().unwrap(),
+            credentials: Some(("default".to_owned(), "secret".to_owned())),
+            bypass_apps: Vec::new(),
+            app_routes: vec![
+                AppRoute {
+                    port: 11000,
+                    name: "Exact path".to_owned(),
+                    apps: vec![r"C:\Tools\GIT.EXE".to_owned()],
+                },
+                AppRoute {
+                    port: 11001,
+                    name: "Filename".to_owned(),
+                    apps: vec!["git.exe".to_owned()],
+                },
+            ],
+            underlay_if_index: None,
+            dns_proxy: None,
+            fake_ip: None,
+        };
+        let mut process = netd_netctl::ProcessInfo {
+            pid: 1,
+            path: "c:/tools/git.exe".to_owned(),
+            name: "git.exe".to_owned(),
+        };
+        let (upstream, auth, route) = config.proxy_for(Some(&process));
+        assert_eq!(upstream, "127.0.0.1:11000".parse().unwrap());
+        assert_eq!(route.unwrap().name, "Exact path");
+        assert_eq!(auth, None);
+
+        process.path = "c:/other/git.exe".to_owned();
+        assert_eq!(config.proxy_for(Some(&process)).0.port(), 11001);
+        process.name = "other-git.exe".to_owned();
+        assert_eq!(config.proxy_for(Some(&process)).0, config.upstream);
+        assert_eq!(config.proxy_for(None).1, Some(("default", "secret")));
+    }
 
     #[tokio::test]
     async fn bidirectional_pump_records_live_tx_and_rx_across_half_close() {

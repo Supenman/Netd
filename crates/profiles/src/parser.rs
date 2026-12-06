@@ -2213,6 +2213,41 @@ proxies:
     }
 
     #[test]
+    fn inspects_partial_clash_route_conversion() {
+        let yaml = "
+proxy-groups:
+  - {name: AI, type: fallback, proxies: [HK]}
+  - {name: Unused, type: select, proxies: [HK]}
+rules:
+- DOMAIN,example.test,AI
+- IP-CIDR,192.0.2.0/24,AI,no-resolve
+- PROCESS-NAME,git.exe,AI
+- DST-PORT,8000-8100,AI
+- RULE-SET,external,AI
+- DOMAIN,lan.test,DIRECT
+- MATCH,AI
+rule-providers:
+  external: {}
+";
+        let report = inspect_clash_routes(yaml, &[]);
+        assert_eq!(report.source_groups.len(), 2);
+        assert_eq!(report.groups.len(), 1);
+        let group = &report.groups[0];
+        assert_eq!(group.action, crate::GroupAction::AutoFastest);
+        assert_eq!(group.domains, ["full:example.test"]);
+        assert_eq!(group.ips, ["192.0.2.0/24"]);
+        assert_eq!(group.apps, ["git.exe"]);
+        assert_eq!(group.ports, ["8000-8100"]);
+        assert_eq!(report.skipped_rules, [
+            "忽略规则选项：IP-CIDR,192.0.2.0/24,AI,no-resolve",
+            "RULE-SET,external,AI",
+            "DOMAIN,lan.test,DIRECT",
+            "MATCH,AI",
+        ]);
+        assert!(report.has_rule_providers);
+    }
+
+    #[test]
     fn extracts_clash_rules_section_preserving_direct_reject_and_proxy_rules() {
         let yaml = "\
 proxies:
@@ -2507,19 +2542,38 @@ fn parse_inline_clash_group(raw: &str) -> Option<ClashProxyGroup> {
 /// purpose-based [`crate::RouteGroup`]s, mapping `url-test`/`fallback`/`load-balance`
 /// to `GroupAction::AutoFastest` and matching node names to `GroupAction::Node`.
 pub fn extract_clash_route_groups(text: &str, nodes: &[NodeProfile]) -> Vec<crate::RouteGroup> {
+    inspect_clash_routes(text, nodes).groups
+}
+
+pub struct ClashRouteImport {
+    pub source_groups: Vec<ClashProxyGroup>,
+    pub groups: Vec<crate::RouteGroup>,
+    pub skipped_rules: Vec<String>,
+    pub has_rule_providers: bool,
+}
+
+/// Returns the converted rules and the original entries that cannot be converted.
+pub fn inspect_clash_routes(text: &str, nodes: &[NodeProfile]) -> ClashRouteImport {
     let proxy_groups = extract_clash_proxy_groups(text);
-    if proxy_groups.is_empty() {
-        return Vec::new();
-    }
+    let group_names: std::collections::HashSet<String> =
+        proxy_groups.iter().map(|g| g.name.to_ascii_lowercase()).collect();
+    let mut skipped_rules = Vec::new();
+    let mut has_rule_providers = false;
     let auto_group_names: std::collections::HashSet<String> = proxy_groups
         .iter()
         .filter(|g| matches!(g.group_type.as_str(), "url-test" | "fallback" | "load-balance"))
         .map(|g| g.name.to_ascii_lowercase())
         .collect();
 
-    // Collect rules grouped by their exact Clash target group name.
-    let mut group_domains: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
-    let mut group_ips: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    #[derive(Default)]
+    struct Selectors {
+        domains: Vec<String>,
+        ips: Vec<String>,
+        apps: Vec<String>,
+        ports: Vec<String>,
+    }
+
+    let mut groups = std::collections::HashMap::<String, Selectors>::new();
     let mut in_rules = false;
     for raw_line in text.trim_start_matches('\u{feff}').lines() {
         let trimmed = raw_line.trim();
@@ -2527,8 +2581,16 @@ pub fn extract_clash_route_groups(text: &str, nodes: &[NodeProfile]) -> Vec<crat
             continue;
         }
         let indent = raw_line.len() - raw_line.trim_start().len();
-        if indent == 0 {
-            in_rules = trimmed == "rules:" || trimmed.starts_with("rules:#") || trimmed.starts_with("rules: ");
+        if indent == 0 && !(in_rules && trimmed.starts_with("- ")) {
+            has_rule_providers |= trimmed.starts_with("rule-providers:");
+            in_rules = false;
+            if let Some(value) = trimmed.strip_prefix("rules:") {
+                let value = strip_unquoted_inline_comment(value).trim();
+                in_rules = value.is_empty();
+                if !in_rules && value != "[]" {
+                    skipped_rules.push(format!("行内规则列表：{value}"));
+                }
+            }
             continue;
         }
         if !in_rules {
@@ -2542,53 +2604,49 @@ pub fn extract_clash_route_groups(text: &str, nodes: &[NodeProfile]) -> Vec<crat
             .trim_matches(|c| c == '\'' || c == '"');
         let parts: Vec<&str> = entry.split(',').map(str::trim).collect();
         if parts.len() < 3 {
+            skipped_rules.push(entry.to_owned());
             continue;
         }
         let rtype = parts[0].to_ascii_uppercase();
         let val = parts[1];
         let target_key = parts[2].to_ascii_lowercase();
-        if val.is_empty() || matches!(target_key.as_str(), "direct" | "reject" | "reject-drop" | "block") {
+        if val.is_empty()
+            || !group_names.contains(&target_key)
+            || matches!(target_key.as_str(), "direct" | "reject" | "reject-drop" | "block")
+        {
+            skipped_rules.push(entry.to_owned());
             continue;
         }
-        match rtype.as_str() {
-            "DOMAIN-SUFFIX" => {
-                let v = group_domains.entry(target_key).or_default();
-                let r = format!("domain:{val}");
-                if !v.contains(&r) {
-                    v.push(r);
-                }
+        let group = groups.entry(target_key).or_default();
+        let (rules, value) = match rtype.as_str() {
+            "DOMAIN-SUFFIX" => (&mut group.domains, format!("domain:{val}")),
+            "DOMAIN" => (&mut group.domains, format!("full:{val}")),
+            "DOMAIN-KEYWORD" => (&mut group.domains, format!("keyword:{val}")),
+            "IP-CIDR" | "IP-CIDR6" => (&mut group.ips, val.to_owned()),
+            "PROCESS-NAME" if !val.contains(['\\', '/', ':']) && crate::routing::valid_app_selector(val) =>
+                (&mut group.apps, val.to_owned()),
+            "PROCESS-PATH" if val.contains(['\\', '/']) && crate::routing::valid_app_selector(val) =>
+                (&mut group.apps, val.to_owned()),
+            "DST-PORT" if crate::routing::parse_port_rule(val).is_some() =>
+                (&mut group.ports, val.to_owned()),
+            _ => {
+                skipped_rules.push(entry.to_owned());
+                continue;
             }
-            "DOMAIN" => {
-                let v = group_domains.entry(target_key).or_default();
-                let r = format!("full:{val}");
-                if !v.contains(&r) {
-                    v.push(r);
-                }
-            }
-            "DOMAIN-KEYWORD" => {
-                let v = group_domains.entry(target_key).or_default();
-                let r = format!("keyword:{val}");
-                if !v.contains(&r) {
-                    v.push(r);
-                }
-            }
-            "IP-CIDR" | "IP-CIDR6" => {
-                let v = group_ips.entry(target_key).or_default();
-                let r = val.to_owned();
-                if !v.contains(&r) {
-                    v.push(r);
-                }
-            }
-            _ => {}
+        };
+        if parts.len() > 3 {
+            skipped_rules.push(format!("忽略规则选项：{entry}"));
+        }
+        if !rules.contains(&value) {
+            rules.push(value);
         }
     }
 
     let mut out = Vec::new();
     for pg in &proxy_groups {
         let key = pg.name.to_ascii_lowercase();
-        let domains = group_domains.remove(&key).unwrap_or_default();
-        let ips = group_ips.remove(&key).unwrap_or_default();
-        if domains.is_empty() && ips.is_empty() {
+        let Some(Selectors { domains, ips, apps, ports }) = groups.remove(&key) else { continue };
+        if domains.is_empty() && ips.is_empty() && apps.is_empty() && ports.is_empty() {
             continue;
         }
         let action = if matches!(pg.group_type.as_str(), "url-test" | "fallback" | "load-balance") {
@@ -2624,10 +2682,17 @@ pub fn extract_clash_route_groups(text: &str, nodes: &[NodeProfile]) -> Vec<crat
             name: pg.name.clone(),
             domains,
             ips,
+            apps,
+            ports,
             action,
             enabled: true,
             exit_lock: false,
         });
     }
-    out
+    ClashRouteImport {
+        source_groups: proxy_groups,
+        groups: out,
+        skipped_rules,
+        has_rule_providers,
+    }
 }

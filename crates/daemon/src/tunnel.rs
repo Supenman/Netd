@@ -11,7 +11,7 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use crate::fakeip::FakeIpPool;
-use crate::forwarder::{ForwarderConfig, ForwarderHandle, TrafficSnapshot, start_forwarder};
+use crate::forwarder::{AppRoute, ForwarderConfig, ForwarderHandle, TrafficSnapshot, start_forwarder};
 use crate::sidecar_manager::SidecarConfig;
 use crate::socks5;
 
@@ -33,6 +33,8 @@ pub struct Config {
     exit_lock: bool,
     #[serde(default)]
     dns_bypass_apps: Vec<String>,
+    #[serde(default)]
+    app_routes: Vec<AppRoute>,
     #[serde(default)]
     bypass_cidrs: Vec<String>,
     #[serde(default)]
@@ -95,6 +97,22 @@ impl Config {
         if let Some(sidecar) = &self.sidecar {
             sidecar.validate()?;
         }
+        let mut app_ports = std::collections::HashSet::new();
+        if !self.app_routes.is_empty() && (!self.upstream.ip().is_loopback() || self.sidecar.is_none()) {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "app routes require a managed loopback core"));
+        }
+        for route in &self.app_routes {
+            if !(11000..11128).contains(&route.port)
+                || self.upstream.port() == route.port
+                || self.upstream.port().checked_add(1) == Some(route.port)
+                || self.dns_proxy.is_some_and(|dns| dns.port() == route.port)
+                || !app_ports.insert(route.port)
+                || route.apps.is_empty()
+                || route.apps.iter().any(|app| app.trim().is_empty() || app.chars().any(char::is_control))
+            {
+                return Err(io::Error::new(ErrorKind::InvalidInput, "invalid application route"));
+            }
+        }
         for app in &self.dns_bypass_apps {
             if !Path::new(app).is_absolute() {
                 return Err(io::Error::new(
@@ -137,6 +155,7 @@ impl Config {
                 .zip(self.password.as_ref())
                 .map(|(user, pass)| (user.clone(), pass.clone())),
             bypass_apps: self.dns_bypass_apps.clone(),
+            app_routes: self.app_routes.clone(),
             underlay_if_index,
             dns_proxy: self.dns_proxy,
             fake_ip,
@@ -157,6 +176,16 @@ impl Config {
             io::Error::new(ErrorKind::TimedOut, "SOCKS5 UDP ASSOCIATE probe timed out")
         })??;
         validate_relay(relay, self.dns_server)?;
+        tokio::time::timeout(INIT_TIMEOUT, async {
+            for route in &self.app_routes {
+                let listener = SocketAddr::from((Ipv4Addr::LOCALHOST, route.port));
+                tokio::net::TcpStream::connect(listener).await
+                    .map_err(|error| io::Error::new(error.kind(), format!("application listener {listener}: {error}")))?;
+            }
+            Ok::<(), io::Error>(())
+        }).await.map_err(|_| {
+            io::Error::new(ErrorKind::TimedOut, "application listener readiness probe timed out")
+        })??;
         let mut targets: Vec<BypassTarget> = Vec::new();
         for ip in [self.upstream.ip(), relay.ip()]
             .into_iter()
@@ -530,6 +559,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn validates_dedicated_application_listeners() {
+        let config = r#"
+upstream = "127.0.0.1:10808"
+dns_server = "192.0.2.53"
+[[app_routes]]
+port = 11000
+name = "Development"
+apps = ['git.exe', 'C:\Tools\npm.exe']
+[sidecar]
+manifest = "sidecars/xray.manifest.json"
+args = ["run", "-c", 'C:\ProgramData\Netd\sidecars\xray.local.json']
+"#;
+        let parsed = Config::parse_and_validate(config).unwrap();
+        assert_eq!(parsed.forwarder_config(None).app_routes[0].port, 11000);
+        assert!(Config::parse_and_validate(&config.replace("port = 11000", "port = 10808")).is_err());
+        assert!(Config::parse_and_validate(&config.replace("127.0.0.1:10808", "192.0.2.1:1080")).is_err());
+    }
+
     #[tokio::test]
     async fn udp_probe_accepts_the_numeric_endpoint_from_a_local_upstream() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -557,6 +605,7 @@ mod tests {
             strict_dns: false,
             exit_lock: false,
             dns_bypass_apps: Vec::new(),
+            app_routes: Vec::new(),
             bypass_cidrs: Vec::new(),
             auto_bypass_lan: false,
             fake_ip: false,
@@ -609,6 +658,7 @@ mod tests {
             strict_dns: false,
             exit_lock: false,
             dns_bypass_apps: Vec::new(),
+            app_routes: Vec::new(),
             bypass_cidrs: Vec::new(),
             auto_bypass_lan: false,
             fake_ip: false,
@@ -647,6 +697,7 @@ mod tests {
             strict_dns: false,
             exit_lock: false,
             dns_bypass_apps: Vec::new(),
+            app_routes: Vec::new(),
             bypass_cidrs: Vec::new(),
             auto_bypass_lan: false,
             fake_ip: false,

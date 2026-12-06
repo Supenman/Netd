@@ -79,6 +79,12 @@ pub struct RouteGroup {
     pub domains: Vec<String>,
     #[serde(default)]
     pub ips: Vec<String>,
+    /// Windows executable filenames or absolute paths. Used by TUN.
+    #[serde(default)]
+    pub apps: Vec<String>,
+    /// Destination ports or inclusive ranges (e.g. "443", "8000-8100").
+    #[serde(default)]
+    pub ports: Vec<String>,
     #[serde(default)]
     pub action: GroupAction,
     /// When enabled, traffic for this group never falls back to direct:
@@ -86,6 +92,59 @@ pub struct RouteGroup {
     /// assigned node is unavailable it fails closed to `block`.
     #[serde(default)]
     pub exit_lock: bool,
+}
+
+impl RouteGroup {
+    pub(crate) fn applies_in(&self, mode: crate::RouteMode) -> bool {
+        self.enabled && (mode != crate::RouteMode::Direct || self.exit_lock)
+    }
+
+    pub(crate) fn has_rules(&self, include_apps: bool) -> bool {
+        !self.domains.is_empty() || !self.ips.is_empty() || !self.ports.is_empty()
+            || (include_apps && !self.apps.is_empty())
+    }
+}
+
+pub(crate) fn parse_port_rule(rule: &str) -> Option<(u16, u16)> {
+    let rule = rule.trim();
+    let (first, last) = rule.split_once('-').unwrap_or((rule, rule));
+    let first: u16 = first.trim().parse().ok()?;
+    let last: u16 = last.trim().parse().ok()?;
+    (first != 0 && first <= last).then_some((first, last))
+}
+
+/// Validates selectors before storing or rendering a routing profile.
+pub fn validate_route_groups(groups: &[RouteGroup]) -> std::io::Result<()> {
+    for group in groups {
+        if group.ports.iter().any(|port| parse_port_rule(port).is_none()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("路由组「{}」的目标端口必须在 1–65535 内，范围按从小到大填写", group.name),
+            ));
+        }
+        if group.apps.iter().any(|app| !valid_app_selector(app)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("路由组「{}」的应用规则须填写文件名或 Windows 绝对路径", group.name),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn valid_app_selector(raw: &str) -> bool {
+    let app = raw.trim();
+    if app.is_empty() || app.chars().any(|c| c.is_control() || matches!(c, '*' | '?' | '"' | '<' | '>' | '|')) {
+        return false;
+    }
+    if !app.contains(['\\', '/', ':']) {
+        return app != "." && app != "..";
+    }
+    let path = app.replace('/', "\\");
+    let bytes = path.as_bytes();
+    let drive_rooted = matches!(bytes, [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic());
+    let unc = path.strip_prefix("\\\\").is_some_and(|rest| rest.split('\\').filter(|p| !p.is_empty()).count() >= 3);
+    (drive_rooted || unc) && path.rsplit('\\').next().is_some_and(|file| !matches!(file, "" | "." | ".."))
 }
 
 /// Built-in default route groups for common developer & daily-driver workloads.
@@ -113,6 +172,8 @@ pub fn default_route_groups() -> Vec<RouteGroup> {
             .map(str::to_owned)
             .collect(),
             ips: Vec::new(),
+            apps: Vec::new(),
+            ports: Vec::new(),
             action: GroupAction::DefaultProxy,
             exit_lock: false,
         },
@@ -134,6 +195,8 @@ pub fn default_route_groups() -> Vec<RouteGroup> {
             .map(str::to_owned)
             .collect(),
             ips: Vec::new(),
+            apps: Vec::new(),
+            ports: Vec::new(),
             action: GroupAction::DefaultProxy,
             exit_lock: false,
         },
@@ -157,6 +220,8 @@ pub fn default_route_groups() -> Vec<RouteGroup> {
             .map(str::to_owned)
             .collect(),
             ips: Vec::new(),
+            apps: Vec::new(),
+            ports: Vec::new(),
             action: GroupAction::DefaultProxy,
             exit_lock: false,
         },
@@ -178,6 +243,8 @@ pub fn default_route_groups() -> Vec<RouteGroup> {
             .map(str::to_owned)
             .collect(),
             ips: Vec::new(),
+            apps: Vec::new(),
+            ports: Vec::new(),
             action: GroupAction::DefaultProxy,
             exit_lock: false,
         },
@@ -196,6 +263,17 @@ pub struct RouteTestResult {
 }
 
 /// Normalizes a user-entered URL, host:port, or IP into a bare lowercase target.
+fn destination_port(input: &str) -> Option<u16> {
+    let input = input.trim();
+    let authority = if let Some((_, rest)) = input.split_once("://") { rest } else { input };
+    let authority = authority.split(['/', '?', '#']).next()?;
+    if let Some(v6) = authority.strip_prefix('[') {
+        return v6.split_once(']')?.1.strip_prefix(':')?.parse().ok();
+    }
+    let (host, port) = authority.rsplit_once(':')?;
+    (!host.contains(':')).then_some(port)?.parse().ok()
+}
+
 fn normalize_target(input: &str) -> String {
     let mut s = input.trim();
     if let Some((_, rest)) = s.split_once("://") {
@@ -320,6 +398,7 @@ pub fn test_route_target(
     active_id: Option<&str>,
 ) -> RouteTestResult {
     let target = normalize_target(target_input);
+    let port = destination_port(target_input);
     let parsed_ip = target.parse::<IpAddr>().ok();
     let default_node_name = active_id
         .and_then(|id| nodes.iter().find(|n| n.id == id))
@@ -404,18 +483,29 @@ pub fn test_route_target(
         }
     };
 
+    let matched_group_rule = |group: &RouteGroup| -> Option<String> {
+        let host_rule = if let Some(ip) = parsed_ip {
+            group.ips.iter().find(|rule| ip_matches_cidr(rule, ip))
+        } else {
+            group.domains.iter().find(|rule| domain_matches(rule, &target))
+        };
+        if let Some(rule) = host_rule {
+            return Some(rule.clone());
+        }
+        let port = port?;
+        group.ports.iter().find(|rule| {
+            parse_port_rule(rule).is_some_and(|(first, last)| (first..=last).contains(&port))
+        }).map(|rule| format!("port:{}", rule.trim()))
+    };
+
     // 1. In Direct mode, only exit-locked route groups override direct.
     if is_direct_mode {
         for g in &routing.route_groups {
             if !g.enabled || !g.exit_lock {
                 continue;
             }
-            if let Some(ip) = parsed_ip {
-                if let Some(rule) = g.ips.iter().find(|r| ip_matches_cidr(r, ip)) {
-                    return match_group(g, rule.clone());
-                }
-            } else if let Some(rule) = g.domains.iter().find(|r| domain_matches(r, &target)) {
-                return match_group(g, rule.clone());
+            if let Some(rule) = matched_group_rule(g) {
+                return match_group(g, rule);
             }
         }
         return RouteTestResult {
@@ -498,12 +588,8 @@ pub fn test_route_target(
         if !g.enabled {
             continue;
         }
-        if let Some(ip) = parsed_ip {
-            if let Some(rule) = g.ips.iter().find(|r| ip_matches_cidr(r, ip)) {
-                return match_group(g, rule.clone());
-            }
-        } else if let Some(rule) = g.domains.iter().find(|r| domain_matches(r, &target)) {
-            return match_group(g, rule.clone());
+        if let Some(rule) = matched_group_rule(g) {
+            return match_group(g, rule);
         }
     }
 
@@ -712,6 +798,24 @@ mod tests {
         routing.route_groups[0].action = GroupAction::AutoFastest;
         let auto = test_route_target("openai.com", &routing, &[n1.clone(), n2.clone()], Some(&n1.id));
         assert_eq!(auto.node_name.as_deref(), Some("US-AI"));
+    }
+
+    #[test]
+    fn destination_port_rule_matches_ipv6_and_respects_direct_mode() {
+        let mut routing = RoutingPreferences::default();
+        let group = &mut routing.route_groups[0];
+        group.domains.clear();
+        group.ports = vec!["8000-8100".to_owned()];
+        group.action = GroupAction::Block;
+
+        assert_eq!(test_route_target("https://[2001:db8::1]:8080/", &routing, &[], None).matched_rule, "port:8000-8100");
+        assert_ne!(test_route_target("https://[2001:db8::1]/", &routing, &[], None).matched_rule, "port:8000-8100");
+        routing.routing_mode = "direct".to_owned();
+        assert_eq!(test_route_target("example.com:8000", &routing, &[], None).action, "direct");
+        routing.route_groups[0].exit_lock = true;
+        assert_eq!(test_route_target("example.com:8100", &routing, &[], None).action, "block");
+        routing.route_groups[0].ports = vec!["8100-8000".to_owned()];
+        assert!(validate_route_groups(&routing.route_groups).is_err());
     }
 
     #[test]

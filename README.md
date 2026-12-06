@@ -13,7 +13,24 @@ Windows 11 x64 system-level TUN proxy daemon and desktop control suite written i
 - **`crates/profiles`**: Node / subscription parsing (SOCKS5, HTTP, VLESS incl. Reality/WS/gRPC/xhttp, VMess, Trojan, Shadowsocks, WireGuard, Hysteria2; Base64, Clash YAML, Sing-box, SIP008, Surge, WireGuard `.conf`), latency probing, routing modes (`Global` / `BypassCn` / `Direct`) with rule presets, and GitHub release update checks.
 - **`apps/desktop`**: Standalone unprivileged Tauri v2 desktop app (tray-minimizable to free WebView2 RAM, subscriptions & node management, routing rules, live connections / logs, System Proxy mode via a local HTTP `10809` + SOCKS5 `10808` core, SHA-256-verified auto-update).
 
-Release history: see `CHANGELOG.md` (current version **1.2.2**, shared by all crates via `[workspace.package]`).
+Release history: see `CHANGELOG.md` (current version **1.5.1-rc.1**, shared by all crates via `[workspace.package]`).
+
+## Application and destination-port routing
+
+In **Rules → Route Groups**, add an executable name (for example, `git.exe`) or
+absolute executable path per line and select the group's outbound. Application
+rules apply to TCP and UDP captured by Windows TUN. Explicit application
+bypasses still take precedence, and TUN continues to handle DNS separately. Rules only see traffic captured by Netd.
+The TUN sidecar reserves loopback listeners in the range 11000–11127 for
+application groups.
+Within proxy routing, explicit custom domain/IP rules come first, followed by
+matching application rules and then regular group rules. Groups of the same
+kind are evaluated in list order.
+
+Destination ports accept a list such as `443, 8000-8100` in TUN, System Proxy,
+and Local Port modes. In Direct routing mode only exit-locked groups can
+override direct traffic. A bare SOCKS5 node uses the bundled Xray core when the
+rules need it. A legacy Hysteria2 profile using these rules requires sing-box.
 
 ## Build
 
@@ -50,8 +67,18 @@ For managed external cores (such as MPL-2.0 `Xray-core`), see `docs/phase3-sidec
   - `scripts/service/apply-config.ps1 -ConfigFile <draft.toml>`
 - **Installer (Inno Setup 6)**: `scripts/installer/netd.iss` (or tag `v*` to build via `.github/workflows/windows-release.yml`).
 - **Acceptance Suite**:
-  - Unified runner: `scripts/verify-all.ps1`
+  - On a dedicated Windows 11 test machine with the Netd service stopped, run
+    `scripts/verify-all.ps1` from elevated PowerShell. It checks crash recovery,
+    repeated start/stop, soak, live TCP, and memory. For a managed-core profile,
+    pass `-SidecarProcessName xray` (or the executable name of the selected
+    core) to also test child-process recovery and adapter preservation.
   - Granular modes: `scripts/phase1-acceptance/verify-phase1.ps1 -Mode All|ForceKill|PrepCrash|Cycles|Soak|NetworkWatch`
   - Phase 2 memory baseline: `scripts/phase2/measure-memory.ps1`
   - Phase 3 verification: `scripts/phase3/verify-phase3.ps1`
+  - On Windows 11, use two different executables against the same target to
+    verify that each app uses the configured group's ingress and its actual
+    outbound. Repeat with both TCP and UDP, and compare the destination-port
+    result in TUN and System Proxy where the client supports that transport.
+    Check Ethernet/Wi-Fi switching, suspend/resume, upgrade, and uninstall
+    separately. Record DNS and route settings before and after.
 - **Licensing**: See `LICENSE` and `THIRD_PARTY_NOTICES.md`.

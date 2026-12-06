@@ -578,7 +578,7 @@
       let rows = [...state.conns].reverse().filter((c) => {
         if (state.onlyActiveConns && !c.active) return false;
         if (state.actProtoFilter !== "all" && c.protocol.toLowerCase() !== state.actProtoFilter) return false;
-        if (q && !`${c.protocol} ${c.destination} ${c.process_name || ""} ${c.host || ""} ${c.route || ""} ${c.rule || ""}`.toLowerCase().includes(q)) return false;
+        if (q && !`${c.protocol} ${c.destination} ${c.process_name || ""} ${c.host || ""} ${c.route || ""} ${c.rule || ""} ${c.estimated_rule || ""} ${c.outbound || ""}`.toLowerCase().includes(q)) return false;
         return true;
       });
       if (state.sortConnsTraffic) rows.sort((a, b) => (b.rx_bytes + b.tx_bytes) - (a.rx_bytes + a.tx_bytes));
@@ -587,15 +587,26 @@
         return;
       }
       box.innerHTML = rows.slice(0, 80).map((c) => {
-        const ipOnly = String(c.destination || "").replace(/:\d+$/, "");
-        const ruleTarget = c.host || ipOnly;
+        const destination = String(c.destination || "");
+        const bracketedHost = destination.match(/^\[([^\]]+)\](?::\d+)?$/)?.[1];
+        const ruleTarget = c.host || bracketedHost || destination.replace(/^([^:]+):\d+$/, "$1");
         const procBadge = c.process_name ? `<span class="conn-proc" title="${escapeHtml(c.process_name)}">${escapeHtml(c.process_name)}</span>` : "";
+        const groupIngress = c.route?.startsWith("app-group:") ? c.route.slice("app-group:".length) : null;
         const routeBadge = c.route === "direct-app"
           ? `<span class="tag-direct">应用直连</span>`
-          : c.route === "fakeip"
+          : groupIngress
+            ? `<span class="conn-proc" title="TUN 按应用选择的入口：${escapeHtml(groupIngress)}">应用入口 · ${escapeHtml(groupIngress)}</span>`
+            : c.route === "fakeip"
             ? `<span class="tag-proxy">FakeIP</span>`
             : "";
-        const ruleBadge = c.rule ? `<span class="conn-proc" title="命中规则：${escapeHtml(c.rule)}">${escapeHtml(c.rule)}</span>` : "";
+        const rule = c.rule || c.estimated_rule;
+        const ruleLabel = c.rule ? "内核命中" : "规则推算";
+        const ruleBadge = rule
+          ? `<span class="conn-proc" title="${ruleLabel}：${escapeHtml(rule)}">${ruleLabel} · ${escapeHtml(rule)}</span>`
+          : "";
+        const outboundBadge = c.outbound
+          ? `<span class="conn-proc" title="内核报告的出口标签：${escapeHtml(c.outbound)}">出口 · ${escapeHtml(c.outbound)}</span>`
+          : "";
         const killBtn = c.active ? `<button class="conn-act-btn blk" data-kill="${c.id}" title="断开此连接">断开</button>` : "";
         const destHtml = c.host
           ? `<span class="conn-dest mono">${escapeHtml(c.host)}<span class="conn-host-sub">${escapeHtml(c.destination)}</span></span>`
@@ -605,6 +616,7 @@
           ${destHtml}
           ${routeBadge}
           ${ruleBadge}
+          ${outboundBadge}
           <span class="conn-acts">
             <button class="conn-act-btn" data-qrule="proxy" data-host="${escapeHtml(ruleTarget)}">代理</button>
             <button class="conn-act-btn" data-qrule="direct" data-host="${escapeHtml(ruleTarget)}">直连</button>
@@ -759,13 +771,19 @@
   }
 
   async function doApplyRouting(patch) {
+    const previous = state.store.routing;
     state.store.routing = { ...(state.store.routing || {}), ...patch };
     renderAll();
     try {
       state.store = await invoke("apply_routing", { routing: state.store.routing });
       toast("策略已实时生效（免 UAC）");
       renderAll();
-    } catch (e) { toast(`应用失败：${e}`); }
+    } catch (e) {
+      const current = await invoke("get_bootstrap").catch(() => null);
+      state.store = current?.store || { ...state.store, routing: previous };
+      renderAll();
+      toast(`应用失败：${e}`, true);
+    }
   }
 
   async function doSaveRouting(patch, msg) {
@@ -817,28 +835,100 @@
     }
   }
 
-  async function doPasteImport() {
+  $("import-preview").addEventListener("click", (event) => {
+    const choice = event.target.closest("[data-import-choice]");
+    if (choice) event.currentTarget.close(choice.dataset.importChoice);
+  });
+
+  function chooseImportMode(preview) {
+    const dialog = $("import-preview");
+    const routes = preview.routes;
+    const describeExit = (action, exit) => {
+      switch (action.kind) {
+        case "node": return exit || "节点已不可用";
+        case "auto_fastest": return "自动选最快节点";
+        case "direct": return "直连";
+        case "block": return "拦截";
+        default: return "当前主节点";
+      }
+    };
+    const escape = escapeHtml;
+    $("import-preview-summary").textContent = `可导入 ${preview.node_count} 个节点、转换 ${routes.groups.length} 个路由组。`;
+    $("import-preview-protocols").textContent = preview.skipped_protocols.length
+      ? `跳过的节点协议：${preview.skipped_protocols.join("、")}` : "";
+    $("import-preview-groups").innerHTML = routes.source_groups.map((source) => {
+      const converted = routes.groups.find((item) => item.group.name === source.name);
+      const name = escape(source.name);
+      const kind = escape(source.group_type || "未知类型");
+      if (!converted) return `<p><strong>${name}</strong> · ${kind} → 跳过（无可转换的分组规则）</p>`;
+      const { group, existing, exit } = converted;
+      const effective = existing || group;
+      const notes = existing ? " · 更新现有组的规则，保留现有出口设置" : "";
+      const stateText = effective.enabled ? (effective.exit_lock ? " · 出口已锁定" : "") : " · 已停用";
+      const rules = [...group.domains, ...group.ips, ...(group.apps || []).map((app) => `应用: ${app}`), ...(group.ports || []).map((port) => `端口: ${port}`)];
+      const imported = rules.map((rule) => `<li>${escape(rule)}</li>`).join("");
+      const removed = existing ? [
+        ...existing.domains, ...existing.ips, ...(existing.apps || []).map((app) => `应用: ${app}`),
+        ...(existing.ports || []).map((port) => `端口: ${port}`),
+      ].filter((rule) => !rules.includes(rule)) : [];
+      const removedHtml = removed.length
+        ? `<p>将从现有组移除：</p><ul>${removed.map((rule) => `<li>${escape(rule)}</li>`).join("")}</ul>` : "";
+      const sourcePolicy = source.proxies.length ? `<p>原组成员：${escape(source.proxies.join("、"))}</p>` : "";
+      return `<details><summary><strong>${name}</strong> · ${kind} → ${escape(describeExit(effective.action, exit))}${stateText}${notes}</summary>${sourcePolicy}<ul>${imported}</ul>${removedHtml}</details>`;
+    }).join("");
+    const skipped = $("import-preview-skipped");
+    skipped.hidden = !routes.skipped_rules.length;
+    skipped.open = false;
+    skipped.querySelector("summary").textContent = `跳过的规则或选项（${routes.skipped_rules.length}）`;
+    skipped.querySelector("ul").innerHTML = routes.skipped_rules.map((rule) => `<li>${escape(rule)}</li>`).join("");
+    $("import-preview-providers").hidden = !routes.has_rule_providers;
+    $("btn-import-with-routes").disabled = !routes.groups.length;
+    dialog.returnValue = "";
+    return new Promise((resolve) => {
+      dialog.showModal();
+      dialog.addEventListener("close", () => resolve(dialog.returnValue), { once: true });
+    });
+  }
+
+  let importInProgress = false;
+  async function importWithPreview(input, isUrl) {
+    if (importInProgress) return false;
+    importInProgress = true;
+    let ticket;
     try {
-      let raw = "";
-      try { raw = await navigator.clipboard.readText(); } catch {}
-      if (!raw && invoke) {
-        try { raw = await invoke("read_clipboard"); } catch {}
-      }
-      const txt = (raw || "").trim();
-      if (!txt) { toast("剪贴板为空", true); return; }
-      let outcome;
-      if (/^https?:\/\//i.test(txt) && !txt.includes("\n")) {
-        toast("正在拉取剪贴板订阅链接…");
-        outcome = await invoke("import_url_report", { url: txt });
-      } else {
-        outcome = await invoke("import_text_report", { text: txt });
-      }
+      if (isUrl) toast("正在拉取订阅…");
+      const preview = await invoke("prepare_import", { input, isUrl });
+      ticket = preview.ticket;
+      const choice = preview.routes ? await chooseImportMode(preview) : "nodes";
+      if (choice !== "nodes" && choice !== "routes") return false;
+      const outcome = await invoke("finish_import", { ticket, includeRoutes: choice === "routes" });
+      ticket = undefined;
       state.store = outcome.store;
       await ensureActiveNodeAfterImport();
-      toast(formatImportToast(outcome));
       $("import-drawer").classList.add("hidden");
+      toast(formatImportToast(outcome));
       renderAll();
-    } catch (e) { toast(String(e), true); }
+      return true;
+    } catch (error) {
+      toast(String(error), true);
+      return false;
+    } finally {
+      if (ticket !== undefined) {
+        await invoke("finish_import", { ticket, includeRoutes: null }).catch(() => {});
+      }
+      importInProgress = false;
+    }
+  }
+
+  async function doPasteImport() {
+    let raw = "";
+    try { raw = await navigator.clipboard.readText(); } catch {}
+    if (!raw && invoke) {
+      try { raw = await invoke("read_clipboard"); } catch {}
+    }
+    const text = (raw || "").trim();
+    if (!text) { toast("剪贴板为空", true); return; }
+    await importWithPreview(text, /^https?:\/\//i.test(text) && !text.includes("\n"));
   }
 
   async function doProbeExit() {
@@ -1136,7 +1226,7 @@
     else if (e.ctrlKey && e.key === "4") { e.preventDefault(); switchPage("activity"); }
     else if (e.ctrlKey && e.key === "5") { e.preventDefault(); switchPage("settings"); }
     else if (e.ctrlKey && e.key.toLowerCase() === "r") { e.preventDefault(); pollDiag(); toast("已刷新实时状态"); }
-    else if (e.key === "Escape") { closeCmd(); closeSubModal(); closeNodeEditor(); }
+    else if (e.key === "Escape" && !$("import-preview").open) { closeCmd(); closeSubModal(); closeNodeEditor(); }
   });
 
   $("hero-power-switch").addEventListener("click", doTogglePower);
@@ -1181,14 +1271,11 @@
   $("btn-paste-import").addEventListener("click", doPasteImport);
   $("btn-fetch-url").addEventListener("click", async () => {
     const url = $("input-sub-url").value.trim();
-    if (!url) return;
-    toast("正在拉取订阅…");
-    try { const out = await invoke("import_url_report", { url }); state.store = out.store; await ensureActiveNodeAfterImport(); $("input-sub-url").value = ""; $("import-drawer").classList.add("hidden"); toast(formatImportToast(out)); renderAll(); } catch (e) { toast(String(e), true); }
+    if (url && await importWithPreview(url, true)) $("input-sub-url").value = "";
   });
   $("btn-import-text").addEventListener("click", async () => {
     const text = $("input-sub-text").value.trim();
-    if (!text) return;
-    try { const out = await invoke("import_text_report", { text }); state.store = out.store; await ensureActiveNodeAfterImport(); $("input-sub-text").value = ""; $("import-drawer").classList.add("hidden"); toast(formatImportToast(out)); renderAll(); } catch (e) { toast(String(e), true); }
+    if (text && await importWithPreview(text, false)) $("input-sub-text").value = "";
   });
   $("btn-clear-nodes").addEventListener("click", async () => {
     if (!state.confirmClear) { state.confirmClear = true; $("btn-clear-nodes").textContent = "确认清空?"; setTimeout(() => { state.confirmClear = false; $("btn-clear-nodes").textContent = "清空节点"; }, 4000); return; }
@@ -1371,11 +1458,7 @@
     try {
       const content = await file.text();
       if (!content.trim()) return;
-      state.store = await invoke("import_text", { text: content });
-      await ensureActiveNodeAfterImport();
-      toast(`已从拖入文件导入 ${state.store.nodes.length} 个节点`);
-      switchPage("nodes");
-      renderAll();
+      if (await importWithPreview(content, false)) switchPage("nodes");
     } catch (err) { toast(String(err), true); }
   });
 
@@ -1876,6 +1959,25 @@
     } catch {}
   }
 
+  function readGroupRules(domains, ips, apps, ports) {
+    const list = (value) => value.split(/[,\n]+/).map((entry) => entry.trim()).filter(Boolean);
+    const portRules = list(ports);
+    if (portRules.some((rule) => {
+      const match = rule.match(/^(\d+)\s*(?:-\s*(\d+))?$/);
+      return !match || Number(match[1]) < 1 || Number(match[2] || match[1]) > 65535
+        || Number(match[1]) > Number(match[2] || match[1]);
+    })) {
+      toast("目标端口须在 1–65535 内，范围按从小到大填写", true);
+      return null;
+    }
+    return {
+      domains: list(domains),
+      ips: list(ips),
+      apps: apps.split(/\n+/).map((entry) => entry.trim()).filter(Boolean),
+      ports: portRules,
+    };
+  }
+
   function renderRouteGroups() {
     const box = $("route-groups-list");
     if (!box) return;
@@ -1890,7 +1992,10 @@
       const curKey = groupActionToKey(g.action);
       const domains = Array.isArray(g.domains) ? g.domains : [];
       const ips = Array.isArray(g.ips) ? g.ips : [];
-      const preview = [...domains, ...ips].slice(0, 4).join(", ") + (domains.length + ips.length > 4 ? " …" : "");
+      const apps = g.apps || [];
+      const ports = g.ports || [];
+      const selectors = [...apps.map((app) => `应用: ${app}`), ...ports.map((port) => `端口: ${port}`), ...domains, ...ips];
+      const preview = selectors.slice(0, 4).join(", ") + (selectors.length > 4 ? " …" : "");
       const lat = groupProbeLatency[g.id];
       const latHtml = lat === "loading"
         ? `<span class="rg-latency mono">测速中…</span>`
@@ -1912,7 +2017,10 @@
       const isEditing = editingGroupId === g.id;
       const editHtml = isEditing
         ? `<div class="rg-edit-box">
-            <input type="text" class="mono rg-edit-input" data-rgeditinput="${escapeHtml(g.id)}" value="${escapeHtml(domains.join(", "))}" placeholder="域名规则（逗号分隔，如 domain:openai.com, full:claude.ai）" />
+            <label>域名<input type="text" class="mono" data-rgdomains value="${escapeHtml(domains.join(", "))}" placeholder="domain:example.com" /></label>
+            <label>IP / CIDR<input type="text" class="mono" data-rgips value="${escapeHtml(ips.join(", "))}" placeholder="192.0.2.0/24" /></label>
+            <label>应用（TUN）<textarea class="mono" data-rgapps rows="2" placeholder="每行一个文件名或绝对路径">${escapeHtml(apps.join("\n"))}</textarea></label>
+            <label>目标端口<input type="text" class="mono" data-rgports value="${escapeHtml(ports.join(", "))}" placeholder="443, 8000-8100" /></label>
             <button class="btn-jade sm" data-rgsave="${escapeHtml(g.id)}">保存</button>
             <button class="btn-soft sm" data-rgcancel="${escapeHtml(g.id)}">取消</button>
           </div>`
@@ -1923,8 +2031,8 @@
             <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
           </button>
           <div class="rg-info">
-            <div class="rg-title">${escapeHtml(g.name)} <span class="rg-count">${domains.length + ips.length} 条</span> ${latHtml}</div>
-            <div class="rg-preview mono" title="${escapeHtml([...domains, ...ips].join(", "))}">${escapeHtml(preview || "暂无规则")}</div>
+            <div class="rg-title">${escapeHtml(g.name)} <span class="rg-count">${selectors.length} 条</span> ${latHtml}</div>
+            <div class="rg-preview mono" title="${escapeHtml(selectors.join(", "))}">${escapeHtml(preview || "暂无规则")}</div>
           </div>
           <select class="rg-select" data-rgaction="${escapeHtml(g.id)}">${optsHtml}</select>
           <button class="btn-soft sm" data-rgprobe="${escapeHtml(g.id)}" title="通过当前代理实测该路由组目标站点真实 HTTPS 延迟">测速</button>
@@ -1998,12 +2106,18 @@
 
     box.querySelectorAll("[data-rgsave]").forEach((btn) => btn.addEventListener("click", () => {
       const id = btn.dataset.rgsave;
-      const inp = box.querySelector(`[data-rgeditinput="${CSS.escape(id)}"]`);
-      const items = (inp?.value || "").split(/[,\n]+/).map((s) => s.trim()).filter(Boolean);
+      const editor = btn.closest(".rg-edit-box");
+      const rules = readGroupRules(
+        editor.querySelector("[data-rgdomains]").value,
+        editor.querySelector("[data-rgips]").value,
+        editor.querySelector("[data-rgapps]").value,
+        editor.querySelector("[data-rgports]").value,
+      );
+      if (!rules) return;
       editingGroupId = null;
       updateGroups((list) => {
         const g = list.find((x) => x.id === id);
-        if (g) g.domains = items;
+        if (g) Object.assign(g, rules);
       });
     }));
 
@@ -2023,21 +2137,24 @@
   });
   $("rg-new-save")?.addEventListener("click", () => {
     const name = ($("rg-new-name")?.value || "").trim();
-    const domains = ($("rg-new-domains")?.value || "").split(/[,\n]+/).map((s) => s.trim()).filter(Boolean);
     if (!name) { toast("请输入路由组名称", true); return; }
-    if (!domains.length) { toast("请至少输入一条域名规则", true); return; }
-    const cur = [...(state.store.routing?.route_groups || [])];
-    cur.push({
+    const fields = ["rg-new-domains", "rg-new-ips", "rg-new-apps", "rg-new-ports"].map($);
+    const rules = readGroupRules(...fields.map((field) => field.value));
+    if (!rules) return;
+    if (!Object.values(rules).some((list) => list.length)) {
+      toast("请至少输入一条规则", true);
+      return;
+    }
+    const cur = [...(state.store.routing?.route_groups || []), {
       id: `grp-${Date.now().toString(36)}`,
       name,
       enabled: true,
-      domains,
-      ips: [],
+      ...rules,
       action: { kind: "default_proxy" },
       exit_lock: false,
-    });
+    }];
     $("rg-new-name").value = "";
-    $("rg-new-domains").value = "";
+    fields.forEach((field) => { field.value = ""; });
     $("rg-new-form")?.classList.add("hidden");
     doApplyRouting({ route_groups: cur });
   });

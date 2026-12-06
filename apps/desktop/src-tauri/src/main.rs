@@ -6,7 +6,7 @@ use netd_profiles::{
     ExitProbeResult, NodeProfile, PingResult, ProfileStore, RouteTestResult, RoutingPreferences,
     SpeedTestResult, WebDavConfig,
 };
-use netd_protocol::{ConnectionEntry, Diagnostics, LogEntry, Phase};
+use netd_protocol::{Diagnostics, LogEntry, Phase};
 use serde::Serialize;
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
@@ -231,7 +231,7 @@ async fn set_takeover_mode(app: AppHandle, mode: String) -> Result<String, Strin
 }
 
 #[tauri::command]
-async fn get_connections() -> Result<Vec<ConnectionEntry>, String> {
+async fn get_connections() -> Result<Vec<backend::DesktopConnection>, String> {
     backend::fetch_connections().await
 }
 
@@ -374,15 +374,15 @@ async fn refresh_one_subscription(id: String) -> Result<backend::ImportOutcome, 
 }
 
 #[tauri::command]
-async fn import_url_report(url: String) -> Result<backend::ImportOutcome, String> {
-    tokio::task::spawn_blocking(move || backend::import_url_report(url))
+async fn prepare_import(input: String, is_url: bool) -> Result<serde_json::Value, String> {
+    tokio::task::spawn_blocking(move || backend::prepare_import(input, is_url))
         .await
         .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-async fn import_text_report(text: String) -> Result<backend::ImportOutcome, String> {
-    tokio::task::spawn_blocking(move || backend::import_text_report(text))
+async fn finish_import(ticket: u32, include_routes: Option<bool>) -> Result<Option<backend::ImportOutcome>, String> {
+    tokio::task::spawn_blocking(move || backend::finish_import(ticket, include_routes))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -782,8 +782,8 @@ fn main() {
             remove_subscription,
             update_subscription,
             refresh_one_subscription,
-            import_url_report,
-            import_text_report,
+            prepare_import,
+            finish_import,
             update_node,
             remove_nodes_bulk,
             refresh_subs,

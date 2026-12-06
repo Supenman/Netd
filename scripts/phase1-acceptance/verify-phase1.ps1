@@ -20,6 +20,7 @@ param(
     [string]$CliExe = ".\target\release\netd-cli.exe",
     [string]$DataDir = "C:\ProgramData\Netd",
     [int]$Cycles = 50,
+    [ValidateRange(1, 1440)]
     [int]$SoakMinutes = 30,
     [double]$MaxIdleRssMb = 25.0,
     [string]$ProbeHost = "1.1.1.1",
@@ -61,11 +62,14 @@ function Invoke-Cli([string]$Command) {
     }
 }
 
-function Wait-NetdReady([int]$TimeoutSec = 10) {
+function Wait-NetdReady($Process, [int]$TimeoutSec = 10) {
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
     while ((Get-Date) -lt $deadline) {
+        if ($Process.HasExited) {
+            throw "The test Netd console exited before IPC was ready."
+        }
         $res = Invoke-Cli "status"
-        if ($res.ExitCode -eq 0) {
+        if ($res.ExitCode -eq 0 -and -not $Process.HasExited) {
             return $res.Output
         }
         Start-Sleep -Milliseconds 250
@@ -76,7 +80,7 @@ function Wait-NetdReady([int]$TimeoutSec = 10) {
 function Start-NetdConsole {
     $proc = Start-Process -FilePath $NetdExe -ArgumentList "--console" -PassThru -WindowStyle Hidden
     try {
-        $phase = Wait-NetdReady -TimeoutSec 10
+        $phase = Wait-NetdReady -Process $proc -TimeoutSec 10
         return [pscustomobject]@{ Process = $proc; InitialPhase = $phase }
     } catch {
         if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
@@ -218,7 +222,7 @@ function Test-PreparingCrashRecovery {
             )
         } | ConvertTo-Json -Depth 4)
 
-        Set-Content -Path $journalPath -Value $journalJson -Encoding UTF8
+        [IO.File]::WriteAllText($journalPath, $journalJson, [Text.UTF8Encoding]::new($false))
 
         $inst = Start-NetdConsole
         try {
@@ -312,6 +316,7 @@ function Test-Soak {
     Write-Host "`n[4/4] Soak monitoring ($SoakMinutes min)..." -ForegroundColor Cyan
     New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
     $csvPath = Join-Path $OutputDir "soak-samples.csv"
+    Remove-Item -LiteralPath $csvPath -ErrorAction SilentlyContinue
     $inst = Start-NetdConsole
     try {
         $s = Invoke-Cli "start"
@@ -343,7 +348,8 @@ function Test-Soak {
         }
         $first = $rows[0]
         $last = $rows[$rows.Count - 1]
-        $passed = (-not $inst.Process.HasExited) -and (($last.Handles - $first.Handles) -le 30)
+        $failedProbes = @($rows | Where-Object { -not $_.ProbeOk }).Count
+        $passed = (-not $inst.Process.HasExited) -and (($last.Handles - $first.Handles) -le 30) -and ($failedProbes -eq 0)
         return [pscustomobject]@{
             Test        = "Soak"
             Passed      = $passed
@@ -373,6 +379,9 @@ function Watch-NetworkSwitch {
 }
 
 Assert-Admin
+if ($Mode -ne "NetworkWatch" -and (Get-Process -Name netd -ErrorAction SilentlyContinue)) {
+    throw "Stop the existing Netd service or console before running fault injection."
+}
 New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 
 $results = New-Object System.Collections.Generic.List[object]
@@ -386,6 +395,7 @@ switch ($Mode) {
         $results.Add((Test-ForceKillRecovery))
         $results.Add((Test-PreparingCrashRecovery))
         $results.Add((Test-CyclesAndBaseline))
+        $results.Add((Test-Soak))
     }
 }
 
@@ -394,3 +404,8 @@ $results | ConvertTo-Json -Depth 4 | Set-Content -Path $summaryPath -Encoding UT
 Write-Host "`n=== Phase 1 Acceptance Summary ===" -ForegroundColor Green
 $results | Format-Table -AutoSize
 Write-Host "Saved JSON report to $summaryPath"
+
+$failed = @($results | Where-Object { -not $_.Passed })
+if ($failed.Count -gt 0) {
+    throw ("Phase 1 acceptance failed: " + ($failed.Test -join ", "))
+}

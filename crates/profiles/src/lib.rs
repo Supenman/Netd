@@ -18,13 +18,13 @@ use tokio::net::TcpStream;
 
 pub use probe::*;
 pub use parser::{
-    ClashImportedRules, ClashProxyGroup, NodeKind, NodeProfile, extract_clash_proxy_groups,
-    extract_clash_route_groups, extract_clash_rules, parse_node_uri, parse_subscription_text,
+    ClashImportedRules, ClashProxyGroup, ClashRouteImport, NodeKind, NodeProfile, extract_clash_proxy_groups,
+    extract_clash_route_groups, extract_clash_rules, inspect_clash_routes, parse_node_uri, parse_subscription_text,
     parse_subscription_with_report,
 };
 pub use routing::{
     DEV_NET_CIDRS, DEV_NET_DOMAINS, GroupAction, RouteGroup, RouteTestResult, RuleShadowWarning,
-    default_route_groups, detect_rule_shadows, group_probe_url, pick_fastest_xray_node,
+    default_route_groups, detect_rule_shadows, group_probe_url, pick_fastest_xray_node, validate_route_groups,
     test_route_target,
 };
 pub use webdav::{
@@ -49,6 +49,8 @@ pub struct SubscriptionSource {
     pub last_updated_secs: u64,
     #[serde(default)]
     pub traffic: Option<SubscriptionTraffic>,
+    #[serde(default = "default_true")]
+    pub import_route_groups: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -199,6 +201,8 @@ pub struct RenderOptions {
     pub proxy_ips: Vec<String>,
     pub bypass_apps: Vec<String>,
     pub bypass_cidrs: Vec<String>,
+    /// Whether the generated tunnel uses process-based SOCKS inbounds.
+    pub enable_app_routes: bool,
     pub route_groups: Vec<RouteGroup>,
     pub node_latencies: std::collections::HashMap<String, u64>,
     pub fake_ip: bool,
@@ -235,6 +239,7 @@ impl Default for RenderOptions {
             proxy_ips: Vec::new(),
             bypass_apps: Vec::new(),
             bypass_cidrs: Vec::new(),
+            enable_app_routes: true,
             route_groups: Vec::new(),
             node_latencies: std::collections::HashMap::new(),
             fake_ip: false,
@@ -703,6 +708,7 @@ impl ProfileStore {
             url: trimmed_url.to_owned(),
             last_updated_secs: now,
             traffic,
+            import_route_groups: true,
         };
         self.subscriptions.push(sub.clone());
         Ok(sub)
@@ -913,7 +919,7 @@ pub fn needs_singbox(
     let mut secondary_has_legacy_hy2 = false;
 
     for g in &opts.route_groups {
-        if !g.enabled || (g.domains.is_empty() && g.ips.is_empty()) {
+        if !g.applies_in(opts.route_mode) || !g.has_rules(opts.enable_app_routes) {
             continue;
         }
         match &g.action {
@@ -1170,6 +1176,40 @@ fn append_runtime_toml(
     }
 }
 
+fn app_listener_ports(opts: &RenderOptions) -> io::Result<Vec<Option<u16>>> {
+    let mut available = (11000..11128).filter(|port| {
+        *port != opts.sidecar_socks_port
+            && *port != opts.sidecar_socks_port.saturating_add(1)
+            && Some(*port) != opts.dns_proxy_port
+    });
+    opts.route_groups
+        .iter()
+        .map(|group| {
+            if opts.enable_app_routes && group.applies_in(opts.route_mode) && !group.apps.is_empty() {
+                available.next().map(Some).ok_or_else(|| {
+                    io::Error::new(ErrorKind::InvalidInput, "启用应用规则的路由组过多")
+                })
+            } else {
+                Ok(None)
+            }
+        })
+        .collect()
+}
+
+fn append_app_routes(toml: &mut String, opts: &RenderOptions, ports: &[Option<u16>]) {
+    for (group, port) in opts.route_groups.iter().zip(ports) {
+        let Some(port) = port else { continue };
+        let apps = group.apps.iter()
+            .map(|app| format!("\"{}\"", escape_toml(app.trim())))
+            .collect::<Vec<_>>()
+            .join(", ");
+        toml.push_str(&format!(
+            "\n[[app_routes]]\nport = {port}\nname = \"{}\"\napps = [{apps}]\n",
+            escape_toml(&group.name),
+        ));
+    }
+}
+
 /// Renders `netd.local.toml` and sidecar config (`xray.local.json`) with full awareness of
 /// secondary nodes referenced by purpose-based `RouteGroup`s, chained `dialer_proxy_id`,
 /// and automatic engine selection (`Xray` / `Hysteria2` / `DirectSocks5` / `SingBox`).
@@ -1190,10 +1230,14 @@ pub fn render_node_configs_with_nodes(
             "node.host contains forbidden characters",
         ));
     }
+    validate_route_groups(&opts.route_groups)?;
+    let app_ports = app_listener_ports(opts)?;
+    let has_extended_rules = opts.route_groups.iter().zip(&app_ports)
+        .any(|(g, app_port)| app_port.is_some() || (g.applies_in(opts.route_mode) && !g.ports.is_empty()));
     let dns_str = dns_upstream.fallback_ip().to_string();
 
-    if needs_singbox(node, all_nodes, opts) {
-        let (sb_val, bypass_ips) = singbox::build_singbox_config_with_nodes(node, all_nodes, opts);
+    if needs_singbox(node, all_nodes, opts) || (node.kind.is_unpinned_insecure_hy2() && has_extended_rules) {
+        let (sb_val, bypass_ips) = singbox::build_singbox_config_with_nodes(node, all_nodes, opts, &app_ports);
         let sb_json = serde_json::to_string_pretty(&sb_val).map_err(io::Error::other)?;
         let mut toml = format!(
             "upstream = \"127.0.0.1:{}\"\ndns_server = \"{}\"\nstrict_dns = {}\nexit_lock = {}\nauto_bypass_lan = {}\n",
@@ -1204,6 +1248,7 @@ pub fn render_node_configs_with_nodes(
             opts.auto_bypass_lan,
         );
         append_runtime_toml(&mut toml, node, all_nodes, opts, true);
+        append_app_routes(&mut toml, opts, &app_ports);
         toml.push_str(&format!(
             "\n[sidecar]\nmanifest = \"sidecars/sing-box.manifest.json\"\nargs = [\"run\", \"-c\", \"{}\"]\n",
             escape_toml(&opts.xray_config_path),
@@ -1229,7 +1274,7 @@ pub fn render_node_configs_with_nodes(
             password,
             tls: false,
             ..
-        } if node.dialer_proxy_id.is_none() => {
+        } if node.dialer_proxy_id.is_none() && !has_extended_rules => {
             let upstream = format_host_port(&node.host, node.port);
             let mut toml = format!(
                 "upstream = \"{}\"\ndns_server = \"{}\"\nstrict_dns = {}\nexit_lock = {}\nauto_bypass_lan = {}\n",
@@ -1337,7 +1382,7 @@ pub fn render_node_configs_with_nodes(
             })
         }
         _ => {
-            let (xray_val, bypass_ips) = build_xray_config_with_nodes(node, all_nodes, opts);
+            let (xray_val, bypass_ips) = build_xray_config_with_nodes(node, all_nodes, opts, &app_ports);
             let xray_json = serde_json::to_string_pretty(&xray_val).map_err(io::Error::other)?;
             let mut toml = format!(
                 "upstream = \"127.0.0.1:{}\"\ndns_server = \"{}\"\nstrict_dns = {}\nexit_lock = {}\nauto_bypass_lan = {}\n",
@@ -1348,6 +1393,7 @@ pub fn render_node_configs_with_nodes(
                 opts.auto_bypass_lan,
             );
             append_runtime_toml(&mut toml, node, all_nodes, opts, true);
+            append_app_routes(&mut toml, opts, &app_ports);
             toml.push_str(&format!(
                 "\n[sidecar]\nmanifest = \"{}\"\nargs = [\"run\", \"-c\", \"{}\"]\n",
                 escape_toml(&opts.sidecar_manifest),
@@ -2049,6 +2095,7 @@ fn build_xray_config_with_nodes(
     node: &NodeProfile,
     all_nodes: &[NodeProfile],
     opts: &RenderOptions,
+    app_ports: &[Option<u16>],
 ) -> (serde_json::Value, Vec<IpAddr>) {
     let mut outbounds = Vec::new();
     let mut emitted_tags = std::collections::HashSet::new();
@@ -2075,10 +2122,10 @@ fn build_xray_config_with_nodes(
 
     // Build per-group routing rules and lazily materialize secondary node outbounds.
     let mut group_rules = Vec::new();
-    let mut locked_direct_rules = Vec::new();
+    let mut app_rules = Vec::new();
 
-    for g in &opts.route_groups {
-        if !g.enabled || (g.domains.is_empty() && g.ips.is_empty()) {
+    for (index, g) in opts.route_groups.iter().enumerate() {
+        if !g.applies_in(opts.route_mode) || !g.has_rules(opts.enable_app_routes) {
             continue;
         }
         let mut resolve_node_tag = |target: &NodeProfile, exit_lock: bool| -> String {
@@ -2128,26 +2175,24 @@ fn build_xray_config_with_nodes(
             }
         };
 
-        let emit_into = |target_vec: &mut Vec<serde_json::Value>| {
-            if !g.domains.is_empty() {
-                target_vec.push(json!({
-                    "type": "field",
-                    "domain": g.domains,
-                    "outboundTag": outbound_tag
-                }));
-            }
-            if !g.ips.is_empty() {
-                target_vec.push(json!({
-                    "type": "field",
-                    "ip": g.ips,
-                    "outboundTag": outbound_tag
-                }));
-            }
-        };
-
-        emit_into(&mut group_rules);
-        if g.exit_lock {
-            emit_into(&mut locked_direct_rules);
+        if let Some(port) = app_ports.get(index).copied().flatten() {
+            app_rules.push(json!({
+                "type": "field",
+                "inboundTag": [format!("app-route-{port}")],
+                "outboundTag": outbound_tag
+            }));
+        }
+        if !g.domains.is_empty() {
+            group_rules.push(json!({ "type": "field", "domain": g.domains, "outboundTag": outbound_tag }));
+        }
+        if !g.ips.is_empty() {
+            group_rules.push(json!({ "type": "field", "ip": g.ips, "outboundTag": outbound_tag }));
+        }
+        if !g.ports.is_empty() {
+            let ports = g.ports.iter().filter_map(|rule| routing::parse_port_rule(rule))
+                .map(|(first, last)| if first == last { first.to_string() } else { format!("{first}-{last}") })
+                .collect::<Vec<_>>().join(",");
+            group_rules.push(json!({ "type": "field", "port": ports, "outboundTag": outbound_tag }));
         }
     }
 
@@ -2157,7 +2202,8 @@ fn build_xray_config_with_nodes(
     let mut rules = Vec::new();
     if opts.route_mode == RouteMode::Direct {
         // In Direct mode, exit-locked route groups still enforce their designated proxy/block.
-        rules.extend(locked_direct_rules);
+        rules.extend(app_rules);
+        rules.extend(group_rules);
         rules.push(json!({
             "type": "field",
             "port": "0-65535",
@@ -2208,6 +2254,7 @@ fn build_xray_config_with_nodes(
             }));
         }
         // 2. Purpose-based Route Groups (evaluated top-to-bottom).
+        rules.extend(app_rules);
         rules.extend(group_rules);
 
         // 3. Built-in AdBlock and private/LAN/Developer Network bypass (even in Global mode).
@@ -2299,6 +2346,15 @@ fn build_xray_config_with_nodes(
             "sniffing": sniffing
         }),
     ];
+
+    inbounds.extend(app_ports.iter().flatten().map(|port| json!({
+        "tag": format!("app-route-{port}"),
+        "listen": "127.0.0.1",
+        "port": port,
+        "protocol": "socks",
+        "settings": { "auth": "noauth", "udp": true, "ip": "127.0.0.1" },
+        "sniffing": sniffing
+    })));
 
     if let Some(dns_port) = opts.dns_proxy_port.filter(|p| *p != 0) {
         inbounds.push(json!({
@@ -2816,6 +2872,61 @@ Surge-SS = ss, jp.surge.example, 8388, encrypt-method=chacha20-ietf-poly1305, pa
     }
 
     #[test]
+    fn renders_app_and_port_routes_for_both_cores_and_local_mode() {
+        let xray = parse_node_uri("socks5://192.0.2.2:1080#Primary").unwrap();
+        let singbox = parse_node_uri("anytls://password@192.0.2.2:443#Primary").unwrap();
+        let mut app_group = default_route_groups().remove(0);
+        app_group.name = "Dev".to_owned();
+        app_group.domains.clear();
+        app_group.apps = vec!["git.exe".to_owned(), r"C:\Tools\npm.exe".to_owned()];
+        app_group.action = GroupAction::Direct;
+        let mut port_group = app_group.clone();
+        port_group.id = "ports".to_owned();
+        port_group.apps.clear();
+        port_group.ports = vec!["8443".to_owned(), "9000-9100".to_owned()];
+        port_group.action = GroupAction::Block;
+        port_group.exit_lock = true;
+        let mut opts = RenderOptions {
+            route_groups: vec![app_group, port_group],
+            ..RenderOptions::default()
+        };
+
+        let generated = render_node_configs_with_nodes(&xray, std::slice::from_ref(&xray), &opts).unwrap();
+        assert_eq!(generated.engine, EngineKind::Xray);
+        assert!(generated.netd_toml.contains("[[app_routes]]\nport = 11000"));
+        assert!(generated.netd_toml.contains(r#""C:\\Tools\\npm.exe""#));
+        let cfg: serde_json::Value = serde_json::from_str(generated.xray_json.as_deref().unwrap()).unwrap();
+        assert!(cfg["inbounds"].as_array().unwrap().iter().any(|inbound|
+            inbound["tag"] == "app-route-11000" && inbound["listen"] == "127.0.0.1" && inbound["settings"]["udp"] == true
+        ));
+        let rules = cfg["routing"]["rules"].as_array().unwrap();
+        let app = rules.iter().position(|r| r["inboundTag"] == json!(["app-route-11000"]) && r["outboundTag"] == "direct").unwrap();
+        let port = rules.iter().position(|r| r["port"] == "8443,9000-9100" && r["outboundTag"] == "block").unwrap();
+        assert!(app < port);
+
+        let generated = render_node_configs_with_nodes(&singbox, std::slice::from_ref(&singbox), &opts).unwrap();
+        assert_eq!(generated.engine, EngineKind::SingBox);
+        let cfg: serde_json::Value = serde_json::from_str(generated.xray_json.as_deref().unwrap()).unwrap();
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert!(rules.iter().any(|r| r["inbound"] == json!(["app-route-11000"]) && r["outbound"] == "direct"));
+        assert!(rules.iter().any(|r| r["port"] == json!([8443]) && r["action"] == "reject"));
+        assert!(rules.iter().any(|r| r["port_range"] == json!(["9000:9100"]) && r["action"] == "reject"));
+
+        opts.enable_app_routes = false;
+        let generated = render_node_configs_with_nodes(&xray, std::slice::from_ref(&xray), &opts).unwrap();
+        assert!(!generated.netd_toml.contains("app_routes"));
+        let config = generated.xray_json.unwrap();
+        assert!(!config.contains("app-route-"));
+        assert!(config.contains("8443,9000-9100"));
+
+        opts.enable_app_routes = true;
+        opts.route_mode = RouteMode::Direct;
+        let generated = render_node_configs_with_nodes(&xray, std::slice::from_ref(&xray), &opts).unwrap();
+        assert!(!generated.netd_toml.contains("app_routes"));
+        assert!(generated.xray_json.unwrap().contains("8443,9000-9100"));
+    }
+
+    #[test]
     fn renders_multi_outbound_route_groups_bypass_ips_and_exit_lock() {
         let main_node = parse_node_uri(
             "vless://11111111-2222-3333-4444-555555555555@203.0.113.10:443?type=tcp&security=tls#HK-Main",
@@ -2836,6 +2947,8 @@ Surge-SS = ss, jp.surge.example, 8388, encrypt-method=chacha20-ietf-poly1305, pa
                 enabled: true,
                 domains: vec!["domain:openai.com".to_owned()],
                 ips: vec![],
+                apps: Vec::new(),
+                ports: Vec::new(),
                 action: GroupAction::Node(ai_node.id.clone()),
                 exit_lock: true,
             },
@@ -2845,6 +2958,8 @@ Surge-SS = ss, jp.surge.example, 8388, encrypt-method=chacha20-ietf-poly1305, pa
                 enabled: true,
                 domains: vec!["domain:locked.example.com".to_owned()],
                 ips: vec![],
+                apps: Vec::new(),
+                ports: Vec::new(),
                 action: GroupAction::Node("missing-node-id".to_owned()),
                 exit_lock: true,
             },
@@ -2899,6 +3014,8 @@ Surge-SS = ss, jp.surge.example, 8388, encrypt-method=chacha20-ietf-poly1305, pa
             enabled: true,
             domains: vec!["domain:github.com".to_owned()],
             ips: vec![],
+            apps: Vec::new(),
+            ports: Vec::new(),
             action: GroupAction::AutoFastest,
             exit_lock: false,
         }];

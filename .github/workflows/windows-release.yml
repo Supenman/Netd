@@ -40,6 +40,18 @@ jobs:
             exit 1
           }
 
+      - name: Verify release tag matches version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $rootVer = ([regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
+          $deskVer = ([regex]::Match((Get-Content apps/desktop/src-tauri/Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
+          $tauriVer = (Get-Content apps/desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $issVer = ([regex]::Match((Get-Content scripts/installer/netd.iss -Raw), '#define MyAppVersion "([^"]+)"')).Groups[1].Value
+          if (-not $rootVer -or $env:GITHUB_REF_NAME -ne "v$rootVer" -or $rootVer -ne $deskVer -or $rootVer -ne $tauriVer -or $rootVer -ne $issVer) {
+            throw "Release version mismatch between tag and component versions."
+          }
+
       - name: Run workspace tests
         run: cargo test --workspace --target x86_64-pc-windows-msvc --locked
 
@@ -175,6 +187,9 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
+          generate_release_notes: true
           files: |
             target/release-bundle/Netd-Setup-*.exe
             target/release-bundle/Netd-Portable-x64.zip

@@ -21,6 +21,7 @@ pub fn build_singbox_config_with_nodes(
     node: &NodeProfile,
     all_nodes: &[NodeProfile],
     opts: &RenderOptions,
+    app_ports: &[Option<u16>],
 ) -> (Value, Vec<IpAddr>) {
     let mut outbounds: Vec<Value> = Vec::new();
     let mut endpoints: Vec<Value> = Vec::new();
@@ -47,10 +48,10 @@ pub fn build_singbox_config_with_nodes(
 
     // Build per-group routing rules and lazily materialize secondary node outbounds.
     let mut group_rules: Vec<Value> = Vec::new();
-    let mut locked_direct_rules: Vec<Value> = Vec::new();
+    let mut app_rules: Vec<Value> = Vec::new();
 
-    for g in &opts.route_groups {
-        if !g.enabled || (g.domains.is_empty() && g.ips.is_empty()) {
+    for (index, g) in opts.route_groups.iter().enumerate() {
+        if !g.applies_in(opts.route_mode) || !g.has_rules(opts.enable_app_routes) {
             continue;
         }
         let target_action = match &g.action {
@@ -116,22 +117,34 @@ pub fn build_singbox_config_with_nodes(
             }
         };
 
-        let emit_into = |vec: &mut Vec<Value>| {
-            if !g.domains.is_empty() {
-                if let Some(rule) = build_domain_rule(&g.domains, &target_action) {
-                    vec.push(rule);
-                }
+        if let Some(port) = app_ports.get(index).copied().flatten() {
+            let mut rule = Map::new();
+            rule.insert("inbound".to_owned(), json!([format!("app-route-{port}")]));
+            apply_target(&mut rule, &target_action);
+            app_rules.push(Value::Object(rule));
+        }
+        if let Some(rule) = build_domain_rule(&g.domains, &target_action) {
+            group_rules.push(rule);
+        }
+        if let Some(rule) = build_ip_rule(&g.ips, &target_action) {
+            group_rules.push(rule);
+        }
+        let mut ports = Vec::new();
+        let mut ranges = Vec::new();
+        for port in g.ports.iter().filter_map(|rule| crate::routing::parse_port_rule(rule)) {
+            if port.0 == port.1 {
+                ports.push(port.0);
+            } else {
+                ranges.push(format!("{}:{}", port.0, port.1));
             }
-            if !g.ips.is_empty() {
-                if let Some(rule) = build_ip_rule(&g.ips, &target_action) {
-                    vec.push(rule);
-                }
+        }
+        for (key, values) in [("port", json!(ports)), ("port_range", json!(ranges))] {
+            if values.as_array().is_some_and(|items| !items.is_empty()) {
+                let mut rule = Map::new();
+                rule.insert(key.to_owned(), values);
+                apply_target(&mut rule, &target_action);
+                group_rules.push(Value::Object(rule));
             }
-        };
-
-        emit_into(&mut group_rules);
-        if g.exit_lock {
-            emit_into(&mut locked_direct_rules);
         }
     }
 
@@ -139,7 +152,8 @@ pub fn build_singbox_config_with_nodes(
 
     let mut rules: Vec<Value> = vec![json!({ "action": "sniff" })];
     if opts.route_mode == RouteMode::Direct {
-        rules.extend(locked_direct_rules);
+        rules.extend(app_rules);
+        rules.extend(group_rules);
     } else {
         // 1. User custom rules take highest precedence (block > proxy > direct).
         if !opts.block_ips.is_empty() {
@@ -186,6 +200,7 @@ pub fn build_singbox_config_with_nodes(
         }
 
         // 2. Purpose-based Route Groups.
+        rules.extend(app_rules);
         rules.extend(group_rules);
 
         // 3. Private / LAN / Developer networks.
@@ -277,6 +292,7 @@ pub fn build_singbox_config_with_nodes(
                 "listen_port": opts.sidecar_socks_port.saturating_add(1)
             }),
         ];
+        append_app_inbounds(&mut inbounds, app_ports);
         if let Some(dns_port) = opts.dns_proxy_port.filter(|p| *p != 0) {
             inbounds.push(json!({
                 "type": "direct",
@@ -336,6 +352,7 @@ pub fn build_singbox_config_with_nodes(
             "listen_port": opts.sidecar_socks_port.saturating_add(1)
         }),
     ];
+    append_app_inbounds(&mut inbounds, app_ports);
     if let Some(dns_port) = opts.dns_proxy_port.filter(|p| *p != 0) {
         inbounds.push(json!({
             "type": "direct",
@@ -365,6 +382,15 @@ pub fn build_singbox_config_with_nodes(
         cfg["endpoints"] = Value::Array(endpoints);
     }
     (cfg, bypass_ips)
+}
+
+fn append_app_inbounds(inbounds: &mut Vec<Value>, ports: &[Option<u16>]) {
+    inbounds.extend(ports.iter().flatten().map(|port| json!({
+        "tag": format!("app-route-{port}"),
+        "type": "socks",
+        "listen": "127.0.0.1",
+        "listen_port": port,
+    })));
 }
 
 fn build_singbox_dns(opts: &RenderOptions, split_cn: bool) -> Value {
@@ -1282,6 +1308,8 @@ mod tests {
                 enabled: true,
                 domains: vec!["domain:openai.com".to_owned()],
                 ips: Vec::new(),
+                apps: Vec::new(),
+                ports: Vec::new(),
                 action: GroupAction::Node(tuic.id.clone()),
                 exit_lock: true,
             }],
@@ -1290,7 +1318,7 @@ mod tests {
         };
 
         let all = vec![relay.clone(), anytls.clone(), tuic.clone()];
-        let (cfg, bypass_ips) = build_singbox_config_with_nodes(&anytls, &all, &opts);
+        let (cfg, bypass_ips) = build_singbox_config_with_nodes(&anytls, &all, &opts, &[]);
 
         // Verify v1.14 typed DNS servers & rule #0 sniff & reject action
         assert_eq!(cfg["dns"]["servers"][0]["type"], "udp");
@@ -1330,12 +1358,14 @@ mod tests {
                 enabled: true,
                 domains: vec!["domain:claude.ai".to_owned()],
                 ips: Vec::new(),
+                apps: Vec::new(),
+                ports: Vec::new(),
                 action: GroupAction::Node("missing-node".to_owned()),
                 exit_lock: true,
             }],
             ..RenderOptions::default()
         };
-        let (cfg, _) = build_singbox_config_with_nodes(&ssh, &[ssh.clone()], &opts);
+        let (cfg, _) = build_singbox_config_with_nodes(&ssh, &[ssh.clone()], &opts, &[]);
         assert_eq!(cfg["route"]["final"], "direct");
         let rules = cfg["route"]["rules"].as_array().unwrap();
         assert!(rules
@@ -1384,12 +1414,14 @@ mod tests {
                 enabled: true,
                 domains: vec!["domain:github.com".to_owned()],
                 ips: Vec::new(),
+                apps: Vec::new(),
+                ports: Vec::new(),
                 action: GroupAction::Node(wg.id.clone()),
                 exit_lock: false,
             }],
             ..RenderOptions::default()
         };
-        let (cfg, _) = build_singbox_config_with_nodes(&stls, &[stls.clone(), wg.clone()], &opts);
+        let (cfg, _) = build_singbox_config_with_nodes(&stls, &[stls.clone(), wg.clone()], &opts, &[]);
         let outbounds = cfg["outbounds"].as_array().unwrap();
         assert!(outbounds
             .iter()
@@ -1409,7 +1441,7 @@ mod tests {
         let mut opts = RenderOptions::default();
         opts.route_mode = RouteMode::BypassCn;
         opts.block_ads = true;
-        let (cfg, _) = build_singbox_config_with_nodes(&node, &[node.clone()], &opts);
+        let (cfg, _) = build_singbox_config_with_nodes(&node, &[node.clone()], &opts, &[]);
         let rule_sets = cfg["route"]["rule_set"].as_array().unwrap();
         assert!(rule_sets.iter().any(|r| r["tag"] == "geosite-cn" && r["format"] == "binary"));
         assert!(rule_sets.iter().any(|r| r["tag"] == "geoip-cn" && r["format"] == "binary"));

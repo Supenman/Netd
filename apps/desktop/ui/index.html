@@ -309,7 +309,7 @@
               <span class="hw-desc">即时验证域名 / URL / IP 命中的路由组、规则与实际出口节点</span>
             </div>
             <div class="import-row">
-              <input type="text" id="input-route-test" class="mono" placeholder="输入域名、URL 或 IP（如 api.openai.com、https://claude.ai、100.64.0.5）" />
+              <input type="text" id="input-route-test" class="mono" placeholder="输入域名、URL 或 IP，可带端口（如 example.com:8443）" />
               <button class="btn-jade sm" id="btn-route-test">测试命中</button>
             </div>
             <div class="route-test-res hidden" id="route-test-result"></div>
@@ -319,14 +319,19 @@
             <div class="card-head-row">
               <div>
                 <h3 class="card-heading no-mb">按用途分路由组（多出口 &amp; 分组出口锁）</h3>
-                <div class="hw-desc">为 AI / 流媒体 / 开发等场景绑定独立节点；开启「出口锁」后直连模式不降级、节点不可用自动阻断防泄漏</div>
+                <div class="hw-desc">为不同用途绑定出口。应用规则仅在 TUN 中生效；域名、IP 和目标端口可用于所有代理模式。</div>
               </div>
               <button class="btn-soft sm" id="btn-add-route-group">+ 新建路由组</button>
             </div>
             <div class="rg-new-form hidden" id="rg-new-form">
               <div class="import-row">
                 <input type="text" id="rg-new-name" placeholder="路由组名称（如：办公内网 / 日区游戏）" />
-                <input type="text" id="rg-new-domains" class="mono" placeholder="域名规则（逗号分隔，如 domain:example.com, full:api.foo.io）" />
+              </div>
+              <div class="rg-edit-box">
+                <label>域名<input type="text" id="rg-new-domains" class="mono" placeholder="domain:example.com" /></label>
+                <label>IP / CIDR<input type="text" id="rg-new-ips" class="mono" placeholder="192.0.2.0/24" /></label>
+                <label>应用（TUN）<textarea id="rg-new-apps" class="mono" rows="2" placeholder="每行一个文件名或绝对路径"></textarea></label>
+                <label>目标端口<input type="text" id="rg-new-ports" class="mono" placeholder="443, 8000-8100" /></label>
               </div>
               <div class="hw-row">
                 <span class="hw-desc flex-1">新建后可在下方绑定指定节点或开启出口锁</span>
@@ -616,6 +621,27 @@
 
     <!-- Subtle Floating Toast -->
     <div class="toast hidden" id="toast"><span class="toast-dot"></span><span id="toast-msg"></span></div>
+
+    <dialog class="cmd-modal" id="import-preview" aria-labelledby="import-preview-title">
+      <div class="edit-modal">
+        <div class="modal-head">
+          <h3 id="import-preview-title">Clash 导入预览</h3>
+        </div>
+        <div class="modal-body">
+          <p id="import-preview-summary"></p>
+          <p>同时导入规则会按下方方案转换组和规则；原配置的优先级及出口行为可能变化。</p>
+          <p id="import-preview-protocols"></p>
+          <div id="import-preview-groups"></div>
+          <details id="import-preview-skipped"><summary></summary><ul></ul></details>
+          <p id="import-preview-providers" hidden>此配置的 rule-providers 不会导入。</p>
+        </div>
+        <div class="modal-foot">
+          <button class="btn-soft" type="button" data-import-choice="cancel">取消</button>
+          <button class="btn-soft" type="button" data-import-choice="nodes" autofocus>仅导入节点</button>
+          <button class="btn-jade" id="btn-import-with-routes" type="button" data-import-choice="routes">同时导入可转换规则</button>
+        </div>
+      </div>
+    </dialog>
 
     <!-- Subscription Manager Modal (Rename / Edit URL / Refresh One / Copy / Delete) -->
     <div class="cmd-backdrop hidden" id="sub-modal-backdrop">
