@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.5.1-rc.2 (2026-12-08)
+
+- Simplify the desktop overview and distinguish proxy startup, connection records, and exit diagnostics.
+- Add a Debian amd64 desktop package and Linux local HTTP and SOCKS5 proxy support.
+- Windows 11 hardware validation remains pending.
+
 ## v1.5.1-rc.1 (2026-12-06)
 
 - Preview Clash imports before saving. Choose nodes only or include convertible rules and see changes to group exits, replaced rules, and skipped entries.

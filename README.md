@@ -13,7 +13,7 @@ Rust proxy suite with a system-level TUN service for Windows 11 x64 and a local-
 - **`crates/profiles`**: Node / subscription parsing (SOCKS5, HTTP, VLESS incl. Reality/WS/gRPC/xhttp, VMess, Trojan, Shadowsocks, WireGuard, Hysteria2; Base64, Clash YAML, Sing-box, SIP008, Surge, WireGuard `.conf`), latency probing, routing modes (`Global` / `BypassCn` / `Direct`) with rule presets, and GitHub release update checks.
 - **`apps/desktop`**: Standalone unprivileged Tauri v2 desktop app for subscriptions, node management, routing rules, logs and local HTTP `10809` / SOCKS5 `10808` proxies. Windows also supports TUN and WinINet integration, a tray menu and SHA-256-verified auto-update. See [desktop build and Linux setup](apps/desktop/README.md).
 
-Release history: see `CHANGELOG.md` (current version **1.5.1-rc.1**, shared by all crates via `[workspace.package]`).
+Release history: see `CHANGELOG.md` (current version **1.5.1-rc.2**, shared by all crates via `[workspace.package]`).
 
 ## Application and destination-port routing
 
