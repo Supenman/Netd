@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Netd
+Comment=Manage proxy nodes and local proxy ports
+Exec=netd-desktop
+Icon=netd
+Terminal=false
+Categories=Network;

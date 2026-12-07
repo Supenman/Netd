@@ -1,0 +1,44 @@
+name: Linux desktop CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            apps/desktop/src-tauri
+      - name: Install desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
+      - name: Test shared crates
+        run: cargo test --locked -p netd-profiles -p netd-protocol
+      - name: Check frontend JavaScript
+        run: node --check apps/desktop/ui/app.js
+      - name: Test Linux desktop
+        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+      - name: Build Linux desktop
+        run: cargo build --release --manifest-path apps/desktop/src-tauri/Cargo.toml
+      - name: Package Linux desktop
+        run: packaging/linux/build-deb.sh apps/desktop/src-tauri/target/release/netd-desktop target/linux-packages
+      - name: Verify package installation
+        run: |
+          sudo apt-get install -y ./target/linux-packages/*.deb
+          test -x /usr/bin/netd-desktop
+          dpkg-query --show netd-desktop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: netd-linux-x86_64
+          path: target/linux-packages/*.deb

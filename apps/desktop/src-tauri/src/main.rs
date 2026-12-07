@@ -9,8 +9,11 @@ use netd_profiles::{
 use netd_protocol::{Diagnostics, LogEntry, Phase};
 use serde::Serialize;
 use tauri::image::Image;
-use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
-use tauri::Emitter;
+#[cfg(windows)]
+use tauri::menu::{CheckMenuItem, MenuItem, Submenu};
+#[cfg(windows)]
+use tauri::{Emitter, menu::{Menu, PredefinedMenuItem}};
+#[cfg(windows)]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, WindowEvent};
 
@@ -23,10 +26,11 @@ struct HealthItem {
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-static CLOSE_TO_TRAY: AtomicBool = AtomicBool::new(true);
+static CLOSE_TO_TRAY: AtomicBool = AtomicBool::new(cfg!(windows));
 
 #[derive(Debug, Clone, Serialize)]
 struct AppBootstrap {
+    platform: &'static str,
     env: backend::EnvironmentStatus,
     store: ProfileStore,
     settings: backend::SettingsSnapshot,
@@ -42,6 +46,7 @@ fn make_window_icon() -> Image<'static> {
     Image::new_owned(RAW48.to_vec(), 48, 48)
 }
 
+#[cfg(windows)]
 struct TrayMenuHandles {
     status_hdr: MenuItem<tauri::Wry>,
     take_off: CheckMenuItem<tauri::Wry>,
@@ -54,6 +59,7 @@ struct TrayMenuHandles {
     nodes_submenu: Submenu<tauri::Wry>,
 }
 
+#[cfg(windows)]
 fn make_tray_rgba(state: &str) -> Image<'static> {
     const TRAY_ON: &[u8] = include_bytes!("../icons/tray_on.rgba");
     const TRAY_OFF: &[u8] = include_bytes!("../icons/tray_off.rgba");
@@ -66,6 +72,7 @@ fn make_tray_rgba(state: &str) -> Image<'static> {
     Image::new_owned(raw.to_vec(), 32, 32)
 }
 
+#[cfg(windows)]
 fn rebuild_tray_nodes_submenu(app: &AppHandle, sub: &Submenu<tauri::Wry>, store: &ProfileStore) {
     if let Ok(existing) = sub.items() {
         for item in existing {
@@ -91,6 +98,7 @@ fn rebuild_tray_nodes_submenu(app: &AppHandle, sub: &Submenu<tauri::Wry>, store:
     }
 }
 
+#[cfg(windows)]
 fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
     let tun_on = diag_opt.is_some_and(|d| d.phase == Phase::Active);
     let sp_on = backend::sysproxy_status().ok().is_some_and(|s| s.journal_active);
@@ -180,6 +188,7 @@ async fn get_bootstrap() -> Result<AppBootstrap, String> {
     tokio::task::spawn_blocking(|| {
         let store = backend::load_profiles().unwrap_or_default();
         let settings = backend::load_settings_snapshot();
+        #[cfg(windows)]
         let uwp_text = backend::uwp_status()
             .map(|u| {
                 format!(
@@ -188,7 +197,10 @@ async fn get_bootstrap() -> Result<AppBootstrap, String> {
                 )
             })
             .unwrap_or_else(|_| "UWP 状态不可用".to_owned());
+        #[cfg(target_os = "linux")]
+        let uwp_text = String::new();
         AppBootstrap {
+            platform: std::env::consts::OS,
             env: settings.env_status.clone(),
             store,
             settings,
@@ -212,21 +224,25 @@ async fn get_quick_state() -> Result<backend::QuickTakeoverState, String> {
 
 #[tauri::command]
 fn set_close_to_tray(enabled: bool) {
-    CLOSE_TO_TRAY.store(enabled, Ordering::Relaxed);
+    CLOSE_TO_TRAY.store(cfg!(windows) && enabled, Ordering::Relaxed);
 }
 
 #[tauri::command]
-async fn get_diagnostics(app: AppHandle) -> Result<Diagnostics, String> {
+async fn get_diagnostics(_app: AppHandle) -> Result<Diagnostics, String> {
     let res = backend::fetch_diagnostics().await;
-    sync_tray_state(&app, res.as_ref().ok());
+    #[cfg(windows)]
+    sync_tray_state(&_app, res.as_ref().ok());
     res
 }
 
 #[tauri::command]
-async fn set_takeover_mode(app: AppHandle, mode: String) -> Result<String, String> {
+async fn set_takeover_mode(_app: AppHandle, mode: String) -> Result<String, String> {
     let msg = backend::apply_takeover_mode(&mode).await?;
-    let diag = backend::fetch_diagnostics().await.ok();
-    sync_tray_state(&app, diag.as_ref());
+    #[cfg(windows)]
+    {
+        let diag = backend::fetch_diagnostics().await.ok();
+        sync_tray_state(&_app, diag.as_ref());
+    }
     Ok(msg)
 }
 
@@ -461,6 +477,7 @@ async fn set_sysproxy(enable: bool, addr: String) -> Result<backend::SysProxySta
     .map_err(|e| e.to_string())?
 }
 
+#[cfg(windows)]
 #[tauri::command]
 async fn exempt_uwp() -> Result<String, String> {
     tokio::task::spawn_blocking(|| {
@@ -472,6 +489,12 @@ async fn exempt_uwp() -> Result<String, String> {
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command]
+async fn exempt_uwp() -> Result<String, String> {
+    Err("UWP 回环设置仅适用于 Windows".to_owned())
 }
 
 #[tauri::command]
@@ -524,8 +547,8 @@ fn detect_installed_apps() -> Vec<backend::DetectedApp> {
 }
 
 #[tauri::command]
-fn open_data_dir() -> Result<String, String> {
-    backend::open_data_dir()
+fn open_data_dir(sidecars: Option<bool>) -> Result<String, String> {
+    backend::open_data_dir(sidecars.unwrap_or(false))
 }
 
 #[tauri::command]
@@ -579,6 +602,12 @@ fn show_main_window(app: &AppHandle) {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    if let Err(error) = backend::initialize_linux() {
+        eprintln!("无法创建 Netd 配置目录：{error}");
+        std::process::exit(1);
+    }
+
     let Some(instance_listener) = backend::try_acquire_single_instance() else {
         return;
     };
@@ -588,7 +617,7 @@ fn main() {
     backend::spawn_background_subscription_updater();
     backend::spawn_background_auto_failover();
 
-    let minimized = std::env::args().any(|a| a == "--minimized");
+    let minimized = cfg!(windows) && std::env::args().any(|a| a == "--minimized");
 
     tauri::Builder::default()
         .setup(move |app| {
@@ -617,7 +646,9 @@ fn main() {
                 backend::maybe_auto_connect_on_startup().await;
             });
 
-            // Upgraded Bowel-inspired Tray Menu: Status + Checked Takeover Modes + Checked 3-Mode Routing
+            #[cfg(windows)]
+            {
+            // Tray controls: Status + Checked Takeover Modes + Checked 3-Mode Routing
             let status_hdr = MenuItem::with_id(app, "status_hdr", "状态：待机 · 规则模式", false, None::<&str>)?;
             let sep0 = PredefinedMenuItem::separator(app)?;
             let take_off = CheckMenuItem::with_id(app, "take_off", "未接管（待机）", true, true, None::<&str>)?;
@@ -735,6 +766,7 @@ fn main() {
                     }
                 })
                 .build(app)?;
+            }
 
             Ok(())
         })

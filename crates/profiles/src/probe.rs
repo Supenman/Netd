@@ -49,7 +49,7 @@ pub fn measure_download_speed_with_proxy(proxy: Option<&str>) -> SpeedTestResult
         "%{size_download} %{time_total}",
     ]);
     if let Some(p) = proxy {
-        cmd.args(["-x", p]);
+        cmd.args(["--noproxy", "", "-x", p]);
     }
     cmd.args(["--", "https://speed.cloudflare.com/__down?bytes=10485760"]);
     let output = cmd.output();
@@ -183,7 +183,7 @@ pub fn probe_proxy_http_latency_ms(proxy: Option<&str>, url: &str) -> Option<u64
         "%{http_code} %{time_total}",
     ]);
     if let Some(p) = proxy {
-        cmd.args(["-x", p]);
+        cmd.args(["--noproxy", "", "-x", p]);
     }
     cmd.args(["--", trimmed]);
     let out = cmd.output().ok()?;
@@ -222,7 +222,7 @@ pub fn probe_exit_connectivity_with_proxy(proxy: Option<&str>) -> ExitProbeResul
         "\nNETD_TIME=%{time_total}\n",
     ]);
     if let Some(p) = proxy {
-        cmd.args(["-x", p]);
+        cmd.args(["--noproxy", "", "-x", p]);
     }
     cmd.args(["--", "https://cloudflare.com/cdn-cgi/trace"]);
     let output = cmd.output();

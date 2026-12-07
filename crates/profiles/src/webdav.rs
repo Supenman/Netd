@@ -1,4 +1,3 @@
-use std::env;
 use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -16,10 +15,7 @@ pub struct WebDavConfig {
 }
 
 pub fn default_webdav_config_path() -> io::Result<PathBuf> {
-    let base = env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "LOCALAPPDATA is not set"))?;
-    Ok(base.join("Netd").join("webdav.json"))
+    Ok(crate::default_data_dir()?.join("webdav.json"))
 }
 
 impl WebDavConfig {
@@ -72,10 +68,7 @@ fn curl_quote_config_value(raw: &str) -> String {
 }
 
 fn webdav_staging_dir() -> io::Result<PathBuf> {
-    let base = env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir);
-    let dir = base.join("Netd").join("tmp");
+    let dir = crate::default_data_dir()?.join("tmp");
     fs::create_dir_all(&dir)?;
     Ok(dir)
 }

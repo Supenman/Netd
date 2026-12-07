@@ -1,4 +1,5 @@
 mod frame;
+#[cfg(windows)]
 mod pipe_client;
 
 use std::fmt;
@@ -7,6 +8,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 pub use frame::{read_frame, write_frame};
+#[cfg(windows)]
 pub use pipe_client::{PIPE_CLIENT_ACCESS, open_pipe, request};
 
 pub const PIPE_PATH: &str = r"\\.\pipe\netd-ipc";

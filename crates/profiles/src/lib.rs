@@ -193,6 +193,8 @@ pub struct RenderOptions {
     pub block_domains: Vec<String>,
     pub block_ips: Vec<String>,
     pub allow_lan: bool,
+    /// Build local HTTP/SOCKS listeners even for a plain SOCKS5 upstream.
+    pub serve_local_proxy: bool,
     pub sidecar_socks_port: u16,
     pub sidecar_manifest: String,
     pub xray_config_path: String,
@@ -231,6 +233,7 @@ impl Default for RenderOptions {
             block_domains: Vec::new(),
             block_ips: Vec::new(),
             allow_lan: false,
+            serve_local_proxy: false,
             sidecar_socks_port: 10808,
             sidecar_manifest: "sidecars/xray.manifest.json".to_owned(),
             xray_config_path: r"C:\ProgramData\Netd\sidecars\xray.local.json".to_owned(),
@@ -267,11 +270,26 @@ pub struct GeneratedConfigs {
     pub engine: EngineKind,
 }
 
+pub fn default_data_dir() -> io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        return env::var_os("LOCALAPPDATA")
+            .map(|base| PathBuf::from(base).join("Netd"))
+            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "LOCALAPPDATA is not set"));
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(config) = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|path| path.is_absolute()) {
+            return Ok(config.join("netd"));
+        }
+        env::var_os("HOME").map(PathBuf::from).filter(|path| path.is_absolute())
+            .map(|home| home.join(".config/netd"))
+            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "no absolute XDG_CONFIG_HOME or HOME"))
+    }
+}
+
 pub fn default_store_path() -> io::Result<PathBuf> {
-    let base = env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "LOCALAPPDATA is not set"))?;
-    Ok(base.join("Netd").join("profiles.json"))
+    Ok(default_data_dir()?.join("profiles.json"))
 }
 
 impl NodeProfile {
@@ -1274,7 +1292,7 @@ pub fn render_node_configs_with_nodes(
             password,
             tls: false,
             ..
-        } if node.dialer_proxy_id.is_none() && !has_extended_rules => {
+        } if node.dialer_proxy_id.is_none() && !opts.serve_local_proxy && !has_extended_rules => {
             let upstream = format_host_port(&node.host, node.port);
             let mut toml = format!(
                 "upstream = \"{}\"\ndns_server = \"{}\"\nstrict_dns = {}\nexit_lock = {}\nauto_bypass_lan = {}\n",

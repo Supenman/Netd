@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::Command as StdCommand;
@@ -11,14 +11,17 @@ use netd_profiles::{
     ClashProxyGroup, EngineKind, ExitProbeResult, GroupAction, NodeKind, NodeProfile, PingResult,
     ProfileStore, RouteGroup, SubscriptionTraffic,
     RenderOptions, RouteMode, RouteTestResult, RoutingPreferences, SpeedTestResult, WebDavConfig,
-    default_store_path, default_webdav_config_path, extract_clash_route_groups,
+    default_data_dir, default_store_path, default_webdav_config_path, extract_clash_route_groups,
     fetch_subscription_with_meta, hidden_command, inspect_clash_routes, parse_subscription_with_report, ping_all_nodes,
     render_node_configs_with_nodes, tcp_ping_ms, test_route_target, webdav_download_json,
     validate_route_groups, webdav_upload_json,
 };
 use netd_protocol::{
-    Command, ConnectionEntry, Diagnostics, LogEntry, PIPE_PATH, Phase, Request, Response, request,
+    Command, ConnectionEntry, Diagnostics, LogEntry, Phase, Response,
 };
+#[cfg(windows)]
+use netd_protocol::{PIPE_PATH, Request, request};
+#[cfg(windows)]
 use netd_sysproxy::{
     DEFAULT_BYPASS, ProxyState, SysProxyBackend, SysProxyJournal, WindowsSysProxy,
     default_journal_path,
@@ -210,6 +213,7 @@ pub fn spawn_background_auto_failover() {
     });
 }
 
+#[cfg(windows)]
 pub fn restore_sysproxy_if_active() {
     if let Ok(path) = default_journal_path() {
         if let Ok(mut journal) = SysProxyJournal::open(path) {
@@ -221,12 +225,14 @@ pub fn restore_sysproxy_if_active() {
     }
 }
 
+#[cfg(windows)]
 pub async fn send_command(command: Command) -> Result<Response, String> {
     request(PIPE_PATH, &Request { command })
         .await
         .map_err(|e| format!("IPC 请求失败: {e}"))
 }
 
+#[cfg(windows)]
 pub async fn fetch_diagnostics() -> Result<Diagnostics, String> {
     let mut diag = match send_command(Command::Diagnostics).await {
         Ok(Response::Diagnostics { diagnostics }) => diagnostics,
@@ -317,6 +323,7 @@ pub struct DesktopConnection {
     connection: ConnectionEntry,
     estimated_rule: Option<String>,
     outbound: Option<String>,
+    from_access_log: bool,
 }
 
 fn estimated_connection_rule(connection: &ConnectionEntry, store: &ProfileStore) -> Option<String> {
@@ -360,7 +367,8 @@ pub async fn fetch_connections() -> Result<Vec<DesktopConnection>, String> {
     Ok(connections.into_iter().map(|connection| {
         let outbound = if use_local_core { connection.route.clone() } else { None };
         let estimated_rule = store.as_ref().and_then(|store| estimated_connection_rule(&connection, store));
-        DesktopConnection { connection, estimated_rule, outbound }
+        let from_access_log = use_local_core && connection.process_name.as_deref() == Some("local-proxy");
+        DesktopConnection { connection, estimated_rule, outbound, from_access_log }
     }).collect())
 }
 
@@ -380,12 +388,18 @@ pub async fn kill_connections(id: Option<u64>) -> Result<usize, String> {
     Ok(0)
 }
 
+#[cfg(windows)]
 pub async fn fetch_logs() -> Result<Vec<LogEntry>, String> {
     match send_command(Command::Logs).await? {
         Response::Logs { entries } => Ok(entries),
         Response::Error { message } => Err(message),
         _ => Ok(Vec::new()),
     }
+}
+
+#[cfg(target_os = "linux")]
+pub async fn fetch_logs() -> Result<Vec<LogEntry>, String> {
+    tokio::task::spawn_blocking(recent_local_logs).await.map_err(|e| e.to_string())
 }
 
 pub fn load_profiles() -> Result<ProfileStore, String> {
@@ -402,6 +416,7 @@ pub fn save_routing_prefs(prefs: RoutingPreferences) -> Result<ProfileStore, Str
     Ok(store)
 }
 
+#[cfg(windows)]
 pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<ProfileStore, String> {
     validate_route_groups(&routing.route_groups).map_err(|e| e.to_string())?;
     let path = default_store_path().map_err(|e| format!("解析配置路径失败: {e}"))?;
@@ -529,11 +544,14 @@ pub async fn maybe_auto_connect_on_startup() {
     if store.active_id.is_none() {
         return;
     }
+    #[cfg(windows)]
     let mode = match store.routing.takeover_mode.as_str() {
         "tun" => "tun",
         "port" => "port",
         _ => "sysproxy",
     };
+    #[cfg(target_os = "linux")]
+    let mode = "port";
     if mode == "tun" {
         let Ok(Response::Ok { phase }) = send_command(Command::Status).await else { return; };
         if phase != Phase::Idle {
@@ -666,7 +684,11 @@ fn probe_udp_node_via_sidecar_sync(
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
 
-    let mut child = match cmd.spawn() {
+    #[cfg(target_os = "linux")]
+    let spawned = spawn_local_child(cmd);
+    #[cfg(windows)]
+    let spawned = cmd.spawn();
+    let mut child = match spawned {
         Ok(c) => c,
         Err(_) => {
             let _ = fs::remove_file(&cfg_path);
@@ -837,6 +859,7 @@ pub fn speed_test_sync() -> SpeedTestResult {
     netd_profiles::measure_download_speed_with_proxy(proxy.as_deref())
 }
 
+#[cfg(windows)]
 pub fn environment_status() -> EnvironmentStatus {
     let data = PathBuf::from(r"C:\ProgramData\Netd");
     let local_sb = private_user_work_dir("sidecars").join("sing-box.exe").is_file();
@@ -899,13 +922,10 @@ fn sha256_file_certutil(path: &std::path::Path) -> Result<String, String> {
 }
 
 fn private_user_work_dir(subdir: &str) -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Netd")
-        .join(subdir)
+    default_data_dir().unwrap_or_else(|_| std::env::temp_dir().join("Netd")).join(subdir)
 }
 
+#[cfg(windows)]
 pub fn setup_all_elevated() -> Result<String, String> {
     const WINTUN_SHA256: &str = "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce";
     let env = environment_status();
@@ -1100,6 +1120,7 @@ fn find_file_recursive(dir: &std::path::Path, target_name: &str) -> Option<PathB
 /// Installs immediately to `%LOCALAPPDATA%\Netd\sidecars\sing-box.exe` for zero-UAC
 /// System Proxy usage, and also deploys a SHA-256 verified manifest to
 /// `C:\ProgramData\Netd\sidecars\` so TUN mode (`NetdService`) can launch it safely.
+#[cfg(windows)]
 pub fn install_singbox_sync(local_path: Option<String>) -> Result<String, String> {
     const SINGBOX_VERSION: &str = "1.14.7";
     let user_sidecars = private_user_work_dir("sidecars");
@@ -1214,6 +1235,7 @@ pub fn install_singbox_sync(local_path: Option<String>) -> Result<String, String
 
 struct LocalCoreHandle {
     child: std::process::Child,
+    #[cfg(windows)]
     _job: Option<netd_sidecar::JobObject>,
     engine: String,
     started_at: std::time::Instant,
@@ -1288,11 +1310,20 @@ mod connection_tests {
 }
 
 fn parse_xray_access_log_connections(path: &std::path::Path) -> Vec<ConnectionEntry> {
-    let Ok(bytes) = fs::read(path) else {
+    let Ok(mut file) = fs::File::open(path) else {
         return Vec::new();
     };
-    let tail_start = bytes.len().saturating_sub(32 * 1024);
-    let text = String::from_utf8_lossy(&bytes[tail_start..]);
+    let limit = 32 * 1024;
+    let Ok(metadata) = file.metadata() else {
+        return Vec::new();
+    };
+    let mut bytes = Vec::new();
+    if file.seek(SeekFrom::Start(metadata.len().saturating_sub(limit))).is_err()
+        || file.take(limit).read_to_end(&mut bytes).is_err()
+    {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
     let mut out: Vec<ConnectionEntry> = Vec::new();
     for (idx, line) in text.lines().rev().enumerate() {
         if out.len() >= 64 {
@@ -1305,17 +1336,22 @@ fn parse_xray_access_log_connections(path: &std::path::Path) -> Vec<ConnectionEn
         let Some(target_tok) = tokens.next() else {
             continue;
         };
-        let (proto, addr_part) = if let Some(rest) = target_tok.strip_prefix("tcp:") {
-            ("tcp", rest)
+        let (proto, address) = if let Some(rest) = target_tok.strip_prefix("tcp:") {
+            ("tcp", rest.to_owned())
         } else if let Some(rest) = target_tok.strip_prefix("udp:") {
-            ("udp", rest)
+            ("udp", rest.to_owned())
+        } else if let Ok(url) = url::Url::parse(target_tok)
+            && matches!(url.scheme(), "http" | "https")
+            && let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default())
+        {
+            ("tcp", format!("{host}:{port}"))
         } else {
-            ("tcp", target_tok)
+            ("tcp", target_tok.to_owned())
         };
-        let host_only = addr_part
+        let host_only = address
             .rsplit_once(':')
             .map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']'))
-            .unwrap_or(addr_part);
+            .unwrap_or(&address);
         let route = xray_logged_outbound(after_acc).map(str::to_owned);
         let host = if host_only.parse::<std::net::IpAddr>().is_err() && !host_only.is_empty() {
             Some(host_only.to_owned())
@@ -1325,8 +1361,8 @@ fn parse_xray_access_log_connections(path: &std::path::Path) -> Vec<ConnectionEn
         out.push(ConnectionEntry {
             id: 900_000 + (idx as u64),
             protocol: proto.to_owned(),
-            destination: addr_part.to_owned(),
-            active: idx < 12,
+            destination: address,
+            active: false,
             tx_bytes: 0,
             rx_bytes: 0,
             process_name: Some("local-proxy".to_owned()),
@@ -1531,7 +1567,7 @@ fn read_process_io_bytes(_child: &std::process::Child) -> (u64, u64) {
 pub fn local_core_metrics() -> Option<(String, u64, u64, u64)> {
     let mut guard = local_core_slot().lock().ok()?;
     if let Some(ref mut handle) = *guard {
-        if handle.child.try_wait().ok().flatten().is_none() {
+        if matches!(handle.child.try_wait(), Ok(None)) {
             let (tx, rx) = read_process_io_bytes(&handle.child);
             return Some((
                 handle.engine.clone(),
@@ -1548,6 +1584,7 @@ pub fn local_core_metrics() -> Option<(String, u64, u64, u64)> {
 /// Downloads the latest `geoip.dat` and `geosite.dat` from `Loyalsoldier/v2ray-rules-dat`
 /// into `%LOCALAPPDATA%\Netd\sidecars\` (and elevates once to sync `C:\ProgramData\Netd\sidecars\`
 /// if the TUN service directory exists).
+#[cfg(windows)]
 pub fn update_geodata_sync() -> Result<String, String> {
     let active_proxy = active_http_proxy();
     let user_sidecars = private_user_work_dir("sidecars");
@@ -1609,7 +1646,7 @@ pub fn stop_local_core() {
 pub fn is_local_core_running() -> bool {
     if let Ok(mut guard) = local_core_slot().lock() {
         if let Some(ref mut handle) = *guard {
-            if handle.child.try_wait().ok().flatten().is_none() {
+            if matches!(handle.child.try_wait(), Ok(None)) {
                 return true;
             }
             *guard = None;
@@ -1619,6 +1656,8 @@ pub fn is_local_core_running() -> bool {
 }
 
 fn find_sidecar_exe(filename: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    let filename = filename.trim_end_matches(".exe").trim_end_matches("-windows-amd64");
     let user_sc = private_user_work_dir("sidecars").join(filename);
     if user_sc.is_file() {
         return Some(user_sc);
@@ -1631,6 +1670,8 @@ fn find_sidecar_exe(filename: &str) -> Option<PathBuf> {
             }
         }
     }
+    #[cfg(windows)]
+    {
     let pd = PathBuf::from(r"C:\ProgramData\Netd\sidecars").join(filename);
     if pd.is_file() {
         return Some(pd);
@@ -1638,6 +1679,15 @@ fn find_sidecar_exe(filename: &str) -> Option<PathBuf> {
     let pf = PathBuf::from(r"C:\Program Files\Netd\sidecars").join(filename);
     if pf.is_file() {
         return Some(pf);
+    }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(path) = std::env::var_os("PATH") {
+        use std::os::unix::fs::PermissionsExt;
+        return std::env::split_paths(&path)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(filename))
+            .find(|file| file.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0));
     }
     None
 }
@@ -1666,7 +1716,7 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         strict_dns: routing.strict_dns,
         exit_lock: routing.exit_lock,
         auto_bypass_lan: routing.auto_bypass_lan,
-        allow_lan: routing.allow_lan,
+        allow_lan: cfg!(windows) && routing.allow_lan,
         route_mode: match routing.routing_mode.as_str() {
             "direct" => RouteMode::Direct,
             "global" => RouteMode::Global,
@@ -1682,6 +1732,7 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         proxy_ips: routing.proxy_ips.clone(),
         bypass_apps: routing.bypass_apps.clone(),
         bypass_cidrs: routing.bypass_cidrs.clone(),
+        serve_local_proxy: true,
         enable_app_routes: false,
         route_groups: routing.route_groups.clone(),
         node_latencies: routing.node_latencies.clone(),
@@ -1728,6 +1779,19 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         let _ = old.child.kill();
         let _ = old.child.wait();
     }
+    for port in [opts.sidecar_socks_port, http_port] {
+        TcpListener::bind(("127.0.0.1", port)).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AddrInUse {
+                format!("本地端口 {port} 已被占用。请关闭占用该端口的应用，然后重试。")
+            } else {
+                format!("本地代理端口 {port} 不可用：{error}")
+            }
+        })?;
+    }
+    if generated.engine == EngineKind::SingBox {
+        TcpListener::bind(&clash_api_addr)
+            .map_err(|error| format!("连接诊断端口 {clash_api_addr} 不可用：{error}"))?;
+    }
     fs::write(&cfg_path, cfg_json).map_err(|e| format!("写入本地内核配置失败: {e}"))?;
 
     let mut cmd = hidden_command(&exe_path.to_string_lossy());
@@ -1743,7 +1807,11 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         .stdout(std::process::Stdio::null())
         .stderr(stderr_stdio);
 
-    let mut child = cmd.spawn().map_err(|e| format!("启动本地代理内核失败: {e}"))?;
+    #[cfg(target_os = "linux")]
+    let spawned = spawn_local_child(cmd);
+    #[cfg(windows)]
+    let spawned = cmd.spawn();
+    let mut child = spawned.map_err(|e| format!("启动本地代理内核失败: {e}"))?;
     #[cfg(windows)]
     let job = {
         use std::os::windows::io::AsRawHandle;
@@ -1755,8 +1823,6 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
             Err(_) => None,
         }
     };
-    #[cfg(not(windows))]
-    let job: Option<netd_sidecar::JobObject> = None;
 
     let read_core_err = || -> String {
         fs::read(&stderr_path)
@@ -1778,8 +1844,8 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
             .unwrap_or_default()
     };
 
-    // 3. Verify the local core stays alive and binds the HTTP proxy port (up to 2s).
-    let probe_addr = std::net::SocketAddr::from(([127, 0, 0, 1], http_port));
+    // Both inbound ports must be ready before reporting a successful start.
+    let ports = [opts.sidecar_socks_port, http_port];
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     let mut ready = false;
     while std::time::Instant::now() < deadline {
@@ -1791,7 +1857,10 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
                 status.code()
             ));
         }
-        if std::net::TcpStream::connect_timeout(&probe_addr, Duration::from_millis(120)).is_ok() {
+        if ports.iter().all(|port| {
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], *port));
+            TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
+        }) {
             ready = true;
             break;
         }
@@ -1802,7 +1871,10 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         let _ = child.wait();
         let detail = read_core_err();
         let extra = if detail.is_empty() { String::new() } else { format!("：{detail}") };
-        return Err(format!("本地代理内核未能监听 127.0.0.1:{http_port}{extra}"));
+        return Err(format!(
+            "本地代理内核未能就绪（SOCKS5 {}、HTTP {http_port}）{extra}",
+            opts.sidecar_socks_port
+        ));
     }
 
     let engine_label = match generated.engine {
@@ -1814,6 +1886,7 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
     .to_owned();
     *guard = Some(LocalCoreHandle {
         child,
+        #[cfg(windows)]
         _job: job,
         engine: engine_label,
         started_at: std::time::Instant::now(),
@@ -1831,6 +1904,7 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
 pub async fn apply_takeover_mode(mode: &str) -> Result<String, String> {
     let mut store = load_profiles().unwrap_or_default();
     match mode {
@@ -1920,6 +1994,7 @@ pub fn quick_takeover_state() -> QuickTakeoverState {
     }
 }
 
+#[cfg(windows)]
 pub fn sysproxy_status() -> Result<SysProxyStatus, String> {
     let _op_guard = sysproxy_op_lock()
         .lock()
@@ -1937,6 +2012,7 @@ pub fn sysproxy_status() -> Result<SysProxyStatus, String> {
     })
 }
 
+#[cfg(windows)]
 pub fn sysproxy_enable(server: String) -> Result<SysProxyStatus, String> {
     let trimmed = server.trim();
     if trimmed.is_empty() {
@@ -1965,6 +2041,7 @@ pub fn sysproxy_enable(server: String) -> Result<SysProxyStatus, String> {
     sysproxy_status()
 }
 
+#[cfg(windows)]
 pub fn sysproxy_disable() -> Result<SysProxyStatus, String> {
     {
         let _op_guard = sysproxy_op_lock()
@@ -1982,16 +2059,19 @@ pub fn sysproxy_disable() -> Result<SysProxyStatus, String> {
     sysproxy_status()
 }
 
+#[cfg(windows)]
 pub fn uwp_status() -> Result<netd_sysproxy::uwp::UwpLoopbackStatus, String> {
     let path = netd_sysproxy::uwp::default_uwp_journal_path().map_err(|e| e.to_string())?;
     netd_sysproxy::uwp::status(&path).map_err(|e| e.to_string())
 }
 
+#[cfg(windows)]
 pub fn uwp_exempt() -> Result<netd_sysproxy::uwp::UwpLoopbackStatus, String> {
     let path = netd_sysproxy::uwp::default_uwp_journal_path().map_err(|e| e.to_string())?;
     netd_sysproxy::uwp::exempt_all(&path).map_err(|e| e.to_string())
 }
 
+#[cfg(windows)]
 pub fn autostart_status() -> bool {
     hidden_command("reg.exe")
         .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "NetdDesktop"])
@@ -1999,6 +2079,7 @@ pub fn autostart_status() -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+#[cfg(windows)]
 pub fn autostart_set(enabled: bool) -> Result<bool, String> {
     if enabled {
         let exe = std::env::current_exe().map_err(|e| format!("解析路径失败: {e}"))?;
@@ -2097,13 +2178,13 @@ pub fn restore_default_backup() -> Result<ProfileStore, String> {
     Ok(store)
 }
 
-pub fn open_data_dir() -> Result<String, String> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .ok_or_else(|| "LOCALAPPDATA is not set".to_owned())?;
-    let dir = base.join("Netd");
+pub fn open_data_dir(sidecars: bool) -> Result<String, String> {
+    let mut dir = default_data_dir().map_err(|e| e.to_string())?;
+    if sidecars {
+        dir.push("sidecars");
+    }
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    StdCommand::new("explorer.exe")
+    StdCommand::new(if cfg!(windows) { "explorer.exe" } else { "xdg-open" })
         .arg(&dir)
         .spawn()
         .map_err(|e| e.to_string())?;
@@ -2115,6 +2196,10 @@ pub fn open_release_url(url: &str) -> Result<(), String> {
     if !netd_profiles::update::is_trusted_release_url(trimmed) {
         return Err("不支持的外部链接".to_owned());
     }
+    #[cfg(target_os = "linux")]
+    return StdCommand::new("xdg-open").arg(trimmed).spawn().map(|_| ()).map_err(|e| e.to_string());
+    #[cfg(windows)]
+    {
     let url_esc = trimmed.replace('\'', "''");
     hidden_command("powershell.exe")
         .args([
@@ -2127,9 +2212,13 @@ pub fn open_release_url(url: &str) -> Result<(), String> {
         .spawn()
         .map_err(|e| e.to_string())?;
     Ok(())
+    }
 }
 
 fn active_http_proxy() -> Option<String> {
+    if is_local_core_running() {
+        return Some("http://127.0.0.1:10809".to_owned());
+    }
     sysproxy_status().ok().and_then(|sp| {
         if sp.enabled {
             sp.server
@@ -2147,6 +2236,7 @@ pub fn check_updates_sync() -> Result<netd_profiles::update::UpdateInfo, String>
         .map_err(|e| format!("检查更新失败: {e}"))
 }
 
+#[cfg(windows)]
 pub fn download_and_install_update_sync(
     installer_url: String,
     sha256sums_url: Option<String>,
@@ -2217,6 +2307,7 @@ pub fn download_and_install_update_sync(
     Ok("安装包已校验并启动覆盖升级，稍后将自动重启 Netd".to_owned())
 }
 
+#[cfg(windows)]
 pub fn read_clipboard_sync() -> Result<String, String> {
     let out = hidden_command("powershell.exe")
         .args([
@@ -2236,7 +2327,8 @@ pub async fn export_support_bundle() -> Result<String, String> {
     let logs = fetch_logs().await.unwrap_or_default();
     let bundle = serde_json::json!({
         "app_version": env!("CARGO_PKG_VERSION"),
-        "ui_engine": "iced-pure-rust-no-webview",
+        "ui_engine": "tauri",
+        "platform": std::env::consts::OS,
         "wintun_ready": env_status.wintun_ready,
         "xray_ready": env_status.xray_ready,
         "config_ready": env_status.config_ready,
@@ -2244,10 +2336,7 @@ pub async fn export_support_bundle() -> Result<String, String> {
         "connections_count": conns.len(),
         "recent_logs": logs,
     });
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .ok_or_else(|| "LOCALAPPDATA is not set".to_owned())?;
-    let dir = base.join("Netd");
+    let dir = default_data_dir().map_err(|e| e.to_string())?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let out = dir.join("netd-support-bundle.json");
     let text = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
@@ -2357,6 +2446,7 @@ pub fn toggle_pin_node(id: String) -> Result<ProfileStore, String> {
     Ok(store)
 }
 
+#[cfg(windows)]
 pub async fn run_network_health_check() -> Vec<(String, bool, String)> {
     let mut items = Vec::new();
     let diag_res = fetch_diagnostics().await;
@@ -2821,3 +2911,11 @@ pub fn detect_installed_apps() -> Vec<DetectedApp> {
     }
     found
 }
+
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::*;
+#[cfg(target_os = "linux")]
+use linux::{recent_local_logs, spawn_local_child};

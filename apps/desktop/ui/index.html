@@ -63,73 +63,36 @@
           <button class="btn-jade" id="btn-setup-all">一键安装并启动</button>
         </div>
 
-        <!-- Top 2-Column Hero Row -->
-        <div class="home-top-grid">
-          <div class="card hero-switch-card">
-            <button class="hw-switch hero" id="hero-power-switch" role="switch" aria-checked="false" title="开启或断开系统级 TUN 隧道">
-              <span class="hw-track">
-                <span class="hw-led"></span>
-                <span class="hw-knob"><span class="hw-knob-dish"></span></span>
-              </span>
-            </button>
-            <div class="hero-status-meta">
-              <div class="hero-status-title" id="hero-title">隧道未连接</div>
-              <div class="hero-status-row">
-                <span class="hero-status-sub" id="hero-sub">点击左侧开关开启保护</span>
-                <span class="hero-timer mono" id="hero-timer">00:00:00</span>
+        <div class="home-dashboard">
+          <div class="card connection-card">
+            <div class="connection-top">
+              <div>
+                <p class="card-title-sm">代理状态</p>
+                <h1 id="hero-title" aria-live="polite">未连接</h1>
+                <p id="hero-sub" class="hero-status-sub">请选择一个节点</p>
+                <p id="hero-help" class="connection-help" aria-live="polite"></p>
               </div>
-              <div class="hero-takeover-row">
-                <span class="takeover-lbl">流量接管</span>
-                <div class="seg-group raised-active sm-seg" id="home-takeover-seg">
-                  <button class="seg-btn active" data-take="sysproxy" title="浏览器与日常应用即开即用，免 UAC">系统代理</button>
-                  <button class="seg-btn" data-take="port" title="仅启动本地 SOCKS5 :10808 / HTTP :10809 端口，不改动系统代理（适合 SwitchyOmega / 终端）">仅本地端口</button>
-                  <button class="seg-btn" data-take="tun" title="不认系统代理的应用（终端/游戏/Docker）要开它">TUN 网卡</button>
-                </div>
+              <button class="btn-jade" id="hero-power-switch" type="button">连接</button>
+            </div>
+            <div class="connection-controls">
+              <label for="home-takeover">接管方式</label>
+              <select id="home-takeover">
+                <option value="sysproxy">系统代理</option>
+                <option value="port">本地端口</option>
+                <option value="tun">TUN 网卡</option>
+              </select>
+              <span class="mono" id="hero-timer"></span>
+            </div>
+            <div class="connection-node">
+              <div class="flex-1">
+                <p class="card-title-sm">当前节点</p>
+                <p class="current-node-name" id="home-current-node">未选择节点</p>
               </div>
+              <button class="btn-soft sm" id="btn-goto-nodes">选择节点</button>
             </div>
           </div>
-
-          <div class="card hero-map-card">
-            <svg id="swiss-map" viewBox="0 0 460 164" preserveAspectRatio="xMidYMid meet">
-              <defs>
-                <linearGradient id="arcGrad" x1="0%" y1="100%" x2="100%" y2="0%">
-                  <stop offset="0%" stop-color="#FF4F17" />
-                  <stop offset="55%" stop-color="#D97706" />
-                  <stop offset="100%" stop-color="#10B981" />
-                </linearGradient>
-              </defs>
-              <g id="map-dots"></g>
-              <path id="map-arc-hk" class="map-arc-secondary" d="M 248 84 Q 230 105 224 126" fill="none" />
-              <path id="map-arc-main" class="map-arc-main" d="M 248 84 Q 294 50 338 72" fill="none" />
-              <circle id="map-pulse" class="map-pulse hidden" r="3.4" fill="#10B981">
-                <animateMotion dur="2.2s" repeatCount="indefinite" path="M 248 84 Q 294 50 338 72" />
-              </circle>
-              <circle cx="248" cy="84" r="4" fill="#FF4F17" />
-              <text x="238" y="88" text-anchor="end" class="map-lbl">上海</text>
-              <g id="map-hk-static">
-                <circle cx="224" cy="126" r="3.6" fill="#FF4F17" opacity="0.82" />
-                <text x="224" y="142" text-anchor="middle" class="map-lbl">香港</text>
-              </g>
-              <circle id="map-dst-dot" cx="338" cy="72" r="4.2" fill="#10B981" />
-              <text id="map-dst-lbl" x="348" y="76" class="map-lbl">东京</text>
-              <!-- Swiss corner marks -->
-              <path d="M 434 18 L 444 18 L 444 28 M 444 18 L 434 28" stroke="var(--text-muted)" stroke-width="1" fill="none" opacity="0.45"/>
-              <g transform="translate(384, 146)">
-                <circle cx="0" cy="4" r="1.8" fill="var(--text-muted)" opacity="0.45"/>
-                <circle cx="8" cy="4" r="1.8" fill="var(--text-muted)" opacity="0.45"/>
-                <circle cx="18" cy="4" r="2.6" fill="#FF4F17"/>
-                <circle cx="29" cy="4" r="2.2" fill="var(--text)"/>
-                <rect x="37" y="2.2" width="16" height="3.6" rx="1.8" fill="var(--recessed)"/>
-              </g>
-            </svg>
-          </div>
-        </div>
-
-        <!-- Bottom 3-Column Telemetry & Control Row -->
-        <div class="home-bottom-grid">
-          <!-- Card 1: Live Speed + Jade Sparkline -->
           <div class="card speed-card">
-            <div class="speed-header">
+            <div class="speed-header" data-windows>
               <div class="speed-metric">
                 <div class="metric-label">下载速率</div>
                 <div class="metric-value"><span class="arrow">↓</span> <span id="rx-val" class="mono">0</span> <small id="rx-unit">B/s</small></div>
@@ -140,10 +103,11 @@
               </div>
             </div>
             <div class="speed-subrow">
-              <span class="sub-label">下载速度</span>
+              <span class="sub-label">出口检测</span>
               <span class="exit-inline" id="home-exit-text">未验证出口</span>
             </div>
-            <div class="spark-wrap">
+            <p id="home-exit-error" class="connection-help" aria-live="polite"></p>
+            <div class="spark-wrap" data-windows>
               <svg id="speed-svg" viewBox="0 0 300 78" preserveAspectRatio="none">
                 <defs>
                   <linearGradient id="sparkFill" x1="0" y1="0" x2="0" y2="1">
@@ -161,53 +125,6 @@
             </div>
           </div>
 
-          <!-- Card 2: Active Nodes Quick Switch -->
-          <div class="card active-nodes-card">
-            <div class="card-head-row">
-              <span class="card-title-sm">活动节点</span>
-              <div class="mini-seg" id="home-strategy-seg">
-                <button class="mseg-btn active" data-strat="fixed">固定</button>
-                <button class="mseg-btn" data-strat="fastest">最快</button>
-                <button class="mseg-btn" data-strat="failover">备用</button>
-              </div>
-              <button class="link-btn" id="btn-goto-nodes">全部 →</button>
-            </div>
-            <div class="quick-node-list" id="home-node-list"></div>
-            <div class="card-foot-actions">
-              <button class="btn-jade sm" id="btn-home-fastest">自动选最快</button>
-              <button class="btn-soft sm" id="btn-home-ping">全部测速</button>
-            </div>
-          </div>
-
-          <!-- Card 3: 3 Braun Hardware Protection Switches -->
-          <div class="card switches-card">
-            <div class="hw-row">
-              <span class="hw-label">防DNS泄漏</span>
-              <button class="hw-switch sm" id="sw-home-dns" role="switch" aria-checked="false">
-                <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
-              </button>
-            </div>
-            <div class="hairline"></div>
-            <div class="hw-row">
-              <span class="hw-label">出口锁定</span>
-              <button class="hw-switch sm" id="sw-home-lock" role="switch" aria-checked="false">
-                <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
-              </button>
-            </div>
-            <div class="hairline"></div>
-            <div class="hw-row">
-              <span class="hw-label">分流</span>
-              <div class="seg-group raised-active sm-seg" id="home-rmode-seg">
-                <button class="seg-btn active" data-rmode="rule">规则</button>
-                <button class="seg-btn" data-rmode="global">全局</button>
-                <button class="seg-btn" data-rmode="direct">直连</button>
-              </div>
-            </div>
-            <div class="switches-foot">
-              <span id="home-mode-hint">绕过大陆 · 自动内网</span>
-              <span class="jade-tag">免 UAC</span>
-            </div>
-          </div>
         </div>
       </section>
 
@@ -220,11 +137,11 @@
           </div>
           <div class="pill-group" id="region-pills"></div>
           <div class="toolbar-spacer"></div>
-          <button class="btn-jade" id="btn-nodes-fastest">自动选最快</button>
+          <button class="btn-soft" id="btn-nodes-fastest">自动选最快</button>
           <button class="btn-soft" id="btn-nodes-ping">全部测速</button>
           <button class="btn-soft" id="btn-manage-subs">管理订阅</button>
           <button class="btn-soft" id="btn-add-node">+ 新建</button>
-          <button class="btn-soft" id="btn-toggle-import">导入订阅</button>
+          <button class="btn-jade" id="btn-toggle-import">导入</button>
         </div>
 
         <div class="card import-drawer hidden" id="import-drawer">
@@ -257,69 +174,19 @@
 
       <!-- PAGE: 规则与路由组 -->
       <section class="page" id="page-rules">
-          <div class="card settings-card">
-            <div class="hw-row">
-              <div>
-                <div class="hw-label">去广告拦截 (AdBlock)</div>
-                <div class="hw-desc">通过 geosite:category-ads-all 拦截常见广告与追踪域名</div>
-              </div>
-              <button class="hw-switch sm" id="sw-block-ads" role="switch" aria-checked="false">
-                <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
-              </button>
-            </div>
-            <div class="hairline"></div>
-            <div class="hw-row">
-              <div>
-                <div class="hw-label">局域网共享代理 (LAN Sharing)</div>
-                <div class="hw-desc" id="lan-share-desc">允许同局域网设备连接本机代理端口</div>
-              </div>
-              <button class="hw-switch sm" id="sw-allow-lan" role="switch" aria-checked="false">
-                <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
-              </button>
-            </div>
-            <div class="hairline"></div>
-            <div class="hw-row">
-              <div>
-                <div class="hw-label">订阅定时自动刷新</div>
-                <div class="hw-desc">托盘常驻期间按周期静默刷新已保存订阅</div>
-              </div>
-              <div class="seg-group raised-active" id="sub-refresh-seg">
-                <button class="seg-btn" data-hours="0">关闭</button>
-                <button class="seg-btn" data-hours="6">6h</button>
-                <button class="seg-btn" data-hours="12">12h</button>
-                <button class="seg-btn" data-hours="24">24h</button>
-              </div>
-            </div>
-            <div class="hairline"></div>
-            <div class="hw-row wrap-row">
-              <div class="flex-1">
-                <div class="hw-label">WinINet 系统代理与 UWP 兼容</div>
-                <div class="hw-desc" id="sysproxy-desc">未接管当前用户系统代理</div>
-              </div>
-              <input type="text" class="mini-input mono" id="input-sysproxy" value="127.0.0.1:10809" />
-              <button class="btn-jade sm" id="btn-sp-on">接管</button>
-              <button class="btn-soft sm" id="btn-sp-off">还原</button>
-              <button class="btn-soft sm" id="btn-uwp">UWP 豁免</button>
+          <div class="rules-header">
+            <h1>规则</h1>
+            <div class="seg-group raised-active sm-seg" id="route-mode">
+              <button class="seg-btn" data-rmode="rule">规则</button>
+              <button class="seg-btn" data-rmode="global">全局</button>
+              <button class="seg-btn" data-rmode="direct">直连</button>
             </div>
           </div>
-
-          <div class="card settings-card">
-            <div class="card-head-row">
-              <h3 class="card-heading no-mb">路由命中测试（Route Hit Tester）</h3>
-              <span class="hw-desc">即时验证域名 / URL / IP 命中的路由组、规则与实际出口节点</span>
-            </div>
-            <div class="import-row">
-              <input type="text" id="input-route-test" class="mono" placeholder="输入域名、URL 或 IP，可带端口（如 example.com:8443）" />
-              <button class="btn-jade sm" id="btn-route-test">测试命中</button>
-            </div>
-            <div class="route-test-res hidden" id="route-test-result"></div>
-          </div>
-
           <div class="card settings-card">
             <div class="card-head-row">
               <div>
-                <h3 class="card-heading no-mb">按用途分路由组（多出口 &amp; 分组出口锁）</h3>
-                <div class="hw-desc">为不同用途绑定出口。应用规则仅在 TUN 中生效；域名、IP 和目标端口可用于所有代理模式。</div>
+                <h3 class="card-heading no-mb">路由组</h3>
+                <div class="hw-desc">为不同用途绑定出口。应用规则仅在 Windows TUN 中生效；域名、IP 和目标端口可用于所有代理模式。</div>
               </div>
               <button class="btn-soft sm" id="btn-add-route-group">+ 新建路由组</button>
             </div>
@@ -341,6 +208,18 @@
             </div>
             <div class="shadow-banner hidden" id="rule-shadow-banner"></div>
             <div class="rg-list" id="route-groups-list"></div>
+          </div>
+
+          <div class="card settings-card">
+            <div class="card-head-row">
+              <h3 class="card-heading no-mb">规则测试</h3>
+              <span class="hw-desc">根据当前配置推算规则和出口</span>
+            </div>
+            <div class="import-row">
+              <input type="text" id="input-route-test" class="mono" placeholder="输入域名、URL 或 IP，可带端口（如 example.com:8443）" />
+              <button class="btn-jade sm" id="btn-route-test">测试命中</button>
+            </div>
+            <div class="route-test-res hidden" id="route-test-result"></div>
           </div>
 
           <div class="card settings-card">
@@ -368,7 +247,7 @@
               <button class="btn-jade sm" id="btn-save-domains">保存并生效</button>
             </div>
           </div>
-          <div class="card settings-card">
+          <div class="card settings-card" data-windows>
             <div class="card-head-row">
               <h3 class="card-heading no-mb">应用/进程直连绕过（WFP）与底层直连网段</h3>
               <button class="btn-soft sm" id="btn-scan-apps">扫描本机常用应用</button>
@@ -390,7 +269,7 @@
       <section class="page" id="page-activity">
         <div class="activity-toolbar">
           <div class="seg-group dark-active">
-            <button class="seg-btn active" id="tab-conns">实时连接</button>
+            <button class="seg-btn active" id="tab-conns">连接</button>
             <button class="seg-btn" id="tab-logs">运行日志</button>
           </div>
           <div class="input-icon-wrap flex-1">
@@ -404,7 +283,7 @@
         </div>
         <div class="nodes-subbar" id="act-subfilters"></div>
 
-        <div class="upd-banner hidden" id="act-tun-hint" style="margin-bottom:10px">
+        <div class="upd-banner hidden" data-windows id="act-tun-hint" style="margin-bottom:10px">
           <div class="flex-1">
             <strong>当前为代理端口模式（已展示内核连接记录）</strong>
             <div class="hw-desc">如需按 Windows 进程名追踪、逐连接实时流量统计或 FakeIP，可切换到 TUN 网卡模式</div>
@@ -412,7 +291,7 @@
           <button class="btn-jade sm" id="btn-act-switch-tun">切换到 TUN 模式</button>
         </div>
 
-        <div class="stat-strip">
+        <div class="stat-strip" id="act-stats">
           <div class="card stat-card"><span class="stat-k">活跃会话</span><strong class="stat-v mono" id="stat-active">0</strong></div>
           <div class="card stat-card"><span class="stat-k">活跃 / 已关闭</span><strong class="stat-v mono" id="stat-ratio">0 / 0</strong></div>
           <div class="card stat-card"><span class="stat-k">本次累计</span><strong class="stat-v mono" id="stat-total">0 B</strong></div>
@@ -437,7 +316,7 @@
             <div class="settings-col">
               <div class="card settings-card">
                 <h3 class="card-heading">基础与启动</h3>
-                <div class="hw-row">
+                <div data-windows class="hw-row">
                   <span class="hw-label">开机静默自启</span>
                   <button class="hw-switch sm" id="sw-autostart" role="switch" aria-checked="false">
                     <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
@@ -466,7 +345,7 @@
                   </div>
                 </div>
                 <div class="hairline"></div>
-                <div class="hw-row">
+                <div data-windows class="hw-row">
                   <span class="hw-label">关闭窗口时最小化到托盘</span>
                   <button class="hw-switch sm" id="sw-close-tray" role="switch" aria-checked="true">
                     <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
@@ -488,14 +367,14 @@
             <div class="settings-col">
               <div class="card settings-card">
                 <h3 class="card-heading">隧道与安全</h3>
-                <div class="hw-row">
+                <div data-windows class="hw-row">
                   <span class="hw-label">防 DNS 泄漏 (WFP)</span>
                   <button class="hw-switch sm" id="sw-set-dns" role="switch" aria-checked="false">
                     <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
                   </button>
                 </div>
                 <div class="hairline"></div>
-                <div class="hw-row">
+                <div data-windows class="hw-row">
                   <span class="hw-label">出口锁定 (Kill-Switch)</span>
                   <button class="hw-switch sm" id="sw-set-lock" role="switch" aria-checked="false">
                     <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
@@ -509,7 +388,7 @@
                   </button>
                 </div>
                 <div class="hairline"></div>
-                <div class="hw-row">
+                <div data-windows class="hw-row">
                   <div>
                     <span class="hw-label">FakeIP 加速 <span class="hw-desc">(仅 TUN)</span></span>
                     <div class="hw-desc">198.18.0.0/15 虚拟 IP，降低首包延迟并精准按域名分流</div>
@@ -532,10 +411,54 @@
                   <input type="text" id="dns-custom-input" class="mono flex-1" placeholder="自定义 IP 或 https:// / tls:// / quic:// 上游" />
                   <button class="btn-soft sm" id="btn-dns-custom-apply">应用</button>
                 </div>
-                <button class="btn-outline-full" id="btn-gen-health">一键四项网络体检</button>
+                <button class="btn-outline-full" id="btn-gen-health">网络体检</button>
               </div>
             </div>
           </div>
+          <details class="card settings-card advanced-settings">
+            <summary>高级网络设置</summary>
+            <div class="hw-row">
+              <div>
+                <div class="hw-label">去广告拦截 (AdBlock)</div>
+                <div class="hw-desc">通过 geosite:category-ads-all 拦截常见广告与追踪域名</div>
+              </div>
+              <button class="hw-switch sm" id="sw-block-ads" role="switch" aria-checked="false">
+                <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
+              </button>
+            </div>
+            <div class="hw-row" data-windows>
+              <div>
+                <div class="hw-label">局域网共享代理 (LAN Sharing)</div>
+                <div class="hw-desc" id="lan-share-desc">允许同局域网设备连接本机代理端口</div>
+              </div>
+              <button class="hw-switch sm" id="sw-allow-lan" role="switch" aria-checked="false">
+                <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
+              </button>
+            </div>
+            <div class="hw-row">
+              <div>
+                <div class="hw-label">订阅定时自动刷新</div>
+                <div class="hw-desc">托盘常驻期间按周期静默刷新已保存订阅</div>
+              </div>
+              <div class="seg-group raised-active" id="sub-refresh-seg">
+                <button class="seg-btn" data-hours="0">关闭</button>
+                <button class="seg-btn" data-hours="6">6h</button>
+                <button class="seg-btn" data-hours="12">12h</button>
+                <button class="seg-btn" data-hours="24">24h</button>
+              </div>
+            </div>
+            <div class="hw-row wrap-row" data-windows>
+              <div class="flex-1">
+                <div class="hw-label">WinINet 系统代理与 UWP 兼容</div>
+                <div class="hw-desc" id="sysproxy-desc">未接管当前用户系统代理</div>
+              </div>
+              <input type="text" class="mini-input mono" id="input-sysproxy" value="127.0.0.1:10809" />
+              <button class="btn-jade sm" id="btn-sp-on">接管</button>
+              <button class="btn-soft sm" id="btn-sp-off">还原</button>
+              <button class="btn-soft sm" id="btn-uwp">UWP 豁免</button>
+            </div>
+          </details>
+
         </div>
 
         <!-- Settings Tab 3: 开发与同步 -->
@@ -547,8 +470,8 @@
                 <div class="hw-label">一键复制终端代理环境变量</div>
                 <div class="hw-desc">让 PowerShell / CMD / Bash 下的 curl、pip、npm、cargo 走本地代理</div>
               </div>
-              <button class="btn-soft sm" id="btn-copy-ps">PowerShell</button>
-              <button class="btn-soft sm" id="btn-copy-cmd">CMD</button>
+              <button class="btn-soft sm" data-windows id="btn-copy-ps">PowerShell</button>
+              <button class="btn-soft sm" data-windows id="btn-copy-cmd">CMD</button>
               <button class="btn-soft sm" id="btn-copy-bash">Bash</button>
             </div>
             <div class="hairline"></div>
@@ -586,24 +509,34 @@
               <h3 class="card-heading no-mb">运行组件与网络体检</h3>
               <div class="pill-group" id="env-badges"></div>
             </div>
-            <div class="maint-actions">
+            <div class="maintenance-group"><h4>网络诊断</h4>
+              <div class="maint-actions">
               <button class="btn-jade sm" id="btn-maint-health">一键网络体检</button>
-              <button class="btn-soft sm" id="btn-maint-setup">一键安装 / 修复组件</button>
-              <button class="btn-soft sm" id="btn-install-singbox">安装扩展核心 (sing-box)</button>
-              <button class="btn-soft sm" id="btn-toggle-sb-local">本地导入 sing-box</button>
-              <button class="btn-soft sm" id="btn-update-geodata">更新 GeoIP / GeoSite</button>
+              <button class="btn-soft sm" id="btn-support">导出诊断包</button>
+              <button data-windows class="btn-danger sm" id="btn-recover">重置并恢复网络</button>
+              </div>
+            </div>
+            <div class="maintenance-group"><h4>代理内核</h4>
+              <div class="maint-actions">
+              <button data-windows class="btn-soft sm" id="btn-maint-setup">一键安装 / 修复组件</button>
+              <button data-windows class="btn-soft sm" id="btn-install-singbox">安装扩展核心 (sing-box)</button>
+              <button data-windows class="btn-soft sm" id="btn-toggle-sb-local">本地导入 sing-box</button>
+              <button data-windows class="btn-soft sm" id="btn-update-geodata">更新 GeoIP / GeoSite</button>
+              </div>
+            </div>
+            <div class="maintenance-group"><h4>配置与更新</h4>
+              <div class="maint-actions">
               <button class="btn-soft sm" id="btn-backup">备份配置</button>
               <button class="btn-soft sm" id="btn-restore">从备份恢复</button>
               <button class="btn-soft sm" id="btn-open-dir">打开配置目录</button>
-              <button class="btn-soft sm" id="btn-check-upd">检查更新</button>
-              <button class="btn-soft sm" id="btn-support">导出诊断包</button>
-              <button class="btn-danger sm" id="btn-recover">重置并恢复网络</button>
+              <button data-windows class="btn-soft sm" id="btn-check-upd">检查更新</button>
+              </div>
             </div>
             <div class="import-row hidden" id="singbox-local-row" style="margin-top:8px">
               <input type="text" id="input-singbox-path" class="mono" placeholder="输入本机 sing-box.exe 完整路径（如 D:\Tools\sing-box.exe）" />
               <button class="btn-jade sm" id="btn-import-singbox">校验并导入</button>
             </div>
-            <div class="hw-desc" style="margin-top:6px">
+            <div class="hw-desc" data-windows style="margin-top:6px">
               内置 Xray-core v26.11.9 + Hysteria2 v2.14.0 开箱即用；AnyTLS / TUIC / ShadowTLS / Hysteria1 / SSH 等扩展协议按需启用 sing-box 核心
             </div>
             <div class="upd-banner hidden" id="upd-banner">
