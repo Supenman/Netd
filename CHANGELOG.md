@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.5.1-rc.3 (2026-12-07)
+
+- Prevent TUN encrypted CN DoH DNS loop (`https://223.5.5.5/dns-query` + explicit `223.5.5.5/32` port `53,443` direct rule) and skip `dns` outbounds in interface injection.
+- Preserve `fake_ip`, `fake_ip_excludes`, and `dns_proxy_port` across CLI/MCP `apply_store_to_daemon`.
+- Make Windows `switch_node_now` transactional with local-core and `profiles.json` rollback on failure.
+- Unify single, bulk, and background subscription refreshes (pruning removed nodes, repairing dangling `active_id`, and syncing `import_route_groups`).
+- Read sing-box Clash API `uploadTotal` / `downloadTotal` in `local_core_metrics` and hide Windows-only hairlines on Linux.
+
 ## v1.5.1-rc.2 (2026-12-08)
 
 - Simplify the desktop overview and distinguish proxy startup, connection records, and exit diagnostics.
