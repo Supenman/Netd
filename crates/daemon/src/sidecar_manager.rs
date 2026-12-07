@@ -258,7 +258,7 @@ pub fn inject_xray_outbound_interface(cfg_path: &Path, iface_alias: &str) -> io:
             if map
                 .get("protocol")
                 .and_then(serde_json::Value::as_str)
-                .is_some_and(|p| p.eq_ignore_ascii_case("blackhole"))
+                .is_some_and(|p| p.eq_ignore_ascii_case("blackhole") || p.eq_ignore_ascii_case("dns"))
             {
                 continue;
             }
@@ -398,7 +398,8 @@ mod tests {
               "outbounds": [
                 { "tag": "proxy", "protocol": "vless", "streamSettings": { "network": "tcp" } },
                 { "tag": "direct", "protocol": "freedom" },
-                { "tag": "block", "protocol": "blackhole" }
+                { "tag": "block", "protocol": "blackhole" },
+                { "tag": "dns-out", "protocol": "dns" }
               ]
             }"#,
         )
@@ -410,6 +411,7 @@ mod tests {
         assert_eq!(parsed["outbounds"][0]["streamSettings"]["network"], "tcp");
         assert_eq!(parsed["outbounds"][1]["streamSettings"]["sockopt"]["interface"], "Wi-Fi");
         assert!(parsed["outbounds"][2].get("streamSettings").is_none());
+        assert!(parsed["outbounds"][3].get("streamSettings").is_none());
 
         let sb_cfg = dir.path().join("singbox.local.json");
         std::fs::write(

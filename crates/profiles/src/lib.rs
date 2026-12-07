@@ -2334,11 +2334,23 @@ fn build_xray_config_with_nodes(
     let mut dns_servers: Vec<serde_json::Value> = Vec::new();
     if opts.route_mode == RouteMode::BypassCn {
         let cn_addr = if parsed_dns.as_ref().is_some_and(|d| !matches!(d, DnsUpstream::Plain(_))) {
-            "https+local://223.5.5.5/dns-query"
+            "https://223.5.5.5/dns-query"
         } else {
             "223.5.5.5"
         };
         dns_servers.push(json!({ "address": cn_addr, "domains": ["geosite:cn"] }));
+        // Deterministically force domestic AliDNS traffic (UDP 53 / DoH 443) onto the
+        // `direct` (freedom) outbound so it exits via the physical underlay NIC even if
+        // user/group rules or geoip data would otherwise redirect it.
+        rules.insert(
+            0,
+            json!({
+                "type": "field",
+                "ip": ["223.5.5.5/32"],
+                "port": "53,443",
+                "outboundTag": "direct"
+            }),
+        );
     }
     dns_servers.push(json!(remote_dns_addr));
     if parsed_dns.as_ref().is_some_and(DnsUpstream::needs_bootstrap) {
@@ -3167,11 +3179,14 @@ Surge-SS = ss, jp.surge.example, 8388, encrypt-method=chacha20-ietf-poly1305, pa
         assert!(xray_out.netd_toml.contains("dns_proxy = \"127.0.0.1:10553\""));
         let xj: serde_json::Value = serde_json::from_str(&xray_out.xray_json.unwrap()).unwrap();
         assert_eq!(xj["log"]["access"], "C:\\tmp\\xray.access.log");
-        assert_eq!(xj["dns"]["servers"][0]["address"], "https+local://223.5.5.5/dns-query");
+        assert_eq!(xj["dns"]["servers"][0]["address"], "https://223.5.5.5/dns-query");
         assert_eq!(xj["dns"]["servers"][1], "https://dns.google/dns-query");
         assert_eq!(xj["dns"]["servers"][2], "1.1.1.1");
         assert!(xj["inbounds"].as_array().unwrap().iter().any(|i| i["tag"] == "dns-in" && i["port"] == 10553));
         assert_eq!(xj["routing"]["rules"][0]["outboundTag"], "dns-out");
+        assert_eq!(xj["routing"]["rules"][1]["ip"], json!(["223.5.5.5/32"]));
+        assert_eq!(xj["routing"]["rules"][1]["port"], "53,443");
+        assert_eq!(xj["routing"]["rules"][1]["outboundTag"], "direct");
 
         let anytls = parse_node_uri("anytls://pw@203.0.113.82:443?sni=any.example.com#Any").unwrap();
         let sb_opts = RenderOptions {

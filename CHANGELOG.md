@@ -15,6 +15,17 @@
 
 Windows 11 hardware validation is pending. See the acceptance instructions in `README.md`.
 
+## v1.5.0 (2026-12-05)
+
+- **Encrypted DNS & TUN FakeIP**: Added DoH (`https://`), DoT (`tls://`), and DoQ (`quic://`) support for Xray-core and sing-box with loopback `dns-in` proxy routing, plus TUN FakeIP (`198.18.0.0/15`) with SOCKS5 domain-name forwarding and per-app direct resolution.
+- **Clash `proxy-groups` & Background Auto-Failover**: Added Clash `proxy-groups:` import into editable Netd Route Groups and a periodic background health-check & failover loop.
+- **Connections & Desktop UX**: Added per-connection / kill-all termination (`KillConnections` IPC & sing-box Clash API), System Proxy / Local Port connection visibility, zero-flash dark theme init, top-level Rules page, and resident Local Port (`port`) mode.
+
+## v1.4.0 (2026-12-05)
+
+- **Hot Underlay NIC Rebind & Dual-Engine Protocols**: Added automatic Wi-Fi ↔ Ethernet underlay rebinding, native Xray-core v26.11.9 Hysteria2 outbound, sing-box v1.14.7 SRS rule-sets, and real ephemeral-sidecar HTTP 204 latency probing for UDP nodes.
+- **Per-App UDP Bypass & GeoData Updater**: Added `GetExtendedUdpTable` + `IP_UNICAST_IF` per-app UDP direct bypass, System Proxy live traffic/uptime metrics, pinned SHA-256 sing-box installer, 1-click GeoIP/GeoSite updater, and dynamic tray node switcher.
+
 ## v1.3.0 (2026-12-04)
 
 - **Purpose-based Route Groups & Per-Group Exit Lock**: Added multi-outbound Xray rendering for purpose-based route groups (`AI 服务`, `流媒体`, `开发与云`, `社交与通讯`, plus custom groups), automatic `extra_bypass_ips` for secondary nodes, and fail-closed per-group **Exit Lock** (preserved even in Direct mode; routes to `block` if the assigned node is unavailable).

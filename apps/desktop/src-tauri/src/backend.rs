@@ -94,22 +94,30 @@ pub fn spawn_background_subscription_updater() {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let interval = u64::from(hours) * 3600;
-        let due: Vec<(String, String)> = store
+        let due: Vec<(String, String, String, bool)> = store
             .subscriptions
             .iter()
             .filter(|s| now.saturating_sub(s.last_updated_secs) >= interval)
-            .map(|s| (s.name.clone(), s.url.clone()))
+            .map(|s| (s.id.clone(), s.name.clone(), s.url.clone(), s.import_route_groups))
             .collect();
         if due.is_empty() {
             continue;
         }
         let mut changed = false;
-        for (name, url) in due {
+        for (sub_id, name, url, import_route_groups) in due {
             if let Ok(fetched) = fetch_subscription_with_meta(&url) {
-                if let Ok(sub) = store.upsert_subscription_meta(&name, &url, fetched.traffic) {
-                    if store.import_text_with_source(&fetched.body, Some(&sub.id)).is_ok() {
-                        changed = true;
-                    }
+                if apply_subscription_body(
+                    &mut store,
+                    &sub_id,
+                    &name,
+                    &url,
+                    &fetched.body,
+                    fetched.traffic,
+                    import_route_groups,
+                )
+                .is_ok()
+                {
+                    changed = true;
                 }
             }
         }
@@ -420,13 +428,14 @@ pub fn save_routing_prefs(prefs: RoutingPreferences) -> Result<ProfileStore, Str
 pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<ProfileStore, String> {
     validate_route_groups(&routing.route_groups).map_err(|e| e.to_string())?;
     let path = default_store_path().map_err(|e| format!("解析配置路径失败: {e}"))?;
-    let mut store = ProfileStore::load(&path).map_err(|e| format!("加载配置失败: {e}"))?;
-    let node = store
+    let previous = ProfileStore::load(&path).map_err(|e| format!("加载配置失败: {e}"))?;
+    let node = previous
         .nodes
         .iter()
         .find(|n| n.id == id)
         .cloned()
         .ok_or_else(|| "未找到目标节点".to_owned())?;
+    let mut store = previous.clone();
     store.active_id = Some(id);
     store.routing = routing.clone();
 
@@ -470,18 +479,45 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
             );
         }
     }
-    store.save(&path).map_err(|e| format!("保存配置失败: {e}"))?;
+
+    let local_was_running = is_local_core_running();
+    if local_was_running {
+        let next_for_core = store.clone();
+        let prev_for_core = previous.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = start_local_core_for_store(&next_for_core) {
+                if !is_local_core_running() {
+                    if let Err(restore) = start_local_core_for_store(&prev_for_core) {
+                        return Err(format!("{error}；恢复原代理失败：{restore}"));
+                    }
+                }
+                return Err(error);
+            }
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+    }
+
+    if let Err(error) = store.save(&path) {
+        if local_was_running {
+            let prev_for_core = previous.clone();
+            let restore_res = tokio::task::spawn_blocking(move || start_local_core_for_store(&prev_for_core))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
+            if let Err(restore) = restore_res {
+                return Err(format!("保存配置失败: {error}；恢复原代理失败：{restore}"));
+            }
+        }
+        return Err(format!("保存配置失败: {error}"));
+    }
+
     if let Some(dir) = path.parent() {
         let _ = fs::write(dir.join("netd.draft.toml"), &rendered.netd_toml);
         if let Some(ref xray_json) = rendered.xray_json {
             let _ = fs::write(dir.join("xray.draft.json"), xray_json);
         }
-    }
-    if is_local_core_running() {
-        let store_clone = store.clone();
-        tokio::task::spawn_blocking(move || start_local_core_for_store(&store_clone))
-            .await
-            .map_err(|e| e.to_string())??;
     }
     match send_command(Command::ApplyConfig {
         netd_toml: rendered.netd_toml,
@@ -495,6 +531,7 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
             if is_local_core_running() || !tun_preferred {
                 Ok(store)
             } else {
+                let _ = previous.save(&path);
                 Err(message)
             }
         }
@@ -502,6 +539,7 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
             if is_local_core_running() || !tun_preferred {
                 Ok(store)
             } else {
+                let _ = previous.save(&path);
                 Err("热切换返回异常响应".to_owned())
             }
         }
@@ -509,6 +547,7 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
             if is_local_core_running() || !tun_preferred {
                 Ok(store)
             } else {
+                let _ = previous.save(&path);
                 Err(e)
             }
         }
@@ -586,22 +625,26 @@ pub fn import_url(url: String) -> Result<ProfileStore, String> {
 pub fn refresh_all_subscriptions() -> Result<ProfileStore, String> {
     let path = default_store_path().map_err(|e| format!("解析路径失败: {e}"))?;
     let mut store = ProfileStore::load(&path).map_err(|e| format!("加载配置失败: {e}"))?;
-    let urls: Vec<(String, String)> = store
+    let subs: Vec<(String, String, String, bool)> = store
         .subscriptions
         .iter()
-        .map(|s| (s.name.clone(), s.url.clone()))
+        .map(|s| (s.id.clone(), s.name.clone(), s.url.clone(), s.import_route_groups))
         .collect();
-    if urls.is_empty() {
+    if subs.is_empty() {
         return Err("尚未保存任何订阅链接".to_owned());
     }
-    for (name, url) in urls {
+    for (sub_id, name, url, import_route_groups) in subs {
         let fetched = fetch_subscription_with_meta(&url).map_err(|e| format!("拉取 {name} 失败: {e}"))?;
-        let sub = store
-            .upsert_subscription_meta(&name, &url, fetched.traffic)
-            .map_err(|e| format!("更新订阅信息失败: {e}"))?;
-        store
-            .import_text_with_source(&fetched.body, Some(&sub.id))
-            .map_err(|e| format!("解析 {name} 失败: {e}"))?;
+        apply_subscription_body(
+            &mut store,
+            &sub_id,
+            &name,
+            &url,
+            &fetched.body,
+            fetched.traffic,
+            import_route_groups,
+        )
+        .map_err(|e| format!("更新 {name} 失败: {e}"))?;
     }
     store.save(&path).map_err(|e| format!("保存配置失败: {e}"))?;
     Ok(store)
@@ -1562,23 +1605,40 @@ fn read_process_io_bytes(_child: &std::process::Child) -> (u64, u64) {
     (0, 0)
 }
 
+fn fetch_clash_api_totals(addr: &str) -> Option<(u64, u64)> {
+    let body = http_loopback_request(addr, "GET", "/connections")?;
+    let val: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let tx = val.get("uploadTotal").and_then(serde_json::Value::as_u64)?;
+    let rx = val.get("downloadTotal").and_then(serde_json::Value::as_u64)?;
+    Some((tx, rx))
+}
+
 /// Returns `(engine_name, uptime_secs, tx_bytes, rx_bytes)` when the local
 /// System Proxy sidecar is alive.
 pub fn local_core_metrics() -> Option<(String, u64, u64, u64)> {
-    let mut guard = local_core_slot().lock().ok()?;
-    if let Some(ref mut handle) = *guard {
-        if matches!(handle.child.try_wait(), Ok(None)) {
-            let (tx, rx) = read_process_io_bytes(&handle.child);
-            return Some((
-                handle.engine.clone(),
-                handle.started_at.elapsed().as_secs(),
-                tx,
-                rx,
-            ));
+    let (engine, uptime, mut tx, mut rx, clash_api) = {
+        let mut guard = local_core_slot().lock().ok()?;
+        let handle = guard.as_mut()?;
+        if !matches!(handle.child.try_wait(), Ok(None)) {
+            *guard = None;
+            return None;
         }
-        *guard = None;
+        let (tx, rx) = read_process_io_bytes(&handle.child);
+        (
+            handle.engine.clone(),
+            handle.started_at.elapsed().as_secs(),
+            tx,
+            rx,
+            handle.clash_api.clone(),
+        )
+    };
+    if let Some(addr) = clash_api {
+        if let Some((api_tx, api_rx)) = fetch_clash_api_totals(&addr) {
+            tx = api_tx;
+            rx = api_rx;
+        }
     }
-    None
+    Some((engine, uptime, tx, rx))
 }
 
 /// Downloads the latest `geoip.dat` and `geosite.dat` from `Loyalsoldier/v2ray-rules-dat`
@@ -2769,6 +2829,40 @@ pub fn update_subscription(id: String, name: String, url: String) -> Result<Prof
     Ok(store)
 }
 
+fn apply_subscription_body(
+    store: &mut ProfileStore,
+    sub_id: &str,
+    name: &str,
+    url: &str,
+    body: &str,
+    traffic: Option<SubscriptionTraffic>,
+    import_route_groups: bool,
+) -> Result<(usize, usize, Vec<String>), String> {
+    let (mut nodes, skipped) =
+        parse_subscription_with_report(body).map_err(|e| e.to_string())?;
+    let imported_count = nodes.len();
+    let _ = store.upsert_subscription_meta(name, url, traffic);
+    for n in &mut nodes {
+        n.source_id = Some(sub_id.to_owned());
+    }
+    store.nodes.retain(|n| n.source_id.as_deref() != Some(sub_id));
+    upsert_nodes_into(store, nodes);
+    if store
+        .active_id
+        .as_ref()
+        .is_some_and(|id| !store.nodes.iter().any(|n| &n.id == id))
+    {
+        store.active_id = store.nodes.first().map(|n| n.id.clone());
+    }
+    let imported_groups = if import_route_groups {
+        let groups = extract_clash_route_groups(body, &store.nodes);
+        merge_clash_route_groups(store, groups)
+    } else {
+        0
+    };
+    Ok((imported_count, imported_groups, skipped))
+}
+
 pub fn refresh_one_subscription(id: String) -> Result<ImportOutcome, String> {
     let path = default_store_path().map_err(|e| e.to_string())?;
     let mut store = ProfileStore::load(&path).map_err(|e| e.to_string())?;
@@ -2779,21 +2873,15 @@ pub fn refresh_one_subscription(id: String) -> Result<ImportOutcome, String> {
         .cloned()
         .ok_or_else(|| "未找到该订阅源".to_owned())?;
     let fetched = fetch_subscription_with_meta(&sub.url).map_err(|e| e.to_string())?;
-    let (mut nodes, skipped) =
-        parse_subscription_with_report(&fetched.body).map_err(|e| e.to_string())?;
-    let imported_count = nodes.len();
-    let _ = store.upsert_subscription_meta(&sub.name, &sub.url, fetched.traffic);
-    for n in &mut nodes {
-        n.source_id = Some(sub.id.clone());
-    }
-    store.nodes.retain(|n| n.source_id.as_deref() != Some(sub.id.as_str()));
-    upsert_nodes_into(&mut store, nodes);
-    let imported_groups = if sub.import_route_groups {
-        let groups = extract_clash_route_groups(&fetched.body, &store.nodes);
-        merge_clash_route_groups(&mut store, groups)
-    } else {
-        0
-    };
+    let (imported_count, imported_groups, skipped) = apply_subscription_body(
+        &mut store,
+        &sub.id,
+        &sub.name,
+        &sub.url,
+        &fetched.body,
+        fetched.traffic,
+        sub.import_route_groups,
+    )?;
     store.save(&path).map_err(|e| e.to_string())?;
     Ok(ImportOutcome {
         store,
@@ -2919,3 +3007,78 @@ mod linux;
 pub use linux::*;
 #[cfg(target_os = "linux")]
 use linux::{recent_local_logs, spawn_local_child};
+
+#[cfg(test)]
+mod subscription_refresh_tests {
+    use super::*;
+
+    #[test]
+    fn refresh_prunes_removed_nodes_repairs_dangling_active_id_and_respects_route_flag() {
+        let mut store = ProfileStore::default();
+        let sub = store
+            .upsert_subscription_meta("Airport", "https://example.com/sub", None)
+            .unwrap();
+        let initial_yaml = "\
+proxies:
+  - {name: Old-Active, type: ss, server: old.example.com, port: 443, cipher: aes-256-gcm, password: pw}
+  - {name: Keep-Node, type: ss, server: keep.example.com, port: 443, cipher: aes-256-gcm, password: pw}
+";
+        let (cnt, _, _) = apply_subscription_body(
+            &mut store,
+            &sub.id,
+            &sub.name,
+            &sub.url,
+            initial_yaml,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(cnt, 2);
+        let old_id = store
+            .nodes
+            .iter()
+            .find(|n| n.name == "Old-Active")
+            .unwrap()
+            .id
+            .clone();
+        store.active_id = Some(old_id.clone());
+
+        // Subscription update removes Old-Active, adds New-Node, and includes a Clash proxy-group.
+        let updated_yaml = "\
+proxies:
+  - {name: Keep-Node, type: ss, server: keep.example.com, port: 443, cipher: aes-256-gcm, password: pw}
+  - {name: New-Node, type: ss, server: new.example.com, port: 443, cipher: aes-256-gcm, password: pw}
+proxy-groups:
+  - {name: Streaming, type: url-test, proxies: [Keep-Node, New-Node]}
+rules:
+  - DOMAIN-SUFFIX,netflix.com,Streaming
+";
+        let (cnt2, grps_disabled, _) = apply_subscription_body(
+            &mut store,
+            &sub.id,
+            &sub.name,
+            &sub.url,
+            updated_yaml,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(cnt2, 2);
+        assert_eq!(grps_disabled, 0);
+        assert!(!store.nodes.iter().any(|n| n.id == old_id));
+        assert!(store.active_id.as_deref().is_some_and(|id| id != old_id && store.nodes.iter().any(|n| n.id == id)));
+
+        let (_, grps_enabled, _) = apply_subscription_body(
+            &mut store,
+            &sub.id,
+            &sub.name,
+            &sub.url,
+            updated_yaml,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(grps_enabled, 1);
+        assert!(store.routing.route_groups.iter().any(|g| g.name == "Streaming"));
+    }
+}

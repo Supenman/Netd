@@ -15,15 +15,8 @@ pub fn load_store() -> Result<(PathBuf, ProfileStore), String> {
     Ok((path, store))
 }
 
-pub async fn apply_store_to_daemon(store: &ProfileStore) -> Result<String, String> {
-    let Some(active_id) = store.active_id.as_deref() else {
-        return Ok("saved (no active node selected)".to_owned());
-    };
-    let Some(node) = store.nodes.iter().find(|n| n.id == active_id) else {
-        return Err(format!("active node `{active_id}` not found in profile store"));
-    };
-    let r = &store.routing;
-    let opts = RenderOptions {
+fn build_daemon_render_options(r: &netd_profiles::RoutingPreferences) -> RenderOptions {
+    RenderOptions {
         dns_server: r
             .dns_server
             .clone()
@@ -56,8 +49,21 @@ pub async fn apply_store_to_daemon(store: &ProfileStore) -> Result<String, Strin
         bypass_cidrs: r.bypass_cidrs.clone(),
         route_groups: r.route_groups.clone(),
         node_latencies: r.node_latencies.clone(),
+        fake_ip: r.fake_ip,
+        fake_ip_excludes: r.fake_ip_excludes.clone(),
+        dns_proxy_port: Some(10553),
         ..RenderOptions::default()
+    }
+}
+
+pub async fn apply_store_to_daemon(store: &ProfileStore) -> Result<String, String> {
+    let Some(active_id) = store.active_id.as_deref() else {
+        return Ok("saved (no active node selected)".to_owned());
     };
+    let Some(node) = store.nodes.iter().find(|n| n.id == active_id) else {
+        return Err(format!("active node `{active_id}` not found in profile store"));
+    };
+    let opts = build_daemon_render_options(&store.routing);
     let rendered = render_node_configs_with_nodes(node, &store.nodes, &opts)
         .map_err(|e| format!("failed to render node config: {e}"))?;
     match request(
@@ -182,5 +188,23 @@ pub fn append_mcp_audit(tool: &str, outcome: &str, detail: &str) {
         .map_or(0, |d| d.as_secs());
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
         let _ = writeln!(file, "{ts}\t{tool}\t{outcome}\t{detail}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daemon_render_options_preserve_fake_ip_and_dns_proxy() {
+        let mut prefs = netd_profiles::RoutingPreferences::default();
+        prefs.dns_server = Some("https://1.1.1.1/dns-query".to_owned());
+        prefs.fake_ip = true;
+        prefs.fake_ip_excludes = vec!["corp.internal".to_owned()];
+        let opts = build_daemon_render_options(&prefs);
+        assert_eq!(opts.dns_server, "https://1.1.1.1/dns-query");
+        assert!(opts.fake_ip);
+        assert_eq!(opts.fake_ip_excludes, vec!["corp.internal".to_owned()]);
+        assert_eq!(opts.dns_proxy_port, Some(10553));
     }
 }
