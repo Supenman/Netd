@@ -34,9 +34,10 @@ MOCK_INIT_JS = r"""
       sub_auto_update_hours: 12, node_strategy: "failover",
       direct_domains: ["domain:steamcontent.com"], proxy_domains: ["domain:openai.com"],
       block_domains: ["domain:ads.example.com"], direct_ips: ["10.0.0.0/8"],
-      proxy_ips: ["149.154.160.0/20"], bypass_apps: [], bypass_cidrs: [],
+      proxy_ips: ["149.154.160.0/20"], block_ips: ["198.51.100.1/32"], bypass_apps: [], bypass_cidrs: [],
       route_groups: [
-        { id: "grp-ai", name: "AI 服务", enabled: true, domains: ["domain:openai.com"], ips: [], apps: [], ports: [], action: { kind: "node", node_id: "node-us-1" }, exit_lock: true }
+        { id: "grp-ai", name: "AI 服务", enabled: true, domains: ["domain:openai.com"], ips: [], apps: [], ports: [], action: { kind: "node", value: "node-us-1" }, exit_lock: true },
+        { id: "grp-stale", name: "失效分组", enabled: true, domains: ["domain:old.example.com"], ips: [], apps: [], ports: [], action: { kind: "node", value: "node-deleted" }, exit_lock: false }
       ],
       node_latencies: { "node-jp-1": 42, "node-hk-1": 28, "node-sg-1": 65, "node-us-1": 148 }
     }
@@ -48,10 +49,15 @@ MOCK_INIT_JS = r"""
       invoke: async (cmd, args) => {
         if (cmd === "get_bootstrap") return {
           platform: "windows",
+          version: "1.6.0",
           env: { wintun_ready: true, xray_ready: true, singbox_ready: false, config_ready: true },
           store, local_core_running: false, uwp_text: "UWP 已豁免", lan_ip: "192.168.1.42",
           webdav: { url: "", username: "", password: "" },
           settings: { autostart: true, git_proxy: null, sysproxy: { enabled: false, journal_active: false, server: null } }
+        };
+        if (cmd === "get_quick_state") return {
+          active: true, mode: "tun", node_name: "日本 东京 IEPL 01",
+          routing_mode: "rule", http_addr: "127.0.0.1:10809", engine: "xray-core"
         };
         if (cmd === "get_diagnostics") {
           tick += 1;
@@ -66,7 +72,10 @@ MOCK_INIT_JS = r"""
           { id: 1, active: true, protocol: "tcp", host: "api.openai.com", destination: "104.18.7.192:443", process_name: "chrome.exe", route: "fakeip", rule: "AI 服务", outbound: "grp-ai", tx_bytes: 184200, rx_bytes: 2941200 },
           { id: 2, active: true, protocol: "udp", host: "rr2---sn-oguesnzz.googlevideo.com", destination: "142.250.196.78:443", process_name: "msedge.exe", route: "fakeip", rule: "流媒体", outbound: "grp-media", tx_bytes: 512000, rx_bytes: 48200000 }
         ];
-        if (cmd === "get_logs") return [{ level: "INFO", message: "NetdService active" }];
+        if (cmd === "get_logs") return [
+          { timestamp_secs: 1765140000, level: "INFO", message: "NetdService active" },
+          { timestamp_secs: 1765140012, level: "WARN", message: "DNS fallback check" }
+        ];
         if (cmd === "get_rule_shadows") return [];
         if (cmd === "save_routing" || cmd === "apply_routing") {
           store.routing = { ...store.routing, ...(args?.routing || {}) };
@@ -99,12 +108,15 @@ def main():
         page.on("console", lambda msg: errors.append(f"CONSOLE_ERR: {msg.text}") if msg.type == "error" else None)
         page.add_init_script(MOCK_INIT_JS)
         page.goto(f"file://{UI_DIR}/index.html")
-        page.wait_for_timeout(400)
+        page.wait_for_timeout(450)
 
-        # 1. Home: Braun hero switch, map dots, hydrated latencies, and no horizontal overflow on long errors
+        # 1. Home: Braun hero switch, hero node pill, map telemetry bar, dual-trace sparkline, hydrated latencies, no overflow
         sw_box = page.locator("#hero-power-switch").bounding_box()
         assert sw_box and sw_box["width"] >= 100, f"Hero switch too small: {sw_box}"
         assert page.locator("#map-dots circle").count() > 100, "Swiss map dots missing"
+        assert "日本 东京 IEPL 01" in page.locator("#hero-node-pill").inner_text(), "Hero node pill missing active node"
+        assert page.locator("#map-telemetry-bar").is_visible(), "Map telemetry bar missing"
+        assert page.locator("#spark-tx-line").count() == 1, "Dual-trace TX sparkline missing"
         assert "42ms" in page.locator("#home-node-list").inner_text(), "Saved latencies not hydrated on Home"
         page.evaluate("document.getElementById('hero-sub').textContent = '连接失败 · ' + 'X'.repeat(240)")
         page.wait_for_timeout(50)
@@ -112,20 +124,31 @@ def main():
         assert map_box and map_box["x"] + map_box["width"] <= 1080, f"Map card pushed off-screen: {map_box}"
         assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), "Horizontal overflow detected on Home"
 
-        # 2. Nodes: single-row primary toolbar (no orphan wrapping)
+        # 2. Nodes: single-row primary toolbar, host:port, sing-box requirement badge
         page.click('.nav-tab[data-page="nodes"]')
         page.wait_for_timeout(200)
         search_box = page.locator("#node-search").bounding_box()
         imp_box = page.locator("#btn-toggle-import").bounding_box()
         assert abs(search_box["y"] - imp_box["y"]) < 10, f"Import button wrapped onto 2nd row: {search_box} vs {imp_box}"
+        nodes_text = page.locator("#nodes-grid").inner_text()
+        assert "jp1.example.net:443" in nodes_text, "Node host:port subtitle missing"
+        assert "需 sing-box" in nodes_text, "Missing sing-box requirement chip for AnyTLS node"
 
-        # 3. Rules: no standalone H1, labeled custom domain inputs
+        # 3. Rules: no standalone H1, labeled custom domain & block_ips inputs, missing-node warning, priority reorder
         page.click('.nav-tab[data-page="rules"]')
         page.wait_for_timeout(200)
         assert page.locator("#page-rules h1").count() == 0, "Unexpected standalone <h1> on Rules page"
         assert page.locator('label[for="input-direct-domains"]').is_visible()
+        assert "198.51.100.1/32" in page.locator("#input-block-ips").input_value(), "block_ips input not populated"
+        rg_text = page.locator("#route-groups-list").inner_text()
+        assert "节点已失效" in rg_text, f"Missing-node warning not shown for deleted node: {rg_text}"
+        # Move second route group up and verify order swaps
+        page.locator('[data-rgmove="up"][data-rgid="grp-stale"]').click()
+        page.wait_for_timeout(150)
+        first_rg_title = page.locator("#route-groups-list .rg-title").first.inner_text()
+        assert "失效分组" in first_rg_title, f"Route group reorder failed: first title is {first_rg_title}"
 
-        # 4. Activity: 2-line telemetry rows, readable hostnames, non-wrapping action pills, 7-day history chart
+        # 4. Activity: 2-line telemetry rows, readable hostnames, pause toggle, Logs tab hides 7-day history
         page.click('.nav-tab[data-page="activity"]')
         page.wait_for_timeout(250)
         dest_box = page.locator(".conn-dest").first.bounding_box()
@@ -133,17 +156,31 @@ def main():
         assert dest_box and dest_box["width"] >= 180, f"Connection hostname squished: {dest_box}"
         assert act_box and act_box["height"] <= 28, f"Connection action button wrapped vertically: {act_box}"
         assert page.locator("#history-bars .hbar-col").count() == 7, "7-day traffic history chart missing bars"
+        assert page.locator("#traffic-history-card").is_visible(), "7-day traffic history should be visible on Connections tab"
+        page.click("#btn-pause-act")
+        page.wait_for_timeout(100)
+        assert "active" in (page.locator("#btn-pause-act").get_attribute("class") or ""), "Pause button did not activate"
+        page.click("#btn-pause-act")
+        page.click("#tab-logs")
+        page.wait_for_timeout(200)
+        assert not page.locator("#traffic-history-card").is_visible(), "7-day traffic history should hide on Logs tab"
+        assert page.locator("#activity-list .log-lvl").count() >= 2, "Log level badges missing"
 
-        # 5. Settings: styled DNS input, Maintenance live service badge, Dark mode & EN/ZH i18n toggles
+        # 5. Settings: styled DNS input, Dev command preview, Maintenance live service & version badge, Dark mode & EN/ZH i18n
         page.click('.nav-tab[data-page="settings"]')
         page.wait_for_timeout(200)
         dns_radius = page.locator("#dns-custom-input").evaluate("el => parseFloat(getComputedStyle(el).borderRadius)")
         assert dns_radius >= 8.0, f"#dns-custom-input missing Swiss border-radius: {dns_radius}"
 
+        page.click('#settings-tabs [data-stab="devsync"]')
+        page.wait_for_timeout(150)
+        assert "127.0.0.1:10809" in page.locator("#dev-cmd-preview").inner_text(), "Dev command preview missing proxy address"
+
         page.click('#settings-tabs [data-stab="maint"]')
         page.wait_for_timeout(200)
         badges_text = page.locator("#env-badges").inner_text()
         assert "服务：运行中" in badges_text and "配置：缺失" not in badges_text, f"Unexpected env badges: {badges_text}"
+        assert "v1.6.0" in page.locator("#maint-version-badge").inner_text(), "Maintenance version badge missing v1.6.0"
 
         page.click('#settings-tabs [data-stab="general"]')
         page.click("#btn-theme-dark")
@@ -153,9 +190,25 @@ def main():
         page.click("#btn-lang-en")
         page.wait_for_timeout(150)
         assert page.locator('.nav-tab[data-page="home"]').inner_text().strip() == "Overview"
+        page.click('.nav-tab[data-page="rules"]')
+        page.wait_for_timeout(150)
+        assert "Missing Node" in page.locator("#route-groups-list").inner_text(), "EN translation missing on Rules route groups"
+        page.click('.nav-tab[data-page="settings"]')
         page.click("#btn-lang-zh")
         page.wait_for_timeout(150)
         assert page.locator('.nav-tab[data-page="home"]').inner_text().strip() == "总览"
+
+        # 6. Command Palette keyboard navigation (Ctrl+K + ArrowDown)
+        page.keyboard.press("Control+k")
+        page.wait_for_timeout(150)
+        assert not page.locator("#cmd-backdrop").evaluate("el => el.classList.contains('hidden')"), "Command palette did not open"
+        assert page.locator("#cmd-list .cmd-item.selected").count() == 1, "Command palette initial selection missing"
+        first_sel = page.locator("#cmd-list .cmd-item.selected").inner_text()
+        page.keyboard.press("ArrowDown")
+        page.wait_for_timeout(80)
+        second_sel = page.locator("#cmd-list .cmd-item.selected").inner_text()
+        assert first_sel != second_sel, "ArrowDown did not advance Command Palette selection"
+        page.keyboard.press("Escape")
 
         browser.close()
         assert not errors, f"Runtime JS/console errors: {errors}"

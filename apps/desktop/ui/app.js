@@ -1,17 +1,22 @@
 (() => {
   const invoke = window.__TAURI__?.core?.invoke;
   const $ = (id) => document.getElementById(id);
+  const tr = (key, fallback, vars) => window.NetdI18n?.t(key, vars) || fallback;
+  const isEn = () => !!window.NetdI18n?.isEn?.();
+
+  const SINGBOX_PROTOS = new Set(["any_tls", "tuic", "shadow_tls", "hysteria1", "ssh", "wireguard", "masque"]);
 
   const state = {
     page: "home",
     linux: false,
+    appVersion: "1.6.0",
     actTab: "conns",
     sTab: "general",
     diag: null,
     diagLoaded: false,
     localCoreRunning: false,
     env: { wintun_ready: true, xray_ready: true, singbox_ready: false, config_ready: true },
-    store: { nodes: [], subscriptions: [], pinned_ids: [], active_id: null, routing: { bypass_cn: true, strict_dns: false, exit_lock: false, auto_bypass_lan: true, allow_lan: false, auto_connect: false, auto_failover: false, sub_auto_update_hours: 0, dns_server: "1.1.1.1", direct_domains: [], proxy_domains: [], theme: "light" } },
+    store: { nodes: [], subscriptions: [], pinned_ids: [], active_id: null, routing: { bypass_cn: true, strict_dns: false, exit_lock: false, auto_bypass_lan: true, allow_lan: false, auto_connect: false, auto_failover: false, sub_auto_update_hours: 0, dns_server: "1.1.1.1", direct_domains: [], proxy_domains: [], block_domains: [], direct_ips: [], proxy_ips: [], block_ips: [], theme: "light" } },
     autostart: false,
     sysproxy: null,
     uwpText: "",
@@ -26,6 +31,7 @@
     rxSpeed: 0,
     txSpeed: 0,
     rxHist: new Array(40).fill(0),
+    txHist: new Array(40).fill(0),
     exitProbe: null,
     speedTest: null,
     regionFilter: "all",
@@ -36,13 +42,16 @@
     hideTimeout: localStorage.getItem("netd.hideTimeout") === "1",
     onlyActiveConns: localStorage.getItem("netd.onlyActiveConns") === "1",
     sortConnsTraffic: false,
+    actPaused: false,
     closeToTray: localStorage.getItem("netd.closeToTray") !== "0",
     actProtoFilter: "all",
     logLevelFilter: "all",
     confirmClear: false,
+    confirmRecover: false,
     busyPower: false,
     takeoverError: null,
     busyPing: false,
+    busyPingNodes: new Set(),
     busyProbe: false,
     busySpeed: false,
     busySetup: false,
@@ -58,7 +67,7 @@
     if (dot) dot.classList.toggle("err", !!isErr);
     $("toast").classList.remove("hidden");
     clearTimeout(state.toastTimer);
-    state.toastTimer = setTimeout(() => $("toast").classList.add("hidden"), 3600);
+    state.toastTimer = setTimeout(() => $("toast").classList.add("hidden"), isErr ? 4600 : 3400);
   }
 
   function fmtBytesParts(n) {
@@ -81,16 +90,39 @@
     return `${h}:${m}:${r}`;
   }
 
+  function fmtRelativeTime(unixSecs) {
+    if (!unixSecs || unixSecs <= 0) return "";
+    const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSecs);
+    if (diff < 60) return isEn() ? "just now" : "刚刚更新";
+    if (diff < 3600) {
+      const m = Math.floor(diff / 60);
+      return isEn() ? `${m}m ago` : `${m} 分钟前`;
+    }
+    if (diff < 86400) {
+      const h = Math.floor(diff / 3600);
+      return isEn() ? `${h}h ago` : `${h} 小时前`;
+    }
+    const d = Math.floor(diff / 86400);
+    return isEn() ? `${d}d ago` : `${d} 天前`;
+  }
+
   function detectRegion(name = "") {
-    const u = name.toUpperCase();
-    if (name.includes("香港") || u.includes("HK") || u.includes("HONG")) return "香港";
-    if (name.includes("日本") || name.includes("东京") || name.includes("大阪") || u.includes("JP")) return "日本";
-    if (name.includes("新加坡") || name.includes("狮城") || u.includes("SG")) return "新加坡";
-    if (name.includes("台湾") || name.includes("台灣") || name.includes("台北") || u.includes("TW")) return "台湾";
-    if (name.includes("美国") || name.includes("美國") || name.includes("洛杉矶") || u.includes("US")) return "美国";
-    if (name.includes("韩国") || name.includes("首尔") || u.includes("KR")) return "韩国";
-    if (name.includes("英国") || name.includes("德国") || name.includes("欧洲") || u.includes("UK") || u.includes("DE")) return "欧洲";
+    const s = String(name || "");
+    const u = s.toUpperCase();
+    if (s.includes("香港") || s.includes("🇭🇰") || /(^|[^A-Z])HK([^A-Z]|$)/.test(u) || /HONG\s*KONG/.test(u)) return "香港";
+    if (s.includes("日本") || s.includes("东京") || s.includes("大阪") || s.includes("🇯🇵") || /(^|[^A-Z])JP([^A-Z]|$)/.test(u) || /JAPAN|TOKYO|OSAKA/.test(u)) return "日本";
+    if (s.includes("新加坡") || s.includes("狮城") || s.includes("🇸🇬") || /(^|[^A-Z])SG([^A-Z]|$)/.test(u) || /SINGAPORE/.test(u)) return "新加坡";
+    if (s.includes("台湾") || s.includes("台灣") || s.includes("台北") || s.includes("🇹🇼") || /(^|[^A-Z])TW([^A-Z]|$)/.test(u) || /TAIWAN|TAIPEI/.test(u)) return "台湾";
+    if (s.includes("美国") || s.includes("美國") || s.includes("洛杉矶") || s.includes("西雅图") || s.includes("硅谷") || s.includes("🇺🇸") || /(^|[^A-Z])(US|USA)([^A-Z]|$)/.test(u) || /AMERICA|LOS\s*ANGELES|SEATTLE|SAN\s*JOSE|NEW\s*YORK/.test(u)) return "美国";
+    if (s.includes("韩国") || s.includes("首尔") || s.includes("🇰🇷") || /(^|[^A-Z])KR([^A-Z]|$)/.test(u) || /KOREA|SEOUL/.test(u)) return "韩国";
+    if (s.includes("英国") || s.includes("德国") || s.includes("法国") || s.includes("荷兰") || s.includes("欧洲") || /[🇬🇧🇩🇪🇫🇷🇳🇱]/.test(s) || /(^|[^A-Z])(UK|GB|DE|FR|NL|EU)([^A-Z]|$)/.test(u) || /LONDON|FRANKFURT|EUROPE|GERMANY|NETHERLANDS/.test(u)) return "欧洲";
     return "其他";
+  }
+
+  function regionLabel(reg) {
+    if (!isEn()) return reg;
+    const map = { "香港": "HK", "日本": "Japan", "新加坡": "Singapore", "台湾": "Taiwan", "美国": "US", "韩国": "Korea", "欧洲": "Europe", "其他": "Other" };
+    return map[reg] || reg;
   }
 
   function isPhaseActive(phase) {
@@ -126,13 +158,15 @@
 
   function latencyTooltip(nodeId) {
     const hist = state.latHistory[nodeId] || [];
-    if (!hist.length) return "点击测速";
+    if (!hist.length) return isEn() ? "Click to test latency" : "点击测速";
     const ok = hist.filter((x) => typeof x === "number");
     const loss = Math.round(((hist.length - ok.length) / hist.length) * 100);
-    if (!ok.length) return `最近 ${hist.length} 次均超时 (丢包 100%)`;
+    if (!ok.length) return isEn() ? `Last ${hist.length} tests timed out (100% loss)` : `最近 ${hist.length} 次均超时 (丢包 100%)`;
     const min = Math.min(...ok), max = Math.max(...ok);
     const avg = Math.round(ok.reduce((a, b) => a + b, 0) / ok.length);
-    return `最近 ${hist.length} 次：最小 ${min}ms · 均值 ${avg}ms · 最大 ${max}ms · 丢包 ${loss}%`;
+    return isEn()
+      ? `Last ${hist.length}: min ${min}ms · avg ${avg}ms · max ${max}ms · loss ${loss}%`
+      : `最近 ${hist.length} 次：最小 ${min}ms · 均值 ${avg}ms · 最大 ${max}ms · 丢包 ${loss}%`;
   }
 
   function buildSigBarsHTML(nodeId) {
@@ -142,8 +176,8 @@
     const avg = okVals.length ? Math.round(okVals.reduce((a, b) => a + b, 0) / okVals.length) : null;
     const loss = hist.length ? Math.round(((hist.length - okVals.length) / hist.length) * 100) : 0;
     const tip = hist.length
-      ? `最近 ${hist.length} 次测速 · 平均 ${avg == null ? "--" : avg + "ms"} · 丢包 ${loss}%`
-      : "尚未测速";
+      ? (isEn() ? `Last ${hist.length} · avg ${avg == null ? "--" : avg + "ms"} · loss ${loss}%` : `最近 ${hist.length} 次测速 · 平均 ${avg == null ? "--" : avg + "ms"} · 丢包 ${loss}%`)
+      : (isEn() ? "Not tested yet" : "尚未测速");
     let html = `<span class="sig-bars" title="${escapeHtml(tip)}">`;
     if (hist.length === 0) {
       for (let i = 0; i < 10; i++) html += '<i class="sig-bar"></i>';
@@ -198,16 +232,16 @@
     const g = $("map-dots");
     if (!g) return;
     const bands = [
-      [18, 22, 60, 290], [28, 32, 48, 315], [38, 42, 42, 330], [48, 52, 40, 325],
-      [58, 62, 55, 310], [68, 72, 70, 295], [78, 82, 95, 285], [88, 92, 118, 275],
-      [98, 102, 138, 265], [108, 112, 165, 255], [118, 122, 185, 245], [128, 132, 200, 238],
+      [14, 18, 60, 290], [22, 26, 48, 315], [30, 34, 42, 330], [38, 42, 40, 325],
+      [48, 52, 55, 310], [56, 60, 70, 295], [64, 68, 95, 285], [74, 78, 118, 275],
+      [82, 86, 138, 265], [90, 94, 165, 255], [98, 102, 185, 245], [108, 112, 200, 238],
       // Japan arc
-      [52, 56, 335, 355], [62, 66, 328, 350], [72, 76, 320, 344], [82, 86, 314, 334],
+      [42, 46, 335, 355], [52, 56, 328, 350], [60, 64, 320, 344], [70, 74, 314, 334],
       // SE Asia islands
-      [138, 142, 210, 275], [148, 152, 230, 290],
+      [118, 122, 210, 275], [126, 130, 230, 290],
     ];
     let circles = "";
-    for (let y = 14; y <= 152; y += 7) {
+    for (let y = 10; y <= 134; y += 7) {
       for (let x = 22; x <= 438; x += 7) {
         const hit = bands.some(([y0, y1, x0, x1]) => y >= y0 - 4 && y <= y1 + 4 && x >= x0 && x <= x1);
         if (hit) {
@@ -218,25 +252,47 @@
     g.innerHTML = circles;
   }
 
-  function renderSparkline() {
-    const data = state.rxHist;
-    const peak = Math.max(...data, 0);
-    const w = 300, h = 78;
-    if (peak < 1) {
-      $("spark-area").setAttribute("d", "");
-      $("spark-line").setAttribute("d", `M 0 ${h - 4} L ${w} ${h - 4}`);
-      return;
-    }
-    const maxV = Math.max(peak, 1024);
+  function buildCurvePath(data, maxV, w, h) {
     const step = w / (data.length - 1);
-    const pts = data.map((v, i) => [i * step, h - 5 - (v / maxV) * (h - 14)]);
+    const pts = data.map((v, i) => [i * step, h - 4 - (v / maxV) * (h - 12)]);
     let d = `M ${pts[0][0].toFixed(1)} ${pts[0][1].toFixed(1)}`;
     for (let i = 1; i < pts.length; i++) {
       const mx = ((pts[i - 1][0] + pts[i][0]) * 0.5).toFixed(1);
       d += ` C ${mx} ${pts[i - 1][1].toFixed(1)}, ${mx} ${pts[i][1].toFixed(1)}, ${pts[i][0].toFixed(1)} ${pts[i][1].toFixed(1)}`;
     }
-    $("spark-line").setAttribute("d", d);
-    $("spark-area").setAttribute("d", `${d} L ${w} ${h} L 0 ${h} Z`);
+    return d;
+  }
+
+  function renderSparkline() {
+    const rxData = state.rxHist;
+    const txData = state.txHist;
+    const rxPeak = Math.max(...rxData, 0);
+    const txPeak = Math.max(...txData, 0);
+    const peak = Math.max(rxPeak, txPeak, 0);
+    const w = 300, h = 66;
+    const peakEl = $("spark-peak");
+    if (peakEl) {
+      const p = fmtBytesParts(rxPeak);
+      peakEl.textContent = `${tr("home.peak", "峰值")} ${p.val} ${p.unit}/s`;
+    }
+    const sessEl = $("home-session-total");
+    if (sessEl) {
+      const rxB = state.diag?.rx_bytes || 0;
+      const txB = state.diag?.tx_bytes || 0;
+      sessEl.textContent = `↓ ${fmtBytes(rxB)} · ↑ ${fmtBytes(txB)}`;
+    }
+    if (peak < 1) {
+      $("spark-area")?.setAttribute("d", "");
+      $("spark-line")?.setAttribute("d", `M 0 ${h - 4} L ${w} ${h - 4}`);
+      $("spark-tx-line")?.setAttribute("d", `M 0 ${h - 4} L ${w} ${h - 4}`);
+      return;
+    }
+    const maxV = Math.max(peak, 1024);
+    const rxPath = buildCurvePath(rxData, maxV, w, h);
+    const txPath = buildCurvePath(txData, maxV, w, h);
+    $("spark-line")?.setAttribute("d", rxPath);
+    $("spark-area")?.setAttribute("d", `${rxPath} L ${w} ${h} L 0 ${h} Z`);
+    $("spark-tx-line")?.setAttribute("d", txPath);
   }
 
   function sortedNodes() {
@@ -265,79 +321,153 @@
 
     const power = $("hero-power-switch");
     power.disabled = state.busyPower || state.busySetup;
+    power.classList.toggle("busy", state.busyPower || state.busySetup);
     setSwitch(power, engaged);
 
-    const activeNode = (state.store.nodes || []).find((n) => n.id === state.store.active_id);
+    const nodes = state.store.nodes || [];
+    const activeNode = nodes.find((n) => n.id === state.store.active_id);
+    const activeLat = activeNode ? state.latencies[activeNode.id] : null;
     const engineTag = state.diag?.engine ? ` · ${state.diag.engine}` : "";
     const relayNode = activeNode?.dialer_proxy_id
-      ? (state.store.nodes || []).find((x) => x.id === activeNode.dialer_proxy_id || x.name === activeNode.dialer_proxy_id)
+      ? nodes.find((x) => x.id === activeNode.dialer_proxy_id || x.name.toLowerCase() === String(activeNode.dialer_proxy_id).toLowerCase())
       : null;
-    const chainTag = relayNode ? ` · 链式 ${relayNode.name} → 落地` : "";
+    const chainTag = relayNode ? (isEn() ? ` · Chain ${relayNode.name}` : ` · 链式 ${relayNode.name} → 落地`) : "";
     const takeErr = state.takeoverError && state.takeoverError.mode === prefTake && state.takeoverError.nodeId === state.store.active_id
       ? state.takeoverError.message
       : null;
 
+    if ($("hero-node-label")) {
+      $("hero-node-label").textContent = activeNode ? activeNode.name : tr("home.no_node", "未选节点");
+    }
+    if ($("hero-node-meta")) {
+      $("hero-node-meta").textContent = activeNode
+        ? (typeof activeLat === "number" ? `${activeLat}ms` : protoInfo(activeNode).label)
+        : "";
+    }
+
     $("hero-title").textContent = state.busySetup
-      ? "正在初始化服务"
+      ? tr("home.status_setup", "正在初始化服务")
       : state.busyPower
-        ? "正在切换接管"
+        ? tr("home.status_switching", "正在切换接管")
         : active
-          ? "TUN 已连接"
+          ? tr("home.status_tun", "TUN 已连接")
           : spActive
-            ? "系统代理已开启"
+            ? tr("home.status_sysproxy", "系统代理已开启")
             : portActive
-              ? "本地代理已开启"
-              : "未接管 · 待机";
+              ? tr("home.status_port", "本地代理已开启")
+              : tr("home.status_idle", "未接管 · 待机");
     $("hero-sub").textContent = active
-      ? (state.diag?.last_error ? `已保护 · 提示：${state.diag.last_error}` : `Wintun TUN · 全系统接管${engineTag}${chainTag}`)
+      ? (state.diag?.last_error
+        ? (isEn() ? `Protected · Note: ${state.diag.last_error}` : `已保护 · 提示：${state.diag.last_error}`)
+        : `${isEn() ? "Wintun TUN · Full System" : "Wintun TUN · 全系统接管"}${engineTag}${chainTag}`)
       : spActive
-        ? `WinINet 系统代理 · ${state.sysproxy?.server || "127.0.0.1:10809"}${engineTag}${chainTag}`
+        ? `${isEn() ? "WinINet Proxy" : "WinINet 系统代理"} · ${state.sysproxy?.server || "127.0.0.1:10809"}${engineTag}${chainTag}`
         : portActive
-          ? `本地端口 · SOCKS5 :10808 / HTTP :10809${engineTag}${chainTag}`
+          ? `${isEn() ? "Local Port" : "本地端口"} · SOCKS5 :10808 / HTTP :10809${engineTag}${chainTag}`
           : takeErr
-            ? `连接失败 · ${takeErr}`
+            ? `${isEn() ? "Connect failed" : "连接失败"} · ${takeErr}`
             : state.diag?.last_error
-              ? `待机 · ${state.diag.last_error}`
+              ? `${isEn() ? "Standby" : "待机"} · ${state.diag.last_error}`
               : !activeNode
-                ? "导入或选择节点后拨动开关即可连接"
+                ? (isEn() ? "Import or pick a node, then flip the switch" : "导入或选择节点后拨动开关即可连接")
                 : prefTake === "port"
-                  ? "应用需配置本地代理 · 点击左侧开关开启"
-                  : "点击左侧开关开启保护";
+                  ? (isEn() ? "Configure apps to use local proxy · Flip switch to start" : "应用需配置本地代理 · 点击左侧开关开启")
+                  : (isEn() ? "Flip the switch on the left to connect" : "点击左侧开关开启保护");
+
     $("home-takeover-seg")?.querySelectorAll("[data-take]").forEach((b) => {
       b.classList.toggle("active", b.dataset.take === prefTake);
       b.disabled = state.busyPower || state.busySetup;
     });
-    $("hero-timer").textContent = engaged && state.diag?.uptime_secs ? fmtUptime(state.diag.uptime_secs) : "00:00:00";
+    const timerEl = $("hero-timer");
+    if (engaged && state.diag?.uptime_secs != null) {
+      timerEl.textContent = fmtUptime(state.diag.uptime_secs);
+      timerEl.classList.remove("standby");
+    } else {
+      timerEl.textContent = prefTake === "tun" ? "TUN · IDLE" : ":10808 / :10809";
+      timerEl.classList.add("standby");
+    }
     $("page-home").classList.toggle("is-connected", engaged);
 
+    // Live Route Topology Instrument Card
     const mapCard = document.querySelector(".hero-map-card");
     if (mapCard) {
       mapCard.classList.toggle("connected", engaged);
-      $("map-pulse")?.classList.toggle("hidden", !engaged);
-      const reg = activeNode ? detectRegion(activeNode.name) : "日本";
+      $("map-pulse")?.classList.toggle("hidden", !engaged || !activeNode);
       const mapCoords = new Map([
-        ["香港", { lbl: "香港", x: 224, y: 126, cx: 230, cy: 105 }],
-        ["台湾", { lbl: "台北", x: 256, y: 112, cx: 264, cy: 96 }],
-        ["日本", { lbl: "东京", x: 338, y: 72, cx: 294, cy: 48 }],
-        ["新加坡", { lbl: "新加坡", x: 236, y: 148, cx: 262, cy: 118 }],
-        ["韩国", { lbl: "首尔", x: 292, y: 66, cx: 270, cy: 56 }],
-        ["美国", { lbl: "洛杉矶", x: 422, y: 58, cx: 340, cy: 26 }],
-        ["欧洲", { lbl: "法兰克福", x: 108, y: 46, cx: 178, cy: 28 }],
+        ["香港", { lbl: isEn() ? "HK" : "香港", x: 224, y: 112, cx: 230, cy: 94 }],
+        ["台湾", { lbl: isEn() ? "Taipei" : "台北", x: 258, y: 100, cx: 264, cy: 86 }],
+        ["日本", { lbl: isEn() ? "Tokyo" : "东京", x: 338, y: 62, cx: 294, cy: 38 }],
+        ["新加坡", { lbl: isEn() ? "SG" : "新加坡", x: 236, y: 128, cx: 262, cy: 104 }],
+        ["韩国", { lbl: isEn() ? "Seoul" : "首尔", x: 292, y: 56, cx: 270, cy: 48 }],
+        ["美国", { lbl: isEn() ? "US" : "美国", x: 420, y: 48, cx: 340, cy: 18 }],
+        ["欧洲", { lbl: isEn() ? "EU" : "欧洲", x: 108, y: 38, cx: 178, cy: 20 }],
+        ["其他", { lbl: isEn() ? "Exit" : "出口节点", x: 348, y: 92, cx: 298, cy: 76 }],
       ]);
-      const tgt = mapCoords.get(reg) || mapCoords.get("日本");
-      const arcPath = `M 248 84 Q ${tgt.cx} ${tgt.cy} ${tgt.x} ${tgt.y}`;
+      const reg = activeNode ? detectRegion(activeNode.name) : "日本";
+      const tgt = mapCoords.get(reg) || mapCoords.get("其他");
+      let arcPath = `M 248 76 Q ${tgt.cx} ${tgt.cy} ${tgt.x} ${tgt.y}`;
+
+      const relayArcEl = $("map-arc-relay");
+      const relayGrpEl = $("map-relay-group");
+      if (relayNode && relayArcEl && relayGrpEl) {
+        const rReg = detectRegion(relayNode.name);
+        const rCoord = mapCoords.get(rReg) || mapCoords.get("香港");
+        const rx = (rCoord.x === tgt.x && rCoord.y === tgt.y) ? Math.max(80, rCoord.x - 36) : rCoord.x;
+        const ry = (rCoord.x === tgt.x && rCoord.y === tgt.y) ? Math.min(126, rCoord.y + 22) : rCoord.y;
+        const rCx = Math.round((248 + rx) / 2);
+        const rCy = Math.max(16, Math.min(248, Math.round((76 + ry) / 2) - 14));
+        relayArcEl.setAttribute("d", `M 248 76 Q ${rCx} ${rCy} ${rx} ${ry}`);
+        relayArcEl.classList.remove("hidden");
+        const mCx = Math.round((rx + tgt.x) / 2);
+        const mCy = Math.max(14, Math.round((ry + tgt.y) / 2) - 20);
+        arcPath = `M ${rx} ${ry} Q ${mCx} ${mCy} ${tgt.x} ${tgt.y}`;
+        $("map-relay-dot")?.setAttribute("cx", rx);
+        $("map-relay-dot")?.setAttribute("cy", ry);
+        $("map-relay-lbl")?.setAttribute("x", rx);
+        $("map-relay-lbl")?.setAttribute("y", ry > 112 ? ry - 8 : ry + 14);
+        if ($("map-relay-lbl")) $("map-relay-lbl").textContent = `${isEn() ? "Relay" : "中转"} · ${rCoord.lbl}`;
+        relayGrpEl.classList.remove("hidden");
+      } else {
+        relayArcEl?.classList.add("hidden");
+        relayGrpEl?.classList.add("hidden");
+      }
+
       $("map-arc-main")?.setAttribute("d", arcPath);
+      $("map-arc-main")?.classList.toggle("hidden", !activeNode);
+      $("map-dst-dot")?.classList.toggle("hidden", !activeNode);
       const animEl = $("map-pulse")?.querySelector("animateMotion");
       if (animEl && animEl.getAttribute("path") !== arcPath) animEl.setAttribute("path", arcPath);
       $("map-dst-dot")?.setAttribute("cx", tgt.x);
       $("map-dst-dot")?.setAttribute("cy", tgt.y);
-      $("map-dst-lbl")?.setAttribute("x", tgt.x > 380 ? tgt.x - 10 : tgt.x + 9);
+      $("map-dst-lbl")?.setAttribute("x", tgt.x > 370 ? tgt.x - 10 : tgt.x + 9);
       $("map-dst-lbl")?.setAttribute("y", tgt.y + 4);
-      $("map-dst-lbl")?.setAttribute("text-anchor", tgt.x > 380 ? "end" : "start");
-      if ($("map-dst-lbl")) $("map-dst-lbl").textContent = tgt.lbl;
-      const isHk = reg === "香港";
-      $("map-hk-static")?.classList.toggle("hidden", isHk);
-      $("map-arc-hk")?.classList.toggle("hidden", isHk);
+      $("map-dst-lbl")?.setAttribute("text-anchor", tgt.x > 370 ? "end" : "start");
+      if ($("map-dst-lbl")) {
+        const latSuffix = typeof activeLat === "number" ? ` · ${activeLat}ms` : "";
+        $("map-dst-lbl").textContent = activeNode ? `${tgt.lbl}${latSuffix}` : (isEn() ? "No Node" : "待选节点");
+      }
+
+      // Live bottom telemetry bar (replaces fake decorative circles)
+      if ($("map-tele-engine")) {
+        $("map-tele-engine").textContent = engaged
+          ? (state.diag?.engine || (activeNode ? protoInfo(activeNode).label : "ACTIVE"))
+          : (isEn() ? "IDLE" : "待机");
+      }
+      if ($("map-tele-route")) {
+        if (state.exitProbe?.reachable) {
+          $("map-tele-route").textContent = `${state.exitProbe.exit_ip} (${state.exitProbe.country})`;
+        } else if (activeNode) {
+          $("map-tele-route").textContent = `${protoInfo(activeNode).label} · ${activeNode.host}:${activeNode.port}`;
+        } else {
+          $("map-tele-route").textContent = tr("home.no_node", "未选节点");
+        }
+      }
+      if ($("map-tele-groups")) {
+        const enabledGrps = (state.store.routing?.route_groups || []).filter((g) => g.enabled).length;
+        $("map-tele-groups").textContent = enabledGrps > 0
+          ? (isEn() ? `${enabledGrps} groups` : `${enabledGrps} 路由组`)
+          : (isEn() ? `${nodes.length} nodes` : `${nodes.length} 节点`);
+      }
     }
 
     const rxP = fmtBytesParts(state.rxSpeed);
@@ -348,32 +478,68 @@
     $("tx-unit").textContent = `${txP.unit}/s`;
     renderSparkline();
 
+    const exitEl = $("home-exit-text");
     if (state.exitProbe?.reachable && state.speedTest?.ok) {
-      $("home-exit-text").textContent = `${state.exitProbe.exit_ip} (${state.exitProbe.country}) · ${state.speedTest.mbps.toFixed(1)} MB/s`;
+      exitEl.textContent = `${state.exitProbe.exit_ip} (${state.exitProbe.country}) · ${state.speedTest.mbps.toFixed(1)} MB/s`;
+      exitEl.classList.add("clickable");
     } else if (state.exitProbe?.reachable) {
-      $("home-exit-text").textContent = `${state.exitProbe.exit_ip} (${state.exitProbe.country}) · ${state.exitProbe.latency_ms || 0}ms`;
+      exitEl.textContent = `${state.exitProbe.exit_ip} (${state.exitProbe.country}) · ${state.exitProbe.latency_ms || 0}ms`;
+      exitEl.classList.add("clickable");
     } else if (state.exitProbe && !state.exitProbe.reachable) {
-      $("home-exit-text").textContent = "出口检测未通过";
+      exitEl.textContent = tr("home.exit_failed", "出口检测未通过");
+      exitEl.classList.remove("clickable");
     } else if (state.speedTest?.ok) {
-      $("home-exit-text").textContent = `10MB 实测 ${state.speedTest.mbps.toFixed(1)} MB/s`;
+      exitEl.textContent = `10MB ${state.speedTest.mbps.toFixed(1)} MB/s`;
+      exitEl.classList.remove("clickable");
     } else {
-      $("home-exit-text").textContent = "未验证真实出口";
+      exitEl.textContent = tr("home.exit_unverified", "未验证真实出口");
+      exitEl.classList.remove("clickable");
     }
     const exitError = state.exitProbe && !state.exitProbe.reachable;
     $("home-exit-error").textContent = exitError
-      ? (engaged ? "代理仍在运行。请检查节点或重试出口检测。" : "请检查本机网络后重试。")
+      ? (engaged ? (isEn() ? "Proxy is still running. Check the node or retry exit probe." : "代理仍在运行。请检查节点或重试出口检测。") : (isEn() ? "Check local network and retry." : "请检查本机网络后重试。"))
       : "";
     $("home-exit-error").title = exitError ? state.exitProbe.error || "" : "";
 
     const r = state.store.routing || {};
     setSwitch($("sw-home-dns"), !!r.strict_dns);
     setSwitch($("sw-home-lock"), !!r.exit_lock);
+    const isTunScope = prefTake === "tun";
+    $("home-row-dns")?.classList.toggle("mode-inactive", !isTunScope);
+    $("home-row-lock")?.classList.toggle("mode-inactive", !isTunScope);
+
     const rmode = r.routing_mode || (r.bypass_cn ? "rule" : "global");
     $("home-rmode-seg")?.querySelectorAll("[data-rmode]").forEach((b) => {
       b.classList.toggle("active", b.dataset.rmode === rmode);
     });
     if ($("home-mode-hint")) {
-      $("home-mode-hint").textContent = rmode === "direct" ? "全部流量直连（不走代理）" : rmode === "global" ? "全部流量走代理出口" : "绕过大陆 · 自动内网";
+      const enabledGrps = (r.route_groups || []).filter((g) => g.enabled).length;
+      const baseHint = rmode === "direct"
+        ? (isEn() ? "All traffic direct" : "全部流量直连")
+        : rmode === "global"
+          ? (isEn() ? "All traffic proxied" : "全部流量代理")
+          : (isEn() ? "Bypass CN · LAN" : "绕过大陆 · 内网直连");
+      const extras = [];
+      if (enabledGrps > 0) extras.push(isEn() ? `${enabledGrps} grp` : `${enabledGrps}组`);
+      if (r.block_ads) extras.push("AdBlock");
+      $("home-mode-hint").textContent = extras.length ? `${baseHint} · ${extras.join(" · ")}` : baseHint;
+    }
+    const modeTag = $("home-mode-tag");
+    if (modeTag) {
+      modeTag.classList.remove("warn", "neutral");
+      if (prefTake === "tun") {
+        if (!state.diag) {
+          modeTag.textContent = isEn() ? "Service Off" : "服务未启";
+          modeTag.classList.add("warn");
+        } else {
+          modeTag.textContent = "WFP TUN";
+        }
+      } else if (prefTake === "port") {
+        modeTag.textContent = isEn() ? "Local Port" : "本地端口";
+        modeTag.classList.add("neutral");
+      } else {
+        modeTag.textContent = tr("home.no_uac", "免 UAC");
+      }
     }
     const curStrat = r.node_strategy || (r.auto_failover ? "failover" : "fixed");
     $("home-strategy-seg")?.querySelectorAll(".mseg-btn").forEach((b) => b.classList.toggle("active", b.dataset.strat === curStrat));
@@ -382,16 +548,19 @@
     const list = $("home-node-list");
     if (list) {
       const top3 = sortedNodes().slice(0, 3);
+      if ($("home-nodes-count")) {
+        $("home-nodes-count").textContent = nodes.length ? `${top3.length}/${nodes.length}` : "";
+      }
       if (!top3.length) {
         list.innerHTML = `<div class="onboard-box">
           <div class="onboard-steps">
-            <div class="onboard-step"><span class="onboard-num">1</span><span>粘贴订阅链接或从剪贴板导入节点</span></div>
-            <div class="onboard-step"><span class="onboard-num">2</span><span>自动测速并选出最快出口节点</span></div>
-            <div class="onboard-step"><span class="onboard-num">3</span><span>拨动左上角实体开关开启保护</span></div>
+            <div class="onboard-step"><span class="onboard-num">1</span><span>${isEn() ? "Paste a subscription URL or import from clipboard" : "粘贴订阅链接或从剪贴板导入节点"}</span></div>
+            <div class="onboard-step"><span class="onboard-num">2</span><span>${isEn() ? "Test latencies and select the fastest node" : "自动测速并选出最快出口节点"}</span></div>
+            <div class="onboard-step"><span class="onboard-num">3</span><span>${isEn() ? "Flip the top-left switch to connect" : "拨动左上角实体开关开启保护"}</span></div>
           </div>
           <div class="onboard-actions">
-            <button class="btn-jade sm" id="btn-empty-paste">剪贴板一键导入</button>
-            <button class="btn-soft sm" id="btn-empty-import">输入订阅链接</button>
+            <button class="btn-jade sm" id="btn-empty-paste">${isEn() ? "Import Clipboard" : "剪贴板一键导入"}</button>
+            <button class="btn-soft sm" id="btn-empty-import">${isEn() ? "Add Subscription" : "输入订阅链接"}</button>
           </div>
         </div>`;
         $("btn-empty-paste")?.addEventListener("click", doPasteImport);
@@ -404,9 +573,11 @@
         list.innerHTML = top3.map((n) => {
           const isSel = n.id === state.store.active_id;
           const lv = state.latencies[n.id];
-          const msTxt = typeof lv === "number" ? `${lv}ms` : lv === "timeout" ? "超时" : "--";
+          const msTxt = typeof lv === "number" ? `${lv}ms` : lv === "timeout" ? (isEn() ? "Timeout" : "超时") : "--";
+          const pi = protoInfo(n);
           return `<div class="qnode-row ${isSel ? "active" : ""}" data-id="${escapeHtml(n.id)}">
-            <span class="qnode-name">${escapeHtml(n.name)}</span>
+            <span class="qnode-name" title="${escapeHtml(n.name)}">${escapeHtml(n.name)}</span>
+            <span class="qnode-proto">${escapeHtml(pi.label)}</span>
             <span class="qnode-ms mono">${msTxt}</span>
             ${buildSigBarsHTML(n.id)}
             <span class="active-dot ${isSel ? "on" : ""}"></span>
@@ -418,18 +589,19 @@
       }
     }
 
+    const testingLbl = tr("home.testing", "测速中…");
     if ($("btn-home-fastest")) {
-      $("btn-home-fastest").disabled = state.busyPing || !state.store.nodes.length;
-      $("btn-home-fastest").textContent = state.busyPing ? "测速中…" : (window.NetdI18n?.t("home.btn_fastest") || "自动选最快");
+      $("btn-home-fastest").disabled = state.busyPing || !nodes.length;
+      $("btn-home-fastest").textContent = state.busyPing ? testingLbl : tr("home.btn_fastest", "自动选最快");
     }
     if ($("btn-home-ping")) {
-      $("btn-home-ping").disabled = state.busyPing || !state.store.nodes.length;
-      $("btn-home-ping").textContent = state.busyPing ? "测速中…" : (window.NetdI18n?.t("home.btn_ping") || "全部测速");
+      $("btn-home-ping").disabled = state.busyPing || !nodes.length;
+      $("btn-home-ping").textContent = state.busyPing ? testingLbl : tr("home.btn_ping", "全部测速");
     }
-    $("btn-nodes-fastest").disabled = state.busyPing || !state.store.nodes.length;
-    $("btn-nodes-ping").disabled = state.busyPing || !state.store.nodes.length;
-    $("btn-nodes-fastest").textContent = state.busyPing ? "测速中…" : (window.NetdI18n?.t("home.btn_fastest") || "自动选最快");
-    $("btn-nodes-ping").textContent = state.busyPing ? "测速中…" : (window.NetdI18n?.t("home.btn_ping") || "全部测速");
+    $("btn-nodes-fastest").disabled = state.busyPing || !nodes.length;
+    $("btn-nodes-ping").disabled = state.busyPing || !nodes.length;
+    $("btn-nodes-fastest").textContent = state.busyPing ? testingLbl : tr("home.btn_fastest", "自动选最快");
+    $("btn-nodes-ping").textContent = state.busyPing ? testingLbl : tr("home.btn_ping", "全部测速");
   }
 
   function renderNodes() {
@@ -439,61 +611,69 @@
     const order = ["香港", "日本", "新加坡", "台湾", "美国", "韩国", "欧洲", "其他"].filter((r) => regionCounts[r]);
 
     const rp = $("region-pills");
-    rp.innerHTML = `<button class="pill-chip ${state.regionFilter === "all" ? "active" : ""}" data-reg="all">全部</button>` +
-      order.slice(0, 5).map((r) => `<button class="pill-chip ${state.regionFilter === r ? "active" : ""}" data-reg="${r}">${r}</button>`).join("");
+    rp.innerHTML = `<button class="pill-chip ${state.regionFilter === "all" ? "active" : ""}" data-reg="all">${escapeHtml(tr("nodes.all_regions", "全部"))} ${nodes.length ? `<span class="mono">${nodes.length}</span>` : ""}</button>` +
+      order.map((r) => `<button class="pill-chip ${state.regionFilter === r ? "active" : ""}" data-reg="${r}">${escapeHtml(regionLabel(r))} <span class="mono">${regionCounts[r]}</span></button>`).join("");
     rp.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { state.regionFilter = b.dataset.reg; renderNodes(); }));
 
     const subs = state.store.subscriptions || [];
     if (subs.length > 0) {
       $("sub-strip").classList.remove("hidden");
       const sp = $("sub-pills");
-      sp.innerHTML = `<button class="pill-chip ${state.subFilter === "all" ? "active" : ""}" data-sub="all">全部订阅 (${subs.length})</button>` +
-        subs.map((s) => `<span class="sub-chip-wrap"><button class="pill-chip ${state.subFilter === s.id ? "active" : ""}" data-sub="${escapeHtml(s.id)}">${escapeHtml(s.name)}</button><button class="sub-del-btn" data-delsub="${escapeHtml(s.id)}" title="移除订阅">×</button></span>`).join("");
+      sp.innerHTML = `<button class="pill-chip ${state.subFilter === "all" ? "active" : ""}" data-sub="all">${escapeHtml(tr("nodes.all_subs", "全部订阅"))} (${subs.length})</button>` +
+        subs.map((s) => `<span class="sub-chip-wrap"><button class="pill-chip ${state.subFilter === s.id ? "active" : ""}" data-sub="${escapeHtml(s.id)}">${escapeHtml(s.name)}</button><button class="sub-del-btn" data-delsub="${escapeHtml(s.id)}" title="${isEn() ? "Remove subscription" : "移除订阅"}">×</button></span>`).join("");
       sp.querySelectorAll("[data-sub]").forEach((b) => b.addEventListener("click", () => { state.subFilter = b.dataset.sub; renderNodes(); }));
       sp.querySelectorAll("[data-delsub]").forEach((b) => b.addEventListener("click", async () => {
         try {
           state.store = await invoke("remove_subscription", { id: b.dataset.delsub });
           if (state.subFilter === b.dataset.delsub) state.subFilter = "all";
-          toast("已移除订阅源");
+          toast(isEn() ? "Subscription removed" : "已移除订阅源");
           renderAll();
         } catch (err) { toast(String(err), true); }
       }));
 
       const curSub = subs.find((s) => s.id === state.subFilter) || subs.at(0);
+      const subNodeCount = nodes.filter((n) => n.source_id === curSub.id).length;
       const used = curSub.traffic ? (curSub.traffic.upload + curSub.traffic.download) : 0;
       const total = curSub.traffic ? curSub.traffic.total : 0;
       const ratio = total > 0 ? used / total : 0;
       let expTxt = "";
       let alerts = [];
-      if (ratio >= 0.85) alerts.push("流量紧张");
+      if (ratio >= 0.85) alerts.push(isEn() ? "Quota Low" : "流量紧张");
       if (curSub.traffic && curSub.traffic.expire) {
         const expMs = curSub.traffic.expire * 1000;
         const dt = new Date(expMs);
         if (!Number.isNaN(dt.getTime())) {
-          expTxt = ` · 到期 ${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+          expTxt = ` · ${isEn() ? "Exp" : "到期"} ${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
           const daysLeft = Math.ceil((expMs - Date.now()) / 86400000);
-          if (daysLeft <= 0) alerts.push("已过期");
-          else if (daysLeft <= 7) alerts.push(`剩余 ${daysLeft} 天`);
+          if (daysLeft <= 0) alerts.push(isEn() ? "Expired" : "已过期");
+          else if (daysLeft <= 7) alerts.push(isEn() ? `${daysLeft}d left` : `剩余 ${daysLeft} 天`);
         }
       }
+      const relUpd = fmtRelativeTime(curSub.last_updated_secs);
+      const updSuffix = relUpd ? ` · ${relUpd}` : "";
       const alertHtml = alerts.map((a) => `<span class="sub-alert-pill">${escapeHtml(a)}</span>`).join("");
-      const baseTxt = total > 0 ? `${curSub.name} · 已用 ${fmtBytes(used)} / ${fmtBytes(total)}${expTxt}` : `${curSub.name} · 共 ${nodes.length} 个节点`;
+      const baseTxt = total > 0
+        ? `${curSub.name} (${subNodeCount}) · ${isEn() ? "Used" : "已用"} ${fmtBytes(used)} / ${fmtBytes(total)}${expTxt}${updSuffix}`
+        : `${curSub.name} · ${subNodeCount} ${isEn() ? "nodes" : "个节点"}${expTxt}${updSuffix}`;
       $("sub-strip-label").innerHTML = `${escapeHtml(baseTxt)}${alertHtml}`;
-      $("sub-progress-fill").style.width = total > 0 ? `${Math.max(4, Math.min(100, ratio * 100))}%` : "28%";
-      $("sub-progress-fill").classList.toggle("warn", alerts.length > 0);
+      $("sub-progress-track")?.classList.toggle("hidden", total <= 0);
+      if (total > 0) {
+        $("sub-progress-fill").style.width = `${Math.max(4, Math.min(100, ratio * 100))}%`;
+        $("sub-progress-fill").classList.toggle("warn", alerts.length > 0);
+      }
     } else {
       $("sub-strip").classList.add("hidden");
     }
 
     const pp = $("proto-pills");
-    const protos = [["all", "全部协议"], ["vless", "VLESS"], ["vmess", "VMess"], ["trojan", "Trojan"], ["hysteria2", "Hysteria2"], ["any_tls", "AnyTLS"], ["tuic", "TUIC"], ["shadow_tls", "ShadowTLS"], ["shadowsocks", "SS"], ["hysteria1", "Hysteria1"], ["ssh", "SSH"], ["wireguard", "WireGuard"], ["masque", "MASQUE"], ["http", "HTTP"], ["socks5", "SOCKS5"]];
-    pp.innerHTML = `<select class="compact-select" id="node-protocol-filter" aria-label="筛选节点协议">
-      ${protos.map(([key, label]) => `<option value="${key}" ${state.protoFilter === key ? "selected" : ""}>${label}</option>`).join("")}
+    const protos = [["all", tr("nodes.all_protos", "全部协议")], ["vless", "VLESS"], ["vmess", "VMess"], ["trojan", "Trojan"], ["hysteria2", "Hysteria2"], ["any_tls", "AnyTLS"], ["tuic", "TUIC"], ["shadow_tls", "ShadowTLS"], ["shadowsocks", "SS"], ["hysteria1", "Hysteria1"], ["ssh", "SSH"], ["wireguard", "WireGuard"], ["masque", "MASQUE"], ["http", "HTTP"], ["socks5", "SOCKS5"]];
+    pp.innerHTML = `<select class="compact-select" id="node-protocol-filter" aria-label="${escapeHtml(tr("nodes.all_protos", "筛选节点协议"))}">
+      ${protos.map(([key, label]) => `<option value="${key}" ${state.protoFilter === key ? "selected" : ""}>${escapeHtml(label)}</option>`).join("")}
       </select>` +
-      `<button class="pill-chip ${state.sortLatency ? "active" : ""}" id="chip-sort-lat">按延迟排序</button>` +
-      `<button class="pill-chip ${state.onlyPinned ? "active" : ""}" id="chip-only-pin">★ 仅收藏</button>` +
-      `<button class="pill-chip ${state.hideTimeout ? "active" : ""}" id="chip-hide-to">隐藏超时</button>` +
-      `<button class="pill-chip" id="chip-purge-to" title="一键移除已测速超时的节点">清理超时</button>`;
+      `<button class="pill-chip ${state.sortLatency ? "active" : ""}" id="chip-sort-lat">${escapeHtml(tr("nodes.sort_lat", "按延迟排序"))}</button>` +
+      `<button class="pill-chip ${state.onlyPinned ? "active" : ""}" id="chip-only-pin">${escapeHtml(tr("nodes.only_pin", "★ 仅收藏"))}</button>` +
+      `<button class="pill-chip ${state.hideTimeout ? "active" : ""}" id="chip-hide-to">${escapeHtml(tr("nodes.hide_to", "隐藏超时"))}</button>` +
+      `<button class="pill-chip" id="chip-purge-to" title="${isEn() ? "Remove timed-out nodes" : "一键移除已测速超时的节点"}">${escapeHtml(tr("nodes.purge_to", "清理超时"))}</button>`;
     $("node-protocol-filter").addEventListener("change", (event) => {
       state.protoFilter = event.target.value;
       renderNodes();
@@ -504,10 +684,10 @@
     $("chip-hide-to").addEventListener("click", () => { state.hideTimeout = !state.hideTimeout; localStorage.setItem("netd.hideTimeout", state.hideTimeout ? "1" : "0"); renderNodes(); });
     $("chip-purge-to").addEventListener("click", async () => {
       const deadIds = (state.store.nodes || []).filter((n) => state.latencies[n.id] === "timeout").map((n) => n.id);
-      if (!deadIds.length) { toast("当前没有已测超时的节点"); return; }
+      if (!deadIds.length) { toast(isEn() ? "No timed-out nodes to purge" : "当前没有已测超时的节点"); return; }
       try {
         state.store = await invoke("remove_nodes_bulk", { ids: deadIds });
-        toast(`已清理 ${deadIds.length} 个超时节点`);
+        toast(isEn() ? `Purged ${deadIds.length} timed-out nodes` : `已清理 ${deadIds.length} 个超时节点`);
         renderAll();
       } catch (err) { toast(String(err), true); }
     });
@@ -534,34 +714,39 @@
 
     const grid = $("nodes-grid");
     if (!list.length) {
-      grid.innerHTML = `<div class="card empty-box" style="grid-column:1/-1">暂无匹配的节点 · 点击「导入订阅」或直接粘贴订阅链接</div>`;
+      grid.innerHTML = `<div class="card empty-box" style="grid-column:1/-1">${isEn() ? "No matching nodes · Click Import to add a subscription or node URI" : "暂无匹配的节点 · 点击「导入」或直接粘贴订阅链接"}</div>`;
       return;
     }
     grid.innerHTML = list.map((n) => {
       const isSel = n.id === state.store.active_id;
       const isPin = pins.has(n.id);
       const pi = protoInfo(n);
+      const needsSb = SINGBOX_PROTOS.has(pi.key) && !state.env.singbox_ready;
+      const pinging = state.busyPingNodes.has(n.id);
       const lv = state.latencies[n.id];
-      const msTxt = typeof lv === "number" ? `${lv}ms` : lv === "timeout" ? "超时" : "测速";
+      const msTxt = pinging
+        ? tr("home.testing", "测速中…")
+        : typeof lv === "number" ? `${lv}ms` : lv === "timeout" ? (isEn() ? "Timeout" : "超时") : (isEn() ? "Test" : "测速");
       const safeId = escapeHtml(n.id);
       return `<div class="card node-card ${isSel ? "active" : ""}" data-id="${safeId}">
         <div class="node-card-top">
-          <span class="node-card-name">${escapeHtml(n.name)}</span>
-          <button class="star-btn ${isPin ? "pinned" : ""}" data-pin="${safeId}" title="置顶收藏">${isPin ? "★" : "☆"}</button>
+          <span class="node-card-name" title="${escapeHtml(n.name)}">${escapeHtml(n.name)}</span>
+          <button class="star-btn ${isPin ? "pinned" : ""}" data-pin="${safeId}" title="${isEn() ? "Pin node" : "置顶收藏"}">${isPin ? "★" : "☆"}</button>
         </div>
+        <div class="node-host-line mono" title="${escapeHtml(n.host)}:${n.port}">${escapeHtml(n.host)}:${n.port}</div>
         <div class="node-card-mid">
           <div>
-            <span class="proto-pill">${pi.label}</span>${n.dialer_proxy_id ? `<span class="proto-pill" title="链式代理中转">链式</span>` : ""}
+            <span class="proto-pill">${pi.label}</span>${n.dialer_proxy_id ? `<span class="proto-pill" title="${isEn() ? "Chained relay proxy" : "链式代理中转"}">${isEn() ? "Chain" : "链式"}</span>` : ""}${needsSb ? `<span class="proto-pill warn" title="${isEn() ? "Install optional sing-box core in Settings → Maintenance" : "需在「设置 → 维护与诊断」安装 sing-box 扩展核心"}">${escapeHtml(tr("nodes.need_sb", "需 sing-box"))}</span>` : ""}
           </div>
           <div>
-            <button class="copy-btn" data-share="${safeId}" title="复制节点分享链接">分享</button>
-            <button class="copy-btn" data-edit="${safeId}" title="编辑节点">编辑</button>
-            <button class="copy-btn" data-copy="${escapeHtml(n.host)}:${n.port}" title="复制服务器地址">复制</button>
-            <button class="del-btn" data-del="${safeId}" title="删除节点">×</button>
+            <button class="copy-btn" data-share="${safeId}" title="${isEn() ? "Copy share URI" : "复制节点分享链接"}">${isEn() ? "URI" : "分享"}</button>
+            <button class="copy-btn" data-edit="${safeId}" title="${isEn() ? "Edit node" : "编辑节点"}">${isEn() ? "Edit" : "编辑"}</button>
+            <button class="copy-btn" data-copy="${escapeHtml(n.host)}:${n.port}" title="${isEn() ? "Copy server address" : "复制服务器地址"}">${isEn() ? "Copy" : "复制"}</button>
+            <button class="del-btn" data-del="${safeId}" title="${isEn() ? "Delete node" : "删除节点"}">×</button>
           </div>
         </div>
         <div class="node-card-bot">
-          <button class="node-lat-btn mono" data-ping="${safeId}" data-host="${escapeHtml(n.host)}" data-port="${n.port}" title="${escapeHtml(latencyTooltip(n.id))}">${msTxt}</button>
+          <button class="node-lat-btn mono" data-ping="${safeId}" data-host="${escapeHtml(n.host)}" data-port="${n.port}" ${pinging ? "disabled" : ""} title="${escapeHtml(latencyTooltip(n.id))}">${msTxt}</button>
           ${buildSigBarsHTML(n.id)}
           <span class="active-dot ${isSel ? "on" : ""}"></span>
         </div>
@@ -571,18 +756,18 @@
     grid.querySelectorAll(".node-card").forEach((c) => c.addEventListener("click", () => doSwitchNode(c.dataset.id)));
     grid.querySelectorAll("[data-pin]").forEach((b) => b.addEventListener("click", async (e) => {
       e.stopPropagation();
-      try { state.store = await invoke("toggle_pin", { id: b.dataset.pin }); renderAll(); } catch (err) { toast(String(err)); }
+      try { state.store = await invoke("toggle_pin", { id: b.dataset.pin }); renderAll(); } catch (err) { toast(String(err), true); }
     }));
     grid.querySelectorAll("[data-copy]").forEach((b) => b.addEventListener("click", async (e) => {
       e.stopPropagation();
-      try { await navigator.clipboard.writeText(b.dataset.copy); toast(`已复制地址：${b.dataset.copy}`); } catch {}
+      try { await navigator.clipboard.writeText(b.dataset.copy); toast(isEn() ? `Copied: ${b.dataset.copy}` : `已复制地址：${b.dataset.copy}`); } catch (err) { toast(String(err), true); }
     }));
     grid.querySelectorAll("[data-share]").forEach((b) => b.addEventListener("click", async (e) => {
       e.stopPropagation();
       try {
         const uri = await invoke("export_node_uri", { id: b.dataset.share });
         await navigator.clipboard.writeText(uri);
-        toast("已复制节点分享链接到剪贴板");
+        toast(isEn() ? "Share URI copied to clipboard" : "已复制节点分享链接到剪贴板");
       } catch (err) { toast(String(err), true); }
     }));
     grid.querySelectorAll("[data-edit]").forEach((b) => b.addEventListener("click", (e) => {
@@ -591,43 +776,60 @@
     }));
     grid.querySelectorAll("[data-del]").forEach((b) => b.addEventListener("click", async (e) => {
       e.stopPropagation();
-      try { state.store = await invoke("remove_node", { id: b.dataset.del }); renderAll(); } catch (err) { toast(String(err)); }
+      try { state.store = await invoke("remove_node", { id: b.dataset.del }); renderAll(); } catch (err) { toast(String(err), true); }
     }));
     grid.querySelectorAll("[data-ping]").forEach((b) => b.addEventListener("click", async (e) => {
       e.stopPropagation();
-      const ms = await invoke("ping_node", { id: b.dataset.ping, host: b.dataset.host, port: Number(b.dataset.port) });
-      recordLatency(b.dataset.ping, ms);
-      renderAll();
+      const id = b.dataset.ping;
+      if (state.busyPingNodes.has(id)) return;
+      state.busyPingNodes.add(id);
+      renderNodes();
+      try {
+        const ms = await invoke("ping_node", { id, host: b.dataset.host, port: Number(b.dataset.port) });
+        recordLatency(id, ms);
+      } catch (err) {
+        toast(String(err), true);
+      } finally {
+        state.busyPingNodes.delete(id);
+        renderAll();
+      }
     }));
   }
 
   function renderActivity() {
     $("act-tun-hint")?.classList.toggle("hidden", state.actTab !== "conns" || isPhaseActive(state.diag?.phase));
-    const historyOnly = state.diag?.engine === "xray" && !isPhaseActive(state.diag?.phase)
+    $("traffic-history-card")?.classList.toggle("hidden", state.actTab !== "conns");
+    const historyOnly = (state.diag?.engine === "xray" && !isPhaseActive(state.diag?.phase))
       || (state.conns.length > 0 && state.conns.every((c) => c.from_access_log));
     const showLiveControls = state.actTab === "conns" && !historyOnly;
-    $("tab-conns").textContent = historyOnly ? "连接记录" : "连接";
-    $("act-stats").classList.toggle("hidden", !showLiveControls);
+    $("tab-conns").textContent = historyOnly ? tr("act.conns_log", "连接记录") : tr("act.conns", "连接");
+    $("act-stats").classList.toggle("hidden", state.actTab !== "conns");
     $("btn-only-active").classList.toggle("hidden", !showLiveControls);
     $("btn-sort-traffic").classList.toggle("hidden", !showLiveControls);
+    $("btn-sort-traffic").classList.toggle("active", state.sortConnsTraffic);
+    const pauseBtn = $("btn-pause-act");
+    if (pauseBtn) {
+      pauseBtn.classList.toggle("active", state.actPaused);
+      pauseBtn.textContent = state.actPaused ? tr("act.resume", "已暂停") : tr("act.pause", "暂停刷新");
+    }
     const activeCnt = state.conns.filter((c) => c.active).length;
     const closedCnt = state.conns.length - activeCnt;
     const total = state.diag ? (state.diag.rx_bytes + state.diag.tx_bytes) : 0;
-    $("stat-active").textContent = activeCnt;
-    $("stat-ratio").textContent = `${activeCnt} / ${closedCnt}`;
+    $("stat-active").textContent = historyOnly ? state.conns.length : activeCnt;
+    $("stat-ratio").textContent = historyOnly ? `${state.conns.length} / 0` : `${activeCnt} / ${closedCnt}`;
     $("stat-total").textContent = fmtBytes(total);
     $("dot-only-active").classList.toggle("on", state.onlyActiveConns);
 
     $("btn-copy-logs").classList.toggle("hidden", state.actTab !== "logs");
-    $("btn-kill-all-conns")?.classList.toggle("hidden", !showLiveControls);
+    $("btn-kill-all-conns")?.classList.toggle("hidden", state.actTab !== "conns" || (historyOnly && !state.localCoreRunning));
     const sf = $("act-subfilters");
     if (state.actTab === "conns") {
-      sf.innerHTML = [["all", "全部协议"], ["tcp", "TCP"], ["udp", "UDP"]]
-        .map(([k, l]) => `<button class="pill-chip ${state.actProtoFilter === k ? "active" : ""}" data-ap="${k}">${l}</button>`).join("");
+      sf.innerHTML = [["all", tr("nodes.all_protos", "全部协议")], ["tcp", "TCP"], ["udp", "UDP"]]
+        .map(([k, l]) => `<button class="pill-chip ${state.actProtoFilter === k ? "active" : ""}" data-ap="${k}">${escapeHtml(l)}</button>`).join("");
       sf.querySelectorAll("[data-ap]").forEach((b) => b.addEventListener("click", () => { state.actProtoFilter = b.dataset.ap; renderActivity(); }));
     } else {
-      sf.innerHTML = [["all", "全部级别"], ["info", "INFO"], ["warn", "WARN"], ["error", "ERROR"]]
-        .map(([k, l]) => `<button class="pill-chip ${state.logLevelFilter === k ? "active" : ""}" data-ll="${k}">${l}</button>`).join("");
+      sf.innerHTML = [["all", isEn() ? "All Levels" : "全部级别"], ["info", "INFO"], ["warn", "WARN"], ["error", "ERROR"]]
+        .map(([k, l]) => `<button class="pill-chip ${state.logLevelFilter === k ? "active" : ""}" data-ll="${k}">${escapeHtml(l)}</button>`).join("");
       sf.querySelectorAll("[data-ll]").forEach((b) => b.addEventListener("click", () => { state.logLevelFilter = b.dataset.ll; renderActivity(); }));
     }
 
@@ -642,7 +844,7 @@
       });
       if (state.sortConnsTraffic) rows.sort((a, b) => (b.rx_bytes + b.tx_bytes) - (a.rx_bytes + a.tx_bytes));
       if (!rows.length) {
-        box.innerHTML = '<div class="empty-box">暂无匹配的连接记录</div>';
+        box.innerHTML = `<div class="empty-box">${isEn() ? "No matching connections" : "暂无匹配的连接记录"}</div>`;
         return;
       }
       box.innerHTML = rows.slice(0, 80).map((c) => {
@@ -652,21 +854,21 @@
         const procBadge = c.process_name && !c.from_access_log ? `<span class="conn-proc" title="${escapeHtml(c.process_name)}">${escapeHtml(c.process_name)}</span>` : "";
         const groupIngress = c.route?.startsWith("app-group:") ? c.route.slice("app-group:".length) : null;
         const routeBadge = c.route === "direct-app"
-          ? `<span class="tag-direct">应用直连</span>`
+          ? `<span class="tag-direct">${isEn() ? "App Direct" : "应用直连"}</span>`
           : groupIngress
-            ? `<span class="conn-proc" title="TUN 按应用选择的入口：${escapeHtml(groupIngress)}">应用入口 · ${escapeHtml(groupIngress)}</span>`
+            ? `<span class="conn-proc" title="${isEn() ? "TUN app ingress: " : "TUN 按应用选择的入口："}${escapeHtml(groupIngress)}">${isEn() ? "App" : "应用入口"} · ${escapeHtml(groupIngress)}</span>`
             : c.route === "fakeip"
             ? `<span class="tag-proxy">FakeIP</span>`
             : "";
         const rule = c.rule || c.estimated_rule;
-        const ruleLabel = c.rule ? "内核命中" : "规则推算";
+        const ruleLabel = c.rule ? (isEn() ? "Core" : "内核命中") : (isEn() ? "Rule" : "规则推算");
         const ruleBadge = rule
           ? `<span class="conn-proc" title="${ruleLabel}：${escapeHtml(rule)}">${ruleLabel} · ${escapeHtml(rule)}</span>`
           : "";
         const outboundBadge = c.outbound
-          ? `<span class="conn-proc" title="内核报告的出口标签：${escapeHtml(c.outbound)}">出口 · ${escapeHtml(c.outbound)}</span>`
+          ? `<span class="conn-proc" title="${isEn() ? "Outbound: " : "内核报告的出口标签："}${escapeHtml(c.outbound)}">${isEn() ? "Out" : "出口"} · ${escapeHtml(c.outbound)}</span>`
           : "";
-        const killBtn = c.active ? `<button class="conn-act-btn blk" data-kill="${c.id}" title="断开此连接">断开</button>` : "";
+        const killBtn = c.active ? `<button class="conn-act-btn blk" data-kill="${c.id}" title="${isEn() ? "Close connection" : "断开此连接"}">${isEn() ? "Kill" : "断开"}</button>` : "";
         const destHtml = c.host
           ? `<span class="conn-dest mono">${escapeHtml(c.host)}<span class="conn-host-sub">${escapeHtml(c.destination)}</span></span>`
           : `<span class="conn-dest mono">${escapeHtml(c.destination)}</span>`;
@@ -675,7 +877,7 @@
             ${procBadge}
             ${destHtml}
             <span class="conn-proto">${escapeHtml(c.protocol.toUpperCase())}</span>
-            <span class="${c.active ? "tag-proxy" : "tag-direct"}">${c.from_access_log ? "已记录" : c.active ? "活跃" : "已关闭"}</span>
+            <span class="${c.active ? "tag-proxy" : "tag-direct"}">${c.from_access_log ? (isEn() ? "Logged" : "已记录") : c.active ? (isEn() ? "Active" : "活跃") : (isEn() ? "Closed" : "已关闭")}</span>
             ${c.from_access_log ? "" : `<span class="conn-split mono">↑ ${fmtBytes(c.tx_bytes)} · ↓ ${fmtBytes(c.rx_bytes)}</span>
             <span class="conn-bytes mono">${fmtBytes(c.rx_bytes + c.tx_bytes)}</span>`}
           </div>
@@ -686,9 +888,9 @@
               ${outboundBadge}
             </div>
             <span class="conn-acts">
-              <button class="conn-act-btn" data-qrule="proxy" data-host="${escapeHtml(ruleTarget)}">代理</button>
-              <button class="conn-act-btn" data-qrule="direct" data-host="${escapeHtml(ruleTarget)}">直连</button>
-              <button class="conn-act-btn blk" data-qrule="block" data-host="${escapeHtml(ruleTarget)}">拦截</button>
+              <button class="conn-act-btn" data-qrule="proxy" data-host="${escapeHtml(ruleTarget)}">${isEn() ? "Proxy" : "代理"}</button>
+              <button class="conn-act-btn" data-qrule="direct" data-host="${escapeHtml(ruleTarget)}">${isEn() ? "Direct" : "直连"}</button>
+              <button class="conn-act-btn blk" data-qrule="block" data-host="${escapeHtml(ruleTarget)}">${isEn() ? "Block" : "拦截"}</button>
               ${killBtn}
             </span>
           </div>
@@ -700,26 +902,44 @@
       box.querySelectorAll("[data-kill]").forEach((b) => b.addEventListener("click", async () => {
         try {
           const n = await invoke("kill_connections", { id: Number(b.dataset.kill) });
-          toast(n > 0 ? "已断开该连接" : "该连接已关闭");
+          toast(n > 0 ? (isEn() ? "Connection closed" : "已断开该连接") : (isEn() ? "Already closed" : "该连接已关闭"));
           state.conns = await invoke("get_connections");
           renderActivity();
         } catch (err) { toast(String(err), true); }
       }));
     } else {
       const rows = [...state.logs].reverse().filter((l) => {
-        if (state.logLevelFilter !== "all" && !l.level.toLowerCase().includes(state.logLevelFilter)) return false;
+        if (state.logLevelFilter !== "all" && !String(l.level || "").toLowerCase().includes(state.logLevelFilter)) return false;
         if (q && !`${l.level} ${l.message}`.toLowerCase().includes(q)) return false;
         return true;
       });
       if (!rows.length) {
-        box.innerHTML = '<div class="empty-box">暂无运行日志</div>';
+        box.innerHTML = `<div class="empty-box">${isEn() ? "No runtime logs yet" : "暂无运行日志"}</div>`;
         return;
       }
-      box.innerHTML = rows.slice(0, 140).map((l) => `<div class="log-row">
-        <span class="conn-proto mono" style="font-weight:700">${escapeHtml(l.level.toUpperCase())}</span>
-        <span class="conn-dest">${escapeHtml(l.message)}</span>
-      </div>`).join("");
+      box.innerHTML = rows.slice(0, 140).map((l) => {
+        const lvRaw = String(l.level || "info").toLowerCase();
+        const lvCls = lvRaw.includes("err") || lvRaw.includes("fatal") ? "error" : lvRaw.includes("warn") ? "warn" : "info";
+        const tsHtml = l.timestamp_secs
+          ? `<span class="log-ts mono">${new Date(l.timestamp_secs * 1000).toTimeString().slice(0, 8)}</span>`
+          : "";
+        return `<div class="log-row">
+          ${tsHtml}
+          <span class="log-lvl mono ${lvCls}">${escapeHtml(lvRaw.toUpperCase())}</span>
+          <span class="log-msg mono">${escapeHtml(l.message)}</span>
+        </div>`;
+      }).join("");
     }
+  }
+
+  function updateDevCmdPreview() {
+    const el = $("dev-cmd-preview");
+    if (!el) return;
+    const a = $("input-sysproxy")?.value.trim() || "127.0.0.1:10809";
+    const s = deriveSocksAddr(a);
+    el.textContent = state.linux
+      ? `export HTTP_PROXY="http://${a}" HTTPS_PROXY="http://${a}" ALL_PROXY="socks5h://${s}"`
+      : `$env:HTTP_PROXY="http://${a}"; $env:HTTPS_PROXY="http://${a}"; $env:ALL_PROXY="socks5h://${s}"`;
   }
 
   function renderSettings() {
@@ -727,6 +947,7 @@
     setSwitch($("sw-autostart"), !!state.autostart);
     setSwitch($("sw-autoconnect"), !!r.auto_connect);
     setSwitch($("sw-failover"), !!r.auto_failover);
+    $("failover-interval-row")?.classList.toggle("mode-inactive", !r.auto_failover);
     setSwitch($("sw-close-tray"), !!state.closeToTray);
     setSwitch($("sw-set-dns"), !!r.strict_dns);
     setSwitch($("sw-set-lock"), !!r.exit_lock);
@@ -750,11 +971,23 @@
     $("failover-interval-seg")?.querySelectorAll("[data-fint]").forEach((b) => b.classList.toggle("active", Number(b.dataset.fint) === fint));
     $("sub-refresh-seg").querySelectorAll("[data-hours]").forEach((b) => b.classList.toggle("active", Number(b.dataset.hours) === Number(r.sub_auto_update_hours || 0)));
 
-    $("lan-share-desc").textContent = r.allow_lan ? `已开放局域网代理：${state.lanIp || "0.0.0.0"}:10808` : "允许同局域网设备连接本机代理端口";
+    $("lan-share-desc").textContent = r.allow_lan
+      ? (isEn() ? `LAN proxy open: ${state.lanIp || "0.0.0.0"}:10808` : `已开放局域网代理：${state.lanIp || "0.0.0.0"}:10808`)
+      : (isEn() ? "Allow devices on your LAN to connect to local proxy ports" : "允许同局域网设备连接本机代理端口");
     const sp = state.sysproxy;
-    const spTxt = sp?.journal_active ? `已由 Netd 接管：${sp.server || "-"}` : sp?.enabled ? `外部代理生效中：${sp.server || "-"}` : "未接管当前用户系统代理";
+    const spTxt = sp?.journal_active
+      ? (isEn() ? `Managed by Netd: ${sp.server || "-"}` : `已由 Netd 接管：${sp.server || "-"}`)
+      : sp?.enabled
+        ? (isEn() ? `External proxy active: ${sp.server || "-"}` : `外部代理生效中：${sp.server || "-"}`)
+        : (isEn() ? "System proxy not enabled" : "未接管当前用户系统代理");
     $("sysproxy-desc").textContent = [spTxt, state.uwpText].filter(Boolean).join(" · ");
-    $("git-proxy-desc").textContent = state.gitProxy ? `当前 Git 全局代理：${state.gitProxy}` : "未配置 Git 全局代理";
+    $("git-proxy-desc").textContent = state.gitProxy
+      ? (isEn() ? `Current Git proxy: ${state.gitProxy}` : `当前 Git 全局代理：${state.gitProxy}`)
+      : (isEn() ? "Git global proxy not configured" : "未配置 Git 全局代理");
+    updateDevCmdPreview();
+    if ($("maint-version-badge")) {
+      $("maint-version-badge").textContent = `v${state.appVersion || "1.6.0"}`;
+    }
 
     const proxyDom = r.proxy_domains || [];
     $("preset-ai").classList.toggle("active", proxyDom.includes("domain:openai.com"));
@@ -765,10 +998,10 @@
     $("preset-game").classList.toggle("active", directDom.includes("domain:steamcontent.com"));
 
     $("env-badges").innerHTML = [
-      ...(!state.linux ? [["服务", !!state.diag, "运行中", "未启动", true]] : []),
-      ...(!state.linux ? [["Wintun", state.env.wintun_ready, "就绪", "待部署", false]] : []),
-      ["Xray", state.env.xray_ready, "就绪", "未找到", true],
-      ["sing-box", !!state.env.singbox_ready, "已安装", "按需安装", false],
+      ...(!state.linux ? [[isEn() ? "Service" : "服务", !!state.diag, isEn() ? "Running" : "运行中", isEn() ? "Stopped" : "未启动", true]] : []),
+      ...(!state.linux ? [["Wintun", state.env.wintun_ready, isEn() ? "Ready" : "就绪", isEn() ? "Pending" : "待部署", false]] : []),
+      ["Xray", state.env.xray_ready, isEn() ? "Ready" : "就绪", isEn() ? "Missing" : "未找到", true],
+      ["sing-box", !!state.env.singbox_ready, isEn() ? "Installed" : "已安装", isEn() ? "On-demand" : "按需安装", false],
     ].map(([k, ok, okTxt, missTxt, warn]) => `<span class="${ok ? "tag-proxy" : (warn ? "chip-warn" : "tag-direct")}">${k}：${ok ? okTxt : missTxt}</span>`).join("");
   }
 
@@ -780,14 +1013,28 @@
     renderRuleControls();
   }
 
+  function syncRuleInput(id, arr) {
+    const el = $(id);
+    if (el && document.activeElement !== el) {
+      el.value = (arr || []).join(", ");
+    }
+  }
+
   function renderRuleControls() {
-    const prefs = state.store.routing;
+    const prefs = state.store.routing || {};
     const mode = prefs.routing_mode || (prefs.bypass_cn ? "rule" : "global");
     $("route-mode").querySelectorAll("[data-rmode]").forEach((button) => {
       const selected = button.dataset.rmode === mode;
       button.classList.toggle("active", selected);
       button.setAttribute("aria-pressed", String(selected));
     });
+    syncRuleInput("input-direct-domains", prefs.direct_domains);
+    syncRuleInput("input-proxy-domains", prefs.proxy_domains);
+    syncRuleInput("input-block-domains", prefs.block_domains);
+    syncRuleInput("input-direct-ips", prefs.direct_ips);
+    syncRuleInput("input-proxy-ips", prefs.proxy_ips);
+    syncRuleInput("input-block-ips", prefs.block_ips);
+    syncRuleInput("input-bypass-cidrs", prefs.bypass_cidrs);
     renderBypassAppsList();
     renderRouteGroups();
   }
@@ -891,13 +1138,18 @@
   }
 
   async function doSaveRouting(patch, msg) {
+    const previous = state.store.routing;
     state.store.routing = { ...(state.store.routing || {}), ...patch };
     renderAll();
     try {
       state.store = await invoke("save_routing", { routing: state.store.routing });
       if (msg) toast(msg);
       renderAll();
-    } catch (e) { toast(String(e)); }
+    } catch (e) {
+      state.store = { ...state.store, routing: previous };
+      renderAll();
+      toast(String(e), true);
+    }
   }
 
   async function doSwitchNode(id) {
@@ -909,10 +1161,12 @@
       state.speedTest = null;
       const n = (state.store.nodes || []).find((x) => x.id === id);
       const engaged = isPhaseActive(state.diag?.phase) || !!state.sysproxy?.journal_active || !!state.localCoreRunning;
-      const name = n ? n.name : "新节点";
-      toast(engaged ? `已切换到 ${name}（免 UAC 热生效）` : `已选中 ${name}（待机中，拨动总览开关即可连接）`);
+      const name = n ? n.name : (isEn() ? "new node" : "新节点");
+      toast(engaged
+        ? (isEn() ? `Switched to ${name}` : `已切换到 ${name}（免 UAC 热生效）`)
+        : (isEn() ? `Selected ${name} (standby)` : `已选中 ${name}（待机中，拨动总览开关即可连接）`));
       renderAll();
-    } catch (e) { toast(`切换失败：${e}`); }
+    } catch (e) { toast(`${isEn() ? "Switch failed: " : "切换失败："}${e}`, true); }
   }
 
   async function doPingAll(autoSelect) {
@@ -923,13 +1177,15 @@
       const res = await invoke("ping_all_nodes");
       res.forEach((r) => recordLatency(r.id, r.latency_ms));
       if (autoSelect) {
-        const best = res.find((r) => r.latency_ms != null);
+        const best = res
+          .filter((r) => typeof r.latency_ms === "number")
+          .sort((a, b) => a.latency_ms - b.latency_ms)[0];
         if (best) await doSwitchNode(best.id);
-        else toast("全部节点测速超时");
+        else toast(isEn() ? "All nodes timed out" : "全部节点测速超时", true);
       } else {
-        toast("全部节点测速完成");
+        toast(isEn() ? "Latency test completed" : "全部节点测速完成");
       }
-    } catch (e) { toast(String(e)); }
+    } catch (e) { toast(String(e), true); }
     state.busyPing = false;
     renderAll();
   }
@@ -1082,16 +1338,25 @@
     }
   }
 
+  let busyHealth = false;
   async function doHealthCheck() {
-    toast("正在执行四项网络体检…");
+    if (busyHealth) return;
+    busyHealth = true;
+    const btns = [$("btn-gen-health"), $("btn-maint-health")].filter(Boolean);
+    btns.forEach((b) => { b.disabled = true; });
+    toast(isEn() ? "Running network health check…" : "正在执行网络体检…");
     try {
       const items = await invoke("run_health_check");
       const ok = items.filter((x) => x.ok).length;
-      toast(`网络体检完成：${ok}/${items.length} 项正常`);
+      toast(isEn() ? `Health check: ${ok}/${items.length} passed` : `网络体检完成：${ok}/${items.length} 项正常`, ok < items.length);
       $("health-results").innerHTML = items.map((x) => `<div class="health-item"><strong style="color:${x.ok ? "var(--jade)" : "var(--red)"}">${x.ok ? "✓" : "✗"}</strong><strong>${escapeHtml(x.name)}</strong><span class="flex-1" style="color:var(--text-sec)">${escapeHtml(x.detail)}</span></div>`).join("");
       switchPage("settings");
       switchSettingsTab("maint");
-    } catch (e) { toast(String(e)); }
+    } catch (e) { toast(String(e), true); }
+    finally {
+      busyHealth = false;
+      btns.forEach((b) => { b.disabled = false; });
+    }
   }
 
   async function doSetupAll(autoConnect = false) {
@@ -1135,7 +1400,7 @@
       toast(String(e), true);
     } finally {
       state.busySingbox = false;
-      if (btn) { btn.disabled = false; btn.textContent = origText || "安装扩展核心 (sing-box)"; }
+      if (btn) { btn.disabled = false; btn.textContent = origText || tr("set.maint_sb_install", "安装扩展核心"); }
     }
   }
 
@@ -1153,10 +1418,14 @@
     document.querySelectorAll(".stab-panel").forEach((p) => p.classList.toggle("active", p.id === `stab-${stab}`));
   }
 
-  // Command Palette
+  // Command Palette with full ArrowUp/ArrowDown keyboard selection
+  let cmdMatches = [];
+  let cmdIndex = 0;
+
   function openCmd() {
     $("cmd-backdrop").classList.remove("hidden");
     $("cmd-input").value = "";
+    cmdIndex = 0;
     renderCmdList("");
     setTimeout(() => $("cmd-input").focus(), 20);
   }
@@ -1165,40 +1434,61 @@
   function cmdEntries() {
     const active = isPhaseActive(state.diag?.phase) || state.localCoreRunning || state.sysproxy?.journal_active;
     const actions = [
-      { title: active ? "断开代理" : "连接代理", tag: "电源", run: doTogglePower },
+      { title: active ? (isEn() ? "Disconnect Proxy" : "断开代理") : (isEn() ? "Connect Proxy" : "连接代理"), tag: isEn() ? "Power" : "电源", run: doTogglePower },
       ...(!state.linux ? [
-        { title: "切换接管：TUN 虚拟网卡", tag: "接管", run: () => doSetTakeover("tun") },
-        { title: "切换接管：系统代理（WinINet）", tag: "接管", run: () => doSetTakeover("sysproxy") },
+        { title: isEn() ? "Mode: TUN Virtual NIC" : "切换接管：TUN 虚拟网卡", tag: isEn() ? "Mode" : "接管", run: () => doSetTakeover("tun") },
+        { title: isEn() ? "Mode: System Proxy (WinINet)" : "切换接管：系统代理（WinINet）", tag: isEn() ? "Mode" : "接管", run: () => doSetTakeover("sysproxy") },
       ] : []),
-      { title: "切换为：规则模式（绕过大陆）", tag: "分流", run: () => doApplyRouting({ routing_mode: "rule", bypass_cn: true }) },
-      { title: "切换为：全局模式", tag: "分流", run: () => doApplyRouting({ routing_mode: "global", bypass_cn: false }) },
-      { title: "切换为：直连模式", tag: "分流", run: () => doApplyRouting({ routing_mode: "direct", bypass_cn: false }) },
-      { title: "自动测速并切换到最快节点", tag: "测速", run: () => doPingAll(true) },
-      { title: "检测真实出口 IP 与延迟", tag: "出口", run: doProbeExit },
-      { title: "执行 10MB 真实下行测速", tag: "测速", run: doSpeedTest },
-      { title: "执行四项网络健康体检", tag: "诊断", run: doHealthCheck },
-      { title: "切换外观主题（浅色仪表 / 深色暗夜）", tag: "外观", run: () => doSaveRouting({ theme: state.store.routing.theme === "dark" ? "light" : "dark" }) },
+      { title: isEn() ? "Mode: Local Port Only (:10808 / :10809)" : "切换接管：仅本地端口 (:10808 / :10809)", tag: isEn() ? "Mode" : "接管", run: () => doSetTakeover("port") },
+      { title: isEn() ? "Routing: Rule Mode (Bypass CN)" : "切换为：规则模式（绕过大陆）", tag: isEn() ? "Route" : "分流", run: () => doApplyRouting({ routing_mode: "rule", bypass_cn: true }) },
+      { title: isEn() ? "Routing: Global Mode" : "切换为：全局模式", tag: isEn() ? "Route" : "分流", run: () => doApplyRouting({ routing_mode: "global", bypass_cn: false }) },
+      { title: isEn() ? "Routing: Direct Mode" : "切换为：直连模式", tag: isEn() ? "Route" : "分流", run: () => doApplyRouting({ routing_mode: "direct", bypass_cn: false }) },
+      { title: isEn() ? "Auto Test & Switch to Fastest Node" : "自动测速并切换到最快节点", tag: isEn() ? "Ping" : "测速", run: () => doPingAll(true) },
+      { title: isEn() ? "Check Exit IP & Latency" : "检测真实出口 IP 与延迟", tag: isEn() ? "Exit" : "出口", run: doProbeExit },
+      { title: isEn() ? "Run 10MB Download Speed Test" : "执行 10MB 真实下行测速", tag: isEn() ? "Speed" : "测速", run: doSpeedTest },
+      { title: isEn() ? "Run Network Health Check" : "执行网络健康体检", tag: isEn() ? "Diag" : "诊断", run: doHealthCheck },
+      { title: isEn() ? "Toggle Theme (Light / Dark)" : "切换外观主题（浅色仪表 / 深色暗夜）", tag: isEn() ? "Theme" : "外观", run: () => doSaveRouting({ theme: state.store.routing.theme === "dark" ? "light" : "dark" }) },
+      { title: isEn() ? "Go to Overview" : "前往：总览", tag: isEn() ? "Nav" : "页面", run: () => switchPage("home") },
+      { title: isEn() ? "Go to Nodes" : "前往：节点", tag: isEn() ? "Nav" : "页面", run: () => switchPage("nodes") },
+      { title: isEn() ? "Go to Rules" : "前往：规则", tag: isEn() ? "Nav" : "页面", run: () => switchPage("rules") },
+      { title: isEn() ? "Go to Connections & Logs" : "前往：连接与日志", tag: isEn() ? "Nav" : "页面", run: () => switchPage("activity") },
+      { title: isEn() ? "Go to Settings" : "前往：设置", tag: isEn() ? "Nav" : "页面", run: () => switchPage("settings") },
     ];
     const nodeItems = (state.store.nodes || []).map((n) => ({
-      title: `${n.name} (${detectRegion(n.name)})`,
+      title: `${n.name} (${regionLabel(detectRegion(n.name))})`,
       tag: typeof state.latencies[n.id] === "number" ? `${state.latencies[n.id]}ms` : protoInfo(n).label,
       run: () => doSwitchNode(n.id),
     }));
     return [...actions, ...nodeItems];
   }
 
-  let cmdMatches = [];
+  function highlightCmdSelection() {
+    const items = $("cmd-list").querySelectorAll(".cmd-item");
+    items.forEach((el, i) => {
+      const sel = i === cmdIndex;
+      el.classList.toggle("selected", sel);
+      if (sel) el.scrollIntoView({ block: "nearest" });
+    });
+  }
+
   function renderCmdList(q) {
     const k = q.trim().toLowerCase();
-    cmdMatches = cmdEntries().filter((it) => !k || it.title.toLowerCase().includes(k) || it.tag.toLowerCase().includes(k)).slice(0, 10);
+    cmdMatches = cmdEntries().filter((it) => !k || it.title.toLowerCase().includes(k) || it.tag.toLowerCase().includes(k)).slice(0, 12);
+    cmdIndex = 0;
     $("cmd-list").innerHTML = cmdMatches.length
-      ? cmdMatches.map((it, idx) => `<button class="cmd-item" data-idx="${idx}"><span>${escapeHtml(it.title)}</span><span class="cmd-tag">${escapeHtml(it.tag)}</span></button>`).join("")
-      : '<div class="empty-box">没有匹配的指令或节点</div>';
-    $("cmd-list").querySelectorAll(".cmd-item").forEach((b) => b.addEventListener("click", () => {
-      const fn = cmdMatches[Number(b.dataset.idx)]?.run;
-      closeCmd();
-      if (fn) fn();
-    }));
+      ? cmdMatches.map((it, idx) => `<button class="cmd-item${idx === 0 ? " selected" : ""}" data-idx="${idx}"><span>${escapeHtml(it.title)}</span><span class="cmd-tag">${escapeHtml(it.tag)}</span></button>`).join("")
+      : `<div class="empty-box">${isEn() ? "No matching commands or nodes" : "没有匹配的指令或节点"}</div>`;
+    $("cmd-list").querySelectorAll(".cmd-item").forEach((b) => {
+      b.addEventListener("mouseenter", () => {
+        cmdIndex = Number(b.dataset.idx);
+        highlightCmdSelection();
+      });
+      b.addEventListener("click", () => {
+        const fn = cmdMatches[Number(b.dataset.idx)]?.run;
+        closeCmd();
+        if (fn) fn();
+      });
+    });
   }
 
   const TRAFFIC_HIST_KEY = "netd.trafficHistory.v1";
@@ -1230,17 +1520,19 @@
     for (let i = 6; i >= 0; i--) {
       const key = todayKey(i);
       const entry = hist[key] || { rx: 0, tx: 0 };
-      days.push({ key, label: i === 0 ? "今日" : key.slice(5), rx: entry.rx || 0, tx: entry.tx || 0, total: (entry.rx || 0) + (entry.tx || 0), isToday: i === 0 });
+      days.push({ key, label: i === 0 ? (isEn() ? "Today" : "今日") : key.slice(5), rx: entry.rx || 0, tx: entry.tx || 0, total: (entry.rx || 0) + (entry.tx || 0), isToday: i === 0 });
     }
     const maxVal = Math.max(...days.map((d) => d.total), 1);
     const sum7 = days.reduce((acc, d) => acc + d.total, 0);
     const todayTotal = days[days.length - 1].total;
     if ($("history-summary-text")) {
-      $("history-summary-text").textContent = `今日 ${fmtBytes(todayTotal)} · 7 日累计 ${fmtBytes(sum7)}`;
+      $("history-summary-text").textContent = isEn()
+        ? `Today ${fmtBytes(todayTotal)} · 7d Total ${fmtBytes(sum7)}`
+        : `今日 ${fmtBytes(todayTotal)} · 7 日累计 ${fmtBytes(sum7)}`;
     }
     wrap.innerHTML = days.map((d) => {
       const pct = d.total > 0 ? Math.max(8, Math.round((d.total / maxVal) * 100)) : 4;
-      const tip = `${d.key} · 总计 ${fmtBytes(d.total)} (↓ ${fmtBytes(d.rx)} / ↑ ${fmtBytes(d.tx)})`;
+      const tip = `${d.key} · ${isEn() ? "Total" : "总计"} ${fmtBytes(d.total)} (↓ ${fmtBytes(d.rx)} / ↑ ${fmtBytes(d.tx)})`;
       return `<div class="hbar-col ${d.isToday ? "today" : ""}" title="${escapeHtml(tip)}">
         <div class="hbar-track"><div class="hbar-fill ${d.total === 0 ? "zero" : ""}" style="height:${pct}%"></div></div>
         <span class="hbar-lbl mono">${escapeHtml(d.label)}</span>
@@ -1253,7 +1545,10 @@
     if (!invoke || pollDiagBusy) return;
     pollDiagBusy = true;
     try {
-      const d = await invoke("get_diagnostics");
+      const [d] = await Promise.all([
+        invoke("get_diagnostics"),
+        state.linux ? Promise.resolve() : refreshQuickState(),
+      ]);
       const now = performance.now();
       if (state.prevTraffic) {
         const dt = (now - state.prevTraffic.t) / 1000;
@@ -1271,6 +1566,8 @@
       state.prevTraffic = { t: now, rx: d.rx_bytes, tx: d.tx_bytes };
       state.rxHist.push(state.rxSpeed);
       if (state.rxHist.length > 40) state.rxHist.shift();
+      state.txHist.push(state.txSpeed);
+      if (state.txHist.length > 40) state.txHist.shift();
       const restarts = d.sidecar_restarts || 0;
       if (!isPhaseActive(d.phase) || restarts < state.lastSidecarRestarts) {
         state.lastSidecarRestarts = restarts;
@@ -1290,20 +1587,21 @@
       };
       if (triggerFailover) {
         state.lastSidecarRestarts = restarts;
-        toast("检测到当前节点异常重启，正在自动切换至最快备用节点…");
+        toast(isEn() ? "Node crashed repeatedly, switching to fastest backup…" : "检测到当前节点异常重启，正在自动切换至最快备用节点…", true);
         doPingAll(true);
       }
     } catch {
       state.diag = null;
       state.rxSpeed = 0;
       state.txSpeed = 0;
+      if (!state.linux) await refreshQuickState();
     } finally {
       state.diagLoaded = true;
       pollDiagBusy = false;
     }
     renderHome();
     if (state.page === "settings") renderSettings();
-    if (state.page === "activity") pollActivity();
+    if (state.page === "activity" && !state.actPaused) pollActivity();
   }
 
   async function pollActivity() {
@@ -1320,6 +1618,7 @@
     try {
       const b = await invoke("get_bootstrap");
       state.linux = b.platform === "linux";
+      state.appVersion = b.version || "1.6.0";
       document.documentElement.dataset.platform = state.linux ? "linux" : "windows";
       if (state.linux) {
         state.closeToTray = false;
@@ -1340,17 +1639,11 @@
       state.webdav = b.webdav;
       state.lanIp = b.lan_ip;
       invoke("set_close_to_tray", { enabled: state.closeToTray }).catch(() => {});
-      $("input-direct-domains").value = (state.store.routing.direct_domains || []).join(", ");
-      $("input-proxy-domains").value = (state.store.routing.proxy_domains || []).join(", ");
-      if ($("input-bypass-cidrs")) $("input-bypass-cidrs").value = (state.store.routing.bypass_cidrs || []).join(", ");
-      $("input-block-domains").value = (state.store.routing.block_domains || []).join(", ");
-      $("input-direct-ips").value = (state.store.routing.direct_ips || []).join(", ");
-      $("input-proxy-ips").value = (state.store.routing.proxy_ips || []).join(", ");
       $("wd-url").value = state.webdav.url || "";
       $("wd-user").value = state.webdav.username || "";
       $("wd-pass").value = state.webdav.password || "";
       renderAll();
-    } catch (e) { toast(String(e)); }
+    } catch (e) { toast(String(e), true); }
   }
 
   function togglePreset(key) {
@@ -1391,24 +1684,54 @@
   $("cmd-backdrop").addEventListener("click", (e) => { if (e.target === $("cmd-backdrop")) closeCmd(); });
   $("cmd-input").addEventListener("input", (e) => renderCmdList(e.target.value));
   $("cmd-input").addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && cmdMatches[0]) { const fn = cmdMatches[0].run; closeCmd(); fn(); }
-    if (e.key === "Escape") closeCmd();
+    if (e.key === "ArrowDown" && cmdMatches.length) {
+      e.preventDefault();
+      cmdIndex = (cmdIndex + 1) % cmdMatches.length;
+      highlightCmdSelection();
+    } else if (e.key === "ArrowUp" && cmdMatches.length) {
+      e.preventDefault();
+      cmdIndex = (cmdIndex - 1 + cmdMatches.length) % cmdMatches.length;
+      highlightCmdSelection();
+    } else if (e.key === "Enter" && cmdMatches[cmdIndex]) {
+      e.preventDefault();
+      const fn = cmdMatches[cmdIndex].run;
+      closeCmd();
+      fn();
+    } else if (e.key === "Escape") {
+      closeCmd();
+    }
   });
 
+  function isEditableTarget(el) {
+    if (!el) return false;
+    const tag = (el.tagName || "").toUpperCase();
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable;
+  }
+
   window.addEventListener("keydown", (e) => {
+    if (e.ctrlKey && e.key.toLowerCase() === "k") { e.preventDefault(); openCmd(); return; }
+    if (e.key === "Escape" && !$("import-preview").open) { closeCmd(); closeSubModal(); closeNodeEditor(); return; }
+    if (isEditableTarget(e.target)) return;
     if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "c") { e.preventDefault(); doTogglePower(); }
-    else if (e.ctrlKey && e.key.toLowerCase() === "k") { e.preventDefault(); openCmd(); }
     else if (e.ctrlKey && e.key.toLowerCase() === "f") { e.preventDefault(); switchPage("nodes"); $("node-search").focus(); }
     else if (e.ctrlKey && e.key === "1") { e.preventDefault(); switchPage("home"); }
     else if (e.ctrlKey && e.key === "2") { e.preventDefault(); switchPage("nodes"); }
     else if (e.ctrlKey && e.key === "3") { e.preventDefault(); switchPage("rules"); }
     else if (e.ctrlKey && e.key === "4") { e.preventDefault(); switchPage("activity"); }
     else if (e.ctrlKey && e.key === "5") { e.preventDefault(); switchPage("settings"); }
-    else if (e.ctrlKey && e.key.toLowerCase() === "r") { e.preventDefault(); pollDiag(); toast("已刷新实时状态"); }
-    else if (e.key === "Escape" && !$("import-preview").open) { closeCmd(); closeSubModal(); closeNodeEditor(); }
+    else if (e.ctrlKey && e.key.toLowerCase() === "r") { e.preventDefault(); pollDiag(); toast(isEn() ? "Telemetry refreshed" : "已刷新实时状态"); }
   });
 
   $("hero-power-switch").addEventListener("click", doTogglePower);
+  $("hero-node-pill")?.addEventListener("click", () => switchPage("nodes"));
+  $("home-exit-text")?.addEventListener("click", async () => {
+    const ip = state.exitProbe?.reachable ? state.exitProbe.exit_ip : null;
+    if (!ip) return;
+    try {
+      await navigator.clipboard.writeText(ip);
+      toast(isEn() ? `Copied exit IP: ${ip}` : `已复制出口 IP：${ip}`);
+    } catch (err) { toast(String(err), true); }
+  });
   $("btn-probe-exit").addEventListener("click", doProbeExit);
   $("btn-speed-test").addEventListener("click", doSpeedTest);
   $("btn-goto-nodes").addEventListener("click", () => switchPage("nodes"));
@@ -1430,9 +1753,9 @@
         await doSaveRouting({ node_strategy: "fastest", auto_failover: true });
         doPingAll(true);
       } else if (strat === "failover") {
-        await doSaveRouting({ node_strategy: "failover", auto_failover: true }, "已切换策略：异常自动切备用");
+        await doSaveRouting({ node_strategy: "failover", auto_failover: true }, isEn() ? "Strategy: Auto Failover" : "已切换策略：异常自动切备用");
       } else {
-        await doSaveRouting({ node_strategy: "fixed", auto_failover: false }, "已切换策略：固定当前节点");
+        await doSaveRouting({ node_strategy: "fixed", auto_failover: false }, isEn() ? "Strategy: Fixed Node" : "已切换策略：固定当前节点");
       }
     });
   });
@@ -1457,10 +1780,10 @@
         doSetTakeover(target);
       } else {
         const msg = target === "sysproxy"
-          ? "已设为系统代理模式（拨动开关生效）"
+          ? (isEn() ? "Mode set: System Proxy (flip switch to start)" : "已设为系统代理模式（拨动开关生效）")
           : target === "port"
-            ? "已设为仅本地端口模式（拨动开关生效）"
-            : "已设为 TUN 网卡模式（拨动开关生效）";
+            ? (isEn() ? "Mode set: Local Port (flip switch to start)" : "已设为仅本地端口模式（拨动开关生效）")
+            : (isEn() ? "Mode set: TUN NIC (flip switch to start)" : "已设为 TUN 网卡模式（拨动开关生效）");
         doSaveRouting({ takeover_mode: target }, msg);
       }
     });
@@ -1468,38 +1791,68 @@
   window.__TAURI__?.event?.listen?.("netd://sync", () => { bootstrap().then(pollDiag); });
   window.__TAURI__?.event?.listen?.("netd://open-settings", () => { switchPage("settings"); });
 
+  const bindEnter = (inputId, handler) => {
+    $(inputId)?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); handler(); }
+    });
+  };
+  async function withButtonBusy(btn, busyLabel, fn) {
+    if (!btn || btn.disabled) return;
+    const orig = btn.textContent;
+    btn.disabled = true;
+    if (busyLabel) btn.textContent = busyLabel;
+    try { await fn(); }
+    finally { btn.disabled = false; btn.textContent = orig; }
+  }
+
   $("node-search").addEventListener("input", renderNodes);
   $("btn-nodes-fastest").addEventListener("click", () => doPingAll(true));
   $("btn-nodes-ping").addEventListener("click", () => doPingAll(false));
   $("btn-toggle-import").addEventListener("click", () => $("import-drawer").classList.toggle("hidden"));
   $("btn-paste-import").addEventListener("click", doPasteImport);
-  $("btn-fetch-url").addEventListener("click", async () => {
+  const doFetchUrl = async () => {
     const url = $("input-sub-url").value.trim();
     if (url && await importWithPreview(url, true)) $("input-sub-url").value = "";
-  });
-  $("btn-import-text").addEventListener("click", async () => {
+  };
+  const doImportText = async () => {
     const text = $("input-sub-text").value.trim();
     if (text && await importWithPreview(text, false)) $("input-sub-text").value = "";
-  });
+  };
+  $("btn-fetch-url").addEventListener("click", doFetchUrl);
+  $("btn-import-text").addEventListener("click", doImportText);
+  bindEnter("input-sub-url", doFetchUrl);
+  bindEnter("input-sub-text", doImportText);
+
   $("btn-clear-nodes").addEventListener("click", async () => {
-    if (!state.confirmClear) { state.confirmClear = true; $("btn-clear-nodes").textContent = "确认清空?"; setTimeout(() => { state.confirmClear = false; $("btn-clear-nodes").textContent = "清空节点"; }, 4000); return; }
-    state.confirmClear = false; $("btn-clear-nodes").textContent = "清空节点";
-    try { state.store = await invoke("clear_nodes"); toast("已清空全部节点"); renderAll(); } catch (e) { toast(String(e)); }
+    if (!state.confirmClear) {
+      state.confirmClear = true;
+      $("btn-clear-nodes").textContent = isEn() ? "Confirm Clear?" : "确认清空?";
+      setTimeout(() => { state.confirmClear = false; $("btn-clear-nodes").textContent = tr("nodes.btn_clear", "清空节点"); }, 4000);
+      return;
+    }
+    state.confirmClear = false;
+    $("btn-clear-nodes").textContent = tr("nodes.btn_clear", "清空节点");
+    try { state.store = await invoke("clear_nodes"); toast(isEn() ? "All nodes cleared" : "已清空全部节点"); renderAll(); } catch (e) { toast(String(e), true); }
   });
-  $("btn-refresh-subs").addEventListener("click", async () => {
-    toast("正在刷新订阅…");
-    try { state.store = await invoke("refresh_subs"); toast("订阅刷新完成"); renderAll(); } catch (e) { toast(String(e)); }
-  });
+  $("btn-refresh-subs").addEventListener("click", () => withButtonBusy($("btn-refresh-subs"), isEn() ? "Refreshing…" : "刷新中…", async () => {
+    toast(isEn() ? "Refreshing subscriptions…" : "正在刷新订阅…");
+    try { state.store = await invoke("refresh_subs"); toast(isEn() ? "Subscriptions refreshed" : "订阅刷新完成"); renderAll(); } catch (e) { toast(String(e), true); }
+  }));
 
   $("tab-conns").addEventListener("click", () => { state.actTab = "conns"; $("tab-conns").classList.add("active"); $("tab-logs").classList.remove("active"); pollActivity(); });
   $("tab-logs").addEventListener("click", () => { state.actTab = "logs"; $("tab-logs").classList.add("active"); $("tab-conns").classList.remove("active"); pollActivity(); });
   $("act-search").addEventListener("input", renderActivity);
+  $("btn-pause-act")?.addEventListener("click", () => {
+    state.actPaused = !state.actPaused;
+    if (!state.actPaused) pollActivity();
+    else renderActivity();
+  });
   $("btn-only-active").addEventListener("click", () => { state.onlyActiveConns = !state.onlyActiveConns; localStorage.setItem("netd.onlyActiveConns", state.onlyActiveConns ? "1" : "0"); renderActivity(); });
   $("btn-sort-traffic").addEventListener("click", () => { state.sortConnsTraffic = !state.sortConnsTraffic; renderActivity(); });
   $("btn-kill-all-conns")?.addEventListener("click", async () => {
     try {
       const n = await invoke("kill_connections", { id: null });
-      toast(n > 0 ? `已断开 ${n} 条活跃连接` : "当前无活跃连接需要断开");
+      toast(n > 0 ? (isEn() ? `Closed ${n} active connections` : `已断开 ${n} 条活跃连接`) : (isEn() ? "No active connections to close" : "当前无活跃连接需要断开"));
       state.conns = await invoke("get_connections");
       renderActivity();
     } catch (err) { toast(String(err), true); }
@@ -1507,11 +1860,11 @@
 
   $("settings-tabs").querySelectorAll("[data-stab]").forEach((b) => b.addEventListener("click", () => switchSettingsTab(b.dataset.stab)));
   $("sw-autostart").addEventListener("click", async () => {
-    try { state.autostart = await invoke("set_autostart", { on: !state.autostart }); toast(state.autostart ? "已开启开机静默自启" : "已关闭开机自启"); renderSettings(); } catch (e) { toast(String(e)); }
+    try { state.autostart = await invoke("set_autostart", { on: !state.autostart }); toast(state.autostart ? (isEn() ? "Launch at login enabled" : "已开启开机静默自启") : (isEn() ? "Launch at login disabled" : "已关闭开机自启")); renderSettings(); } catch (e) { toast(String(e), true); }
   });
-  $("sw-autoconnect").addEventListener("click", () => doSaveRouting({ auto_connect: !state.store.routing.auto_connect }, "已更新启动自动连接"));
-  $("sw-failover").addEventListener("click", () => doSaveRouting({ auto_failover: !state.store.routing.auto_failover }, "已更新后台自动测速与故障切换"));
-  $("failover-interval-seg")?.querySelectorAll("[data-fint]").forEach((b) => b.addEventListener("click", () => doSaveRouting({ failover_interval_secs: Number(b.dataset.fint) }, "已更新自动巡检间隔")));
+  $("sw-autoconnect").addEventListener("click", () => doSaveRouting({ auto_connect: !state.store.routing.auto_connect }, isEn() ? "Auto-connect updated" : "已更新启动自动连接"));
+  $("sw-failover").addEventListener("click", () => doSaveRouting({ auto_failover: !state.store.routing.auto_failover }, isEn() ? "Failover setting updated" : "已更新后台自动测速与故障切换"));
+  $("failover-interval-seg")?.querySelectorAll("[data-fint]").forEach((b) => b.addEventListener("click", () => doSaveRouting({ failover_interval_secs: Number(b.dataset.fint) }, isEn() ? "Probe interval updated" : "已更新自动巡检间隔")));
   $("btn-theme-light").addEventListener("click", () => doSaveRouting({ theme: "light" }));
   $("btn-theme-dark").addEventListener("click", () => doSaveRouting({ theme: "dark" }));
   $("sw-set-dns").addEventListener("click", () => doApplyRouting({ strict_dns: !state.store.routing.strict_dns }));
@@ -1520,12 +1873,15 @@
   $("sw-fake-ip")?.addEventListener("click", () => doApplyRouting({ fake_ip: !state.store.routing.fake_ip }));
   $("sw-allow-lan").addEventListener("click", () => doApplyRouting({ allow_lan: !state.store.routing.allow_lan }));
   $("dns-seg").querySelectorAll("[data-dns]").forEach((b) => b.addEventListener("click", () => doApplyRouting({ dns_server: b.dataset.dns })));
-  $("btn-dns-custom-apply")?.addEventListener("click", () => {
+  const applyCustomDns = () => {
     const val = ($("dns-custom-input")?.value || "").trim();
-    if (!val) { toast("请输入 IP 地址或 https:// / tls:// / quic:// DNS 地址", true); return; }
+    if (!val) { toast(isEn() ? "Enter an IP or https:// / tls:// / quic:// DNS address" : "请输入 IP 地址或 https:// / tls:// / quic:// DNS 地址", true); return; }
     doApplyRouting({ dns_server: val });
-  });
-  $("sub-refresh-seg").querySelectorAll("[data-hours]").forEach((b) => b.addEventListener("click", () => doSaveRouting({ sub_auto_update_hours: Number(b.dataset.hours) }, "已更新订阅自动刷新周期")));
+  };
+  $("btn-dns-custom-apply")?.addEventListener("click", applyCustomDns);
+  bindEnter("dns-custom-input", applyCustomDns);
+
+  $("sub-refresh-seg").querySelectorAll("[data-hours]").forEach((b) => b.addEventListener("click", () => doSaveRouting({ sub_auto_update_hours: Number(b.dataset.hours) }, isEn() ? "Refresh interval updated" : "已更新订阅自动刷新周期")));
   $("btn-gen-health").addEventListener("click", doHealthCheck);
   $("btn-maint-health").addEventListener("click", doHealthCheck);
   $("btn-maint-setup").addEventListener("click", () => doSetupAll(false));
@@ -1534,24 +1890,25 @@
     $("singbox-local-row")?.classList.toggle("hidden");
     $("input-singbox-path")?.focus();
   });
-  $("btn-import-singbox")?.addEventListener("click", () => {
+  const importSingboxLocal = () => {
     const p = $("input-singbox-path")?.value.trim();
-    if (!p) { toast("请先输入 sing-box.exe 的本地路径", true); return; }
+    if (!p) { toast(isEn() ? "Enter local path to sing-box.exe" : "请先输入 sing-box.exe 的本地路径", true); return; }
     doInstallSingbox(p);
-  });
-  $("btn-update-geodata")?.addEventListener("click", async () => {
-    const btn = $("btn-update-geodata");
-    if (btn) { btn.disabled = true; btn.textContent = "正在更新规则库…"; }
+  };
+  $("btn-import-singbox")?.addEventListener("click", importSingboxLocal);
+  bindEnter("input-singbox-path", importSingboxLocal);
+
+  $("btn-update-geodata")?.addEventListener("click", () => withButtonBusy($("btn-update-geodata"), isEn() ? "Updating…" : "正在更新…", async () => {
     try {
       const msg = await invoke("update_geodata");
       toast(msg);
     } catch (e) { toast(String(e), true); }
-    finally { if (btn) { btn.disabled = false; btn.textContent = "更新 GeoIP / GeoSite"; } }
-  });
+  }));
 
+  $("input-sysproxy")?.addEventListener("input", updateDevCmdPreview);
   $("btn-sp-on").addEventListener("click", () => doSetTakeover("sysproxy"));
   $("btn-sp-off").addEventListener("click", () => doSetTakeover("off"));
-  $("btn-uwp").addEventListener("click", async () => { try { state.uwpText = await invoke("exempt_uwp"); toast("UWP 回环豁免已更新"); renderSettings(); } catch (e) { toast(String(e)); } });
+  $("btn-uwp").addEventListener("click", async () => { try { state.uwpText = await invoke("exempt_uwp"); toast(isEn() ? "UWP loopback exemptions updated" : "UWP 回环豁免已更新"); renderSettings(); } catch (e) { toast(String(e), true); } });
   $("preset-ai").addEventListener("click", () => togglePreset("ai"));
   $("preset-dev").addEventListener("click", () => togglePreset("dev"));
   $("preset-media").addEventListener("click", () => togglePreset("media"));
@@ -1563,53 +1920,66 @@
       block_domains: parse($("input-block-domains").value),
       direct_ips: parse($("input-direct-ips").value),
       proxy_ips: parse($("input-proxy-ips").value),
+      block_ips: parse($("input-block-ips")?.value || ""),
       bypass_cidrs: parse($("input-bypass-cidrs")?.value || ""),
     });
   });
 
-  const deriveSocksAddr = (httpAddr) => {
+  function deriveSocksAddr(httpAddr) {
     const m = /^(.+):(\d+)$/.exec(httpAddr);
     if (!m) return "127.0.0.1:10808";
     const port = Number(m[2]);
     return `${m[1]}:${port === 10809 ? 10808 : (port > 1 ? port - 1 : 10808)}`;
-  };
-  const copyShell = async (label, txt) => { try { await navigator.clipboard.writeText(txt); toast(`已复制 ${label} 代理命令`); } catch (e) { toast(String(e), true); } };
+  }
+  const copyShell = async (label, txt) => { try { await navigator.clipboard.writeText(txt); toast(isEn() ? `Copied ${label} command` : `已复制 ${label} 代理命令`); } catch (e) { toast(String(e), true); } };
   $("btn-copy-ps").addEventListener("click", () => { const a = $("input-sysproxy").value.trim() || "127.0.0.1:10809"; const s = deriveSocksAddr(a); copyShell("PowerShell", `$env:HTTP_PROXY="http://${a}"; $env:HTTPS_PROXY="http://${a}"; $env:ALL_PROXY="socks5h://${s}"`); });
   $("btn-copy-cmd").addEventListener("click", () => { const a = $("input-sysproxy").value.trim() || "127.0.0.1:10809"; const s = deriveSocksAddr(a); copyShell("CMD", `set HTTP_PROXY=http://${a} && set HTTPS_PROXY=http://${a} && set ALL_PROXY=socks5h://${s}`); });
   $("btn-copy-bash").addEventListener("click", () => { const a = $("input-sysproxy").value.trim() || "127.0.0.1:10809"; const s = deriveSocksAddr(a); copyShell("Bash", `export HTTP_PROXY="http://${a}" HTTPS_PROXY="http://${a}" ALL_PROXY="socks5h://${s}"`); });
-  $("btn-git-on").addEventListener("click", async () => { try { const a = $("input-sysproxy").value.trim() || "127.0.0.1:10809"; state.gitProxy = await invoke("set_git_proxy", { url: `http://${a}` }); toast("已启用 Git 全局代理"); renderSettings(); } catch (e) { toast(String(e)); } });
-  $("btn-git-off").addEventListener("click", async () => { try { state.gitProxy = await invoke("set_git_proxy", { url: null }); toast("已清除 Git 全局代理"); renderSettings(); } catch (e) { toast(String(e)); } });
+  $("btn-git-on").addEventListener("click", async () => { try { const a = $("input-sysproxy").value.trim() || "127.0.0.1:10809"; state.gitProxy = await invoke("set_git_proxy", { url: `http://${a}` }); toast(isEn() ? "Git global proxy enabled" : "已启用 Git 全局代理"); renderSettings(); } catch (e) { toast(String(e), true); } });
+  $("btn-git-off").addEventListener("click", async () => { try { state.gitProxy = await invoke("set_git_proxy", { url: null }); toast(isEn() ? "Git global proxy cleared" : "已清除 Git 全局代理"); renderSettings(); } catch (e) { toast(String(e), true); } });
 
   const getWd = () => ({ url: $("wd-url").value.trim(), username: $("wd-user").value.trim(), password: $("wd-pass").value });
-  $("btn-wd-up").addEventListener("click", async () => { toast("正在上传到 WebDAV…"); try { const u = await invoke("webdav_upload", { cfg: getWd() }); toast(`同步成功：${u}`); } catch (e) { toast(String(e)); } });
-  $("btn-wd-down").addEventListener("click", async () => { toast("正在从 WebDAV 恢复…"); try { state.store = await invoke("webdav_download", { cfg: getWd() }); toast("已从云端恢复配置"); renderAll(); } catch (e) { toast(String(e)); } });
+  $("btn-wd-up").addEventListener("click", () => withButtonBusy($("btn-wd-up"), isEn() ? "Uploading…" : "上传中…", async () => {
+    toast(isEn() ? "Uploading to WebDAV…" : "正在上传到 WebDAV…");
+    try { const u = await invoke("webdav_upload", { cfg: getWd() }); toast(isEn() ? `Synced: ${u}` : `同步成功：${u}`); } catch (e) { toast(String(e), true); }
+  }));
+  $("btn-wd-down").addEventListener("click", () => withButtonBusy($("btn-wd-down"), isEn() ? "Restoring…" : "恢复中…", async () => {
+    toast(isEn() ? "Restoring from WebDAV…" : "正在从 WebDAV 恢复…");
+    try { state.store = await invoke("webdav_download", { cfg: getWd() }); toast(isEn() ? "Restored from cloud" : "已从云端恢复配置"); renderAll(); } catch (e) { toast(String(e), true); }
+  }));
 
-  $("btn-backup").addEventListener("click", async () => { try { toast(`已备份至 ${await invoke("backup_profiles")}`); } catch (e) { toast(String(e)); } });
-  $("btn-restore").addEventListener("click", async () => { try { state.store = await invoke("restore_backup"); toast("已从备份恢复"); renderAll(); } catch (e) { toast(String(e)); } });
-  $("btn-open-dir").addEventListener("click", () => invoke?.("open_data_dir").catch((e) => toast(String(e))));
+  $("btn-backup").addEventListener("click", () => withButtonBusy($("btn-backup"), null, async () => {
+    try { toast(`${isEn() ? "Backed up to " : "已备份至 "}${await invoke("backup_profiles")}`); } catch (e) { toast(String(e), true); }
+  }));
+  $("btn-restore").addEventListener("click", () => withButtonBusy($("btn-restore"), null, async () => {
+    try { state.store = await invoke("restore_backup"); toast(isEn() ? "Backup restored" : "已从备份恢复"); renderAll(); } catch (e) { toast(String(e), true); }
+  }));
+  $("btn-open-dir").addEventListener("click", () => invoke?.("open_data_dir").catch((e) => toast(String(e), true)));
   function renderUpdateUI() {
     const info = state.updateInfo;
     const avail = !!(info && info.update_available);
     $("btn-top-update").classList.toggle("hidden", !avail);
     $("upd-banner").classList.toggle("hidden", !avail);
     if (avail) {
-      $("btn-top-update").textContent = `更新 v${info.latest_version}`;
+      $("btn-top-update").textContent = `${isEn() ? "Update" : "更新"} v${info.latest_version}`;
       const sizeTxt = info.installer_size ? `（${(info.installer_size / 1048576).toFixed(1)} MB）` : "";
-      $("upd-title").textContent = `发现新版本 v${info.latest_version}${sizeTxt}`;
-      $("upd-desc").textContent = `当前版本 v${info.current_version} · 点击右侧按钮在应用内下载、校验 SHA-256 并自动覆盖升级`;
+      $("upd-title").textContent = isEn() ? `New version v${info.latest_version}${sizeTxt}` : `发现新版本 v${info.latest_version}${sizeTxt}`;
+      $("upd-desc").textContent = isEn()
+        ? `Current v${info.current_version} · Click to download, verify SHA-256, and upgrade`
+        : `当前版本 v${info.current_version} · 点击右侧按钮在应用内下载、校验 SHA-256 并自动覆盖升级`;
     }
   }
 
   async function doCheckUpdates(silent = false) {
     if (!invoke) return;
-    if (!silent) toast("正在检查最新版本…");
+    if (!silent) toast(isEn() ? "Checking for updates…" : "正在检查最新版本…");
     try {
       const info = await invoke("check_updates");
       state.updateInfo = info;
       renderUpdateUI();
       if (!silent) {
-        if (info.update_available) toast(`发现新版本 v${info.latest_version}，可点击「立即下载并更新」`);
-        else toast(`当前已是最新版本 v${info.current_version}`);
+        if (info.update_available) toast(isEn() ? `Update v${info.latest_version} available` : `发现新版本 v${info.latest_version}，可点击「立即下载并更新」`);
+        else toast(isEn() ? `Already up to date (v${info.current_version})` : `当前已是最新版本 v${info.current_version}`);
       }
     } catch (e) {
       if (!silent) toast(String(e), true);
@@ -1625,8 +1995,8 @@
     }
     state.busyUpdate = true;
     $("btn-install-upd").disabled = true;
-    $("btn-install-upd").textContent = "正在下载并校验…";
-    toast(`正在应用内下载 v${info.latest_version} 安装包…`);
+    $("btn-install-upd").textContent = isEn() ? "Downloading & Verifying…" : "正在下载并校验…";
+    toast(isEn() ? `Downloading v${info.latest_version} installer…` : `正在应用内下载 v${info.latest_version} 安装包…`);
     try {
       const msg = await invoke("download_and_install_update", {
         installerUrl: info.installer_url,
@@ -1639,7 +2009,7 @@
     } finally {
       state.busyUpdate = false;
       $("btn-install-upd").disabled = false;
-      $("btn-install-upd").textContent = "立即下载并更新";
+      $("btn-install-upd").textContent = tr("set.btn_install_upd", "立即下载并更新");
     }
   }
 
@@ -1650,8 +2020,27 @@
   $("btn-check-upd").addEventListener("click", () => doCheckUpdates(false));
   $("btn-install-upd").addEventListener("click", doInstallUpdate);
   setTimeout(() => { if (!state.linux) doCheckUpdates(true); }, 5000);
-  $("btn-support").addEventListener("click", async () => { try { toast(`诊断包已导出：${await invoke("export_support_bundle")}`); } catch (e) { toast(String(e)); } });
-  $("btn-recover").addEventListener("click", async () => { try { await invoke("recover_network"); toast("已完成网络状态恢复"); } catch (e) { toast(String(e)); } });
+  $("btn-support").addEventListener("click", () => withButtonBusy($("btn-support"), isEn() ? "Exporting…" : "导出中…", async () => {
+    try { toast(`${isEn() ? "Support bundle exported: " : "诊断包已导出："}${await invoke("export_support_bundle")}`); } catch (e) { toast(String(e), true); }
+  }));
+  $("btn-recover").addEventListener("click", async () => {
+    if (!state.confirmRecover) {
+      state.confirmRecover = true;
+      $("btn-recover").textContent = isEn() ? "Confirm Reset?" : "确认重置恢复?";
+      setTimeout(() => { state.confirmRecover = false; $("btn-recover").textContent = tr("set.maint_recover_btn", "重置并恢复网络"); }, 4500);
+      return;
+    }
+    state.confirmRecover = false;
+    await withButtonBusy($("btn-recover"), isEn() ? "Recovering…" : "恢复中…", async () => {
+      try {
+        await invoke("recover_network");
+        await refreshQuickState();
+        await pollDiag();
+        toast(isEn() ? "Network routes & firewall restored" : "已完成网络状态恢复");
+      } catch (e) { toast(String(e), true); }
+    });
+    $("btn-recover").textContent = tr("set.maint_recover_btn", "重置并恢复网络");
+  });
 
   // Drag-and-drop Clash YAML / subscription text file directly onto window
   document.addEventListener("dragover", (e) => { e.preventDefault(); });
@@ -1754,14 +2143,20 @@
   function populateDialerSelect(excludeId, currentVal) {
     const sel = $("ed-node-dialer");
     if (!sel) return;
-    const opts = ['<option value="">直连落地（不使用中转）</option>'];
-    for (const item of (state.store.nodes || [])) {
+    const opts = [`<option value="">${isEn() ? "Direct (no relay)" : "直连落地（不使用中转）"}</option>`];
+    const nodes = state.store.nodes || [];
+    let resolvedVal = currentVal || "";
+    if (resolvedVal && !nodes.some((x) => x.id === resolvedVal)) {
+      const byName = nodes.find((x) => x.name.toLowerCase() === String(resolvedVal).toLowerCase());
+      if (byName) resolvedVal = byName.id;
+    }
+    for (const item of nodes) {
       if (excludeId && item.id === excludeId) continue;
       const p = protoInfo(item).label;
       opts.push(`<option value="${escapeHtml(item.id)}">[${escapeHtml(p)}] ${escapeHtml(item.name)}</option>`);
     }
     sel.innerHTML = opts.join("");
-    sel.value = currentVal || "";
+    sel.value = resolvedVal;
   }
 
   let editingNode = null;
@@ -1772,7 +2167,7 @@
     const n = (state.store.nodes || []).find((x) => x.id === nodeId);
     if (!n) return;
     editingNode = JSON.parse(JSON.stringify(n));
-    $("node-modal-title").textContent = `编辑节点 · ${protoInfo(n).label}`;
+    $("node-modal-title").textContent = `${isEn() ? "Edit Node" : "编辑节点"} · ${protoInfo(n).label}`;
     $("ed-node-name").value = n.name || "";
     $("ed-node-host").value = n.host || "";
     $("ed-node-port").value = n.port || 443;
@@ -1805,8 +2200,8 @@
       $("ed-node-down").value = n.down_mbps || "";
     }
     populateDialerSelect(n.id, n.dialer_proxy_id || "");
-    const net = n.network ? ` · 传输 ${n.network}` : "";
-    $("ed-node-proto-info").textContent = `协议 ${protoInfo(n).label}${net}`;
+    const net = n.network ? ` · ${isEn() ? "Transport" : "传输"} ${n.network}` : "";
+    $("ed-node-proto-info").textContent = `${isEn() ? "Protocol" : "协议"} ${protoInfo(n).label}${net}`;
     $("node-modal-backdrop").classList.remove("hidden");
   }
   function closeNodeEditor() { $("node-modal-backdrop").classList.add("hidden"); editingNode = null; }
@@ -1847,7 +2242,9 @@
         kind = { protocol: "any_tls", password: secret, sni, allow_insecure: allowInsecure };
       } else if (proto === "tuic") {
         if (!secret) { toast("请填写 TUIC UUID（可附 :密码）", true); return; }
-        const [uuid, pw = ""] = secret.split(":", 2);
+        const colonIdx = secret.indexOf(":");
+        const uuid = colonIdx >= 0 ? secret.slice(0, colonIdx) : secret;
+        const pw = colonIdx >= 0 ? secret.slice(colonIdx + 1) : "";
         kind = { protocol: "tuic", uuid, password: pw, sni, congestion_control: "bbr", udp_relay_mode: "native", allow_insecure: allowInsecure };
       } else if (proto === "hysteria1") {
         if (!secret) { toast("请填写 Hysteria1 认证密码", true); return; }
@@ -1953,12 +2350,6 @@
         patch.route_groups = obj.route_groups.filter((g) => g && typeof g === "object" && typeof g.id === "string" && typeof g.name === "string");
       }
       await doApplyRouting(patch);
-      if ($("input-direct-domains")) $("input-direct-domains").value = (state.store.routing.direct_domains || []).join(", ");
-      if ($("input-proxy-domains")) $("input-proxy-domains").value = (state.store.routing.proxy_domains || []).join(", ");
-      if ($("input-block-domains")) $("input-block-domains").value = (state.store.routing.block_domains || []).join(", ");
-      if ($("input-direct-ips")) $("input-direct-ips").value = (state.store.routing.direct_ips || []).join(", ");
-      if ($("input-proxy-ips")) $("input-proxy-ips").value = (state.store.routing.proxy_ips || []).join(", ");
-      if ($("input-bypass-cidrs")) $("input-bypass-cidrs").value = (state.store.routing.bypass_cidrs || []).join(", ");
       toast("已从剪贴板导入完整规则集并实时生效");
     } catch (e) { toast("剪贴板中不是有效的规则 JSON", true); }
   });
@@ -1992,8 +2383,14 @@
   $("btn-add-node").addEventListener("click", () => {
     createMode = true;
     editingNode = null;
-    $("node-modal-title").textContent = "手动新建节点";
+    $("node-modal-title").textContent = isEn() ? "Create Node" : "手动新建节点";
     $("ed-create-proto-row").classList.remove("hidden");
+    $("ed-adv-wrap")?.classList.add("hidden");
+    $("ed-reality-wrap")?.classList.add("hidden");
+    $("ed-alpn-wrap")?.classList.add("hidden");
+    $("ed-xhttp-wrap")?.classList.add("hidden");
+    $("ed-hy2-wrap")?.classList.add("hidden");
+    $("ed-hy2-bw-wrap")?.classList.add("hidden");
     $("ed-node-proto").value = "vless";
     $("ed-node-name").value = "";
     $("ed-node-host").value = "";
@@ -2002,7 +2399,7 @@
     $("ed-node-sni").value = "";
     setSwitch($("ed-node-insecure"), false);
     populateDialerSelect(null, "");
-    $("ed-node-proto-info").textContent = "新建后自动加入节点库";
+    $("ed-node-proto-info").textContent = isEn() ? "Added to library after saving" : "新建后自动加入节点库";
     updateCreateProtoFields();
     $("node-modal-backdrop").classList.remove("hidden");
   });
@@ -2024,6 +2421,7 @@
       else proxyIps.push(cidr);
       if ($("input-direct-ips")) $("input-direct-ips").value = directIps.join(", ");
       if ($("input-proxy-ips")) $("input-proxy-ips").value = proxyIps.join(", ");
+      if ($("input-block-ips")) $("input-block-ips").value = blockIps.join(", ");
       doApplyRouting({ direct_ips: directIps, proxy_ips: proxyIps, block_ips: blockIps });
       return;
     }
@@ -2044,7 +2442,9 @@
     state.closeToTray = !state.closeToTray;
     localStorage.setItem("netd.closeToTray", state.closeToTray ? "1" : "0");
     invoke?.("set_close_to_tray", { enabled: state.closeToTray }).catch(() => {});
-    toast(state.closeToTray ? "关闭窗口时将最小化到托盘" : "关闭窗口时将直接退出 Netd");
+    toast(state.closeToTray
+      ? (isEn() ? "Window will minimize to tray on close" : "关闭窗口时将最小化到托盘")
+      : (isEn() ? "Window will quit Netd on close" : "关闭窗口时将直接退出 Netd"));
     renderSettings();
   });
 
@@ -2053,12 +2453,12 @@
     if (!box) return;
     const apps = state.store.routing.bypass_apps || [];
     if (!apps.length) {
-      box.innerHTML = '<span class="hw-desc">暂未配置直连绕过应用（开启防 DNS 泄漏或出口锁定时生效）</span>';
+      box.innerHTML = `<span class="hw-desc">${isEn() ? "No bypass apps configured yet (takes effect when DNS Guard or Kill-Switch is enabled)" : "暂未配置直连绕过应用（开启防 DNS 泄漏或出口锁定时生效）"}</span>`;
       return;
     }
     box.innerHTML = apps.map((p, idx) => {
       const shortName = p.split(/[\\/]/).pop() || p;
-      return `<span class="sub-chip-wrap"><span class="pill-chip" title="${escapeHtml(p)}">${escapeHtml(shortName)}</span><button class="sub-del-btn" data-delapp="${idx}" title="移除">×</button></span>`;
+      return `<span class="sub-chip-wrap"><span class="pill-chip" title="${escapeHtml(p)}">${escapeHtml(shortName)}</span><button class="sub-del-btn" data-delapp="${idx}" title="${isEn() ? "Remove" : "移除"}">×</button></span>`;
     }).join("");
     box.querySelectorAll("[data-delapp]").forEach((b) => b.addEventListener("click", () => {
       const i = Number(b.dataset.delapp);
@@ -2070,7 +2470,7 @@
   $("btn-add-app")?.addEventListener("click", () => {
     const val = ($("input-bypass-app")?.value || "").trim().replace(/^"|"$/g, "");
     if (!val || val.length < 4 || val.charAt(1) !== ":") {
-      toast("请输入有效的 Windows 绝对路径（如 C:\\...\\WeChat.exe）", true);
+      toast(isEn() ? "Enter a valid Windows absolute path (e.g. C:\\...\\WeChat.exe)" : "请输入有效的 Windows 绝对路径（如 C:\\...\\WeChat.exe）", true);
       return;
     }
     const cur = [...(state.store.routing.bypass_apps || [])];
@@ -2078,24 +2478,33 @@
     $("input-bypass-app").value = "";
     doApplyRouting({ bypass_apps: cur });
   });
+  $("input-bypass-app")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); $("btn-add-app")?.click(); }
+  });
 
   $("btn-save-bypass-cidrs")?.addEventListener("click", () => {
     const items = ($("input-bypass-cidrs")?.value || "").split(/[,\n\s]+/).map((x) => x.trim()).filter(Boolean);
     doApplyRouting({ bypass_cidrs: items });
+  });
+  $("input-bypass-cidrs")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); $("btn-save-bypass-cidrs")?.click(); }
   });
 
   $("btn-scan-apps")?.addEventListener("click", async () => {
     try {
       const apps = await invoke("detect_installed_apps");
       const box = $("detected-apps-pills");
-      if (!apps.length) { toast("未在默认安装目录探测到常用应用，可手动粘贴 .exe 路径"); return; }
+      if (!apps.length) {
+        toast(isEn() ? "No common apps detected in default directories; paste an .exe path manually" : "未在默认安装目录探测到常用应用，可手动粘贴 .exe 路径");
+        return;
+      }
       box.innerHTML = apps.map((a) => `<button class="pill-chip" data-addapp="${escapeHtml(a.path)}" title="${escapeHtml(a.path)}">+ ${escapeHtml(a.label)}</button>`).join("");
       box.querySelectorAll("[data-addapp]").forEach((b) => b.addEventListener("click", () => {
         const cur = [...(state.store.routing.bypass_apps || [])];
         if (!cur.includes(b.dataset.addapp)) cur.push(b.dataset.addapp);
         doApplyRouting({ bypass_apps: cur });
       }));
-      toast(`已探测到 ${apps.length} 个本机应用，点击即可一键加入直连绕过`);
+      toast(isEn() ? `Detected ${apps.length} installed apps — click any to add bypass` : `已探测到 ${apps.length} 个本机应用，点击即可一键加入直连绕过`);
     } catch (e) { toast(String(e), true); }
   });
 
@@ -2146,7 +2555,7 @@
       return !match || Number(match[1]) < 1 || Number(match[2] || match[1]) > 65535
         || Number(match[1]) > Number(match[2] || match[1]);
     })) {
-      toast("目标端口须在 1–65535 内，范围按从小到大填写", true);
+      toast(isEn() ? "Target ports must be in 1–65535 with low-high ranges" : "目标端口须在 1–65535 内，范围按从小到大填写", true);
       return null;
     }
     return {
@@ -2163,61 +2572,77 @@
     refreshRuleShadows();
     const groups = state.store.routing?.route_groups || [];
     const nodes = state.store.nodes || [];
+    const en = isEn();
     if (!groups.length) {
-      box.innerHTML = `<div class="hw-desc">暂无路由组，点击右上角「+ 新建路由组」即可创建</div>`;
+      box.innerHTML = `<div class="hw-desc">${en ? 'No route groups yet — click "+ New Group" above to create one' : "暂无路由组，点击右上角「+ 新建路由组」即可创建"}</div>`;
       return;
     }
-    box.innerHTML = groups.map((g) => {
+    box.innerHTML = groups.map((g, idx) => {
       const curKey = groupActionToKey(g.action);
       const domains = Array.isArray(g.domains) ? g.domains : [];
       const ips = Array.isArray(g.ips) ? g.ips : [];
       const apps = g.apps || [];
       const ports = g.ports || [];
-      const selectors = [...apps.map((app) => `应用: ${app}`), ...ports.map((port) => `端口: ${port}`), ...domains, ...ips];
+      const selectors = [
+        ...apps.map((app) => `${en ? "App" : "应用"}: ${app}`),
+        ...ports.map((port) => `${en ? "Port" : "端口"}: ${port}`),
+        ...domains,
+        ...ips,
+      ];
       const preview = selectors.slice(0, 4).join(", ") + (selectors.length > 4 ? " …" : "");
       const lat = groupProbeLatency[g.id];
       const latHtml = lat === "loading"
-        ? `<span class="rg-latency mono">测速中…</span>`
+        ? `<span class="rg-latency mono">${en ? "Probing…" : "测速中…"}</span>`
         : typeof lat === "number"
           ? `<span class="rg-latency mono">${lat} ms</span>`
           : lat === "fail"
-            ? `<span class="chip-warn">不可达</span>`
+            ? `<span class="chip-warn">${en ? "Unreachable" : "不可达"}</span>`
             : "";
+      const missingNode = curKey.startsWith("node:") && !nodes.some((n) => `node:${n.id}` === curKey);
+      const missingOpt = missingNode
+        ? `<option value="${escapeHtml(curKey)}" selected>⚠ ${en ? "Missing Node" : "节点已失效"}</option>`
+        : "";
       const optsHtml = [
-        `<option value="default_proxy"${curKey === "default_proxy" ? " selected" : ""}>跟随主节点</option>`,
-        `<option value="auto_fastest"${curKey === "auto_fastest" ? " selected" : ""}>⚡ 自动最快节点</option>`,
-        `<option value="direct"${curKey === "direct" ? " selected" : ""}>直连（Direct）</option>`,
-        `<option value="block"${curKey === "block" ? " selected" : ""}>拦截（Block）</option>`,
+        missingOpt,
+        `<option value="default_proxy"${curKey === "default_proxy" ? " selected" : ""}>${en ? "Follow Primary" : "跟随主节点"}</option>`,
+        `<option value="auto_fastest"${curKey === "auto_fastest" ? " selected" : ""}>⚡ ${en ? "Auto Fastest" : "自动最快节点"}</option>`,
+        `<option value="direct"${curKey === "direct" ? " selected" : ""}>${en ? "Direct" : "直连（Direct）"}</option>`,
+        `<option value="block"${curKey === "block" ? " selected" : ""}>${en ? "Block" : "拦截（Block）"}</option>`,
         ...nodes.map((n) => {
           const val = `node:${n.id}`;
-          return `<option value="${escapeHtml(val)}"${curKey === val ? " selected" : ""}>节点 · ${escapeHtml(n.name)}</option>`;
+          return `<option value="${escapeHtml(val)}"${curKey === val ? " selected" : ""}>${en ? "Node" : "节点"} · ${escapeHtml(n.name)}</option>`;
         }),
       ].join("");
       const isEditing = editingGroupId === g.id;
       const editHtml = isEditing
         ? `<div class="rg-edit-box">
-            <label>域名<input type="text" class="mono" data-rgdomains value="${escapeHtml(domains.join(", "))}" placeholder="domain:example.com" /></label>
+            <label>${en ? "Domains" : "域名"}<input type="text" class="mono" data-rgdomains value="${escapeHtml(domains.join(", "))}" placeholder="domain:example.com" /></label>
             <label>IP / CIDR<input type="text" class="mono" data-rgips value="${escapeHtml(ips.join(", "))}" placeholder="192.0.2.0/24" /></label>
-            <label>应用（TUN）<textarea class="mono" data-rgapps rows="2" placeholder="每行一个文件名或绝对路径">${escapeHtml(apps.join("\n"))}</textarea></label>
-            <label>目标端口<input type="text" class="mono" data-rgports value="${escapeHtml(ports.join(", "))}" placeholder="443, 8000-8100" /></label>
-            <button class="btn-jade sm" data-rgsave="${escapeHtml(g.id)}">保存</button>
-            <button class="btn-soft sm" data-rgcancel="${escapeHtml(g.id)}">取消</button>
+            <label>${en ? "Apps (TUN)" : "应用（TUN）"}<textarea class="mono" data-rgapps rows="2" placeholder="${en ? "One filename or absolute path per line" : "每行一个文件名或绝对路径"}">${escapeHtml(apps.join("\n"))}</textarea></label>
+            <label>${en ? "Target Ports" : "目标端口"}<input type="text" class="mono" data-rgports value="${escapeHtml(ports.join(", "))}" placeholder="443, 8000-8100" /></label>
+            <button class="btn-jade sm" data-rgsave="${escapeHtml(g.id)}">${en ? "Save" : "保存"}</button>
+            <button class="btn-soft sm" data-rgcancel="${escapeHtml(g.id)}">${en ? "Cancel" : "取消"}</button>
           </div>`
         : "";
+      const countText = en ? `${selectors.length} rules` : `${selectors.length} 条`;
       return `<div class="rg-item${g.enabled ? "" : " disabled"}">
         <div class="rg-row">
           <button class="hw-switch sm${g.enabled ? " on" : ""}" data-rgtoggle="${escapeHtml(g.id)}" role="switch" aria-checked="${g.enabled ? "true" : "false"}">
             <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
           </button>
+          <div class="rg-order-group">
+            <button class="rg-order-btn" data-rgmove="up" data-rgid="${escapeHtml(g.id)}" title="${en ? "Move up (higher priority)" : "上移（提高优先级）"}"${idx === 0 ? " disabled" : ""}>↑</button>
+            <button class="rg-order-btn" data-rgmove="down" data-rgid="${escapeHtml(g.id)}" title="${en ? "Move down (lower priority)" : "下移（降低优先级）"}"${idx === groups.length - 1 ? " disabled" : ""}>↓</button>
+          </div>
           <div class="rg-info">
-            <div class="rg-title">${escapeHtml(g.name)} <span class="rg-count">${selectors.length} 条</span> ${latHtml}</div>
-            <div class="rg-preview mono" title="${escapeHtml(selectors.join(", "))}">${escapeHtml(preview || "暂无规则")}</div>
+            <div class="rg-title">${escapeHtml(g.name)} <span class="rg-count">${countText}</span> ${missingNode ? `<span class="chip-warn">${en ? "Missing Node" : "节点已失效"}</span>` : ""} ${latHtml}</div>
+            <div class="rg-preview mono" title="${escapeHtml(selectors.join(", "))}">${escapeHtml(preview || (en ? "No rules" : "暂无规则"))}</div>
           </div>
           <select class="rg-select" data-rgaction="${escapeHtml(g.id)}">${optsHtml}</select>
-          <button class="btn-soft sm" data-rgprobe="${escapeHtml(g.id)}" title="通过当前代理实测该路由组目标站点真实 HTTPS 延迟">测速</button>
-          <button class="rg-lock-btn${g.exit_lock ? " active" : ""}" data-rglock="${escapeHtml(g.id)}" title="出口锁：直连模式不降级，指定节点不可用时自动阻断防泄漏">🔒 出口锁</button>
-          <button class="btn-soft sm" data-rgedit="${escapeHtml(g.id)}">编辑</button>
-          <button class="btn-soft sm" data-rgdel="${escapeHtml(g.id)}" title="删除此路由组">✕</button>
+          <button class="btn-soft sm" data-rgprobe="${escapeHtml(g.id)}" title="${en ? "Probe real HTTPS latency through current proxy" : "通过当前代理实测该路由组目标站点真实 HTTPS 延迟"}">${en ? "Probe" : "测速"}</button>
+          <button class="rg-lock-btn${g.exit_lock ? " active" : ""}" data-rglock="${escapeHtml(g.id)}" title="${en ? "Exit Lock: block instead of falling back to direct if node is unavailable" : "出口锁：直连模式不降级，指定节点不可用时自动阻断防泄漏"}">🔒 ${en ? "Lock" : "出口锁"}</button>
+          <button class="btn-soft sm" data-rgedit="${escapeHtml(g.id)}">${en ? "Edit" : "编辑"}</button>
+          <button class="btn-soft sm" data-rgdel="${escapeHtml(g.id)}" title="${en ? "Delete route group" : "删除此路由组"}">✕</button>
         </div>
         ${editHtml}
       </div>`;
@@ -2228,11 +2653,26 @@
         ...x,
         domains: [...(x.domains || [])],
         ips: [...(x.ips || [])],
+        apps: [...(x.apps || [])],
+        ports: [...(x.ports || [])],
         action: x.action ? { ...x.action } : { kind: "default_proxy" },
       }));
       const res = mutator(next);
       doApplyRouting({ route_groups: Array.isArray(res) ? res : next });
     };
+
+    box.querySelectorAll("[data-rgmove]").forEach((btn) => btn.addEventListener("click", () => {
+      const id = btn.dataset.rgid;
+      const dir = btn.dataset.rgmove;
+      updateGroups((list) => {
+        const i = list.findIndex((x) => x.id === id);
+        if (i < 0) return list;
+        const j = dir === "up" ? i - 1 : i + 1;
+        if (j < 0 || j >= list.length) return list;
+        [list[i], list[j]] = [list[j], list[i]];
+        return list;
+      });
+    }));
 
     box.querySelectorAll("[data-rgprobe]").forEach((btn) => btn.addEventListener("click", async () => {
       const id = btn.dataset.rgprobe;
@@ -2314,14 +2754,17 @@
   $("rg-new-cancel")?.addEventListener("click", () => {
     $("rg-new-form")?.classList.add("hidden");
   });
+  $("rg-new-name")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); $("rg-new-save")?.click(); }
+  });
   $("rg-new-save")?.addEventListener("click", () => {
     const name = ($("rg-new-name")?.value || "").trim();
-    if (!name) { toast("请输入路由组名称", true); return; }
+    if (!name) { toast(isEn() ? "Enter a route group name" : "请输入路由组名称", true); return; }
     const fields = ["rg-new-domains", "rg-new-ips", "rg-new-apps", "rg-new-ports"].map($);
     const rules = readGroupRules(...fields.map((field) => field.value));
     if (!rules) return;
     if (!Object.values(rules).some((list) => list.length)) {
-      toast("请至少输入一条规则", true);
+      toast(isEn() ? "Enter at least one rule" : "请至少输入一条规则", true);
       return;
     }
     const cur = [...(state.store.routing?.route_groups || []), {
@@ -2341,19 +2784,20 @@
   async function runRouteTest() {
     const target = ($("input-route-test")?.value || "").trim();
     const box = $("route-test-result");
-    if (!target) { toast("请输入待测试的域名、URL 或 IP", true); return; }
+    if (!target) { toast(isEn() ? "Enter a domain, URL, or IP to test" : "请输入待测试的域名、URL 或 IP", true); return; }
     try {
       const res = await invoke("test_route", { target });
+      const en = isEn();
       const actTag = res.action === "proxy"
-        ? `<span class="tag-proxy">代理 Proxy</span>`
+        ? `<span class="tag-proxy">${en ? "Proxy" : "代理 Proxy"}</span>`
         : res.action === "block"
-          ? `<span class="chip-warn">拦截 Block</span>`
-          : `<span class="tag-direct">直连 Direct</span>`;
-      const nodeHtml = res.node_name ? `<span>出口节点：<strong class="mono">${escapeHtml(res.node_name)}</strong></span>` : "";
-      const lockHtml = res.exit_locked ? `<span class="rt-lock">🔒 出口锁生效</span>` : "";
+          ? `<span class="chip-warn">${en ? "Block" : "拦截 Block"}</span>`
+          : `<span class="tag-direct">${en ? "Direct" : "直连 Direct"}</span>`;
+      const nodeHtml = res.node_name ? `<span>${en ? "Outbound:" : "出口节点："}<strong class="mono">${escapeHtml(res.node_name)}</strong></span>` : "";
+      const lockHtml = res.exit_locked ? `<span class="rt-lock">🔒 ${en ? "Exit Lock active" : "出口锁生效"}</span>` : "";
       box.innerHTML = `${actTag}
         <span class="mono">${escapeHtml(res.target)}</span>
-        <span class="rt-meta">命中：${escapeHtml(res.matched_by)}（<code class="mono">${escapeHtml(res.matched_rule)}</code>）</span>
+        <span class="rt-meta">${en ? "Matched:" : "命中："}${escapeHtml(res.matched_by)}（<code class="mono">${escapeHtml(res.matched_rule)}</code>）</span>
         ${nodeHtml}
         ${lockHtml}`;
       box.classList.remove("hidden");
@@ -2369,15 +2813,19 @@
   $("btn-clear-traffic-hist")?.addEventListener("click", () => {
     try { localStorage.removeItem(TRAFFIC_HIST_KEY); } catch {}
     renderTrafficHistory();
-    toast("已清空历史流量记录");
+    toast(isEn() ? "Traffic history cleared" : "已清空历史流量记录");
   });
   $("btn-lang-zh")?.addEventListener("click", () => {
     window.NetdI18n?.applyI18n("zh-CN");
     renderAll();
+    renderTrafficHistory();
+    renderUpdateUI();
   });
   $("btn-lang-en")?.addEventListener("click", () => {
     window.NetdI18n?.applyI18n("en-US");
     renderAll();
+    renderTrafficHistory();
+    renderUpdateUI();
   });
 
   window.NetdI18n?.applyI18n(window.NetdI18n?.getLang());
