@@ -64,9 +64,6 @@ Filename: "{app}\netd-desktop.exe"; Flags: nowait postinstall runasoriginaluser 
 [UninstallRun]
 Filename: "taskkill.exe"; Parameters: "/F /IM netd-desktop.exe"; Flags: runhidden waituntilterminated; RunOnceId: "StopNetdDesktop"
 Filename: "{app}\netd-cli.exe"; Parameters: "stop"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "StopNetdTunnel"
-Filename: "{app}\netd-sysproxy.exe"; Parameters: "disable"; Flags: runhidden waituntilterminated runasoriginaluser skipifdoesntexist; RunOnceId: "RestoreNetdSysProxy"
-Filename: "{app}\netd-sysproxy.exe"; Parameters: "uwp restore"; Flags: runhidden waituntilterminated runasoriginaluser skipifdoesntexist; RunOnceId: "RestoreNetdUwp"
-Filename: "reg.exe"; Parameters: "delete ""HKCU\Software\Microsoft\Windows\CurrentVersion\Run"" /v NetdDesktop /f"; Flags: runhidden waituntilterminated runasoriginaluser; RunOnceId: "RemoveNetdAutostart"
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\uninstall-service.ps1"" -InstallDir ""{app}"" -KeepInstallDir"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveNetdService"
 
 [Code]
@@ -90,4 +87,21 @@ begin
   if FileExists(CliPath) then
     Exec(CliPath, 'stop', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('powershell.exe', '-NoProfile -Command "if (Get-Service NetdService -ErrorAction SilentlyContinue) { Stop-Service NetdService -Force -ErrorAction SilentlyContinue; (Get-Service NetdService).WaitForStatus(''Stopped'', [TimeSpan]::FromSeconds(15)) }"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ResultCode: Integer;
+  SysProxyPath: String;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    SysProxyPath := ExpandConstant('{app}\netd-sysproxy.exe');
+    if FileExists(SysProxyPath) then
+    begin
+      ExecAsOriginalUser(SysProxyPath, 'disable', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      ExecAsOriginalUser(SysProxyPath, 'uwp restore', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    end;
+    ExecAsOriginalUser('reg.exe', 'delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v NetdDesktop /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
 end;
