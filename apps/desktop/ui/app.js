@@ -644,21 +644,27 @@
           ? `<span class="conn-dest mono">${escapeHtml(c.host)}<span class="conn-host-sub">${escapeHtml(c.destination)}</span></span>`
           : `<span class="conn-dest mono">${escapeHtml(c.destination)}</span>`;
         return `<div class="conn-row">
-          ${procBadge}
-          ${destHtml}
-          ${routeBadge}
-          ${ruleBadge}
-          ${outboundBadge}
-          <span class="conn-acts">
-            <button class="conn-act-btn" data-qrule="proxy" data-host="${escapeHtml(ruleTarget)}">代理</button>
-            <button class="conn-act-btn" data-qrule="direct" data-host="${escapeHtml(ruleTarget)}">直连</button>
-            <button class="conn-act-btn blk" data-qrule="block" data-host="${escapeHtml(ruleTarget)}">拦截</button>
-            ${killBtn}
-          </span>
-          <span class="${c.active ? "tag-proxy" : "tag-direct"}">${c.from_access_log ? "已记录" : c.active ? "活跃" : "已关闭"}</span>
-          <span class="conn-proto">${escapeHtml(c.protocol.toUpperCase())}</span>
-          ${c.from_access_log ? "" : `<span class="conn-split mono">↑ ${fmtBytes(c.tx_bytes)} · ↓ ${fmtBytes(c.rx_bytes)}</span>
-          <span class="conn-bytes mono">${fmtBytes(c.rx_bytes + c.tx_bytes)}</span>`}
+          <div class="conn-main">
+            ${procBadge}
+            ${destHtml}
+            <span class="conn-proto">${escapeHtml(c.protocol.toUpperCase())}</span>
+            <span class="${c.active ? "tag-proxy" : "tag-direct"}">${c.from_access_log ? "已记录" : c.active ? "活跃" : "已关闭"}</span>
+            ${c.from_access_log ? "" : `<span class="conn-split mono">↑ ${fmtBytes(c.tx_bytes)} · ↓ ${fmtBytes(c.rx_bytes)}</span>
+            <span class="conn-bytes mono">${fmtBytes(c.rx_bytes + c.tx_bytes)}</span>`}
+          </div>
+          <div class="conn-meta">
+            <div class="conn-tags">
+              ${routeBadge}
+              ${ruleBadge}
+              ${outboundBadge}
+            </div>
+            <span class="conn-acts">
+              <button class="conn-act-btn" data-qrule="proxy" data-host="${escapeHtml(ruleTarget)}">代理</button>
+              <button class="conn-act-btn" data-qrule="direct" data-host="${escapeHtml(ruleTarget)}">直连</button>
+              <button class="conn-act-btn blk" data-qrule="block" data-host="${escapeHtml(ruleTarget)}">拦截</button>
+              ${killBtn}
+            </span>
+          </div>
         </div>`;
       }).join("");
       box.querySelectorAll("[data-qrule]").forEach((b) => b.addEventListener("click", () => {
@@ -1244,6 +1250,11 @@
       }
       state.env = b.env;
       state.store = b.store;
+      if (b.store?.routing?.node_latencies) {
+        Object.entries(b.store.routing.node_latencies).forEach(([id, ms]) => {
+          if (typeof ms === "number" && state.latencies[id] == null) recordLatency(id, ms);
+        });
+      }
       state.autostart = b.settings.autostart;
       state.sysproxy = b.settings.sysproxy;
       state.localCoreRunning = !!b.local_core_running;

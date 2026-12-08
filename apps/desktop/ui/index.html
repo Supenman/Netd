@@ -205,7 +205,6 @@
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7.5"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
             <input type="text" id="node-search" placeholder="搜索节点名称或地址…" />
           </div>
-          <div class="pill-group" id="region-pills"></div>
           <div class="toolbar-spacer"></div>
           <button class="btn-soft" id="btn-nodes-fastest">自动选最快</button>
           <button class="btn-soft" id="btn-nodes-ping">全部测速</button>
@@ -238,7 +237,11 @@
           </div>
         </div>
 
-        <div class="nodes-subbar" id="proto-pills"></div>
+        <div class="nodes-filterbar">
+          <div class="pill-group" id="region-pills"></div>
+          <span class="filter-sep"></span>
+          <div class="nodes-subbar" id="proto-pills"></div>
+        </div>
         <div class="nodes-grid" id="nodes-grid"></div>
       </section>
 
@@ -302,12 +305,27 @@
                 <button class="pill-chip" id="preset-game">+ 游戏直连</button>
               </div>
             </div>
-            <input type="text" class="full-input" id="input-direct-domains" placeholder="直连域名（逗号分隔，如 example.cn, domain:steamcontent.com）" />
-            <input type="text" class="full-input" id="input-proxy-domains" placeholder="强制代理域名（逗号分隔，如 domain:openai.com, domain:github.com）" />
-            <input type="text" class="full-input" id="input-block-domains" placeholder="强制拦截域名（逗号分隔，如 domain:ads.example.com，也可在连接页一键点选）" />
-            <div class="import-row">
-              <input type="text" id="input-direct-ips" class="mono" placeholder="直连 IP / CIDR（如 10.0.0.0/8, 198.51.100.0/24）" />
-              <input type="text" id="input-proxy-ips" class="mono" placeholder="强制代理 IP / CIDR（如 149.154.160.0/20）" />
+            <div class="field-row">
+              <label for="input-direct-domains">直连域名（不走代理）</label>
+              <input type="text" class="full-input mono" id="input-direct-domains" placeholder="逗号分隔，如 example.cn, domain:steamcontent.com" />
+            </div>
+            <div class="field-row">
+              <label for="input-proxy-domains">强制代理域名</label>
+              <input type="text" class="full-input mono" id="input-proxy-domains" placeholder="逗号分隔，如 domain:openai.com, domain:github.com" />
+            </div>
+            <div class="field-row">
+              <label for="input-block-domains">强制拦截域名</label>
+              <input type="text" class="full-input mono" id="input-block-domains" placeholder="逗号分隔，如 domain:ads.example.com（也可在连接页一键点选）" />
+            </div>
+            <div class="field-2col">
+              <div class="field-row">
+                <label for="input-direct-ips">直连 IP / CIDR</label>
+                <input type="text" class="full-input mono" id="input-direct-ips" placeholder="如 10.0.0.0/8, 198.51.100.0/24" />
+              </div>
+              <div class="field-row">
+                <label for="input-proxy-ips">强制代理 IP / CIDR</label>
+                <input type="text" class="full-input mono" id="input-proxy-ips" placeholder="如 149.154.160.0/20" />
+              </div>
             </div>
             <div class="hw-row wrap-row">
               <span class="hw-desc flex-1">保存后自动免 UAC 热生效</span>
@@ -476,8 +494,8 @@
                     <button class="seg-btn mono" data-dns="quic://dns.adguard-dns.com">DoQ</button>
                   </div>
                 </div>
-                <div class="hw-row" style="gap:6px;padding-top:2px">
-                  <input type="text" id="dns-custom-input" class="mono flex-1" placeholder="自定义 IP 或 https:// / tls:// / quic:// 上游" />
+                <div class="hw-row" style="gap:8px;padding-top:2px">
+                  <input type="text" id="dns-custom-input" class="full-input mono flex-1" placeholder="自定义 IP 或 https:// / tls:// / quic:// 上游" />
                   <button class="btn-soft sm" id="btn-dns-custom-apply">应用</button>
                 </div>
                 <button class="btn-outline-full" id="btn-gen-health">网络体检</button>
