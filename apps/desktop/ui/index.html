@@ -30,18 +30,18 @@
       <div class="nav-left">
         <div class="brand-wrap" id="brand-drag" data-tauri-drag-region><img src="logo.png" class="brand-logo" alt="Netd" /><span class="brand-wordmark">Netd</span></div>
         <nav class="nav-tabs" id="nav-tabs">
-          <button class="nav-tab active" data-page="home"><span>总览</span><i class="tab-dot"></i></button>
-          <button class="nav-tab" data-page="nodes"><span>节点</span><i class="tab-dot"></i></button>
-          <button class="nav-tab" data-page="rules"><span>规则</span><i class="tab-dot"></i></button>
-          <button class="nav-tab" data-page="activity"><span>连接</span><i class="tab-dot"></i></button>
-          <button class="nav-tab" data-page="settings"><span>设置</span><i class="tab-dot"></i></button>
+          <button class="nav-tab active" data-page="home"><span data-i18n="nav.home">总览</span><i class="tab-dot"></i></button>
+          <button class="nav-tab" data-page="nodes"><span data-i18n="nav.nodes">节点</span><i class="tab-dot"></i></button>
+          <button class="nav-tab" data-page="rules"><span data-i18n="nav.rules">规则</span><i class="tab-dot"></i></button>
+          <button class="nav-tab" data-page="activity"><span data-i18n="nav.activity">连接</span><i class="tab-dot"></i></button>
+          <button class="nav-tab" data-page="settings"><span data-i18n="nav.settings">设置</span><i class="tab-dot"></i></button>
         </nav>
       </div>
       <div class="nav-drag-spacer" id="nav-drag" data-tauri-drag-region></div>
-      <button class="upd-badge hidden" id="btn-top-update" title="发现新版本，点击前往应用内更新">新版本</button>
+      <button class="upd-badge hidden" id="btn-top-update" title="发现新版本，点击前往应用内更新" data-i18n="nav.update">新版本</button>
       <button class="search-pill" id="btn-cmd-open" title="全局快捷指令 (Ctrl+K)">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7.5"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-        <span>搜索节点 / Ctrl K</span>
+        <span data-i18n="nav.search">搜索节点 / Ctrl K</span>
       </button>
     </header>
 
@@ -65,11 +65,11 @@
                 <span class="hero-timer mono" id="hero-timer">00:00:00</span>
               </div>
               <div class="hero-takeover-row">
-                <span class="takeover-lbl">流量接管</span>
+                <span class="takeover-lbl" data-i18n="home.takeover">流量接管</span>
                 <div class="seg-group raised-active sm-seg" id="home-takeover-seg">
-                  <button class="seg-btn active" data-take="sysproxy" data-windows title="浏览器与日常应用即开即用，免 UAC">系统代理</button>
-                  <button class="seg-btn" data-take="port" title="仅启动本地 SOCKS5 :10808 / HTTP :10809 端口，不改动系统代理（适合 SwitchyOmega / 终端）">仅本地端口</button>
-                  <button class="seg-btn" data-take="tun" data-windows title="全局虚拟网卡，接管终端、游戏与 Docker 等全部应用">TUN 网卡</button>
+                  <button class="seg-btn active" data-take="sysproxy" data-windows data-i18n="home.take.sysproxy" title="浏览器与日常应用即开即用，免 UAC">系统代理</button>
+                  <button class="seg-btn" data-take="port" data-i18n="home.take.port" title="仅启动本地 SOCKS5 :10808 / HTTP :10809 端口，不改动系统代理（适合 SwitchyOmega / 终端）">仅本地端口</button>
+                  <button class="seg-btn" data-take="tun" data-windows data-i18n="home.take.tun" title="全局虚拟网卡，接管终端、游戏与 Docker 等全部应用">TUN 网卡</button>
                 </div>
               </div>
             </div>
@@ -117,16 +117,16 @@
           <div class="card speed-card">
             <div class="speed-header" data-windows>
               <div class="speed-metric">
-                <div class="metric-label">下载速率</div>
+                <div class="metric-label" data-i18n="home.rx">下载速率</div>
                 <div class="metric-value"><span class="arrow">↓</span> <span id="rx-val" class="mono">0</span> <small id="rx-unit">B/s</small></div>
               </div>
               <div class="speed-metric">
-                <div class="metric-label">上传速率</div>
+                <div class="metric-label" data-i18n="home.tx">上传速率</div>
                 <div class="metric-value"><span class="arrow">↑</span> <span id="tx-val" class="mono">0</span> <small id="tx-unit">B/s</small></div>
               </div>
             </div>
             <div class="speed-subrow">
-              <span class="sub-label">出口检测</span>
+              <span class="sub-label" data-i18n="home.exit_check">出口检测</span>
               <span class="exit-inline" id="home-exit-text">未验证出口</span>
             </div>
             <p id="home-exit-error" class="connection-help" aria-live="polite"></p>
@@ -143,56 +143,56 @@
               </svg>
             </div>
             <div class="card-foot-actions">
-              <button class="btn-soft sm" id="btn-probe-exit">检测出口</button>
-              <button class="btn-soft sm" id="btn-speed-test">10MB 测速</button>
+              <button class="btn-soft sm" id="btn-probe-exit" data-i18n="home.btn_probe">检测出口</button>
+              <button class="btn-soft sm" id="btn-speed-test" data-i18n="home.btn_speed">10MB 测速</button>
             </div>
           </div>
 
           <!-- Card 2: Active Nodes Quick Switch -->
           <div class="card active-nodes-card">
             <div class="card-head-row">
-              <span class="card-title-sm">活动节点</span>
+              <span class="card-title-sm" data-i18n="home.active_nodes">活动节点</span>
               <div class="mini-seg" id="home-strategy-seg">
-                <button class="mseg-btn active" data-strat="fixed">固定</button>
-                <button class="mseg-btn" data-strat="fastest">最快</button>
-                <button class="mseg-btn" data-strat="failover">备用</button>
+                <button class="mseg-btn active" data-strat="fixed" data-i18n="home.strat.fixed">固定</button>
+                <button class="mseg-btn" data-strat="fastest" data-i18n="home.strat.fastest">最快</button>
+                <button class="mseg-btn" data-strat="failover" data-i18n="home.strat.failover">备用</button>
               </div>
-              <button class="link-btn" id="btn-goto-nodes">全部 →</button>
+              <button class="link-btn" id="btn-goto-nodes" data-i18n="home.all_nodes">全部 →</button>
             </div>
             <div class="quick-node-list" id="home-node-list"></div>
             <div class="card-foot-actions">
-              <button class="btn-jade sm" id="btn-home-fastest">自动选最快</button>
-              <button class="btn-soft sm" id="btn-home-ping">全部测速</button>
+              <button class="btn-jade sm" id="btn-home-fastest" data-i18n="home.btn_fastest">自动选最快</button>
+              <button class="btn-soft sm" id="btn-home-ping" data-i18n="home.btn_ping">全部测速</button>
             </div>
           </div>
 
           <!-- Card 3: 3 Braun Hardware Protection Switches -->
           <div class="card switches-card">
             <div class="hw-row" data-windows>
-              <span class="hw-label">防DNS泄漏</span>
+              <span class="hw-label" data-i18n="home.dns_guard">防DNS泄漏</span>
               <button class="hw-switch sm" id="sw-home-dns" role="switch" aria-checked="false">
                 <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
               </button>
             </div>
             <div class="hairline" data-windows></div>
             <div class="hw-row" data-windows>
-              <span class="hw-label">出口锁定</span>
+              <span class="hw-label" data-i18n="home.exit_lock">出口锁定</span>
               <button class="hw-switch sm" id="sw-home-lock" role="switch" aria-checked="false">
                 <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
               </button>
             </div>
             <div class="hairline" data-windows></div>
             <div class="hw-row">
-              <span class="hw-label">分流</span>
+              <span class="hw-label" data-i18n="home.routing">分流</span>
               <div class="seg-group raised-active sm-seg" id="home-rmode-seg">
-                <button class="seg-btn active" data-rmode="rule">规则</button>
-                <button class="seg-btn" data-rmode="global">全局</button>
-                <button class="seg-btn" data-rmode="direct">直连</button>
+                <button class="seg-btn active" data-rmode="rule" data-i18n="home.rmode.rule">规则</button>
+                <button class="seg-btn" data-rmode="global" data-i18n="home.rmode.global">全局</button>
+                <button class="seg-btn" data-rmode="direct" data-i18n="home.rmode.direct">直连</button>
               </div>
             </div>
             <div class="switches-foot">
               <span id="home-mode-hint">绕过大陆 · 自动内网</span>
-              <span class="jade-tag" data-windows>免 UAC</span>
+              <span class="jade-tag" data-windows data-i18n="home.no_uac">免 UAC</span>
             </div>
           </div>
         </div>
@@ -379,9 +379,20 @@
         </div>
 
         <div class="stat-strip" id="act-stats">
-          <div class="card stat-card"><span class="stat-k">活跃会话</span><strong class="stat-v mono" id="stat-active">0</strong></div>
-          <div class="card stat-card"><span class="stat-k">活跃 / 已关闭</span><strong class="stat-v mono" id="stat-ratio">0 / 0</strong></div>
-          <div class="card stat-card"><span class="stat-k">本次累计</span><strong class="stat-v mono" id="stat-total">0 B</strong></div>
+          <div class="card stat-card"><span class="stat-k" data-i18n="act.stat_active">活跃会话</span><strong class="stat-v mono" id="stat-active">0</strong></div>
+          <div class="card stat-card"><span class="stat-k" data-i18n="act.stat_ratio">活跃 / 已关闭</span><strong class="stat-v mono" id="stat-ratio">0 / 0</strong></div>
+          <div class="card stat-card"><span class="stat-k" data-i18n="act.stat_total">本次累计</span><strong class="stat-v mono" id="stat-total">0 B</strong></div>
+        </div>
+
+        <div class="card history-card" id="traffic-history-card">
+          <div class="card-head-row" style="margin-bottom:8px">
+            <div style="display:flex;align-items:baseline;gap:10px">
+              <span class="card-title-sm" data-i18n="act.history_title">近 7 天历史流量</span>
+              <span class="hw-desc mono" id="history-summary-text">今日 0 B · 7 日累计 0 B</span>
+            </div>
+            <button class="link-btn" id="btn-clear-traffic-hist" data-i18n="act.history_clear">清空记录</button>
+          </div>
+          <div class="history-bars" id="history-bars"></div>
         </div>
 
         <div class="card table-card" id="activity-list"></div>
@@ -391,9 +402,9 @@
       <section class="page" id="page-settings">
         <div class="settings-tabs-wrap">
           <div class="seg-group dark-active" id="settings-tabs">
-            <button class="seg-btn active" data-stab="general">常规</button>
-            <button class="seg-btn" data-stab="devsync">开发与同步</button>
-            <button class="seg-btn" data-stab="maint">维护与诊断</button>
+            <button class="seg-btn active" data-stab="general" data-i18n="set.tab.general">常规</button>
+            <button class="seg-btn" data-stab="devsync" data-i18n="set.tab.devsync">开发与同步</button>
+            <button class="seg-btn" data-stab="maint" data-i18n="set.tab.maint">维护与诊断</button>
           </div>
         </div>
 
@@ -402,23 +413,23 @@
           <div class="settings-2col">
             <div class="settings-col">
               <div class="card settings-card">
-                <h3 class="card-heading">基础与启动</h3>
+                <h3 class="card-heading" data-i18n="set.basic_title">基础与启动</h3>
                 <div data-windows class="hw-row">
-                  <span class="hw-label">开机静默自启</span>
+                  <span class="hw-label" data-i18n="set.autostart">开机静默自启</span>
                   <button class="hw-switch sm" id="sw-autostart" role="switch" aria-checked="false">
                     <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
                   </button>
                 </div>
                 <div data-windows class="hairline"></div>
                 <div class="hw-row">
-                  <span class="hw-label">启动时自动连接</span>
+                  <span class="hw-label" data-i18n="set.autoconnect">启动时自动连接</span>
                   <button class="hw-switch sm" id="sw-autoconnect" role="switch" aria-checked="false">
                     <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
                   </button>
                 </div>
                 <div class="hairline"></div>
                 <div class="hw-row">
-                  <span class="hw-label">后台自动测速与故障切换</span>
+                  <span class="hw-label" data-i18n="set.failover">后台自动测速与故障切换</span>
                   <button class="hw-switch sm" id="sw-failover" role="switch" aria-checked="false">
                     <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
                   </button>
@@ -433,7 +444,7 @@
                 </div>
                 <div data-windows class="hairline"></div>
                 <div data-windows class="hw-row">
-                  <span class="hw-label">关闭窗口时最小化到托盘</span>
+                  <span class="hw-label" data-i18n="set.close_tray">关闭窗口时最小化到托盘</span>
                   <button class="hw-switch sm" id="sw-close-tray" role="switch" aria-checked="true">
                     <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
                   </button>
@@ -442,10 +453,18 @@
 
               <div class="card settings-card compact">
                 <div class="hw-row">
-                  <span class="hw-label">外观主题</span>
+                  <span class="hw-label" data-i18n="set.appearance">外观主题</span>
                   <div class="seg-group raised-active">
-                    <button class="seg-btn active" id="btn-theme-light">浅色仪表</button>
-                    <button class="seg-btn" id="btn-theme-dark">深色暗夜</button>
+                    <button class="seg-btn active" id="btn-theme-light" data-i18n="set.theme.light">浅色仪表</button>
+                    <button class="seg-btn" id="btn-theme-dark" data-i18n="set.theme.dark">深色暗夜</button>
+                  </div>
+                </div>
+                <div class="hairline"></div>
+                <div class="hw-row">
+                  <span class="hw-label" data-i18n="set.language">界面语言</span>
+                  <div class="seg-group raised-active" id="lang-seg">
+                    <button class="seg-btn active" id="btn-lang-zh">中文</button>
+                    <button class="seg-btn" id="btn-lang-en">English</button>
                   </div>
                 </div>
               </div>
@@ -805,6 +824,7 @@
       </div>
     </div>
   </div>
+  <script src="i18n.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

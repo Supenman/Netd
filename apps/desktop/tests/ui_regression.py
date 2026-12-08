@@ -120,15 +120,16 @@ def main():
         assert page.locator("#page-rules h1").count() == 0, "Unexpected standalone <h1> on Rules page"
         assert page.locator('label[for="input-direct-domains"]').is_visible()
 
-        # 4. Activity: 2-line telemetry rows, readable hostnames, non-wrapping action pills
+        # 4. Activity: 2-line telemetry rows, readable hostnames, non-wrapping action pills, 7-day history chart
         page.click('.nav-tab[data-page="activity"]')
         page.wait_for_timeout(250)
         dest_box = page.locator(".conn-dest").first.bounding_box()
         act_box = page.locator(".conn-act-btn").first.bounding_box()
         assert dest_box and dest_box["width"] >= 180, f"Connection hostname squished: {dest_box}"
         assert act_box and act_box["height"] <= 28, f"Connection action button wrapped vertically: {act_box}"
+        assert page.locator("#history-bars .hbar-col").count() == 7, "7-day traffic history chart missing bars"
 
-        # 5. Settings: styled DNS input, Maintenance live service badge, Dark mode toggle
+        # 5. Settings: styled DNS input, Maintenance live service badge, Dark mode & EN/ZH i18n toggles
         page.click('.nav-tab[data-page="settings"]')
         page.wait_for_timeout(200)
         dns_radius = page.locator("#dns-custom-input").evaluate("el => parseFloat(getComputedStyle(el).borderRadius)")
@@ -141,8 +142,15 @@ def main():
 
         page.click('#settings-tabs [data-stab="general"]')
         page.click("#btn-theme-dark")
-        page.wait_for_timeout(200)
+        page.wait_for_timeout(150)
         assert page.evaluate("document.documentElement.getAttribute('data-theme')") == "dark"
+
+        page.click("#btn-lang-en")
+        page.wait_for_timeout(150)
+        assert page.locator('.nav-tab[data-page="home"]').inner_text().strip() == "Overview"
+        page.click("#btn-lang-zh")
+        page.wait_for_timeout(150)
+        assert page.locator('.nav-tab[data-page="home"]').inner_text().strip() == "总览"
 
         browser.close()
         assert not errors, f"Runtime JS/console errors: {errors}"

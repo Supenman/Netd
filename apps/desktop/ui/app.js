@@ -383,8 +383,23 @@
     if (list) {
       const top3 = sortedNodes().slice(0, 3);
       if (!top3.length) {
-        list.innerHTML = `<div class="empty-box" style="padding:26px 8px"><div>尚未导入节点</div><button class="btn-jade sm" style="margin-top:10px" id="btn-empty-paste">从剪贴板导入</button></div>`;
+        list.innerHTML = `<div class="onboard-box">
+          <div class="onboard-steps">
+            <div class="onboard-step"><span class="onboard-num">1</span><span>粘贴订阅链接或从剪贴板导入节点</span></div>
+            <div class="onboard-step"><span class="onboard-num">2</span><span>自动测速并选出最快出口节点</span></div>
+            <div class="onboard-step"><span class="onboard-num">3</span><span>拨动左上角实体开关开启保护</span></div>
+          </div>
+          <div class="onboard-actions">
+            <button class="btn-jade sm" id="btn-empty-paste">剪贴板一键导入</button>
+            <button class="btn-soft sm" id="btn-empty-import">输入订阅链接</button>
+          </div>
+        </div>`;
         $("btn-empty-paste")?.addEventListener("click", doPasteImport);
+        $("btn-empty-import")?.addEventListener("click", () => {
+          switchPage("nodes");
+          $("import-drawer").classList.remove("hidden");
+          $("input-sub-url")?.focus();
+        });
       } else {
         list.innerHTML = top3.map((n) => {
           const isSel = n.id === state.store.active_id;
@@ -405,16 +420,16 @@
 
     if ($("btn-home-fastest")) {
       $("btn-home-fastest").disabled = state.busyPing || !state.store.nodes.length;
-      $("btn-home-fastest").textContent = state.busyPing ? "测速中…" : "自动选最快";
+      $("btn-home-fastest").textContent = state.busyPing ? "测速中…" : (window.NetdI18n?.t("home.btn_fastest") || "自动选最快");
     }
     if ($("btn-home-ping")) {
       $("btn-home-ping").disabled = state.busyPing || !state.store.nodes.length;
-      $("btn-home-ping").textContent = state.busyPing ? "测速中…" : "全部测速";
+      $("btn-home-ping").textContent = state.busyPing ? "测速中…" : (window.NetdI18n?.t("home.btn_ping") || "全部测速");
     }
     $("btn-nodes-fastest").disabled = state.busyPing || !state.store.nodes.length;
     $("btn-nodes-ping").disabled = state.busyPing || !state.store.nodes.length;
-    $("btn-nodes-fastest").textContent = state.busyPing ? "测速中…" : "自动选最快";
-    $("btn-nodes-ping").textContent = state.busyPing ? "测速中…" : "全部测速";
+    $("btn-nodes-fastest").textContent = state.busyPing ? "测速中…" : (window.NetdI18n?.t("home.btn_fastest") || "自动选最快");
+    $("btn-nodes-ping").textContent = state.busyPing ? "测速中…" : (window.NetdI18n?.t("home.btn_ping") || "全部测速");
   }
 
   function renderNodes() {
@@ -447,13 +462,25 @@
       const curSub = subs.find((s) => s.id === state.subFilter) || subs.at(0);
       const used = curSub.traffic ? (curSub.traffic.upload + curSub.traffic.download) : 0;
       const total = curSub.traffic ? curSub.traffic.total : 0;
+      const ratio = total > 0 ? used / total : 0;
       let expTxt = "";
+      let alerts = [];
+      if (ratio >= 0.85) alerts.push("流量紧张");
       if (curSub.traffic && curSub.traffic.expire) {
-        const dt = new Date(curSub.traffic.expire * 1000);
-        if (!Number.isNaN(dt.getTime())) expTxt = ` · 到期 ${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+        const expMs = curSub.traffic.expire * 1000;
+        const dt = new Date(expMs);
+        if (!Number.isNaN(dt.getTime())) {
+          expTxt = ` · 到期 ${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+          const daysLeft = Math.ceil((expMs - Date.now()) / 86400000);
+          if (daysLeft <= 0) alerts.push("已过期");
+          else if (daysLeft <= 7) alerts.push(`剩余 ${daysLeft} 天`);
+        }
       }
-      $("sub-strip-label").textContent = total > 0 ? `${curSub.name} · 已用 ${fmtBytes(used)} / ${fmtBytes(total)}${expTxt}` : `${curSub.name} · 共 ${nodes.length} 个节点`;
-      $("sub-progress-fill").style.width = total > 0 ? `${Math.max(4, Math.min(100, (used / total) * 100))}%` : "28%";
+      const alertHtml = alerts.map((a) => `<span class="sub-alert-pill">${escapeHtml(a)}</span>`).join("");
+      const baseTxt = total > 0 ? `${curSub.name} · 已用 ${fmtBytes(used)} / ${fmtBytes(total)}${expTxt}` : `${curSub.name} · 共 ${nodes.length} 个节点`;
+      $("sub-strip-label").innerHTML = `${escapeHtml(baseTxt)}${alertHtml}`;
+      $("sub-progress-fill").style.width = total > 0 ? `${Math.max(4, Math.min(100, ratio * 100))}%` : "28%";
+      $("sub-progress-fill").classList.toggle("warn", alerts.length > 0);
     } else {
       $("sub-strip").classList.add("hidden");
     }
@@ -1174,6 +1201,53 @@
     }));
   }
 
+  const TRAFFIC_HIST_KEY = "netd.trafficHistory.v1";
+  function todayKey(offsetDays = 0) {
+    const dt = new Date(Date.now() - offsetDays * 86400000);
+    return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+  }
+  function loadTrafficHistory() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(TRAFFIC_HIST_KEY) || "{}");
+      return raw && typeof raw === "object" ? raw : {};
+    } catch { return {}; }
+  }
+  function recordDailyTraffic(drx, dtx) {
+    if (drx <= 0 && dtx <= 0) return;
+    const hist = loadTrafficHistory();
+    const k = todayKey(0);
+    const cur = hist[k] || { rx: 0, tx: 0 };
+    hist[k] = { rx: (cur.rx || 0) + Math.max(0, drx), tx: (cur.tx || 0) + Math.max(0, dtx) };
+    const keys = Object.keys(hist).sort();
+    while (keys.length > 30) { delete hist[keys.shift()]; }
+    try { localStorage.setItem(TRAFFIC_HIST_KEY, JSON.stringify(hist)); } catch {}
+  }
+  function renderTrafficHistory() {
+    const wrap = $("history-bars");
+    if (!wrap) return;
+    const hist = loadTrafficHistory();
+    const days = [];
+    for (let i = 6; i >= 0; i--) {
+      const key = todayKey(i);
+      const entry = hist[key] || { rx: 0, tx: 0 };
+      days.push({ key, label: i === 0 ? "今日" : key.slice(5), rx: entry.rx || 0, tx: entry.tx || 0, total: (entry.rx || 0) + (entry.tx || 0), isToday: i === 0 });
+    }
+    const maxVal = Math.max(...days.map((d) => d.total), 1);
+    const sum7 = days.reduce((acc, d) => acc + d.total, 0);
+    const todayTotal = days[days.length - 1].total;
+    if ($("history-summary-text")) {
+      $("history-summary-text").textContent = `今日 ${fmtBytes(todayTotal)} · 7 日累计 ${fmtBytes(sum7)}`;
+    }
+    wrap.innerHTML = days.map((d) => {
+      const pct = d.total > 0 ? Math.max(8, Math.round((d.total / maxVal) * 100)) : 4;
+      const tip = `${d.key} · 总计 ${fmtBytes(d.total)} (↓ ${fmtBytes(d.rx)} / ↑ ${fmtBytes(d.tx)})`;
+      return `<div class="hbar-col ${d.isToday ? "today" : ""}" title="${escapeHtml(tip)}">
+        <div class="hbar-track"><div class="hbar-fill ${d.total === 0 ? "zero" : ""}" style="height:${pct}%"></div></div>
+        <span class="hbar-lbl mono">${escapeHtml(d.label)}</span>
+      </div>`;
+    }).join("");
+  }
+
   let pollDiagBusy = false;
   async function pollDiag() {
     if (!invoke || pollDiagBusy) return;
@@ -1184,8 +1258,11 @@
       if (state.prevTraffic) {
         const dt = (now - state.prevTraffic.t) / 1000;
         if (dt > 0.1 && d.rx_bytes >= state.prevTraffic.rx && d.tx_bytes >= state.prevTraffic.tx) {
-          state.rxSpeed = (d.rx_bytes - state.prevTraffic.rx) / dt;
-          state.txSpeed = (d.tx_bytes - state.prevTraffic.tx) / dt;
+          const drx = d.rx_bytes - state.prevTraffic.rx;
+          const dtx = d.tx_bytes - state.prevTraffic.tx;
+          state.rxSpeed = drx / dt;
+          state.txSpeed = dtx / dt;
+          recordDailyTraffic(drx, dtx);
         } else if (d.rx_bytes < state.prevTraffic.rx || d.tx_bytes < state.prevTraffic.tx) {
           state.rxSpeed = 0;
           state.txSpeed = 0;
@@ -2289,7 +2366,23 @@
     if (e.key === "Enter") runRouteTest();
   });
 
+  $("btn-clear-traffic-hist")?.addEventListener("click", () => {
+    try { localStorage.removeItem(TRAFFIC_HIST_KEY); } catch {}
+    renderTrafficHistory();
+    toast("已清空历史流量记录");
+  });
+  $("btn-lang-zh")?.addEventListener("click", () => {
+    window.NetdI18n?.applyI18n("zh-CN");
+    renderAll();
+  });
+  $("btn-lang-en")?.addEventListener("click", () => {
+    window.NetdI18n?.applyI18n("en-US");
+    renderAll();
+  });
+
+  window.NetdI18n?.applyI18n(window.NetdI18n?.getLang());
   renderStaticMapDots();
-  bootstrap().then(pollDiag);
-  setInterval(pollDiag, 2000);
+  renderTrafficHistory();
+  bootstrap().then(() => pollDiag().then(renderTrafficHistory));
+  setInterval(() => pollDiag().then(() => { if (state.page === "activity") renderTrafficHistory(); }), 2000);
 })();

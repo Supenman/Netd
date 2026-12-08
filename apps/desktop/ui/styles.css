@@ -1202,3 +1202,80 @@ html, body {
 @media (prefers-reduced-motion: reduce) {
   .page, .stab-panel { animation: none !important; }
 }
+
+/* Phase 3: 7-Day Traffic History, Onboarding & Subscription Alerts */
+.history-card { padding: 14px 18px; }
+.history-bars {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 10px;
+  align-items: end;
+  height: 76px;
+  padding-top: 6px;
+}
+.hbar-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  height: 100%;
+  justify-content: flex-end;
+}
+.hbar-track {
+  width: 100%;
+  flex: 1;
+  display: flex;
+  align-items: flex-end;
+  border-radius: 6px;
+  background: var(--surface-subtle);
+  overflow: hidden;
+}
+.hbar-fill {
+  width: 100%;
+  min-height: 3px;
+  border-radius: 6px 6px 2px 2px;
+  background: var(--jade-grad);
+  transition: height 0.25s ease;
+}
+.hbar-fill.zero { background: var(--recessed); }
+.hbar-lbl { font-size: 10.5px; color: var(--text-muted); white-space: nowrap; }
+.hbar-col.today .hbar-lbl { color: var(--text); font-weight: 700; }
+
+.onboard-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 6px 2px;
+}
+.onboard-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-sec);
+}
+.onboard-step { display: flex; align-items: center; gap: 7px; }
+.onboard-num {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--surface-high);
+  color: var(--text);
+  font-size: 10.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.onboard-actions { display: flex; gap: 8px; margin-top: 2px; }
+.sub-progress-fill.warn { background: var(--orange) !important; }
+.sub-alert-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: var(--r-pill);
+  background: var(--orange-soft);
+  color: var(--orange);
+  margin-left: 6px;
+}
