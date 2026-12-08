@@ -321,11 +321,15 @@ pub fn build_singbox_config_with_nodes(
             "outbounds": outbounds,
             "route": route_obj
         });
+        let mut experimental = serde_json::Map::new();
+        experimental.insert("cache_file".to_owned(), json!({ "enabled": true }));
         if let Some(ctrl) = opts.singbox_clash_api.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            cfg["experimental"] = json!({
-                "clash_api": { "external_controller": ctrl }
-            });
+            experimental.insert(
+                "clash_api".to_owned(),
+                json!({ "external_controller": ctrl }),
+            );
         }
+        cfg["experimental"] = Value::Object(experimental);
         if !endpoints.is_empty() {
             cfg["endpoints"] = Value::Array(endpoints);
         }

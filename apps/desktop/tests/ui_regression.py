@@ -101,11 +101,16 @@ def main():
         page.goto(f"file://{UI_DIR}/index.html")
         page.wait_for_timeout(400)
 
-        # 1. Home: Braun hero switch, map dots, hydrated latencies
+        # 1. Home: Braun hero switch, map dots, hydrated latencies, and no horizontal overflow on long errors
         sw_box = page.locator("#hero-power-switch").bounding_box()
         assert sw_box and sw_box["width"] >= 100, f"Hero switch too small: {sw_box}"
         assert page.locator("#map-dots circle").count() > 100, "Swiss map dots missing"
         assert "42ms" in page.locator("#home-node-list").inner_text(), "Saved latencies not hydrated on Home"
+        page.evaluate("document.getElementById('hero-sub').textContent = '连接失败 · ' + 'X'.repeat(240)")
+        page.wait_for_timeout(50)
+        map_box = page.locator(".hero-map-card").bounding_box()
+        assert map_box and map_box["x"] + map_box["width"] <= 1080, f"Map card pushed off-screen: {map_box}"
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), "Horizontal overflow detected on Home"
 
         # 2. Nodes: single-row primary toolbar (no orphan wrapping)
         page.click('.nav-tab[data-page="nodes"]')

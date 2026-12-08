@@ -51,8 +51,17 @@ if ([IO.Path]::GetFullPath($srcCli) -ine [IO.Path]::GetFullPath($dstCli)) {
 
 $quotedBinPath = "`"$(Join-Path $InstallDir 'netd.exe')`""
 if ($existing) {
-    Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName" -Name ImagePath -Value $quotedBinPath
-    Set-Service -Name $ServiceName -DisplayName "Netd Tunnel Service" -StartupType Automatic
+    $wmiSvc = Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'" -ErrorAction SilentlyContinue
+    if ($wmiSvc) {
+        Invoke-CimMethod -InputObject $wmiSvc -MethodName Change -Arguments @{
+            PathName = $quotedBinPath
+            StartMode = "Automatic"
+            DisplayName = "Netd Tunnel Service"
+        } | Out-Null
+    } else {
+        Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName" -Name ImagePath -Value $quotedBinPath
+        Set-Service -Name $ServiceName -DisplayName "Netd Tunnel Service" -StartupType Automatic
+    }
 } else {
     New-Service -Name $ServiceName -BinaryPathName $quotedBinPath -DisplayName "Netd Tunnel Service" -StartupType Automatic | Out-Null
 }
@@ -73,9 +82,17 @@ $srcSidecars = Join-Path $SourceDir "sidecars"
 if (Test-Path $srcSidecars) {
     Copy-Item -Path (Join-Path $srcSidecars "*") -Destination $dataSidecars -Recurse -Force
 }
-& takeown.exe /F $dataDir /A /R /D Y | Out-Null
-& icacls.exe $dataDir /setowner "*S-1-5-18" /T /C | Out-Null
-& icacls.exe $dataDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
+# Locale-independent owner + protected private DACL (SYSTEM + Administrators only; never relies on takeown /D Y)
+$sidSystem = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-18")
+$sidAdmins = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-544")
+$acl = New-Object System.Security.AccessControl.DirectorySecurity
+$acl.SetOwner($sidAdmins)
+$acl.SetAccessRuleProtection($true, $false)
+$inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+$prop = [System.Security.AccessControl.PropagationFlags]::None
+$acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidSystem, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $prop, [System.Security.AccessControl.AccessControlType]::Allow)))
+$acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidAdmins, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $prop, [System.Security.AccessControl.AccessControlType]::Allow)))
+Set-Acl -LiteralPath $dataDir -AclObject $acl
 $wintunPath = Join-Path $dataDir "wintun.dll"
 $configPath = Join-Path $dataDir "netd.local.toml"
 if (-not (Test-Path $wintunPath) -or -not (Test-Path $configPath)) {

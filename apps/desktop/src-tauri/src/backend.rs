@@ -1129,9 +1129,16 @@ pub fn setup_all_elevated() -> Result<String, String> {
     if stage_sidecars.join("xray.exe").is_file() {
         ps_lines.push(format!("  Copy-Item -Path '{sc_esc}\\*' -Destination 'C:\\ProgramData\\Netd\\sidecars\\' -Force"));
     }
-    ps_lines.push("  & takeown.exe /F 'C:\\ProgramData\\Netd' /A /R /D Y | Out-Null".to_owned());
-    ps_lines.push("  & icacls.exe 'C:\\ProgramData\\Netd' /setowner '*S-1-5-18' /T /C | Out-Null".to_owned());
-    ps_lines.push("  & icacls.exe 'C:\\ProgramData\\Netd' /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null".to_owned());
+    ps_lines.push("  $sidSystem = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')".to_owned());
+    ps_lines.push("  $sidAdmins = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')".to_owned());
+    ps_lines.push("  $acl = New-Object System.Security.AccessControl.DirectorySecurity".to_owned());
+    ps_lines.push("  $acl.SetOwner($sidAdmins)".to_owned());
+    ps_lines.push("  $acl.SetAccessRuleProtection($true, $false)".to_owned());
+    ps_lines.push("  $inh = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit".to_owned());
+    ps_lines.push("  $prop = [System.Security.AccessControl.PropagationFlags]::None".to_owned());
+    ps_lines.push("  $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidSystem, [System.Security.AccessControl.FileSystemRights]::FullControl, $inh, $prop, [System.Security.AccessControl.AccessControlType]::Allow)))".to_owned());
+    ps_lines.push("  $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidAdmins, [System.Security.AccessControl.FileSystemRights]::FullControl, $inh, $prop, [System.Security.AccessControl.AccessControlType]::Allow)))".to_owned());
+    ps_lines.push("  Set-Acl -LiteralPath 'C:\\ProgramData\\Netd' -AclObject $acl".to_owned());
     // Copy netd.exe into protected Program Files\Netd so LocalSystem never executes from a user-writable portable folder
     ps_lines.push("  New-Item -ItemType Directory -Path 'C:\\Program Files\\Netd' -Force | Out-Null".to_owned());
     ps_lines.push(format!("  $srcNetd = '{netd_esc}'"));
@@ -1139,8 +1146,8 @@ pub fn setup_all_elevated() -> Result<String, String> {
     ps_lines.push("  if ($srcNetd.ToLowerInvariant() -ne $dstNetd.ToLowerInvariant()) { Copy-Item -LiteralPath $srcNetd -Destination $dstNetd -Force }".to_owned());
     ps_lines.push("  $quotedBin = '\"' + $dstNetd + '\"'".to_owned());
     ps_lines.push("  if (Get-Service -Name 'NetdService' -ErrorAction SilentlyContinue) {".to_owned());
-    ps_lines.push("    Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\NetdService' -Name ImagePath -Value $quotedBin".to_owned());
-    ps_lines.push("    Set-Service -Name 'NetdService' -DisplayName 'Netd Tunnel Service' -StartupType Automatic".to_owned());
+    ps_lines.push("    $wmiSvc = Get-CimInstance -ClassName Win32_Service -Filter \"Name='NetdService'\" -ErrorAction SilentlyContinue".to_owned());
+    ps_lines.push("    if ($wmiSvc) { Invoke-CimMethod -InputObject $wmiSvc -MethodName Change -Arguments @{ PathName = $quotedBin; StartMode = 'Automatic'; DisplayName = 'Netd Tunnel Service' } | Out-Null } else { Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\NetdService' -Name ImagePath -Value $quotedBin; Set-Service -Name 'NetdService' -DisplayName 'Netd Tunnel Service' -StartupType Automatic }".to_owned());
     ps_lines.push("  } else {".to_owned());
     ps_lines.push("    New-Service -Name 'NetdService' -BinaryPathName $quotedBin -DisplayName 'Netd Tunnel Service' -StartupType Automatic | Out-Null".to_owned());
     ps_lines.push("  }".to_owned());
@@ -1952,12 +1959,31 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         }
     };
 
+    let strip_ansi = |s: &str| -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                for ch in chars.by_ref() {
+                    if ch.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    };
+
     let read_core_err = || -> String {
         fs::read(&stderr_path)
             .ok()
             .map(|b| {
                 let start = b.len().saturating_sub(400);
-                String::from_utf8_lossy(&b[start..])
+                let clean = strip_ansi(&String::from_utf8_lossy(&b[start..]));
+                clean
                     .lines()
                     .map(str::trim)
                     .filter(|l| !l.is_empty())
@@ -1973,8 +1999,10 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
     };
 
     // Both inbound ports must be ready before reporting a successful start.
+    // sing-box may fetch remote SRS rule-sets on first launch, so give it a generous window.
     let ports = [opts.sidecar_socks_port, http_port];
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let wait_secs = if generated.engine == EngineKind::SingBox { 18 } else { 4 };
+    let deadline = std::time::Instant::now() + Duration::from_secs(wait_secs);
     let mut ready = false;
     while std::time::Instant::now() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
