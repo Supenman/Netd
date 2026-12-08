@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.5.1-rc.4 (2026-12-08)
+
+- Make `NetdService` and bundled components work out-of-the-box: set `SYSTEM` ownership (`takeown /A` + `icacls /setowner`) and protected ACLs on `C:\ProgramData\Netd`, deploy bundled `wintun.dll` and sidecars during installation, update existing `NetdService` `binPath`, and verify daemon IPC readiness before reporting success in `setup_all_elevated`.
+- Remove the raw Home component-setup banner; transparently initialize `NetdService` on demand when switching to TUN mode, while keeping manual service repair in Settings → Maintenance.
+- Restore the Swiss Precision Home dashboard (108×56 Braun hardware switch, segmented takeover selector, dotted-matrix Asia-Pacific map, live speed sparkline, active quick-switch nodes, and protection switches) and unify CSS tokens, Route Groups, Rules header, Nodes filter pill, Advanced Settings collapsible, and Clash Import Preview modal across all views.
+- Fill real `v1.5.0` SHA-256 hashes in Scoop and WinGet manifests.
+
 ## v1.5.1-rc.3 (2026-12-07)
 
 - Prevent TUN encrypted CN DoH DNS loop (`https://223.5.5.5/dns-query` + explicit `223.5.5.5/32` port `53,443` direct rule) and skip `dns` outbounds in interface injection.
