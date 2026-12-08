@@ -244,21 +244,20 @@
 
       <!-- PAGE: 规则与路由组 -->
       <section class="page" id="page-rules">
-          <div class="rules-header">
-            <h1>规则</h1>
-            <div class="seg-group raised-active sm-seg" id="route-mode">
-              <button class="seg-btn" data-rmode="rule">规则</button>
-              <button class="seg-btn" data-rmode="global">全局</button>
-              <button class="seg-btn" data-rmode="direct">直连</button>
-            </div>
-          </div>
           <div class="card settings-card">
             <div class="card-head-row">
               <div>
-                <h3 class="card-heading no-mb">路由组</h3>
+                <h3 class="card-heading no-mb">路由组与分流模式</h3>
                 <div class="hw-desc">为不同用途绑定出口。应用规则仅在 Windows TUN 中生效；域名、IP 和目标端口可用于所有代理模式。</div>
               </div>
-              <button class="btn-soft sm" id="btn-add-route-group">+ 新建路由组</button>
+              <div class="rules-head-actions">
+                <div class="seg-group raised-active sm-seg" id="route-mode">
+                  <button class="seg-btn" data-rmode="rule">规则</button>
+                  <button class="seg-btn" data-rmode="global">全局</button>
+                  <button class="seg-btn" data-rmode="direct">直连</button>
+                </div>
+                <button class="btn-soft sm" id="btn-add-route-group">+ 新建路由组</button>
+              </div>
             </div>
             <div class="rg-new-form hidden" id="rg-new-form">
               <div class="import-row">
@@ -496,6 +495,7 @@
                 <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
               </button>
             </div>
+            <div class="hairline" data-windows></div>
             <div class="hw-row" data-windows>
               <div>
                 <div class="hw-label">局域网共享代理 (LAN Sharing)</div>
@@ -505,6 +505,7 @@
                 <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
               </button>
             </div>
+            <div class="hairline"></div>
             <div class="hw-row">
               <div>
                 <div class="hw-label">订阅定时自动刷新</div>
@@ -517,6 +518,7 @@
                 <button class="seg-btn" data-hours="24">24h</button>
               </div>
             </div>
+            <div class="hairline" data-windows></div>
             <div class="hw-row wrap-row" data-windows>
               <div class="flex-1">
                 <div class="hw-label">WinINet 系统代理与 UWP 兼容</div>
@@ -576,7 +578,7 @@
         <div class="stab-panel" id="stab-maint">
           <div class="card settings-card">
             <div class="card-head-row">
-              <h3 class="card-heading no-mb">运行组件与网络体检</h3>
+              <h3 class="card-heading no-mb">系统诊断与维护</h3>
               <div class="pill-group" id="env-badges"></div>
             </div>
             <div class="maintenance-group"><h4>网络诊断</h4>
@@ -586,9 +588,9 @@
               <button data-windows class="btn-danger sm" id="btn-recover">重置并恢复网络</button>
               </div>
             </div>
-            <div class="maintenance-group"><h4>代理内核</h4>
+            <div class="maintenance-group"><h4>服务与内核</h4>
               <div class="maint-actions">
-              <button data-windows class="btn-soft sm" id="btn-maint-setup">一键安装 / 修复组件</button>
+              <button data-windows class="btn-soft sm" id="btn-maint-setup">修复 / 重装系统服务</button>
               <button data-windows class="btn-soft sm" id="btn-install-singbox">安装扩展核心 (sing-box)</button>
               <button data-windows class="btn-soft sm" id="btn-toggle-sb-local">本地导入 sing-box</button>
               <button data-windows class="btn-soft sm" id="btn-update-geodata">更新 GeoIP / GeoSite</button>
@@ -708,7 +710,7 @@
               <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
             </button>
           </div>
-          <div id="ed-adv-wrap" class="hidden" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border-subtle)">
+          <div id="ed-adv-wrap" class="hidden" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--hairline)">
             <div class="field-2col hidden" id="ed-reality-wrap">
               <div class="field-row"><label>Reality Public Key</label><input type="text" id="ed-node-pbk" class="mono" placeholder="pbk" /></div>
               <div class="field-row"><label>Reality Short ID</label><input type="text" id="ed-node-sid" class="mono" placeholder="sid" /></div>

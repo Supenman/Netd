@@ -6,7 +6,7 @@
     "architecture": {
         "64bit": {
             "url": "https://github.com/Supenman/Netd/releases/download/v1.5.0/Netd-Portable-x64.zip",
-            "hash": "REPLACE_WITH_SHA256_FROM_RELEASE_SHA256SUMS"
+            "hash": "09aee1a6bfc28114b4edd6393416fc926010737fe1fef65b8bc5e77a8021382a"
         }
     },
     "bin": [

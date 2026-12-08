@@ -19,6 +19,6 @@ Installers:
   - Architecture: x64
     InstallerType: inno
     InstallerUrl: https://github.com/Supenman/Netd/releases/download/v1.5.0/Netd-Setup-1.5.0-x64.exe
-    InstallerSha256: REPLACE_WITH_SHA256_FROM_RELEASE_SHA256SUMS
+    InstallerSha256: 54745163256d5b842a7ff940450c34d1915e662c574db648ab0e2bdc19525768
 ManifestType: singleton
 ManifestVersion: 1.6.0
