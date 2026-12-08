@@ -1138,22 +1138,22 @@ pub fn setup_all_elevated() -> Result<String, String> {
     ps_lines.push("  $dstNetd = 'C:\\Program Files\\Netd\\netd.exe'".to_owned());
     ps_lines.push("  if ($srcNetd.ToLowerInvariant() -ne $dstNetd.ToLowerInvariant()) { Copy-Item -LiteralPath $srcNetd -Destination $dstNetd -Force }".to_owned());
     ps_lines.push("  $quotedBin = '\"' + $dstNetd + '\"'".to_owned());
-    ps_lines.push("  $scBin = '\\\"' + $dstNetd + '\\\"'".to_owned());
     ps_lines.push("  if (Get-Service -Name 'NetdService' -ErrorAction SilentlyContinue) {".to_owned());
-    ps_lines.push("    & sc.exe config NetdService binPath= $scBin start= auto DisplayName= 'Netd Tunnel Service' | Out-Null".to_owned());
-    ps_lines.push("    if ($LASTEXITCODE -ne 0) { throw \"sc.exe config 失败 (exit $LASTEXITCODE)\" }".to_owned());
+    ps_lines.push("    Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\NetdService' -Name ImagePath -Value $quotedBin".to_owned());
+    ps_lines.push("    Set-Service -Name 'NetdService' -DisplayName 'Netd Tunnel Service' -StartupType Automatic".to_owned());
     ps_lines.push("  } else {".to_owned());
     ps_lines.push("    New-Service -Name 'NetdService' -BinaryPathName $quotedBin -DisplayName 'Netd Tunnel Service' -StartupType Automatic | Out-Null".to_owned());
     ps_lines.push("  }".to_owned());
     ps_lines.push("  & sc.exe failure NetdService reset= 86400 actions= restart/3000/restart/5000/restart/10000 | Out-Null".to_owned());
     ps_lines.push("  & sc.exe failureflag NetdService 1 | Out-Null".to_owned());
     ps_lines.push("  Start-Service -Name 'NetdService'".to_owned());
-    ps_lines.push("  (Get-Service -Name 'NetdService').WaitForStatus('Running', [TimeSpan]::FromSeconds(15))".to_owned(),);
+    ps_lines.push("  (Get-Service -Name 'NetdService').WaitForStatus('Running', [TimeSpan]::FromSeconds(15))".to_owned());
     ps_lines.push("} catch {".to_owned());
     ps_lines.push(format!("  $_.Exception.Message | Out-File -FilePath '{err_esc}' -Encoding UTF8"));
     ps_lines.push("  exit 1".to_owned());
     ps_lines.push("}".to_owned());
-    fs::write(&ps1, ps_lines.join("\r\n")).map_err(|e| format!("生成安装脚本失败: {e}"))?;
+    let ps_script = format!("\u{feff}{}", ps_lines.join("\r\n"));
+    fs::write(&ps1, ps_script).map_err(|e| format!("生成安装脚本失败: {e}"))?;
 
     let ps1_esc = ps1.display().to_string().replace('\'', "''");
     let run_cmd = format!(

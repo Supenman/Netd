@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.5.1-rc.5 (2026-12-08)
+
+- Fix `sc.exe config` exit `1639` (`ERROR_INVALID_COMMAND_LINE`) on PowerShell 5.1 during upgrade install and service repair by replacing `sc.exe config binPath=` with native `Set-ItemProperty ImagePath` + `Set-Service`, and emit UTF-8 BOM on generated PowerShell setup scripts to prevent GBK mojibake.
+- Unify Settings → Maintenance & Diagnostics to the same Swiss Precision `.card.settings-card` + `.hw-row` + `.hairline` layout as General and Dev/Sync, and replace the misleading `配置：缺失` badge with live `NetdService` status.
+
 ## v1.5.1-rc.4 (2026-12-08)
 
 - Make `NetdService` and bundled components work out-of-the-box: set `SYSTEM` ownership (`takeown /A` + `icacls /setowner`) and protected ACLs on `C:\ProgramData\Netd`, deploy bundled `wintun.dll` and sidecars during installation, update existing `NetdService` `binPath`, and verify daemon IPC readiness before reporting success in `setup_all_elevated`.

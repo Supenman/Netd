@@ -50,10 +50,9 @@ if ([IO.Path]::GetFullPath($srcCli) -ine [IO.Path]::GetFullPath($dstCli)) {
 }
 
 $quotedBinPath = "`"$(Join-Path $InstallDir 'netd.exe')`""
-$scBinPath = "\`"$(Join-Path $InstallDir 'netd.exe')\`""
 if ($existing) {
-    & sc.exe config $ServiceName binPath= $scBinPath start= auto DisplayName= "Netd Tunnel Service" | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "sc.exe config failed with exit code $LASTEXITCODE" }
+    Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName" -Name ImagePath -Value $quotedBinPath
+    Set-Service -Name $ServiceName -DisplayName "Netd Tunnel Service" -StartupType Automatic
 } else {
     New-Service -Name $ServiceName -BinaryPathName $quotedBinPath -DisplayName "Netd Tunnel Service" -StartupType Automatic | Out-Null
 }

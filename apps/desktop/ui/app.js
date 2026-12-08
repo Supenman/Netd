@@ -732,11 +732,11 @@
     $("preset-game").classList.toggle("active", directDom.includes("domain:steamcontent.com"));
 
     $("env-badges").innerHTML = [
-      ["Wintun", state.env.wintun_ready, "缺失"],
-      ["Xray", state.env.xray_ready, "缺失"],
-      ["sing-box 扩展", !!state.env.singbox_ready, "按需安装"],
-      ["配置", state.env.config_ready, "缺失"],
-    ].filter(([k]) => !state.linux || k !== "Wintun").map(([k, ok, miss]) => `<span class="${ok ? "tag-proxy" : (miss === "按需安装" ? "tag-direct" : "chip-warn")}">${k}：${ok ? "就绪" : miss}</span>`).join("");
+      ...(!state.linux ? [["服务", !!state.diag, "运行中", "未启动", true]] : []),
+      ...(!state.linux ? [["Wintun", state.env.wintun_ready, "就绪", "待部署", false]] : []),
+      ["Xray", state.env.xray_ready, "就绪", "未找到", true],
+      ["sing-box", !!state.env.singbox_ready, "已安装", "按需安装", false],
+    ].map(([k, ok, okTxt, missTxt, warn]) => `<span class="${ok ? "tag-proxy" : (warn ? "chip-warn" : "tag-direct")}">${k}：${ok ? okTxt : missTxt}</span>`).join("");
   }
 
   function renderAll() {
