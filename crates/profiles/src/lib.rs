@@ -1,3 +1,4 @@
+pub mod clash_yaml;
 pub mod parser;
 mod probe;
 pub mod routing;
@@ -16,6 +17,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::net::TcpStream;
 
+pub use clash_yaml::{
+    ClashRuleProvider, expand_clash_rule_providers, expand_clash_rule_providers_with,
+    extract_rule_providers,
+};
 pub use probe::*;
 pub use parser::{
     ClashImportedRules, ClashProxyGroup, ClashRouteImport, NodeKind, NodeProfile, extract_clash_proxy_groups,

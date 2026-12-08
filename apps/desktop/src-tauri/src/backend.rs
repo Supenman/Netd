@@ -2835,6 +2835,12 @@ pub fn prepare_import(input: String, is_url: bool) -> Result<serde_json::Value, 
     } else {
         (input, None)
     };
+    let body = if body.contains("rule-providers:") && body.contains("RULE-SET,") {
+        let proxy = active_http_proxy();
+        netd_profiles::expand_clash_rule_providers(&body, proxy.as_deref()).0
+    } else {
+        body
+    };
     let (nodes, skipped_protocols) = parse_subscription_with_report(&body).map_err(|e| e.to_string())?;
     let prepared = PreparedImport {
         text: body,

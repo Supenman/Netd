@@ -1656,6 +1656,21 @@ fn decode_base64_utf8(input: &str) -> io::Result<String> {
 /// Lightweight parser for standard Clash / mihomo YAML `proxies:` blocks
 /// (supports both flow-style `- {name: ..., type: ss, ...}` and block-style items).
 fn parse_clash_yaml_proxies_with_report(text: &str) -> (Vec<NodeProfile>, Vec<String>) {
+    if let Some(maps) = crate::clash_yaml::extract_yaml_proxy_maps(text) {
+        let mut nodes = Vec::new();
+        let mut skipped = Vec::new();
+        for map in maps {
+            if let Some(node) = map_to_node(&map) {
+                nodes.push(node);
+            } else if let Some(t) = map.get("type") {
+                let tl = t.to_ascii_lowercase();
+                if !tl.is_empty() && !skipped.iter().any(|x| x == &tl) {
+                    skipped.push(tl);
+                }
+            }
+        }
+        return (nodes, skipped);
+    }
     let mut in_proxies = false;
     let mut nodes = Vec::new();
     let mut skipped = Vec::new();
@@ -2380,6 +2395,9 @@ pub struct ClashProxyGroup {
 /// Parses a Clash / mihomo YAML `proxy-groups:` section (supports both block-style
 /// and inline `{name: ..., type: ..., proxies: [...]}` entries).
 pub fn extract_clash_proxy_groups(text: &str) -> Vec<ClashProxyGroup> {
+    if let Some(groups) = crate::clash_yaml::extract_yaml_proxy_groups(text) {
+        return groups;
+    }
     let mut groups: Vec<ClashProxyGroup> = Vec::new();
     let mut in_section = false;
     let mut current: Option<ClashProxyGroup> = None;
