@@ -91,7 +91,8 @@ pub async fn switch_node(query: &str) -> Result<Value, String> {
     if q.is_empty() {
         return Err("node id or name cannot be empty".to_owned());
     }
-    let (path, mut store) = load_store()?;
+    let (path, previous) = load_store()?;
+    let mut store = previous.clone();
     let target = store
         .nodes
         .iter()
@@ -108,7 +109,7 @@ pub async fn switch_node(query: &str) -> Result<Value, String> {
 
     store.active_id = Some(target.id.clone());
     store
-        .save(&path)
+        .save_if_unchanged(&path, &previous)
         .map_err(|e| format!("failed to save profiles: {e}"))?;
     let apply_status = apply_store_to_daemon(&store).await?;
     Ok(json!({
@@ -125,11 +126,12 @@ pub async fn set_mode(mode: &str) -> Result<Value, String> {
     if !matches!(m.as_str(), "rule" | "global" | "direct") {
         return Err("mode must be one of: rule, global, direct".to_owned());
     }
-    let (path, mut store) = load_store()?;
+    let (path, previous) = load_store()?;
+    let mut store = previous.clone();
     store.routing.routing_mode = m.clone();
     store.routing.bypass_cn = m == "rule";
     store
-        .save(&path)
+        .save_if_unchanged(&path, &previous)
         .map_err(|e| format!("failed to save profiles: {e}"))?;
     let apply_status = apply_store_to_daemon(&store).await?;
     Ok(json!({
@@ -140,7 +142,8 @@ pub async fn set_mode(mode: &str) -> Result<Value, String> {
 
 pub async fn set_group_lock(group_id: &str, locked: bool) -> Result<Value, String> {
     let gid = group_id.trim();
-    let (path, mut store) = load_store()?;
+    let (path, previous) = load_store()?;
+    let mut store = previous.clone();
     let grp = store
         .routing
         .route_groups
@@ -151,7 +154,7 @@ pub async fn set_group_lock(group_id: &str, locked: bool) -> Result<Value, Strin
     let id = grp.id.clone();
     let name = grp.name.clone();
     store
-        .save(&path)
+        .save_if_unchanged(&path, &previous)
         .map_err(|e| format!("failed to save profiles: {e}"))?;
     let apply_status = apply_store_to_daemon(&store).await?;
     Ok(json!({
@@ -167,10 +170,11 @@ pub fn set_mcp_policy(policy: &str) -> Result<Value, String> {
     if !matches!(p.as_str(), "deny" | "allow") {
         return Err("mcp-policy must be `deny` or `allow`".to_owned());
     }
-    let (path, mut store) = load_store()?;
+    let (path, previous) = load_store()?;
+    let mut store = previous.clone();
     store.routing.mcp_write_policy = p.clone();
     store
-        .save(&path)
+        .save_if_unchanged(&path, &previous)
         .map_err(|e| format!("failed to save profiles: {e}"))?;
     Ok(json!({ "mcp_write_policy": p }))
 }

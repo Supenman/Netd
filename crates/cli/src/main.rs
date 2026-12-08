@@ -160,10 +160,11 @@ async fn main() -> ExitCode {
                 }
                 Some(relay.id.clone())
             };
+            let previous = store.clone();
             store.nodes[node_idx].dialer_proxy_id = new_relay.clone();
             let node_name = store.nodes[node_idx].name.clone();
             let node_id = store.nodes[node_idx].id.clone();
-            if let Err(e) = store.save(&path) {
+            if let Err(e) = store.save_if_unchanged(&path, &previous) {
                 return print_err(json_mode, &format!("failed to save profile store: {e}"));
             }
             return print_out(

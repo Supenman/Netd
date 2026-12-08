@@ -1,4 +1,4 @@
-name: Windows Release
+name: Netd Release
 
 on:
   push:
@@ -7,10 +7,10 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  windows:
     name: Build Installer & Portable Bundle (x86_64-pc-windows-msvc)
     runs-on: windows-latest
     steps:
@@ -183,14 +183,43 @@ jobs:
             target/release-bundle/Netd-Portable-x64.zip
             target/release-bundle/SHA256SUMS.txt
 
-      - name: Publish GitHub Release (on tag push)
-        if: startsWith(github.ref, 'refs/tags/v')
+  linux:
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/linux-ci.yml
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: netd-release-x64
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: netd-linux-x86_64
+          path: dist
+      - name: Verify release assets and generate checksums
+        working-directory: dist
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          deb_version="${version/-/~}-1"
+          deb="netd-desktop_${deb_version}_amd64.deb"
+          test "$(dpkg-deb -f "$deb" Version)" = "$deb_version"
+          test "$(dpkg-deb -f "$deb" Architecture)" = amd64
+          sha256sum "Netd-Setup-${version}-x64.exe" Netd-Portable-x64.zip "$deb" > SHA256SUMS.txt
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           prerelease: ${{ contains(github.ref_name, '-') }}
           fail_on_unmatched_files: true
           generate_release_notes: true
           files: |
-            target/release-bundle/Netd-Setup-*.exe
-            target/release-bundle/Netd-Portable-x64.zip
-            target/release-bundle/SHA256SUMS.txt
+            dist/Netd-Setup-*.exe
+            dist/Netd-Portable-x64.zip
+            dist/*.deb
+            dist/SHA256SUMS.txt

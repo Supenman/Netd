@@ -133,7 +133,7 @@ pub async fn switch_node_now(id: String, mut routing: RoutingPreferences) -> Res
                 return Err(error);
             }
         }
-        if let Err(error) = next.save(&path) {
+        if let Err(error) = next.save_if_unchanged(&path, &previous) {
             if running {
                 if let Err(restore) = start_local_core_for_store(&previous) {
                     return Err(format!("{error}；恢复原代理失败：{restore}"));

@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -27,6 +28,13 @@ jobs:
         run: cargo test --locked -p netd-profiles -p netd-protocol
       - name: Check frontend JavaScript
         run: node --check apps/desktop/ui/app.js
+      - name: Install Playwright and Chromium
+        run: |
+          python3 -m venv "$RUNNER_TEMP/netd-ui"
+          "$RUNNER_TEMP/netd-ui/bin/pip" install playwright==1.62.0
+          "$RUNNER_TEMP/netd-ui/bin/python" -m playwright install --with-deps chromium
+      - name: Run desktop UI regression
+        run: '"$RUNNER_TEMP/netd-ui/bin/python" apps/desktop/tests/ui_regression.py'
       - name: Test Linux desktop
         run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
       - name: Build Linux desktop
@@ -41,4 +49,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: netd-linux-x86_64
+          if-no-files-found: error
           path: target/linux-packages/*.deb

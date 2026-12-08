@@ -815,8 +815,11 @@
     const activeCnt = state.conns.filter((c) => c.active).length;
     const closedCnt = state.conns.length - activeCnt;
     const total = state.diag ? (state.diag.rx_bytes + state.diag.tx_bytes) : 0;
+    $("stat-active-label").textContent = historyOnly
+      ? tr("act.stat_recorded", "访问记录") : tr("act.stat_active", "活跃会话");
     $("stat-active").textContent = historyOnly ? state.conns.length : activeCnt;
-    $("stat-ratio").textContent = historyOnly ? `${state.conns.length} / 0` : `${activeCnt} / ${closedCnt}`;
+    $("stat-ratio-card").classList.toggle("hidden", historyOnly);
+    $("stat-ratio").textContent = `${activeCnt} / ${closedCnt}`;
     $("stat-total").textContent = fmtBytes(total);
     $("dot-only-active").classList.toggle("on", state.onlyActiveConns);
 

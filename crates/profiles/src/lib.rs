@@ -19,7 +19,7 @@ use tokio::net::TcpStream;
 
 pub use clash_yaml::{
     ClashRuleProvider, expand_clash_rule_providers, expand_clash_rule_providers_with,
-    extract_rule_providers,
+    expand_clash_rule_providers_for_refresh, extract_rule_providers,
 };
 pub use probe::*;
 pub use parser::{
@@ -620,6 +620,42 @@ impl ProfileStore {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error),
         }
+    }
+
+    /// Read and update the latest store while holding the same lock across processes.
+    pub fn edit<T>(
+        path: &Path,
+        edit: impl FnOnce(&mut Self) -> io::Result<T>,
+    ) -> io::Result<(Self, T)> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("lock"))?;
+        lock.lock()?;
+        let mut store = Self::load(path)?;
+        let result = edit(&mut store)?;
+        store.save(path)?;
+        Ok((store, result))
+    }
+
+    /// Commit a change prepared outside the lock only if its base is still current.
+    pub fn save_if_unchanged(&self, path: &Path, previous: &Self) -> io::Result<()> {
+        Self::edit(path, |current| {
+            if serde_json::to_value(&*current)? != serde_json::to_value(previous)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "配置已被其他操作更新，请重试",
+                ));
+            }
+            *current = self.clone();
+            Ok(())
+        })?;
+        Ok(())
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
@@ -1300,13 +1336,27 @@ pub fn render_node_configs_with_nodes(
         });
     }
 
+    let requires_policy_engine = opts.route_mode != RouteMode::Global
+        || opts.block_ads
+        || !opts.block_domains.is_empty()
+        || !opts.block_ips.is_empty()
+        || !opts.direct_domains.is_empty()
+        || !opts.direct_ips.is_empty()
+        || !opts.proxy_domains.is_empty()
+        || !opts.proxy_ips.is_empty()
+        || opts.route_groups.iter().any(|group| {
+            group.applies_in(opts.route_mode) && group.has_rules(opts.enable_app_routes)
+        })
+        || (opts.dns_proxy_port.is_some_and(|port| port != 0)
+            && !matches!(dns_upstream, DnsUpstream::Plain(_)));
+
     match &node.kind {
         NodeKind::Socks5 {
             username,
             password,
             tls: false,
             ..
-        } if node.dialer_proxy_id.is_none() && !opts.serve_local_proxy && !has_extended_rules => {
+        } if node.dialer_proxy_id.is_none() && !opts.serve_local_proxy && !requires_policy_engine => {
             let upstream = format_host_port(&node.host, node.port);
             let mut toml = format!(
                 "upstream = \"{}\"\ndns_server = \"{}\"\nstrict_dns = {}\nexit_lock = {}\nauto_bypass_lan = {}\n",
@@ -2566,6 +2616,30 @@ mod tests {
     }
 
     #[test]
+    fn profile_edit_preserves_concurrent_changes_and_rejects_stale_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        let previous = ProfileStore::load(&path).unwrap();
+        let mut stale = previous.clone();
+        stale.routing.routing_mode = "direct".to_owned();
+
+        ProfileStore::edit(&path, |store| {
+            store.import_text("socks5://198.51.100.1:1080#New")?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(
+            stale.save_if_unchanged(&path, &previous).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let (latest, ()) = ProfileStore::edit(&path, |store| {
+            store.routing.routing_mode = "direct".to_owned();
+            Ok(())
+        }).unwrap();
+        assert_eq!(latest.nodes.len(), 1);
+        assert_eq!(latest.routing.routing_mode, "direct");
+    }
+
+    #[test]
     fn profile_store_persists_and_deduplicates_nodes() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("profiles.json");
@@ -3042,6 +3116,24 @@ Surge-SS = ss, jp.surge.example, 8388, encrypt-method=chacha20-ietf-poly1305, pa
         assert_eq!(drules[0]["outboundTag"], expected_tag);
         assert_eq!(drules[1]["outboundTag"], "block");
         assert_eq!(drules[2]["outboundTag"], "direct");
+    }
+
+    #[test]
+    fn tun_socks5_uses_xray_when_domain_policy_is_required() {
+        let node = parse_node_uri("socks5://192.0.2.2:1080#Primary").unwrap();
+        let opts = RenderOptions::default();
+        assert_eq!(render_node_configs(&node, &opts).unwrap().engine, EngineKind::DirectSocks5);
+
+        let opts = RenderOptions {
+            block_domains: vec!["domain:blocked.example".to_owned()],
+            ..opts
+        };
+        let rendered = render_node_configs(&node, &opts).unwrap();
+        assert_eq!(rendered.engine, EngineKind::Xray);
+        let config: serde_json::Value = serde_json::from_str(&rendered.xray_json.unwrap()).unwrap();
+        assert!(config["routing"]["rules"].as_array().unwrap().iter().any(|rule| {
+            rule["outboundTag"] == "block" && rule["domain"] == json!(["domain:blocked.example"])
+        }));
     }
 
     #[test]

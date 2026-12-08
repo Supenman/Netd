@@ -147,9 +147,10 @@ impl Control {
         let protected_dir = self
             .config
             .parent()
-            .ok_or_else(|| io::Error::other("Netd config has no parent directory"))?;
+            .ok_or_else(|| io::Error::other("Netd config has no parent directory"))?
+            .to_path_buf();
         if let Some(sidecar) = parsed.sidecar.as_ref() {
-            sidecar.validate_for_ipc(protected_dir)?;
+            sidecar.validate_for_ipc(&protected_dir)?;
         }
         if let Some(xray) = xray_json {
             if xray.len() > 256 * 1024 {
@@ -161,22 +162,61 @@ impl Control {
             let val: serde_json::Value = serde_json::from_str(xray).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid Xray JSON configuration")
             })?;
-            validate_sidecar_json_for_ipc(&val, protected_dir)?;
-            let sidecar_dir = protected_dir.join("sidecars");
-            std::fs::create_dir_all(&sidecar_dir)?;
-            let xray_path = sidecar_dir.join("xray.local.json");
-            let xray_tmp = xray_path.with_extension("json.tmp");
-            std::fs::write(&xray_tmp, xray)?;
-            std::fs::rename(&xray_tmp, &xray_path)?;
+            validate_sidecar_json_for_ipc(&val, &protected_dir)?;
         }
 
-        let tmp = self.config.with_extension("toml.tmp");
-        std::fs::write(&tmp, netd_toml)?;
-        std::fs::rename(&tmp, &self.config)?;
+        let xray_path = protected_dir.join("sidecars").join("xray.local.json");
+        let previous_toml = read_optional(&self.config)?;
+        let previous_xray = if xray_json.is_some() {
+            read_optional(&xray_path)?
+        } else {
+            None
+        };
+        let mut replaced_xray = false;
+        let mut replaced_toml = false;
+        let mut restarting = false;
+        let apply = async {
+            if let Some(xray) = xray_json {
+                std::fs::create_dir_all(protected_dir.join("sidecars"))?;
+                replace_config(&xray_path, xray.as_bytes())?;
+                replaced_xray = true;
+            }
+            replace_config(&self.config, netd_toml.as_bytes())?;
+            replaced_toml = true;
+            if restart_if_active && self.journal.phase() == Phase::Active {
+                restarting = true;
+                self.recover().await?;
+                self.start().await?;
+            }
+            Ok::<(), io::Error>(())
+        }
+        .await;
 
-        if restart_if_active && self.journal.phase() == Phase::Active {
-            self.recover().await?;
-            self.start().await?;
+        if let Err(error) = apply {
+            let mut failures = Vec::new();
+            if replaced_xray {
+                if let Err(restore) = restore_config(&xray_path, previous_xray.as_deref()) {
+                    failures.push(format!("sidecar config: {restore}"));
+                }
+            }
+            if replaced_toml {
+                if let Err(restore) = restore_config(&self.config, previous_toml.as_deref()) {
+                    failures.push(format!("service config: {restore}"));
+                }
+            }
+            if restarting && failures.is_empty() {
+                if let Err(restore) = self.start().await {
+                    failures.push(format!("previous TUN session: {restore}"));
+                }
+            }
+            return if failures.is_empty() {
+                Err(error)
+            } else {
+                Err(io::Error::other(format!(
+                    "{error}; rollback failed: {}",
+                    failures.join("; ")
+                )))
+            };
         }
         Ok(())
     }
@@ -241,7 +281,12 @@ impl Control {
                 return Err(error);
             }
         };
-        self.journal.begin()?;
+        if let Err(error) = self.journal.begin() {
+            if let Some(driver) = self.driver.take() {
+                driver.stop();
+            }
+            return Err(error);
+        }
         if let Err(error) = self.prepare(&config, bypass).await {
             if let Err(recovery) = self.recover().await {
                 log::warn!("automatic recovery after start failure: {recovery}");
@@ -438,6 +483,30 @@ impl Control {
             )));
         }
         Ok(())
+    }
+}
+
+fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn replace_config(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension("apply.tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(tmp, path)
+}
+
+fn restore_config(path: &Path, previous: Option<&[u8]>) -> io::Result<()> {
+    if let Some(bytes) = previous {
+        return replace_config(path, bytes);
+    }
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
     }
 }
 

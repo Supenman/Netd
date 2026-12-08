@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Automated Playwright UI & visual layout regression suite for Netd Desktop UI."""
 
+import os
 import pathlib
 import re
-import sys
+import threading
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from playwright.sync_api import sync_playwright
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -68,6 +71,9 @@ MOCK_INIT_JS = r"""
             sidecar_restarts: 0, last_error: null
           };
         }
+        if (cmd === "get_connections" && window.mockAccessLog) return [
+          { id: 3, active: false, from_access_log: true, protocol: "tcp", destination: "192.0.2.10:443", tx_bytes: 0, rx_bytes: 0 }
+        ];
         if (cmd === "get_connections") return [
           { id: 1, active: true, protocol: "tcp", host: "api.openai.com", destination: "104.18.7.192:443", process_name: "chrome.exe", route: "fakeip", rule: "AI 服务", outbound: "grp-ai", tx_bytes: 184200, rx_bytes: 2941200 },
           { id: 2, active: true, protocol: "udp", host: "rr2---sn-oguesnzz.googlevideo.com", destination: "142.250.196.78:443", process_name: "msedge.exe", route: "fakeip", rule: "流媒体", outbound: "grp-media", tx_bytes: 512000, rx_bytes: 48200000 }
@@ -100,14 +106,24 @@ def assert_no_undefined_css_vars():
 
 def main():
     assert_no_undefined_css_vars()
+    handler = partial(SimpleHTTPRequestHandler, directory=UI_DIR)
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            run_browser(f"http://127.0.0.1:{server.server_port}/index.html")
+        finally:
+            server.shutdown()
+
+
+def run_browser(url):
     with sync_playwright() as p:
-        browser = p.chromium.launch(executable_path="/usr/bin/google-chrome", headless=True)
+        browser = p.chromium.launch(executable_path=os.environ.get("NETD_TEST_CHROMIUM"), headless=True)
         page = browser.new_page(viewport={"width": 1080, "height": 720})
         errors = []
         page.on("pageerror", lambda err: errors.append(f"PAGEERROR: {err}"))
         page.on("console", lambda msg: errors.append(f"CONSOLE_ERR: {msg.text}") if msg.type == "error" else None)
         page.add_init_script(MOCK_INIT_JS)
-        page.goto(f"file://{UI_DIR}/index.html")
+        page.goto(url)
         page.wait_for_timeout(450)
 
         # 1. Home: Braun hero switch, hero node pill, map telemetry bar, dual-trace sparkline, hydrated latencies, no overflow
@@ -165,6 +181,18 @@ def main():
         page.wait_for_timeout(200)
         assert not page.locator("#traffic-history-card").is_visible(), "7-day traffic history should hide on Logs tab"
         assert page.locator("#activity-list .log-lvl").count() >= 2, "Log level badges missing"
+
+        page.evaluate("window.mockAccessLog = true")
+        page.click("#tab-conns")
+        page.wait_for_function("document.getElementById('stat-active-label').textContent === '访问记录'")
+        assert page.locator("#stat-active").inner_text() == "1"
+        assert not page.locator("#stat-ratio-card").is_visible()
+        page.evaluate("window.mockAccessLog = false")
+        page.click("#tab-logs")
+        page.click("#tab-conns")
+        page.wait_for_function("document.getElementById('stat-active-label').textContent === '活跃会话'")
+        assert page.locator("#stat-active").inner_text() == "2"
+        assert page.locator("#stat-ratio-card").is_visible()
 
         # 5. Settings: styled DNS input, Dev command preview, Maintenance live service & version badge, Dark mode & EN/ZH i18n
         page.click('.nav-tab[data-page="settings"]')

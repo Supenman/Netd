@@ -261,10 +261,15 @@ pub fn expand_clash_rule_providers_with<F>(text: &str, mut fetch: F) -> (String,
 where
     F: FnMut(&str) -> io::Result<String>,
 {
+    let (body, count, _) = expand_rule_providers(text, &mut fetch);
+    (body, count)
+}
+
+fn expand_rule_providers<F>(text: &str, mut fetch: F) -> (String, usize, bool)
+where
+    F: FnMut(&str) -> io::Result<String>,
+{
     let providers = extract_rule_providers(text);
-    if providers.is_empty() {
-        return (text.to_owned(), 0);
-    }
     let provider_map: HashMap<String, ClashRuleProvider> = providers
         .into_iter()
         .map(|p| (p.name.to_ascii_lowercase(), p))
@@ -272,6 +277,7 @@ where
 
     let mut cache: HashMap<String, Vec<String>> = HashMap::new();
     let mut expanded_count = 0usize;
+    let mut complete = true;
     let mut out_lines = Vec::new();
     let mut in_rules = false;
 
@@ -298,15 +304,19 @@ where
                         });
                         if !entries.is_empty() {
                             let prefix = &raw_line[..indent];
+                            let before = expanded_count;
                             for e in entries.iter() {
                                 if let Some(rule) = convert_provider_entry(e, &provider.behavior, target) {
                                     out_lines.push(format!("{prefix}- {rule}"));
                                     expanded_count += 1;
                                 }
                             }
-                            continue;
+                            if expanded_count > before {
+                                continue;
+                            }
                         }
                     }
+                    complete = false;
                 }
             }
         }
@@ -314,9 +324,9 @@ where
     }
 
     if expanded_count == 0 {
-        return (text.to_owned(), 0);
+        return (text.to_owned(), 0, complete);
     }
-    (out_lines.join("\n"), expanded_count)
+    (out_lines.join("\n"), expanded_count, complete)
 }
 
 fn fetch_rule_provider_url(url: &str, proxy: Option<&str>) -> io::Result<String> {
@@ -354,6 +364,13 @@ fn fetch_rule_provider_url(url: &str, proxy: Option<&str>) -> io::Result<String>
         )));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Expand providers for a stored subscription only when all referenced providers returned rules.
+pub fn expand_clash_rule_providers_for_refresh(text: &str, proxy: Option<&str>) -> Option<String> {
+    let (expanded, _, complete) =
+        expand_rule_providers(text, |url| fetch_rule_provider_url(url, proxy));
+    complete.then_some(expanded)
 }
 
 /// Fetches and expands remote Clash `rule-providers` over HTTP(S) using `curl`.
@@ -402,6 +419,34 @@ proxy-groups:
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].name, "AI");
         assert_eq!(groups[0].proxies, vec!["Anchor-VLESS"]);
+    }
+
+    #[test]
+    fn rule_provider_failure_marks_partial_expansion_incomplete() {
+        let yaml = r#"
+rule-providers:
+  online:
+    type: http
+    behavior: domain
+    url: https://example.test/online.yaml
+  offline:
+    type: http
+    behavior: domain
+    url: https://example.test/offline.yaml
+rules:
+  - RULE-SET,online,Proxy
+  - RULE-SET,offline,Proxy
+"#;
+        let (body, count, complete) = expand_rule_providers(yaml, |url| {
+            if url.ends_with("online.yaml") {
+                Ok("payload:\n  - example.test\n".to_owned())
+            } else {
+                Err(io::Error::other("offline"))
+            }
+        });
+        assert_eq!(count, 1);
+        assert!(body.contains("RULE-SET,offline,Proxy"));
+        assert!(!complete);
     }
 
     #[test]

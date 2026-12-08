@@ -1,12 +1,12 @@
 {
-    "version": "1.6.0",
+    "version": "1.6.1",
     "description": "MIT-licensed Windows 11 x64 TUN proxy daemon, CLI/MCP server, and Tauri v2 desktop suite",
     "homepage": "https://github.com/Supenman/Netd",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/Supenman/Netd/releases/download/v1.6.0/Netd-Portable-x64.zip",
-            "hash": "5c73e9cef4b1f8dbf7fef35748036f2536d437ce2a9008a9882b611dd0b74ec1"
+            "url": "https://github.com/Supenman/Netd/releases/download/v1.6.1/Netd-Portable-x64.zip",
+            "hash": "b543b568d892f14a5514bee9d32df8145ea6ee9c92b3ad5f4ac9ce2e9490444d"
         }
     },
     "bin": [

@@ -85,7 +85,7 @@ pub fn spawn_background_subscription_updater() {
     std::thread::spawn(|| loop {
         std::thread::sleep(Duration::from_secs(900));
         let Ok(path) = default_store_path() else { continue; };
-        let Ok(mut store) = ProfileStore::load(&path) else { continue; };
+        let Ok(store) = ProfileStore::load(&path) else { continue; };
         let hours = store.routing.sub_auto_update_hours;
         if hours == 0 || store.subscriptions.is_empty() {
             continue;
@@ -94,36 +94,13 @@ pub fn spawn_background_subscription_updater() {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let interval = u64::from(hours) * 3600;
-        let due: Vec<(String, String, String, bool)> = store
-            .subscriptions
-            .iter()
-            .filter(|s| now.saturating_sub(s.last_updated_secs) >= interval)
-            .map(|s| (s.id.clone(), s.name.clone(), s.url.clone(), s.import_route_groups))
-            .collect();
-        if due.is_empty() {
-            continue;
-        }
-        let mut changed = false;
         let proxy = active_http_proxy();
-        for (sub_id, name, url, import_route_groups) in due {
-            if let Ok(fetched) = fetch_subscription_with_meta_proxy(&url, proxy.as_deref()) {
-                if apply_subscription_body(
-                    &mut store,
-                    &sub_id,
-                    &name,
-                    &url,
-                    &fetched.body,
-                    fetched.traffic,
-                    import_route_groups,
-                )
-                .is_ok()
-                {
-                    changed = true;
-                }
+        for sub in store.subscriptions.into_iter()
+            .filter(|sub| now.saturating_sub(sub.last_updated_secs) >= interval)
+        {
+            if let Ok(update) = prepare_subscription_refresh(sub, proxy.as_deref()) {
+                let _ = ProfileStore::edit(&path, |store| apply_subscription_refresh(store, update));
             }
-        }
-        if changed {
-            let _ = store.save(&path);
         }
     });
 }
@@ -187,27 +164,16 @@ pub fn spawn_background_auto_failover() {
                 .any(|g| g.enabled && matches!(g.action, GroupAction::AutoFastest));
 
             if active_ms.is_some() && !has_auto_group {
-                if let Some(ms) = active_ms {
-                    if let Ok(mut fresh) = ProfileStore::load(&path) {
-                        fresh.routing.node_latencies.insert(active_id, ms);
-                        let _ = fresh.save(&path);
-                    }
-                }
                 continue;
             }
 
             let results = rt.block_on(ping_all(store.nodes.clone()));
-            let Ok(mut fresh) = ProfileStore::load(&path) else {
+            let Ok(fresh) = ProfileStore::load(&path) else {
                 continue;
             };
-            for r in &results {
-                if let Some(ms) = r.latency_ms {
-                    fresh.routing.node_latencies.insert(r.id.clone(), ms);
-                } else {
-                    fresh.routing.node_latencies.remove(&r.id);
-                }
+            if fresh.active_id.as_deref() != Some(active_id.as_str()) || !fresh.routing.auto_failover {
+                continue;
             }
-            let _ = fresh.save(&path);
 
             if active_ms.is_none() {
                 if let Some(best) = results
@@ -503,28 +469,19 @@ pub fn load_profiles() -> Result<ProfileStore, String> {
 pub fn save_routing_prefs(prefs: RoutingPreferences) -> Result<ProfileStore, String> {
     validate_route_groups(&prefs.route_groups).map_err(|e| e.to_string())?;
     let path = default_store_path().map_err(|e| format!("解析配置路径失败: {e}"))?;
-    let mut store = ProfileStore::load(&path).map_err(|e| format!("加载配置失败: {e}"))?;
-    store.routing = prefs;
-    store.save(&path).map_err(|e| format!("保存配置失败: {e}"))?;
+    let (store, ()) = ProfileStore::edit(&path, |store| {
+        store.routing = prefs;
+        Ok(())
+    }).map_err(|e| e.to_string())?;
     Ok(store)
 }
 
 #[cfg(windows)]
-pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<ProfileStore, String> {
-    validate_route_groups(&routing.route_groups).map_err(|e| e.to_string())?;
-    let path = default_store_path().map_err(|e| format!("解析配置路径失败: {e}"))?;
-    let previous = ProfileStore::load(&path).map_err(|e| format!("加载配置失败: {e}"))?;
-    let node = previous
-        .nodes
-        .iter()
-        .find(|n| n.id == id)
-        .cloned()
-        .ok_or_else(|| "未找到目标节点".to_owned())?;
-    let mut store = previous.clone();
-    store.active_id = Some(id);
-    store.routing = routing.clone();
+static WINDOWS_PROXY_OPERATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    let opts = RenderOptions {
+#[cfg(windows)]
+fn tun_render_options(routing: RoutingPreferences) -> RenderOptions {
+    RenderOptions {
         dns_server: routing.dns_server.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "1.1.1.1".to_owned()),
         strict_dns: routing.strict_dns,
         exit_lock: routing.exit_lock,
@@ -552,7 +509,26 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
         dns_proxy_port: Some(10553),
         singbox_ruleset_dir: Some(r"C:\ProgramData\Netd\sidecars".to_owned()),
         ..RenderOptions::default()
-    };
+    }
+}
+
+#[cfg(windows)]
+pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<ProfileStore, String> {
+    let _guard = WINDOWS_PROXY_OPERATION.lock().await;
+    validate_route_groups(&routing.route_groups).map_err(|e| e.to_string())?;
+    let path = default_store_path().map_err(|e| format!("解析配置路径失败: {e}"))?;
+    let previous = ProfileStore::load(&path).map_err(|e| format!("加载配置失败: {e}"))?;
+    let node = previous
+        .nodes
+        .iter()
+        .find(|n| n.id == id)
+        .cloned()
+        .ok_or_else(|| "未找到目标节点".to_owned())?;
+    let mut store = previous.clone();
+    store.active_id = Some(id);
+    store.routing = routing.clone();
+
+    let opts = tun_render_options(routing);
     let rendered = render_node_configs_with_nodes(&node, &store.nodes, &opts)
         .map_err(|e| format!("渲染节点配置失败: {e}"))?;
     let tun_active = fetch_diagnostics()
@@ -587,7 +563,7 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
         .map_err(|e| e.to_string())??;
     }
 
-    if let Err(error) = store.save(&path) {
+    if let Err(error) = store.save_if_unchanged(&path, &previous) {
         if local_was_running {
             let prev_for_core = previous.clone();
             let restore_res = tokio::task::spawn_blocking(move || start_local_core_for_store(&prev_for_core))
@@ -619,7 +595,8 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
             if !tun_active || is_local_core_running() {
                 Ok(store)
             } else {
-                let _ = previous.save(&path);
+                previous.save_if_unchanged(&path, &store)
+                    .map_err(|restore| format!("恢复配置失败: {restore}"))?;
                 Err(message)
             }
         }
@@ -627,7 +604,8 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
             if !tun_active || is_local_core_running() {
                 Ok(store)
             } else {
-                let _ = previous.save(&path);
+                previous.save_if_unchanged(&path, &store)
+                    .map_err(|restore| format!("恢复配置失败: {restore}"))?;
                 Err("热切换返回异常响应".to_owned())
             }
         }
@@ -635,7 +613,8 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
             if !tun_active || is_local_core_running() {
                 Ok(store)
             } else {
-                let _ = previous.save(&path);
+                previous.save_if_unchanged(&path, &store)
+                    .map_err(|restore| format!("恢复配置失败: {restore}"))?;
                 Err(e)
             }
         }
@@ -690,9 +669,10 @@ pub async fn maybe_auto_connect_on_startup() {
 
 pub fn import_text(text: String) -> Result<ProfileStore, String> {
     let path = default_store_path().map_err(|e| format!("解析路径失败: {e}"))?;
-    let mut store = ProfileStore::load(&path).map_err(|e| format!("加载配置失败: {e}"))?;
-    store.import_text(&text).map_err(|e| format!("解析节点失败: {e}"))?;
-    store.save(&path).map_err(|e| format!("保存配置失败: {e}"))?;
+    let (store, ()) = ProfileStore::edit(&path, |store| {
+        store.import_text(&text)?;
+        Ok(())
+    }).map_err(|e| e.to_string())?;
     Ok(store)
 }
 
@@ -701,60 +681,52 @@ pub fn import_url(url: String) -> Result<ProfileStore, String> {
     let fetched = fetch_subscription_with_meta_proxy(&url, proxy.as_deref())
         .map_err(|e| format!("拉取订阅失败: {e}"))?;
     let path = default_store_path().map_err(|e| format!("解析路径失败: {e}"))?;
-    let mut store = ProfileStore::load(&path).map_err(|e| format!("加载配置失败: {e}"))?;
-    let sub = store
-        .upsert_subscription_meta("", &url, fetched.traffic)
-        .map_err(|e| format!("保存订阅信息失败: {e}"))?;
-    store
-        .import_text_with_source(&fetched.body, Some(&sub.id))
-        .map_err(|e| format!("解析订阅内容失败: {e}"))?;
-    store.save(&path).map_err(|e| format!("保存配置失败: {e}"))?;
+    let (store, ()) = ProfileStore::edit(&path, |store| {
+        let sub = store
+            .upsert_subscription_meta("", &url, fetched.traffic)
+            ?;
+        store
+            .import_text_with_source(&fetched.body, Some(&sub.id))
+            ?;
+        Ok(())
+    }).map_err(|e| e.to_string())?;
     Ok(store)
 }
 
 pub fn refresh_all_subscriptions() -> Result<ProfileStore, String> {
     let path = default_store_path().map_err(|e| format!("解析路径失败: {e}"))?;
-    let mut store = ProfileStore::load(&path).map_err(|e| format!("加载配置失败: {e}"))?;
-    let subs: Vec<(String, String, String, bool)> = store
-        .subscriptions
-        .iter()
-        .map(|s| (s.id.clone(), s.name.clone(), s.url.clone(), s.import_route_groups))
-        .collect();
-    if subs.is_empty() {
+    let store = ProfileStore::load(&path).map_err(|e| e.to_string())?;
+    if store.subscriptions.is_empty() {
         return Err("尚未保存任何订阅链接".to_owned());
     }
     let proxy = active_http_proxy();
-    for (sub_id, name, url, import_route_groups) in subs {
-        let fetched = fetch_subscription_with_meta_proxy(&url, proxy.as_deref())
-            .map_err(|e| format!("拉取 {name} 失败: {e}"))?;
-        apply_subscription_body(
-            &mut store,
-            &sub_id,
-            &name,
-            &url,
-            &fetched.body,
-            fetched.traffic,
-            import_route_groups,
-        )
-        .map_err(|e| format!("更新 {name} 失败: {e}"))?;
-    }
-    store.save(&path).map_err(|e| format!("保存配置失败: {e}"))?;
-    Ok(store)
+    let updates = store.subscriptions.into_iter()
+        .map(|sub| prepare_subscription_refresh(sub, proxy.as_deref()))
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())?;
+    ProfileStore::edit(&path, |store| {
+        for update in updates {
+            apply_subscription_refresh(store, update)?;
+        }
+        Ok(())
+    }).map(|(store, ())| store).map_err(|e| e.to_string())
 }
 
 pub fn remove_node(id: String) -> Result<ProfileStore, String> {
     let path = default_store_path().map_err(|e| format!("解析路径失败: {e}"))?;
-    let mut store = ProfileStore::load(&path).map_err(|e| format!("加载配置失败: {e}"))?;
-    store.remove_node(&id);
-    store.save(&path).map_err(|e| format!("保存配置失败: {e}"))?;
+    let (store, ()) = ProfileStore::edit(&path, |store| {
+        store.remove_node(&id);
+        Ok(())
+    }).map_err(|e| e.to_string())?;
     Ok(store)
 }
 
 pub fn remove_subscription(id: String) -> Result<ProfileStore, String> {
     let path = default_store_path().map_err(|e| format!("解析路径失败: {e}"))?;
-    let mut store = ProfileStore::load(&path).map_err(|e| format!("加载配置失败: {e}"))?;
-    store.subscriptions.retain(|s| s.id != id);
-    store.save(&path).map_err(|e| format!("保存配置失败: {e}"))?;
+    let (store, ()) = ProfileStore::edit(&path, |store| {
+        store.subscriptions.retain(|s| s.id != id);
+        Ok(())
+    }).map_err(|e| e.to_string())?;
     Ok(store)
 }
 
@@ -931,18 +903,22 @@ pub async fn ping_all(nodes: Vec<NodeProfile>) -> Vec<PingResult> {
     results.sort_by_key(|r| r.latency_ms.unwrap_or(u64::MAX));
 
     if let Ok(path) = default_store_path() {
-        if let Ok(mut store) = ProfileStore::load(&path) {
+        let _ = ProfileStore::edit(&path, |store| {
             for r in &results {
-                if let Some(ms) = r.latency_ms {
-                    store.routing.node_latencies.insert(r.id.clone(), ms);
-                } else {
-                    store.routing.node_latencies.remove(&r.id);
-                }
+                set_node_latency(store, &r.id, r.latency_ms);
             }
-            let _ = store.save(&path);
-        }
+            Ok(())
+        });
     }
     results
+}
+
+fn set_node_latency(store: &mut ProfileStore, id: &str, latency: Option<u64>) {
+    if let Some(ms) = latency.filter(|_| store.nodes.iter().any(|node| node.id == id)) {
+        store.routing.node_latencies.insert(id.to_owned(), ms);
+    } else {
+        store.routing.node_latencies.remove(id);
+    }
 }
 
 pub async fn ping_one(id: Option<String>, host: String, port: u16) -> Option<u64> {
@@ -961,14 +937,10 @@ pub async fn ping_one(id: Option<String>, host: String, port: u16) -> Option<u64
                     .ok()
                     .flatten();
                     if let Ok(path) = default_store_path() {
-                        if let Ok(mut s) = ProfileStore::load(&path) {
-                            if let Some(v) = ms {
-                                s.routing.node_latencies.insert(node_id.clone(), v);
-                            } else {
-                                s.routing.node_latencies.remove(node_id);
-                            }
-                            let _ = s.save(&path);
-                        }
+                        let _ = ProfileStore::edit(&path, |store| {
+                            set_node_latency(store, node_id, ms);
+                            Ok(())
+                        });
                     }
                     return ms;
                 }
@@ -978,14 +950,10 @@ pub async fn ping_one(id: Option<String>, host: String, port: u16) -> Option<u64
     let ms = tcp_ping_ms(&host, port, Duration::from_secs(3)).await.ok();
     if let Some(ref node_id) = id {
         if let Ok(path) = default_store_path() {
-            if let Ok(mut s) = ProfileStore::load(&path) {
-                if let Some(v) = ms {
-                    s.routing.node_latencies.insert(node_id.clone(), v);
-                } else {
-                    s.routing.node_latencies.remove(node_id);
-                }
-                let _ = s.save(&path);
-            }
+            let _ = ProfileStore::edit(&path, |store| {
+                set_node_latency(store, node_id, ms);
+                Ok(())
+            });
         }
     }
     ms
@@ -2336,22 +2304,106 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
 
 #[cfg(windows)]
 pub async fn apply_takeover_mode(mode: &str) -> Result<String, String> {
-    let store = load_profiles().unwrap_or_default();
-    let prev_mode = store.routing.takeover_mode.clone();
-    match mode {
-        "off" => {
-            stop_local_core();
-            if let Ok(d) = fetch_diagnostics().await {
-                if d.phase == Phase::Active {
-                    netd_stop().await?;
-                }
+    let _guard = WINDOWS_PROXY_OPERATION.lock().await;
+    if mode == "off" {
+        stop_local_core();
+        if let Ok(d) = fetch_diagnostics().await {
+            if d.phase == Phase::Active {
+                netd_stop().await?;
             }
-            tokio::task::spawn_blocking(sysproxy_disable)
-                .await
-                .map_err(|e| e.to_string())??;
-            // Preserve store.routing.takeover_mode ("sysproxy" or "tun") so the UI pill and power button stay aligned.
-            Ok("已断开接管，系统网络已还原".to_owned())
         }
+        tokio::task::spawn_blocking(sysproxy_disable)
+            .await
+            .map_err(|e| e.to_string())??;
+        // Preserve store.routing.takeover_mode ("sysproxy" or "tun") so the UI pill and power button stay aligned.
+        return Ok("已断开接管，系统网络已还原".to_owned());
+    }
+    let store = load_profiles()?;
+    let tun_config = if mode == "tun" {
+        if let Some(id) = store.active_id.as_deref() {
+            let node = store.nodes.iter().find(|node| node.id == id)
+                .ok_or_else(|| "未找到当前节点".to_owned())?;
+            let rendered = render_node_configs_with_nodes(
+                node,
+                &store.nodes,
+                &tun_render_options(store.routing.clone()),
+            )
+            .map_err(|error| error.to_string())?;
+            if rendered.engine == EngineKind::SingBox
+                && !PathBuf::from(r"C:\ProgramData\Netd\sidecars\sing-box.manifest.json").is_file()
+            {
+                return Err("当前节点需要 sing-box，请先在「维护与诊断」安装扩展核心".to_owned());
+            }
+            Some(rendered)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let was_tun = fetch_diagnostics().await.is_ok_and(|d| d.phase == Phase::Active);
+    let was_local = is_local_core_running();
+    let previous_proxy = sysproxy_status()?;
+    match change_takeover_mode(mode, &store, tun_config).await {
+        Ok(message) => Ok(message),
+        Err(error) if matches!(mode, "tun" | "port" | "sysproxy") => {
+            match restore_takeover(&store, was_tun, was_local, previous_proxy).await {
+                Ok(()) => Err(error),
+                Err(restore) => Err(format!("{error}；恢复原接管状态失败：{restore}")),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(windows)]
+async fn restore_takeover(
+    store: &ProfileStore,
+    was_tun: bool,
+    was_local: bool,
+    previous_proxy: SysProxyStatus,
+) -> Result<(), String> {
+    let tun_active = fetch_diagnostics().await.is_ok_and(|d| d.phase == Phase::Active);
+    if tun_active && !was_tun {
+        netd_stop().await?;
+    }
+    if !was_local {
+        stop_local_core();
+    } else if !is_local_core_running() {
+        let previous = store.clone();
+        tokio::task::spawn_blocking(move || start_local_core_for_store(&previous))
+            .await
+            .map_err(|error| error.to_string())??;
+    }
+    tokio::task::spawn_blocking(move || {
+        if previous_proxy.journal_active && previous_proxy.enabled {
+            let server = previous_proxy.server.ok_or_else(|| "原系统代理地址缺失".to_owned())?;
+            sysproxy_enable(server).map(|_| ())
+        } else {
+            sysproxy_disable().map(|_| ())
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    if was_tun && !tun_active && netd_start().await? != Phase::Active {
+        return Err("原 TUN 会话未恢复运行".to_owned());
+    }
+    let mut routing = load_profiles()?.routing;
+    if routing.takeover_mode != store.routing.takeover_mode {
+        routing.takeover_mode = store.routing.takeover_mode.clone();
+        save_routing_prefs(routing)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn change_takeover_mode(
+    mode: &str,
+    store: &ProfileStore,
+    tun_config: Option<netd_profiles::GeneratedConfigs>,
+) -> Result<String, String> {
+    match mode {
         "sysproxy" => {
             if let Ok(d) = fetch_diagnostics().await {
                 if d.phase == Phase::Active {
@@ -2369,10 +2421,9 @@ pub async fn apply_takeover_mode(mode: &str) -> Result<String, String> {
             })
             .await
             .map_err(|e| e.to_string())??;
-            if let Ok(mut fresh) = load_profiles() {
-                fresh.routing.takeover_mode = "sysproxy".to_owned();
-                let _ = save_routing_prefs(fresh.routing);
-            }
+            let mut routing = load_profiles()?.routing;
+            routing.takeover_mode = "sysproxy".to_owned();
+            save_routing_prefs(routing)?;
             Ok("已开启系统代理（127.0.0.1:10809 · 浏览器即时生效）".to_owned())
         }
         "port" => {
@@ -2383,61 +2434,39 @@ pub async fn apply_takeover_mode(mode: &str) -> Result<String, String> {
             }
             let store_for_core = store.clone();
             tokio::task::spawn_blocking(move || {
-                let _ = sysproxy_disable();
+                sysproxy_disable()?;
                 start_local_core_for_store(&store_for_core)?;
                 Ok::<(), String>(())
             })
             .await
             .map_err(|e| e.to_string())??;
-            if let Ok(mut fresh) = load_profiles() {
-                fresh.routing.takeover_mode = "port".to_owned();
-                let _ = save_routing_prefs(fresh.routing);
-            }
+            let mut routing = load_profiles()?.routing;
+            routing.takeover_mode = "port".to_owned();
+            save_routing_prefs(routing)?;
             Ok("已开启仅本地端口模式（SOCKS5 :10808 / HTTP :10809，不改系统代理）".to_owned())
         }
         "tun" => {
             stop_local_core();
-            let _ = tokio::task::spawn_blocking(sysproxy_disable).await;
-            let mut next_routing = store.routing.clone();
-            next_routing.takeover_mode = "tun".to_owned();
-            if let Some(active_id) = store.active_id.clone() {
-                // Pre-check sing-box manifest if the active node/groups require sing-box for TUN
-                if let Some(node) = store.nodes.iter().find(|n| n.id == active_id) {
-                    let preview_opts = RenderOptions {
-                        route_groups: next_routing.route_groups.clone(),
-                        ..RenderOptions::default()
-                    };
-                    if let Ok(rendered) =
-                        render_node_configs_with_nodes(node, &store.nodes, &preview_opts)
-                    {
-                        if rendered.engine == EngineKind::SingBox
-                            && !PathBuf::from(r"C:\ProgramData\Netd\sidecars\sing-box.manifest.json")
-                                .is_file()
-                        {
-                            return Err(
-                                "当前节点（或路由组/链式代理）需要 sing-box 扩展核心；请前往「设置 → 维护与诊断」点击「安装扩展核心 (sing-box)」"
-                                    .to_owned(),
-                            );
-                        }
-                    }
-                }
-                switch_node_now(active_id, next_routing).await?;
-                if !fetch_diagnostics().await.is_ok_and(|d| d.phase == Phase::Active) {
-                    if let Err(e) = netd_start().await {
-                        if let Ok(mut fresh) = load_profiles() {
-                            fresh.routing.takeover_mode = prev_mode;
-                            let _ = save_routing_prefs(fresh.routing);
-                        }
-                        return Err(e);
-                    }
-                }
-            } else {
-                netd_start().await?;
-                if let Ok(mut fresh) = load_profiles() {
-                    fresh.routing.takeover_mode = "tun".to_owned();
-                    save_routing_prefs(fresh.routing)?;
+            tokio::task::spawn_blocking(sysproxy_disable)
+                .await
+                .map_err(|error| error.to_string())??;
+            if let Some(config) = tun_config {
+                match send_command(Command::ApplyConfig {
+                    netd_toml: config.netd_toml,
+                    xray_json: config.xray_json,
+                    restart_if_active: true,
+                }).await? {
+                    Response::Ok { .. } | Response::Diagnostics { .. } => {}
+                    Response::Error { message } => return Err(message),
+                    _ => return Err("应用 TUN 配置响应异常".to_owned()),
                 }
             }
+            if netd_start().await? != Phase::Active {
+                return Err("TUN 未进入运行状态".to_owned());
+            }
+            let mut routing = load_profiles()?.routing;
+            routing.takeover_mode = "tun".to_owned();
+            save_routing_prefs(routing)?;
             Ok("已开启 TUN 虚拟网卡全系统接管".to_owned())
         }
         other => Err(format!("未知接管模式: {other}")),
@@ -2639,9 +2668,10 @@ pub fn restore_default_backup() -> Result<ProfileStore, String> {
         return Err(format!("未找到默认备份文件：{}", backup.display()));
     }
     let text = fs::read_to_string(&backup).map_err(|e| e.to_string())?;
-    let mut store = ProfileStore::load(&path).map_err(|e| e.to_string())?;
-    store.import_json_backup(&text).map_err(|e| e.to_string())?;
-    store.save(&path).map_err(|e| e.to_string())?;
+    let (store, ()) = ProfileStore::edit(&path, |store| {
+        store.import_json_backup(&text)?;
+        Ok(())
+    }).map_err(|e| e.to_string())?;
     Ok(store)
 }
 
@@ -2911,9 +2941,10 @@ pub fn detect_lan_ipv4() -> Option<String> {
 
 pub fn toggle_pin_node(id: String) -> Result<ProfileStore, String> {
     let path = default_store_path().map_err(|e| format!("解析路径失败: {e}"))?;
-    let mut store = ProfileStore::load(&path).map_err(|e| format!("加载配置失败: {e}"))?;
-    store.toggle_pin(&id);
-    store.save(&path).map_err(|e| format!("保存配置失败: {e}"))?;
+    let (store, ()) = ProfileStore::edit(&path, |store| {
+        store.toggle_pin(&id);
+        Ok(())
+    }).map_err(|e| e.to_string())?;
     Ok(store)
 }
 
@@ -3000,11 +3031,12 @@ pub async fn run_network_health_check() -> Vec<(String, bool, String)> {
 
 pub fn clear_all_nodes() -> Result<ProfileStore, String> {
     let path = default_store_path().map_err(|e| e.to_string())?;
-    let mut store = ProfileStore::load(&path).map_err(|e| e.to_string())?;
-    store.nodes.clear();
-    store.pinned_ids.clear();
-    store.active_id = None;
-    store.save(&path).map_err(|e| e.to_string())?;
+    let (store, ()) = ProfileStore::edit(&path, |store| {
+        store.nodes.clear();
+        store.pinned_ids.clear();
+        store.active_id = None;
+        Ok(())
+    }).map_err(|e| e.to_string())?;
     Ok(store)
 }
 
@@ -3029,10 +3061,8 @@ pub fn webdav_sync_download(cfg: WebDavConfig) -> Result<ProfileStore, String> {
     cfg.save(&wd_path).map_err(|e| e.to_string())?;
     let text = webdav_download_json(&cfg).map_err(|e| e.to_string())?;
     let p_path = default_store_path().map_err(|e| e.to_string())?;
-    let mut store = ProfileStore::load(&p_path).map_err(|e| e.to_string())?;
-    store.import_json_backup(&text).map_err(|e| e.to_string())?;
-    store.save(&p_path).map_err(|e| e.to_string())?;
-    Ok(store)
+    ProfileStore::edit(&p_path, |store| store.import_json_backup(&text))
+        .map(|(store, _)| store).map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -3216,19 +3246,20 @@ pub fn finish_import(ticket: u32, include_routes: Option<bool>) -> Result<Option
         return Ok(None);
     };
     let path = default_store_path().map_err(|e| e.to_string())?;
-    let mut store = ProfileStore::load(&path).map_err(|e| e.to_string())?;
-    prepared.add_nodes(&mut store, Some(include_routes))?;
-    let imported_groups = if include_routes {
-        let routes = prepared.routes(&store);
-        if routes != preview.routes {
-            return Err("预览后相关配置已更改，请重新预览".to_owned());
-        }
-        let groups = routes.map(|r| r.groups.into_iter().map(|r| r.group).collect()).unwrap_or_default();
-        merge_clash_route_groups(&mut store, groups)
-    } else {
-        0
-    };
-    store.save(&path).map_err(|e| e.to_string())?;
+    let (store, imported_groups) = ProfileStore::edit(&path, |store| {
+        prepared.add_nodes(store, Some(include_routes)).map_err(std::io::Error::other)?;
+        let imported_groups = if include_routes {
+            let routes = prepared.routes(store);
+            if routes != preview.routes {
+                return Err(std::io::Error::other("预览后相关配置已更改，请重新预览"));
+            }
+            let groups = routes.map(|r| r.groups.into_iter().map(|r| r.group).collect()).unwrap_or_default();
+            merge_clash_route_groups(store, groups)
+        } else {
+            0
+        };
+        Ok(imported_groups)
+    }).map_err(|e| e.to_string())?;
     let outcome = ImportOutcome {
         store,
         imported_count: prepared.nodes.len(),
@@ -3241,85 +3272,100 @@ pub fn finish_import(ticket: u32, include_routes: Option<bool>) -> Result<Option
 
 pub fn update_subscription(id: String, name: String, url: String) -> Result<ProfileStore, String> {
     let path = default_store_path().map_err(|e| e.to_string())?;
-    let mut store = ProfileStore::load(&path).map_err(|e| e.to_string())?;
-    store.update_subscription(&id, &name, &url).map_err(|e| e.to_string())?;
-    store.save(&path).map_err(|e| e.to_string())?;
+    let (store, ()) = ProfileStore::edit(&path, |store| {
+        store.update_subscription(&id, &name, &url)?;
+        Ok(())
+    }).map_err(|e| e.to_string())?;
     Ok(store)
 }
 
-fn apply_subscription_body(
-    store: &mut ProfileStore,
-    sub_id: &str,
-    name: &str,
-    url: &str,
-    body: &str,
+struct SubscriptionRefresh {
+    source: netd_profiles::SubscriptionSource,
+    nodes: Vec<NodeProfile>,
+    skipped: Vec<String>,
+    rules: Option<String>,
     traffic: Option<SubscriptionTraffic>,
-    import_route_groups: bool,
-) -> Result<(usize, usize, Vec<String>), String> {
-    let (mut nodes, skipped) =
-        parse_subscription_with_report(body).map_err(|e| e.to_string())?;
-    let imported_count = nodes.len();
-    let _ = store.upsert_subscription_meta(name, url, traffic);
-    for n in &mut nodes {
-        n.source_id = Some(sub_id.to_owned());
+}
+
+fn prepare_subscription_refresh(
+    source: netd_profiles::SubscriptionSource,
+    proxy: Option<&str>,
+) -> std::io::Result<SubscriptionRefresh> {
+    let fetched = fetch_subscription_with_meta_proxy(&source.url, proxy)
+        .map_err(|error| std::io::Error::other(format!("刷新 {} 失败: {error}", source.name)))?;
+    let (nodes, skipped) = parse_subscription_with_report(&fetched.body)?;
+    let rules = if source.import_route_groups {
+        netd_profiles::expand_clash_rule_providers_for_refresh(&fetched.body, proxy)
+    } else {
+        None
+    };
+    Ok(SubscriptionRefresh { source, nodes, skipped, rules, traffic: fetched.traffic })
+}
+
+fn apply_subscription_refresh(
+    store: &mut ProfileStore,
+    mut update: SubscriptionRefresh,
+) -> std::io::Result<(usize, usize, Vec<String>)> {
+    let source = store.subscriptions.iter_mut().find(|sub| sub.id == update.source.id)
+        .filter(|sub| sub.url == update.source.url
+            && sub.last_updated_secs == update.source.last_updated_secs
+            && sub.traffic == update.source.traffic)
+        .ok_or_else(|| std::io::Error::other("订阅已被删除或更新，请重新刷新"))?;
+    let import_routes = source.import_route_groups;
+    source.last_updated_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+        .max(source.last_updated_secs.saturating_add(1));
+    if update.traffic.is_some() {
+        source.traffic = update.traffic;
     }
-    store.nodes.retain(|n| n.source_id.as_deref() != Some(sub_id));
-    upsert_nodes_into(store, nodes);
-    if store
-        .active_id
-        .as_ref()
-        .is_some_and(|id| !store.nodes.iter().any(|n| &n.id == id))
-    {
-        store.active_id = store.nodes.first().map(|n| n.id.clone());
+    store.nodes.retain(|node| node.source_id.as_deref() != Some(update.source.id.as_str()));
+    // A matching ID may already belong to a manual node or another subscription.
+    let existing_ids: std::collections::HashSet<&str> =
+        store.nodes.iter().map(|node| node.id.as_str()).collect();
+    update.nodes.retain(|node| !existing_ids.contains(node.id.as_str()));
+    let imported_count = update.nodes.len();
+    for node in &mut update.nodes {
+        node.source_id = Some(update.source.id.clone());
     }
-    let imported_groups = if import_route_groups {
-        let groups = extract_clash_route_groups(body, &store.nodes);
+    upsert_nodes_into(store, update.nodes);
+    let live_ids: std::collections::HashSet<&str> =
+        store.nodes.iter().map(|node| node.id.as_str()).collect();
+    store.pinned_ids.retain(|id| live_ids.contains(id.as_str()));
+    store.routing.node_latencies.retain(|id, _| live_ids.contains(id.as_str()));
+    if store.active_id.as_ref().is_some_and(|id| !live_ids.contains(id.as_str())) {
+        store.active_id = store.nodes.first().map(|node| node.id.clone());
+    }
+    let imported_groups = if let Some(rules) = update.rules.filter(|_| import_routes) {
+        let groups = extract_clash_route_groups(&rules, &store.nodes);
         merge_clash_route_groups(store, groups)
     } else {
         0
     };
-    Ok((imported_count, imported_groups, skipped))
+    Ok((imported_count, imported_groups, update.skipped))
 }
 
 pub fn refresh_one_subscription(id: String) -> Result<ImportOutcome, String> {
     let path = default_store_path().map_err(|e| e.to_string())?;
-    let mut store = ProfileStore::load(&path).map_err(|e| e.to_string())?;
-    let sub = store
-        .subscriptions
-        .iter()
-        .find(|s| s.id == id)
-        .cloned()
+    let source = ProfileStore::load(&path).map_err(|e| e.to_string())?
+        .subscriptions.into_iter().find(|sub| sub.id == id)
         .ok_or_else(|| "未找到该订阅源".to_owned())?;
     let proxy = active_http_proxy();
-    let fetched =
-        fetch_subscription_with_meta_proxy(&sub.url, proxy.as_deref()).map_err(|e| e.to_string())?;
-    let (imported_count, imported_groups, skipped) = apply_subscription_body(
-        &mut store,
-        &sub.id,
-        &sub.name,
-        &sub.url,
-        &fetched.body,
-        fetched.traffic,
-        sub.import_route_groups,
-    )?;
-    store.save(&path).map_err(|e| e.to_string())?;
-    Ok(ImportOutcome {
-        store,
-        imported_count,
-        imported_groups,
-        skipped_protocols: skipped,
-    })
+    let update = prepare_subscription_refresh(source, proxy.as_deref()).map_err(|e| e.to_string())?;
+    let (store, (imported_count, imported_groups, skipped_protocols)) =
+        ProfileStore::edit(&path, |store| apply_subscription_refresh(store, update))
+            .map_err(|e| e.to_string())?;
+    Ok(ImportOutcome { store, imported_count, imported_groups, skipped_protocols })
 }
 
 pub async fn update_node_now(node: NodeProfile, routing: RoutingPreferences) -> Result<ProfileStore, String> {
     let node_id = node.id.clone();
     let (store, is_active) = tokio::task::spawn_blocking(move || -> Result<(ProfileStore, bool), String> {
         let path = default_store_path().map_err(|e| e.to_string())?;
-        let mut store = ProfileStore::load(&path).map_err(|e| e.to_string())?;
-        store.update_node(node).map_err(|e| e.to_string())?;
-        let is_active = store.active_id.as_deref() == Some(node_id.as_str());
-        store.save(&path).map_err(|e| e.to_string())?;
-        Ok((store, is_active))
+        ProfileStore::edit(&path, |store| {
+            store.update_node(node)?;
+            Ok(store.active_id.as_deref() == Some(node_id.as_str()))
+        }).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -3333,9 +3379,10 @@ pub async fn update_node_now(node: NodeProfile, routing: RoutingPreferences) -> 
 
 pub fn remove_nodes_bulk(ids: Vec<String>) -> Result<ProfileStore, String> {
     let path = default_store_path().map_err(|e| e.to_string())?;
-    let mut store = ProfileStore::load(&path).map_err(|e| e.to_string())?;
-    store.remove_nodes_by_ids(&ids);
-    store.save(&path).map_err(|e| e.to_string())?;
+    let (store, ()) = ProfileStore::edit(&path, |store| {
+        store.remove_nodes_by_ids(&ids);
+        Ok(())
+    }).map_err(|e| e.to_string())?;
     Ok(store)
 }
 
@@ -3351,9 +3398,10 @@ pub fn add_manual_node(mut node: NodeProfile) -> Result<ProfileStore, String> {
         node.id = format!("manual-{}-{}-{ts}", node.host.trim(), node.port);
     }
     let path = default_store_path().map_err(|e| e.to_string())?;
-    let mut store = ProfileStore::load(&path).map_err(|e| e.to_string())?;
-    upsert_nodes_into(&mut store, vec![node]);
-    store.save(&path).map_err(|e| e.to_string())?;
+    let (store, ()) = ProfileStore::edit(&path, |store| {
+        upsert_nodes_into(store, vec![node]);
+        Ok(())
+    }).map_err(|e| e.to_string())?;
     Ok(store)
 }
 

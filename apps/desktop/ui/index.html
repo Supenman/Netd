@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Netd</title>
+  <link rel="icon" type="image/png" href="logo.png" />
   <script src="theme-init.js"></script>
   <link rel="stylesheet" href="styles.css" />
 </head>
@@ -83,7 +84,8 @@
           </div>
 
           <div class="card hero-map-card">
-            <svg id="swiss-map" viewBox="0 0 460 144" preserveAspectRatio="xMidYMid meet">
+            <svg id="swiss-map" aria-labelledby="map-diagram-title" viewBox="0 0 460 144" preserveAspectRatio="xMidYMid meet">
+              <title id="map-diagram-title" data-i18n="home.map_diagram">节点位置示意</title>
               <defs>
                 <linearGradient id="arcGrad" x1="0%" y1="100%" x2="100%" y2="0%">
                   <stop offset="0%" stop-color="#FF4F17" />
@@ -394,8 +396,8 @@
         </div>
 
         <div class="stat-strip" id="act-stats">
-          <div class="card stat-card"><span class="stat-k" data-i18n="act.stat_active">活跃会话</span><strong class="stat-v mono" id="stat-active">0</strong></div>
-          <div class="card stat-card"><span class="stat-k" data-i18n="act.stat_ratio">活跃 / 已关闭</span><strong class="stat-v mono" id="stat-ratio">0 / 0</strong></div>
+          <div class="card stat-card"><span class="stat-k" id="stat-active-label">活跃会话</span><strong class="stat-v mono" id="stat-active">0</strong></div>
+          <div class="card stat-card" id="stat-ratio-card"><span class="stat-k" data-i18n="act.stat_ratio">活跃 / 已关闭</span><strong class="stat-v mono" id="stat-ratio">0 / 0</strong></div>
           <div class="card stat-card"><span class="stat-k" data-i18n="act.stat_total">本次累计</span><strong class="stat-v mono" id="stat-total">0 B</strong></div>
         </div>
 
