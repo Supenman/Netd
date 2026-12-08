@@ -3480,27 +3480,32 @@ use linux::spawn_local_child;
 mod subscription_refresh_tests {
     use super::*;
 
+    fn apply_fixture(store: &mut ProfileStore, body: &str) -> (usize, usize, Vec<String>) {
+        let source = store.subscriptions[0].clone();
+        let (nodes, skipped) = parse_subscription_with_report(body).unwrap();
+        let update = SubscriptionRefresh {
+            source,
+            nodes,
+            skipped,
+            rules: Some(body.to_owned()),
+            traffic: None,
+        };
+        apply_subscription_refresh(store, update).unwrap()
+    }
+
     #[test]
     fn refresh_prunes_removed_nodes_repairs_dangling_active_id_and_respects_route_flag() {
         let mut store = ProfileStore::default();
-        let sub = store
+        store
             .upsert_subscription_meta("Airport", "https://example.com/sub", None)
             .unwrap();
+        store.subscriptions[0].import_route_groups = false;
         let initial_yaml = "\
 proxies:
   - {name: Old-Active, type: ss, server: old.example.com, port: 443, cipher: aes-256-gcm, password: pw}
   - {name: Keep-Node, type: ss, server: keep.example.com, port: 443, cipher: aes-256-gcm, password: pw}
 ";
-        let (cnt, _, _) = apply_subscription_body(
-            &mut store,
-            &sub.id,
-            &sub.name,
-            &sub.url,
-            initial_yaml,
-            None,
-            false,
-        )
-        .unwrap();
+        let (cnt, _, _) = apply_fixture(&mut store, initial_yaml);
         assert_eq!(cnt, 2);
         let old_id = store
             .nodes
@@ -3521,31 +3526,14 @@ proxy-groups:
 rules:
   - DOMAIN-SUFFIX,netflix.com,Streaming
 ";
-        let (cnt2, grps_disabled, _) = apply_subscription_body(
-            &mut store,
-            &sub.id,
-            &sub.name,
-            &sub.url,
-            updated_yaml,
-            None,
-            false,
-        )
-        .unwrap();
+        let (cnt2, grps_disabled, _) = apply_fixture(&mut store, updated_yaml);
         assert_eq!(cnt2, 2);
         assert_eq!(grps_disabled, 0);
         assert!(!store.nodes.iter().any(|n| n.id == old_id));
         assert!(store.active_id.as_deref().is_some_and(|id| id != old_id && store.nodes.iter().any(|n| n.id == id)));
 
-        let (_, grps_enabled, _) = apply_subscription_body(
-            &mut store,
-            &sub.id,
-            &sub.name,
-            &sub.url,
-            updated_yaml,
-            None,
-            true,
-        )
-        .unwrap();
+        store.subscriptions[0].import_route_groups = true;
+        let (_, grps_enabled, _) = apply_fixture(&mut store, updated_yaml);
         assert_eq!(grps_enabled, 1);
         assert!(store.routing.route_groups.iter().any(|g| g.name == "Streaming"));
     }
