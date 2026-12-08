@@ -262,15 +262,6 @@ async fn get_logs() -> Result<Vec<LogEntry>, String> {
 }
 
 #[tauri::command]
-async fn toggle_power(active: bool) -> Result<Phase, String> {
-    if active {
-        backend::netd_stop().await
-    } else {
-        backend::netd_start().await
-    }
-}
-
-#[tauri::command]
 async fn apply_routing(routing: RoutingPreferences) -> Result<ProfileStore, String> {
     backend::apply_routing_now(routing).await
 }
@@ -350,20 +341,6 @@ async fn remove_node(id: String) -> Result<ProfileStore, String> {
 #[tauri::command]
 async fn clear_nodes() -> Result<ProfileStore, String> {
     tokio::task::spawn_blocking(backend::clear_all_nodes)
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn import_url(url: String) -> Result<ProfileStore, String> {
-    tokio::task::spawn_blocking(move || backend::import_url(url))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn import_text(text: String) -> Result<ProfileStore, String> {
-    tokio::task::spawn_blocking(move || backend::import_text(text))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -462,19 +439,6 @@ async fn set_autostart(on: bool) -> Result<bool, String> {
     tokio::task::spawn_blocking(move || backend::autostart_set(on))
         .await
         .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn set_sysproxy(enable: bool, addr: String) -> Result<backend::SysProxyStatus, String> {
-    tokio::task::spawn_blocking(move || {
-        if enable {
-            backend::sysproxy_enable(addr)
-        } else {
-            backend::sysproxy_disable()
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 #[cfg(windows)]
@@ -794,7 +758,6 @@ fn main() {
             get_connections,
             kill_connections,
             get_logs,
-            toggle_power,
             set_takeover_mode,
             apply_routing,
             save_routing,
@@ -809,8 +772,6 @@ fn main() {
             export_node_uri,
             remove_node,
             clear_nodes,
-            import_url,
-            import_text,
             remove_subscription,
             update_subscription,
             refresh_one_subscription,
@@ -825,7 +786,6 @@ fn main() {
             install_singbox,
             update_geodata,
             set_autostart,
-            set_sysproxy,
             exempt_uwp,
             set_git_proxy,
             webdav_upload,

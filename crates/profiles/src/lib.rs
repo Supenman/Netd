@@ -3242,5 +3242,74 @@ rules:
         assert!(auto.ips.contains(&"198.51.100.0/24".to_owned()));
         assert!(matches!(auto.action, GroupAction::AutoFastest));
     }
+
+    #[test]
+    fn stress_500_nodes_clash_routing_and_render() {
+        let mut yaml = String::from("proxies:\n");
+        for i in 0..500 {
+            yaml.push_str(&format!(
+                "  - {{name: Node-{i:03}, type: trojan, server: 203.0.113.{}, port: {}, password: pw-{i}}}\n",
+                (i % 250) + 1,
+                10000 + i
+            ));
+        }
+        yaml.push_str("proxy-groups:\n");
+        for g in 0..12 {
+            yaml.push_str(&format!(
+                "  - {{name: Group-{g:02}, type: select, proxies: [Node-{:03}, Node-{:03}]}}\n",
+                g * 10,
+                g * 10 + 1
+            ));
+        }
+        yaml.push_str("rules:\n");
+        for r in 0..180 {
+            yaml.push_str(&format!("  - DOMAIN-SUFFIX,svc-{r}.example.com,Group-{:02}\n", r % 12));
+        }
+
+        let nodes = parse_subscription_text(&yaml).unwrap();
+        assert_eq!(nodes.len(), 500);
+        let groups = extract_clash_route_groups(&yaml, &nodes);
+        assert_eq!(groups.len(), 12);
+
+        let mut store = ProfileStore::default();
+        store.nodes = nodes.clone();
+        store.active_id = Some(nodes[0].id.clone());
+        store.routing.route_groups = groups.clone();
+        store.routing.fake_ip = true;
+        store.routing.dns_server = Some("https://1.1.1.1/dns-query".to_owned());
+
+        // 1,000 route hit evaluations across domains, ports, and IPs
+        for i in 0..1000 {
+            let target = match i % 4 {
+                0 => format!("api.svc-{}.example.com:443", i % 180),
+                1 => format!("https://sub{i}.openai.com/v1"),
+                2 => format!("198.51.100.{}", (i % 250) + 1),
+                _ => format!("10.0.{}.{}", (i / 250) % 255, (i % 250) + 1),
+            };
+            let res = test_route_target(&target, &store.routing, &store.nodes, store.active_id.as_deref());
+            assert!(!res.matched_by.is_empty());
+        }
+
+        // Render Xray & sing-box configs across all 3 route modes with 12 route groups + FakeIP + DoH
+        let primary = &nodes[0];
+        let sb_node = parse_node_uri("anytls://pw@203.0.113.99:443?sni=a.example.com#SB").unwrap();
+        for mode in [RouteMode::BypassCn, RouteMode::Global, RouteMode::Direct] {
+            let opts = RenderOptions {
+                route_mode: mode,
+                dns_server: "https://1.1.1.1/dns-query".to_owned(),
+                fake_ip: true,
+                dns_proxy_port: Some(10553),
+                route_groups: groups.clone(),
+                ..RenderOptions::default()
+            };
+            let xray = render_node_configs_with_nodes(primary, &nodes, &opts).unwrap();
+            assert_eq!(xray.engine, EngineKind::Xray);
+            let _: serde_json::Value = serde_json::from_str(xray.xray_json.as_deref().unwrap()).unwrap();
+
+            let sb = render_node_configs_with_nodes(&sb_node, &nodes, &opts).unwrap();
+            assert_eq!(sb.engine, EngineKind::SingBox);
+            let _: serde_json::Value = serde_json::from_str(sb.xray_json.as_deref().unwrap()).unwrap();
+        }
+    }
 }
 
