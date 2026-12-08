@@ -68,12 +68,17 @@ impl SidecarConfig {
                 ));
             }
         };
+        if self.args.len() != 3 {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "IPC ApplyConfig only allows fixed sidecar config arguments",
+            ));
+        }
         let legacy_cfg = protected_dir.join("sidecars").join("xray.local.json");
         let engine_cfg = protected_dir.join("sidecars").join("engine.local.json");
         let arg_path = Path::new(&self.args[2]);
         let arg_norm = self.args[2].replace('\\', "/");
-        let valid_args = self.args.len() == 3
-            && self.args[0] == expected_subcmd
+        let valid_args = self.args[0] == expected_subcmd
             && self.args[1] == "-c"
             && (arg_path == legacy_cfg
                 || arg_path == engine_cfg
@@ -274,6 +279,19 @@ pub fn inject_xray_outbound_interface(cfg_path: &Path, iface_alias: &str) -> io:
                     modified = true;
                 }
             }
+        }
+    } else if doc.get("server").is_some() && doc.get("socks5").is_some() {
+        // Hysteria2 client config: bind direct ACL outbound to physical underlay device
+        if let Some(root) = doc.as_object_mut() {
+            root.insert(
+                "outbounds".to_owned(),
+                serde_json::json!([{
+                    "name": "direct",
+                    "type": "direct",
+                    "direct": { "bindDevice": trimmed }
+                }]),
+            );
+            modified = true;
         }
     }
     if modified {

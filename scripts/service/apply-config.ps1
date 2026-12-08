@@ -40,8 +40,15 @@ if (-not [string]::IsNullOrWhiteSpace($XrayConfigFile) -and (Test-Path $XrayConf
 }
 
 Write-Host "Validating configuration via netd --check-config..." -ForegroundColor Cyan
-$out = & $NetdExe --check-config $resolved 2>&1
-if ($LASTEXITCODE -ne 0) {
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+    $out = & $NetdExe --check-config $resolved 2>&1
+    $checkCode = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $prevEap
+}
+if ($checkCode -ne 0) {
     throw "Configuration validation failed: $out"
 }
 Write-Host ($out -join "`n") -ForegroundColor Green

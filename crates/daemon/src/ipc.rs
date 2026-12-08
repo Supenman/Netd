@@ -34,7 +34,14 @@ pub async fn serve(
     ready: impl FnOnce() -> io::Result<()>,
     shutdown: impl Future<Output = io::Result<()>>,
 ) -> io::Result<()> {
-    let mut sid = login.sid()?;
+    let mut sid = match login.sid() {
+        Ok(s) => s,
+        Err(err) if matches!(login, Login::ActiveConsole) => {
+            log::warn!("initial console SID lookup failed (will retry): {err}");
+            None
+        }
+        Err(err) => return Err(err),
+    };
     let mut pipe = create_pipe(path, sid.as_deref())?;
     ready()?;
     tokio::pin!(shutdown);
@@ -48,11 +55,16 @@ pub async fn serve(
             biased;
             result = &mut shutdown => return result,
             _ = refresh.tick(), if matches!(login, Login::ActiveConsole) => {
-                let updated = login.sid()?;
-                if updated != sid {
-                    pipe_descriptor(updated.as_deref())?.set_pipe_dacl(&pipe)?;
-                    disconnect(&pipe)?;
-                    sid = updated;
+                match login.sid() {
+                    Ok(updated) if updated != sid => {
+                        pipe_descriptor(updated.as_deref())?.set_pipe_dacl(&pipe)?;
+                        disconnect(&pipe)?;
+                        sid = updated;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        log::debug!("transient console SID refresh error: {err}");
+                    }
                 }
             }
             Ok(()) = async {

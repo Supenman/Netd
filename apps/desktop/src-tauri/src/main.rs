@@ -10,12 +10,10 @@ use netd_protocol::{Diagnostics, LogEntry, Phase};
 use serde::Serialize;
 use tauri::image::Image;
 #[cfg(windows)]
-use tauri::menu::{CheckMenuItem, MenuItem, Submenu};
-#[cfg(windows)]
-use tauri::{Emitter, menu::{Menu, PredefinedMenuItem}};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 #[cfg(windows)]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 
 #[derive(Debug, Clone, Serialize)]
 struct HealthItem {
@@ -606,8 +604,15 @@ fn main() {
             });
 
             // Auto-connect on startup if enabled
-            tauri::async_runtime::spawn(async {
+            let h_auto = handle.clone();
+            tauri::async_runtime::spawn(async move {
                 backend::maybe_auto_connect_on_startup().await;
+                #[cfg(windows)]
+                {
+                    let diag = backend::fetch_diagnostics().await.ok();
+                    sync_tray_state(&h_auto, diag.as_ref());
+                }
+                let _ = h_auto.emit("netd://sync", ());
             });
 
             #[cfg(windows)]
@@ -693,8 +698,14 @@ fn main() {
                         tauri::async_runtime::spawn(async move {
                             if let Ok(store) = backend::load_profiles() {
                                 let res = backend::ping_all(store.nodes).await;
-                                if let Some(best) = res.into_iter().find(|r| r.latency_ms.is_some()) {
-                                    let _ = backend::switch_node_now(best.id, store.routing).await;
+                                if let Some(best) = res
+                                    .into_iter()
+                                    .filter_map(|r| r.latency_ms.map(|ms| (ms, r.id)))
+                                    .min_by_key(|(ms, _)| *ms)
+                                {
+                                    let _ = backend::switch_node_now(best.1, store.routing).await;
+                                    let diag = backend::fetch_diagnostics().await.ok();
+                                    sync_tray_state(&h, diag.as_ref());
                                     let _ = h.emit("netd://sync", ());
                                 }
                             }

@@ -92,9 +92,16 @@ pub fn measure_download_speed_with_proxy(proxy: Option<&str>) -> SpeedTestResult
     }
 }
 
-/// Fetches a remote HTTP(S) subscription URL using Windows' built-in `curl.exe`
+/// Fetches a remote HTTP(S) subscription URL using `curl`
 /// and extracts optional `subscription-userinfo` traffic/expiry metadata.
 pub fn fetch_subscription_with_meta(url: &str) -> io::Result<FetchedSubscription> {
+    fetch_subscription_with_meta_proxy(url, None)
+}
+
+pub fn fetch_subscription_with_meta_proxy(
+    url: &str,
+    proxy: Option<&str>,
+) -> io::Result<FetchedSubscription> {
     let trimmed = url.trim();
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
         return Err(io::Error::new(
@@ -102,19 +109,27 @@ pub fn fetch_subscription_with_meta(url: &str) -> io::Result<FetchedSubscription
             "subscription URL must start with https:// or http://",
         ));
     }
-    let output = hidden_command("curl.exe")
-        .args([
-            "-fsSL",
-            "-i",
-            "--max-time",
-            "15",
-            "--max-filesize",
-            "2097152",
-            "-A",
-            "ClashMeta/1.18",
-            trimmed,
-        ])
-        .output()?;
+    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let mut cmd = hidden_command(curl);
+    cmd.args([
+        "-fsSL",
+        "-i",
+        "--proto",
+        "=http,https",
+        "--proto-redir",
+        "=http,https",
+        "--max-time",
+        "15",
+        "--max-filesize",
+        "2097152",
+        "-A",
+        "ClashMeta/1.18",
+    ]);
+    if let Some(p) = proxy.filter(|s| !s.trim().is_empty()) {
+        cmd.args(["--noproxy", "", "-x", p]);
+    }
+    cmd.args(["--", trimmed]);
+    let output = cmd.output()?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
             "fetch subscription failed: {}",

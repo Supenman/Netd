@@ -109,7 +109,10 @@ impl Control {
                 )
             },
         );
-        let data_dir = std::path::Path::new(r"C:\ProgramData\Netd");
+        let data_dir = self
+            .config
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new(r"C:\ProgramData\Netd"));
         let wintun_ready = data_dir.join("wintun.dll").is_file();
         let xray_ready = data_dir.join("sidecars").join("xray.exe").is_file()
             && data_dir.join("sidecars").join("xray.manifest.json").is_file();
@@ -259,7 +262,12 @@ impl Control {
         if !has_sidecar {
             return config.bypass_targets().await;
         }
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+        let wait_secs = config
+            .sidecar
+            .as_ref()
+            .filter(|s| s.manifest.to_ascii_lowercase().contains("sing-box"))
+            .map_or(5, |_| 20);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
         loop {
             match config.bypass_targets().await {
                 Ok(bypass) => return Ok(bypass),
@@ -310,12 +318,24 @@ impl Control {
         }
         self.network
             .configure_dns(&mut self.journal, &interface, config.dns_server())?;
-        let mut wfp_apps: Vec<String> = config.dns_bypass_apps().to_vec();
+        let mut wfp_apps: Vec<String> = config
+            .dns_bypass_apps()
+            .iter()
+            .map(|p| p.replace('/', "\\"))
+            .collect();
+        if !config.dns_bypass_apps().is_empty() {
+            if let Ok(self_exe) = std::env::current_exe() {
+                let self_str = self_exe.to_string_lossy().into_owned();
+                if !wfp_apps.iter().any(|p| p.eq_ignore_ascii_case(&self_str)) {
+                    wfp_apps.push(self_str);
+                }
+            }
+        }
         if let Some(sidecar_cfg) = config.sidecar.as_ref() {
             if let Some(protected_dir) = self.config.parent() {
                 if let Ok(manifest) = netd_sidecar::SidecarManifest::read(protected_dir.join(&sidecar_cfg.manifest)) {
                     let exe_path = protected_dir.join(&manifest.executable_rel_path);
-                    let exe_str = exe_path.to_string_lossy().into_owned();
+                    let exe_str = exe_path.to_string_lossy().replace('/', "\\");
                     if !wfp_apps.iter().any(|p| p.eq_ignore_ascii_case(&exe_str)) {
                         wfp_apps.push(exe_str);
                     }

@@ -11,11 +11,18 @@ $ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $sidecarDir = Join-Path $DataDir "sidecars"
-if (Get-Service -Name "NetdService" -ErrorAction SilentlyContinue) {
+$wasRunning = $false
+$svc = Get-Service -Name "NetdService" -ErrorAction SilentlyContinue
+if ($svc -and $svc.Status -ne "Stopped") {
+    $wasRunning = ($svc.Status -eq "Running")
     Stop-Service -Name "NetdService" -Force -ErrorAction SilentlyContinue
+    try { $svc.WaitForStatus("Stopped", [TimeSpan]::FromSeconds(15)) } catch {}
 }
 New-Item -ItemType Directory -Path $sidecarDir -Force | Out-Null
+& icacls.exe $DataDir /setowner "*S-1-5-32-544" /T /C | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "icacls /setowner failed on $DataDir ($LASTEXITCODE)" }
 & icacls.exe $DataDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "icacls /grant failed on $DataDir ($LASTEXITCODE)" }
 
 $url = "https://github.com/XTLS/Xray-core/releases/download/v$Version/Xray-windows-64.zip"
 $tmp = Join-Path $env:TEMP ("netd-xray-" + [Guid]::NewGuid().ToString("N"))
@@ -59,4 +66,7 @@ try {
     Write-Host "Installed Xray-core v$Version (SHA-256: $sha256) and wrote $manifestPath"
 } finally {
     Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    if ($wasRunning) {
+        Start-Service -Name "NetdService" -ErrorAction SilentlyContinue
+    }
 }

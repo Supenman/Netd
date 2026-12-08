@@ -123,12 +123,8 @@ pub fn build_singbox_config_with_nodes(
             apply_target(&mut rule, &target_action);
             app_rules.push(Value::Object(rule));
         }
-        if let Some(rule) = build_domain_rule(&g.domains, &target_action) {
-            group_rules.push(rule);
-        }
-        if let Some(rule) = build_ip_rule(&g.ips, &target_action) {
-            group_rules.push(rule);
-        }
+        group_rules.extend(build_domain_rule(&g.domains, &target_action));
+        group_rules.extend(build_ip_rule(&g.ips, &target_action));
         let mut ports = Vec::new();
         let mut ranges = Vec::new();
         for port in g.ports.iter().filter_map(|rule| crate::routing::parse_port_rule(rule)) {
@@ -157,46 +153,34 @@ pub fn build_singbox_config_with_nodes(
     } else {
         // 1. User custom rules take highest precedence (block > proxy > direct).
         if !opts.block_ips.is_empty() {
-            if let Some(r) = build_ip_rule(&opts.block_ips, &GroupRouteTarget::Reject) {
-                rules.push(r);
-            }
+            rules.extend(build_ip_rule(&opts.block_ips, &GroupRouteTarget::Reject));
         }
         if !opts.block_domains.is_empty() {
-            if let Some(r) = build_domain_rule(&opts.block_domains, &GroupRouteTarget::Reject) {
-                rules.push(r);
-            }
+            rules.extend(build_domain_rule(&opts.block_domains, &GroupRouteTarget::Reject));
         }
         if !opts.proxy_ips.is_empty() {
-            if let Some(r) = build_ip_rule(
+            rules.extend(build_ip_rule(
                 &opts.proxy_ips,
                 &GroupRouteTarget::Outbound("proxy".to_owned()),
-            ) {
-                rules.push(r);
-            }
+            ));
         }
         if !opts.proxy_domains.is_empty() {
-            if let Some(r) = build_domain_rule(
+            rules.extend(build_domain_rule(
                 &opts.proxy_domains,
                 &GroupRouteTarget::Outbound("proxy".to_owned()),
-            ) {
-                rules.push(r);
-            }
+            ));
         }
         if !opts.direct_ips.is_empty() {
-            if let Some(r) = build_ip_rule(
+            rules.extend(build_ip_rule(
                 &opts.direct_ips,
                 &GroupRouteTarget::Outbound("direct".to_owned()),
-            ) {
-                rules.push(r);
-            }
+            ));
         }
         if !opts.direct_domains.is_empty() {
-            if let Some(r) = build_domain_rule(
+            rules.extend(build_domain_rule(
                 &opts.direct_domains,
                 &GroupRouteTarget::Outbound("direct".to_owned()),
-            ) {
-                rules.push(r);
-            }
+            ));
         }
 
         // 2. Purpose-based Route Groups.
@@ -206,11 +190,10 @@ pub fn build_singbox_config_with_nodes(
         // 3. Private / LAN / Developer networks.
         if opts.auto_bypass_lan {
             let dev_doms: Vec<String> = DEV_NET_DOMAINS.iter().map(|s| (*s).to_owned()).collect();
-            if let Some(r) =
-                build_domain_rule(&dev_doms, &GroupRouteTarget::Outbound("direct".to_owned()))
-            {
-                rules.push(r);
-            }
+            rules.extend(build_domain_rule(
+                &dev_doms,
+                &GroupRouteTarget::Outbound("direct".to_owned()),
+            ));
             let mut dev_cidrs: Vec<String> = Vec::new();
             let mut has_private = false;
             for c in DEV_NET_CIDRS {
@@ -308,7 +291,7 @@ pub fn build_singbox_config_with_nodes(
         let mut route_obj = json!({
             "rules": rules,
             "final": final_outbound,
-            "default_domain_resolver": "dns-remote"
+            "default_domain_resolver": "dns-direct"
         });
         if !rule_sets.is_empty() {
             route_obj["rule_set"] = Value::Array(rule_sets);
@@ -322,14 +305,31 @@ pub fn build_singbox_config_with_nodes(
             "route": route_obj
         });
         let mut experimental = serde_json::Map::new();
-        experimental.insert("cache_file".to_owned(), json!({ "enabled": true }));
-        if let Some(ctrl) = opts.singbox_clash_api.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(cache_path) = opts
+            .singbox_cache_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            experimental.insert(
+                "cache_file".to_owned(),
+                json!({ "enabled": true, "path": cache_path }),
+            );
+        }
+        if let Some(ctrl) = opts
+            .singbox_clash_api
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             experimental.insert(
                 "clash_api".to_owned(),
                 json!({ "external_controller": ctrl }),
             );
         }
-        cfg["experimental"] = Value::Object(experimental);
+        if !experimental.is_empty() {
+            cfg["experimental"] = Value::Object(experimental);
+        }
         if !endpoints.is_empty() {
             cfg["endpoints"] = Value::Array(endpoints);
         }
@@ -374,13 +374,34 @@ pub fn build_singbox_config_with_nodes(
         "route": {
             "rules": rules,
             "final": "direct",
-            "default_domain_resolver": "dns-remote"
+            "default_domain_resolver": "dns-direct"
         }
     });
-    if let Some(ctrl) = opts.singbox_clash_api.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        cfg["experimental"] = json!({
-            "clash_api": { "external_controller": ctrl }
-        });
+    let mut experimental = serde_json::Map::new();
+    if let Some(cache_path) = opts
+        .singbox_cache_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        experimental.insert(
+            "cache_file".to_owned(),
+            json!({ "enabled": true, "path": cache_path }),
+        );
+    }
+    if let Some(ctrl) = opts
+        .singbox_clash_api
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        experimental.insert(
+            "clash_api".to_owned(),
+            json!({ "external_controller": ctrl }),
+        );
+    }
+    if !experimental.is_empty() {
+        cfg["experimental"] = Value::Object(experimental);
     }
     if !endpoints.is_empty() {
         cfg["endpoints"] = Value::Array(endpoints);
@@ -413,7 +434,7 @@ fn build_singbox_dns(opts: &RenderOptions, split_cn: bool) -> Value {
                 "detour": "proxy"
             });
             if needs_bootstrap {
-                obj["domain_resolver"] = json!("dns-bootstrap");
+                obj["domain_resolver"] = json!("dns-direct");
             }
             obj
         }
@@ -426,7 +447,7 @@ fn build_singbox_dns(opts: &RenderOptions, split_cn: bool) -> Value {
                 "detour": "proxy"
             });
             if needs_bootstrap {
-                obj["domain_resolver"] = json!("dns-bootstrap");
+                obj["domain_resolver"] = json!("dns-direct");
             }
             obj
         }
@@ -439,26 +460,29 @@ fn build_singbox_dns(opts: &RenderOptions, split_cn: bool) -> Value {
                 "detour": "proxy"
             });
             if needs_bootstrap {
-                obj["domain_resolver"] = json!("dns-bootstrap");
+                obj["domain_resolver"] = json!("dns-direct");
             }
             obj
         }
         _ => json!({
             "type": "udp",
             "tag": "dns-remote",
-            "server": opts.dns_server
+            "server": opts.dns_server,
+            "detour": "proxy"
         }),
     };
 
-    let mut servers = vec![remote_server];
-    if needs_bootstrap {
-        servers.push(json!({
+    // Always provide a direct (non-detoured) UDP resolver for `default_domain_resolver`
+    // and DoH/DoT/DoQ host bootstrapping so resolving proxy node hostnames never deadlocks
+    // on `proxy` itself.
+    let mut servers = vec![
+        remote_server,
+        json!({
             "type": "udp",
-            "tag": "dns-bootstrap",
-            "server": "1.1.1.1",
-            "detour": "proxy"
-        }));
-    }
+            "tag": "dns-direct",
+            "server": "223.5.5.5"
+        }),
+    ];
     if split_cn {
         let encrypted = parsed
             .as_ref()
@@ -574,7 +598,14 @@ fn emit_node_with_chain(
             mtu,
             reserved,
         } => {
-            let addr = local_address.as_deref().unwrap_or("172.16.0.2/32");
+            let addrs: Vec<&str> = local_address
+                .as_deref()
+                .unwrap_or("172.16.0.2/32")
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let addrs = if addrs.is_empty() { vec!["172.16.0.2/32"] } else { addrs };
             let mut peer = json!({
                 "address": node.host,
                 "port": node.port,
@@ -590,7 +621,7 @@ fn emit_node_with_chain(
                 "type": "wireguard",
                 "tag": tag,
                 "private_key": secret_key,
-                "address": [addr],
+                "address": addrs,
                 "mtu": mtu.unwrap_or(1420),
                 "peers": [peer]
             });
@@ -762,7 +793,14 @@ fn parse_singbox_server_ports(mport: &str) -> Vec<String> {
         .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|seg| seg.replace('-', ":"))
+        .map(|seg| {
+            let norm = seg.replace('-', ":");
+            if norm.contains(':') {
+                norm
+            } else {
+                format!("{norm}:{norm}")
+            }
+        })
         .collect()
 }
 
@@ -1195,7 +1233,7 @@ fn build_single_outbound(node: &NodeProfile, tag: &str, detour: Option<&str>) ->
     Some(ob)
 }
 
-fn build_domain_rule(raw_rules: &[String], target: &GroupRouteTarget) -> Option<Value> {
+fn build_domain_rule(raw_rules: &[String], target: &GroupRouteTarget) -> Vec<Value> {
     let mut exact = Vec::new();
     let mut suffix = Vec::new();
     let mut keyword = Vec::new();
@@ -1217,27 +1255,24 @@ fn build_domain_rule(raw_rules: &[String], target: &GroupRouteTarget) -> Option<
             suffix.push(s.to_owned());
         }
     }
-    if exact.is_empty() && suffix.is_empty() && keyword.is_empty() && regex.is_empty() {
-        return None;
+    let mut out = Vec::new();
+    for (key, vals) in [
+        ("domain", exact),
+        ("domain_suffix", suffix),
+        ("domain_keyword", keyword),
+        ("domain_regex", regex),
+    ] {
+        if !vals.is_empty() {
+            let mut rule = Map::new();
+            rule.insert(key.to_owned(), json!(vals));
+            apply_target(&mut rule, target);
+            out.push(Value::Object(rule));
+        }
     }
-    let mut rule = Map::new();
-    if !exact.is_empty() {
-        rule.insert("domain".to_owned(), json!(exact));
-    }
-    if !suffix.is_empty() {
-        rule.insert("domain_suffix".to_owned(), json!(suffix));
-    }
-    if !keyword.is_empty() {
-        rule.insert("domain_keyword".to_owned(), json!(keyword));
-    }
-    if !regex.is_empty() {
-        rule.insert("domain_regex".to_owned(), json!(regex));
-    }
-    apply_target(&mut rule, target);
-    Some(Value::Object(rule))
+    out
 }
 
-fn build_ip_rule(raw_ips: &[String], target: &GroupRouteTarget) -> Option<Value> {
+fn build_ip_rule(raw_ips: &[String], target: &GroupRouteTarget) -> Vec<Value> {
     let mut cidrs = Vec::new();
     let mut is_private = false;
     for raw in raw_ips {
@@ -1256,18 +1291,20 @@ fn build_ip_rule(raw_ips: &[String], target: &GroupRouteTarget) -> Option<Value>
             cidrs.push(format!("{ip}/{prefix}"));
         }
     }
-    if cidrs.is_empty() && !is_private {
-        return None;
-    }
-    let mut rule = Map::new();
+    let mut out = Vec::new();
     if !cidrs.is_empty() {
+        let mut rule = Map::new();
         rule.insert("ip_cidr".to_owned(), json!(cidrs));
+        apply_target(&mut rule, target);
+        out.push(Value::Object(rule));
     }
     if is_private {
+        let mut rule = Map::new();
         rule.insert("ip_is_private".to_owned(), json!(true));
+        apply_target(&mut rule, target);
+        out.push(Value::Object(rule));
     }
-    apply_target(&mut rule, target);
-    Some(Value::Object(rule))
+    out
 }
 
 fn apply_target(rule: &mut Map<String, Value>, target: &GroupRouteTarget) {
@@ -1327,8 +1364,9 @@ mod tests {
         // Verify v1.14 typed DNS servers & rule #0 sniff & reject action
         assert_eq!(cfg["dns"]["servers"][0]["type"], "udp");
         assert_eq!(cfg["dns"]["servers"][0]["tag"], "dns-remote");
+        assert_eq!(cfg["dns"]["servers"][0]["detour"], "proxy");
         assert_eq!(cfg["route"]["rules"][0]["action"], "sniff");
-        assert_eq!(cfg["route"]["default_domain_resolver"], "dns-remote");
+        assert_eq!(cfg["route"]["default_domain_resolver"], "dns-direct");
 
         // Verify chained detour + primary anytls + secondary tuic outbounds
         let outbounds = cfg["outbounds"].as_array().unwrap();
@@ -1455,5 +1493,79 @@ mod tests {
         assert!(rules.iter().any(|r| r["rule_set"] == json!(["geosite-cn", "geoip-cn"]) && r["outbound"] == "direct"));
         let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
         assert!(dns_rules.iter().any(|r| r["rule_set"] == json!(["geosite-cn"]) && r["server"] == "dns-local"));
+    }
+
+    #[test]
+    fn singbox_regression_fixes_experimental_rules_wireguard_and_hy2_ports() {
+        let hy2 = parse_node_uri(
+            "hysteria2://pw@edge.example.com:443?sni=edge.example.com&mport=443,10000-10010#Hy2",
+        )
+        .unwrap();
+        let wg = NodeProfile {
+            id: "wg-dual".to_owned(),
+            name: "WG-Dual".to_owned(),
+            host: "203.0.113.72".to_owned(),
+            port: 51820,
+            source_id: None,
+            dialer_proxy_id: None,
+            kind: NodeKind::WireGuard {
+                secret_key: "sk".to_owned(),
+                public_key: "pk".to_owned(),
+                local_address: Some("10.0.0.2/32, fd00::2/128".to_owned()),
+                mtu: Some(1280),
+                reserved: None,
+            },
+        };
+        let mut opts = RenderOptions::default();
+        opts.route_mode = RouteMode::BypassCn;
+        opts.block_domains = vec!["full:ads.example.com".to_owned(), "domain:tracker.net".to_owned()];
+        opts.route_groups = vec![RouteGroup {
+            id: "wg-grp".to_owned(),
+            name: "WG".to_owned(),
+            enabled: true,
+            domains: vec!["full:a.internal".to_owned(), "keyword:corp".to_owned()],
+            ips: Vec::new(),
+            apps: Vec::new(),
+            ports: Vec::new(),
+            action: GroupAction::Node(wg.id.clone()),
+            exit_lock: false,
+        }];
+        let (cfg, _) = build_singbox_config_with_nodes(&hy2, &[hy2.clone(), wg.clone()], &opts, &[]);
+        // No `experimental` when both singbox_cache_file and singbox_clash_api are None
+        assert!(cfg.get("experimental").is_none());
+        // Direct non-detoured dns-direct exists and is default_domain_resolver
+        assert_eq!(cfg["route"]["default_domain_resolver"], "dns-direct");
+        let dns_direct = cfg["dns"]["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["tag"] == "dns-direct")
+            .unwrap();
+        assert!(dns_direct.get("detour").is_none());
+        // Mixed domain matchers emit separate rule objects (OR semantics, never AND-combined)
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert!(rules.iter().any(|r| r["action"] == "reject"
+            && r["domain"] == json!(["ads.example.com"])
+            && r.get("domain_suffix").is_none()));
+        assert!(rules.iter().any(|r| r["action"] == "reject"
+            && r["domain_suffix"] == json!(["tracker.net"])
+            && r.get("domain").is_none()));
+        // Single-port + range Hysteria2 server_ports formatted as start:end
+        let proxy_ob = cfg["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "proxy")
+            .unwrap();
+        assert_eq!(proxy_ob["server_ports"], json!(["443:443", "10000:10010"]));
+        // Dual-stack WireGuard local_address split into separate CIDR items
+        let wg_ep = &cfg["endpoints"].as_array().unwrap()[0];
+        assert_eq!(wg_ep["address"], json!(["10.0.0.2/32", "fd00::2/128"]));
+
+        // Explicit singbox_cache_file emits experimental.cache_file with explicit path
+        opts.singbox_cache_file = Some("/tmp/sb.cache.db".to_owned());
+        let (cfg2, _) = build_singbox_config_with_nodes(&hy2, &[hy2.clone(), wg], &opts, &[]);
+        assert_eq!(cfg2["experimental"]["cache_file"]["enabled"], true);
+        assert_eq!(cfg2["experimental"]["cache_file"]["path"], "/tmp/sb.cache.db");
     }
 }

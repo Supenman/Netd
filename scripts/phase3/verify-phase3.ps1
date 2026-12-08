@@ -21,8 +21,15 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 function Get-Diag {
-    $out = & $CliExe diagnostics 2>&1
-    if ($LASTEXITCODE -ne 0) { throw "netd-cli diagnostics failed: $out" }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $out = & $CliExe diagnostics 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($code -ne 0) { throw "netd-cli diagnostics failed: $out" }
     return (($out -join "`n") | ConvertFrom-Json)
 }
 

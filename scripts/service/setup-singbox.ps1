@@ -20,13 +20,17 @@ $ProgressPreference = "SilentlyContinue"
 $sidecarDir = Join-Path $DataDir "sidecars"
 $wasRunning = $false
 $svc = Get-Service -Name "NetdService" -ErrorAction SilentlyContinue
-if ($svc -and $svc.Status -eq "Running") {
-    $wasRunning = $true
+if ($svc -and $svc.Status -ne "Stopped") {
+    $wasRunning = ($svc.Status -eq "Running")
     Stop-Service -Name "NetdService" -Force -ErrorAction SilentlyContinue
+    try { $svc.WaitForStatus("Stopped", [TimeSpan]::FromSeconds(15)) } catch {}
 }
 
 New-Item -ItemType Directory -Path $sidecarDir -Force | Out-Null
+& icacls.exe $DataDir /setowner "*S-1-5-32-544" /T /C | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "icacls /setowner failed on $DataDir ($LASTEXITCODE)" }
 & icacls.exe $DataDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "icacls /grant failed on $DataDir ($LASTEXITCODE)" }
 
 $dstExe = Join-Path $sidecarDir "sing-box.exe"
 $tmp = Join-Path $env:TEMP ("netd-singbox-" + [Guid]::NewGuid().ToString("N"))
@@ -40,6 +44,8 @@ try {
         $url = "https://github.com/SagerNet/sing-box/releases/download/v$Version/sing-box-$Version-windows-amd64.zip"
         $zip = Join-Path $tmp "sing-box.zip"
         Write-Host "Downloading optional sing-box v$Version (GPL-3.0) from $url..."
+        $iwrParams = @{ Uri = $url; OutFile = $zip; UseBasicParsing = $true }
+        if ($ProxyUrl) { $iwrParams["Proxy"] = $ProxyUrl }
         $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
         if ($curl) {
             $curlArgs = @("-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "2", "--connect-timeout", "15", "--max-time", "120")
@@ -49,10 +55,10 @@ try {
             $curlArgs += @("-o", $zip, "--", $url)
             & curl.exe @curlArgs
             if ($LASTEXITCODE -ne 0) {
-                Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+                Invoke-WebRequest @iwrParams
             }
         } else {
-            Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+            Invoke-WebRequest @iwrParams
         }
         if ($Version -eq "1.14.7") {
             $expectedZipSha256 = "61b1041bf371c8c275fca15987419110a1a4f4fae3221d89b40c6b4b84cb9924"

@@ -223,6 +223,9 @@ pub struct RenderOptions {
     /// Optional sing-box Clash API controller address (e.g. `127.0.0.1:19090`) for
     /// live connection listing & per-connection termination in System Proxy / Local Port mode.
     pub singbox_clash_api: Option<String>,
+    /// Optional explicit sing-box `experimental.cache_file.path` (only set for writable
+    /// user-space local cores; omitted for daemon IPC / Low-IL TUN / ephemeral probes).
+    pub singbox_cache_file: Option<String>,
 }
 
 impl Default for RenderOptions {
@@ -255,6 +258,7 @@ impl Default for RenderOptions {
             dns_proxy_port: None,
             xray_access_log: None,
             singbox_clash_api: None,
+            singbox_cache_file: None,
         }
     }
 }
@@ -1929,10 +1933,17 @@ fn build_node_outbound(
             out
         }
         NodeKind::WireGuard { secret_key, public_key, local_address, mtu, reserved } => {
-            let addr = local_address.as_deref().unwrap_or("172.16.0.2/32");
+            let addrs: Vec<&str> = local_address
+                .as_deref()
+                .unwrap_or("172.16.0.2/32")
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let addrs = if addrs.is_empty() { vec!["172.16.0.2/32"] } else { addrs };
             let mut settings = json!({
                 "secretKey": secret_key,
-                "address": [addr],
+                "address": addrs,
                 "peers": [{
                     "publicKey": public_key,
                     "endpoint": format!("{}:{}", node.host, node.port)
@@ -3205,7 +3216,7 @@ Surge-SS = ss, jp.surge.example, 8388, encrypt-method=chacha20-ietf-poly1305, pa
         let sbj: serde_json::Value = serde_json::from_str(&sb_out.xray_json.unwrap()).unwrap();
         assert_eq!(sbj["dns"]["servers"][0]["type"], "quic");
         assert_eq!(sbj["dns"]["servers"][0]["server"], "dns.adguard-dns.com");
-        assert_eq!(sbj["dns"]["servers"][0]["domain_resolver"], "dns-bootstrap");
+        assert_eq!(sbj["dns"]["servers"][0]["domain_resolver"], "dns-direct");
         assert_eq!(sbj["route"]["rules"][0]["action"], "hijack-dns");
         assert_eq!(sbj["experimental"]["clash_api"]["external_controller"], "127.0.0.1:19090");
     }

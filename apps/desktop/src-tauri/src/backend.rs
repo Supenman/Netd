@@ -12,7 +12,7 @@ use netd_profiles::{
     ProfileStore, RouteGroup, SubscriptionTraffic,
     RenderOptions, RouteMode, RouteTestResult, RoutingPreferences, SpeedTestResult, WebDavConfig,
     default_data_dir, default_store_path, default_webdav_config_path, extract_clash_route_groups,
-    fetch_subscription_with_meta, hidden_command, inspect_clash_routes, parse_subscription_with_report, ping_all_nodes,
+    fetch_subscription_with_meta_proxy, hidden_command, inspect_clash_routes, parse_subscription_with_report, ping_all_nodes,
     render_node_configs_with_nodes, tcp_ping_ms, test_route_target, webdav_download_json,
     validate_route_groups, webdav_upload_json,
 };
@@ -104,8 +104,9 @@ pub fn spawn_background_subscription_updater() {
             continue;
         }
         let mut changed = false;
+        let proxy = active_http_proxy();
         for (sub_id, name, url, import_route_groups) in due {
-            if let Ok(fetched) = fetch_subscription_with_meta(&url) {
+            if let Ok(fetched) = fetch_subscription_with_meta_proxy(&url, proxy.as_deref()) {
                 if apply_subscription_body(
                     &mut store,
                     &sub_id,
@@ -211,7 +212,8 @@ pub fn spawn_background_auto_failover() {
             if active_ms.is_none() {
                 if let Some(best) = results
                     .iter()
-                    .find(|r| r.id != active_id && r.latency_ms.is_some())
+                    .filter(|r| r.id != active_id && r.latency_ms.is_some())
+                    .min_by_key(|r| r.latency_ms.unwrap_or(u64::MAX))
                 {
                     let routing = fresh.routing.clone();
                     let _ = rt.block_on(switch_node_now(best.id.clone(), routing));
@@ -396,18 +398,101 @@ pub async fn kill_connections(id: Option<u64>) -> Result<usize, String> {
     Ok(0)
 }
 
+fn strip_ansi_codes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for ch in chars.by_ref() {
+                if ch.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn recent_local_core_logs() -> Vec<LogEntry> {
+    let path = private_user_work_dir("local-core").join("core.stderr.log");
+    (|| {
+        let mut file = fs::File::open(path).ok()?;
+        let len = file.metadata().ok()?.len();
+        file.seek(SeekFrom::Start(len.saturating_sub(16_384))).ok()?;
+        let mut bytes = Vec::new();
+        file.take(16_384).read_to_end(&mut bytes).ok()?;
+        let clean = strip_ansi_codes(&String::from_utf8_lossy(&bytes));
+        Some(
+            clean
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    let level = if lower.contains("fatal")
+                        || lower.contains("error")
+                        || lower.contains("failed")
+                    {
+                        "error"
+                    } else if lower.contains("warn") {
+                        "warn"
+                    } else {
+                        "info"
+                    };
+                    LogEntry {
+                        timestamp_secs: 0,
+                        level: level.to_owned(),
+                        message: line.to_owned(),
+                    }
+                })
+                .collect(),
+        )
+    })()
+    .unwrap_or_default()
+}
+
 #[cfg(windows)]
 pub async fn fetch_logs() -> Result<Vec<LogEntry>, String> {
-    match send_command(Command::Logs).await? {
-        Response::Logs { entries } => Ok(entries),
-        Response::Error { message } => Err(message),
-        _ => Ok(Vec::new()),
+    let local_running = is_local_core_running();
+    match send_command(Command::Logs).await {
+        Ok(Response::Logs { mut entries }) => {
+            if local_running {
+                let local = tokio::task::spawn_blocking(recent_local_core_logs)
+                    .await
+                    .unwrap_or_default();
+                if !local.is_empty() {
+                    entries.extend(local);
+                }
+            }
+            Ok(entries)
+        }
+        Ok(Response::Error { message }) => {
+            let local = tokio::task::spawn_blocking(recent_local_core_logs)
+                .await
+                .unwrap_or_default();
+            if !local.is_empty() {
+                Ok(local)
+            } else {
+                Err(message)
+            }
+        }
+        Ok(_) => Ok(tokio::task::spawn_blocking(recent_local_core_logs)
+            .await
+            .unwrap_or_default()),
+        Err(_) => Ok(tokio::task::spawn_blocking(recent_local_core_logs)
+            .await
+            .unwrap_or_default()),
     }
 }
 
 #[cfg(target_os = "linux")]
 pub async fn fetch_logs() -> Result<Vec<LogEntry>, String> {
-    tokio::task::spawn_blocking(recent_local_logs).await.map_err(|e| e.to_string())
+    tokio::task::spawn_blocking(recent_local_core_logs)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 pub fn load_profiles() -> Result<ProfileStore, String> {
@@ -469,12 +554,14 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
     };
     let rendered = render_node_configs_with_nodes(&node, &store.nodes, &opts)
         .map_err(|e| format!("渲染节点配置失败: {e}"))?;
-    let tun_preferred = store.routing.takeover_mode == "tun";
-    if tun_preferred && rendered.engine == EngineKind::SingBox {
+    let tun_active = fetch_diagnostics()
+        .await
+        .is_ok_and(|d| d.phase == Phase::Active);
+    if tun_active && rendered.engine == EngineKind::SingBox {
         let sb_manifest = PathBuf::from(r"C:\ProgramData\Netd\sidecars\sing-box.manifest.json");
         if !sb_manifest.is_file() {
             return Err(
-                "当前节点（或路由组/链式代理）需要 sing-box 扩展核心；请前往「设置 → 服务与环境」点击「安装扩展核心 (sing-box)」"
+                "当前节点（或路由组/链式代理）需要 sing-box 扩展核心；请前往「设置 → 维护与诊断」点击「安装扩展核心 (sing-box)」"
                     .to_owned(),
             );
         }
@@ -528,7 +615,7 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
     {
         Ok(Response::Ok { .. } | Response::Diagnostics { .. }) => Ok(store),
         Ok(Response::Error { message }) => {
-            if is_local_core_running() || !tun_preferred {
+            if !tun_active || is_local_core_running() {
                 Ok(store)
             } else {
                 let _ = previous.save(&path);
@@ -536,7 +623,7 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
             }
         }
         Ok(_) => {
-            if is_local_core_running() || !tun_preferred {
+            if !tun_active || is_local_core_running() {
                 Ok(store)
             } else {
                 let _ = previous.save(&path);
@@ -544,7 +631,7 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
             }
         }
         Err(e) => {
-            if is_local_core_running() || !tun_preferred {
+            if !tun_active || is_local_core_running() {
                 Ok(store)
             } else {
                 let _ = previous.save(&path);
@@ -609,7 +696,9 @@ pub fn import_text(text: String) -> Result<ProfileStore, String> {
 }
 
 pub fn import_url(url: String) -> Result<ProfileStore, String> {
-    let fetched = fetch_subscription_with_meta(&url).map_err(|e| format!("拉取订阅失败: {e}"))?;
+    let proxy = active_http_proxy();
+    let fetched = fetch_subscription_with_meta_proxy(&url, proxy.as_deref())
+        .map_err(|e| format!("拉取订阅失败: {e}"))?;
     let path = default_store_path().map_err(|e| format!("解析路径失败: {e}"))?;
     let mut store = ProfileStore::load(&path).map_err(|e| format!("加载配置失败: {e}"))?;
     let sub = store
@@ -633,8 +722,10 @@ pub fn refresh_all_subscriptions() -> Result<ProfileStore, String> {
     if subs.is_empty() {
         return Err("尚未保存任何订阅链接".to_owned());
     }
+    let proxy = active_http_proxy();
     for (sub_id, name, url, import_route_groups) in subs {
-        let fetched = fetch_subscription_with_meta(&url).map_err(|e| format!("拉取 {name} 失败: {e}"))?;
+        let fetched = fetch_subscription_with_meta_proxy(&url, proxy.as_deref())
+            .map_err(|e| format!("拉取 {name} 失败: {e}"))?;
         apply_subscription_body(
             &mut store,
             &sub_id,
@@ -683,7 +774,8 @@ fn pick_adjacent_free_ports() -> Option<u16> {
 }
 
 /// Measures true end-to-end HTTP 204 latency for UDP-based proxy protocols
-/// (Hysteria2, TUIC, WireGuard, Hysteria1, Masque) by spawning an ephemeral
+/// (Hysteria2, TUIC, WireGuard, Hysteria1, Masque) or any node while TUN is active
+/// (avoiding fake 1ms local smoltcp SYN-ACK handshakes) by spawning an ephemeral
 /// localhost sidecar on free ports, probing `generate_204`, and tearing it down.
 fn probe_udp_node_via_sidecar_sync(
     node: &NodeProfile,
@@ -718,7 +810,9 @@ fn probe_udp_node_via_sidecar_sync(
     cmd.args([subcmd, "-c", &cfg_path.to_string_lossy()])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    if let Some(parent) = exe_path.parent() {
+    if generated.engine == EngineKind::SingBox {
+        cmd.current_dir(&tmp_dir);
+    } else if let Some(parent) = exe_path.parent() {
         cmd.current_dir(parent);
     }
     #[cfg(windows)]
@@ -740,7 +834,7 @@ fn probe_udp_node_via_sidecar_sync(
     };
 
     // Wait briefly for the ephemeral HTTP inbound port to become ready.
-    let deadline = std::time::Instant::now() + Duration::from_millis(1400);
+    let deadline = std::time::Instant::now() + Duration::from_millis(1800);
     let mut ready = false;
     while std::time::Instant::now() < deadline {
         if child.try_wait().ok().flatten().is_some() {
@@ -776,21 +870,35 @@ fn probe_udp_node_via_sidecar_sync(
 
 pub async fn ping_all(nodes: Vec<NodeProfile>) -> Vec<PingResult> {
     let all_nodes = std::sync::Arc::new(nodes.clone());
-    let tcp_nodes: Vec<NodeProfile> = nodes.iter().filter(|n| !n.is_udp_protocol()).cloned().collect();
-    let udp_nodes: Vec<NodeProfile> = nodes.iter().filter(|n| n.is_udp_protocol()).cloned().collect();
+    let tun_active = fetch_diagnostics()
+        .await
+        .is_ok_and(|d| d.phase == Phase::Active);
+
+    // When TUN is active, raw TCP connects enter Wintun/smoltcp and return a fake ~1ms
+    // local SYN-ACK handshake; use real ephemeral sidecar HTTP 204 probing instead.
+    let (tcp_nodes, sidecar_nodes): (Vec<NodeProfile>, Vec<NodeProfile>) = if tun_active {
+        (Vec::new(), nodes.clone())
+    } else {
+        (
+            nodes.iter().filter(|n| !n.is_udp_protocol()).cloned().collect(),
+            nodes.iter().filter(|n| n.is_udp_protocol()).cloned().collect(),
+        )
+    };
 
     let mut latency_map: std::collections::HashMap<String, Option<u64>> =
         std::collections::HashMap::with_capacity(nodes.len());
 
-    let tcp_results = ping_all_nodes(&tcp_nodes, Duration::from_secs(3)).await;
-    for r in tcp_results {
-        latency_map.insert(r.id, r.latency_ms);
+    if !tcp_nodes.is_empty() {
+        let tcp_results = ping_all_nodes(&tcp_nodes, Duration::from_secs(3)).await;
+        for r in tcp_results {
+            latency_map.insert(r.id, r.latency_ms);
+        }
     }
 
-    if !udp_nodes.is_empty() {
+    if !sidecar_nodes.is_empty() {
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
-        let mut handles = Vec::with_capacity(udp_nodes.len());
-        for node in udp_nodes {
+        let mut handles = Vec::with_capacity(sidecar_nodes.len());
+        for node in sidecar_nodes {
             let permit = sem.clone().acquire_owned().await;
             let all_ref = all_nodes.clone();
             handles.push(tokio::spawn(async move {
@@ -812,13 +920,14 @@ pub async fn ping_all(nodes: Vec<NodeProfile>) -> Vec<PingResult> {
         }
     }
 
-    let results: Vec<PingResult> = nodes
+    let mut results: Vec<PingResult> = nodes
         .iter()
         .map(|n| PingResult {
             id: n.id.clone(),
             latency_ms: latency_map.get(&n.id).copied().flatten(),
         })
         .collect();
+    results.sort_by_key(|r| r.latency_ms.unwrap_or(u64::MAX));
 
     if let Ok(path) = default_store_path() {
         if let Ok(mut store) = ProfileStore::load(&path) {
@@ -836,10 +945,13 @@ pub async fn ping_all(nodes: Vec<NodeProfile>) -> Vec<PingResult> {
 }
 
 pub async fn ping_one(id: Option<String>, host: String, port: u16) -> Option<u64> {
+    let tun_active = fetch_diagnostics()
+        .await
+        .is_ok_and(|d| d.phase == Phase::Active);
     if let Some(ref node_id) = id {
         if let Ok(store) = load_profiles() {
             if let Some(node) = store.nodes.iter().find(|n| n.id == *node_id).cloned() {
-                if node.is_udp_protocol() {
+                if node.is_udp_protocol() || tun_active {
                     let all_nodes = store.nodes;
                     let ms = tokio::task::spawn_blocking(move || {
                         probe_udp_node_via_sidecar_sync(&node, &all_nodes)
@@ -1002,15 +1114,7 @@ pub fn setup_all_elevated() -> Result<String, String> {
     let stage_sidecars = stage.join("sidecars");
     fs::create_dir_all(&stage_sidecars).map_err(|e| format!("创建临时目录失败: {e}"))?;
 
-    let active_proxy = sysproxy_status().ok().and_then(|sp| {
-        if sp.enabled {
-            sp.server
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| if s.contains("://") { s } else { format!("http://{s}") })
-        } else {
-            None
-        }
-    });
+    let active_proxy = active_http_proxy();
 
     // Step 1: Always stage bundled Wintun 0.14.1 next to exe (or download if not bundled)
     {
@@ -1127,18 +1231,12 @@ pub fn setup_all_elevated() -> Result<String, String> {
         ps_lines.push(format!("  Copy-Item -LiteralPath '{stage_esc}\\wintun.dll' -Destination 'C:\\ProgramData\\Netd\\wintun.dll' -Force"));
     }
     if stage_sidecars.join("xray.exe").is_file() {
-        ps_lines.push(format!("  Copy-Item -Path '{sc_esc}\\*' -Destination 'C:\\ProgramData\\Netd\\sidecars\\' -Force"));
+        ps_lines.push(format!("  Get-ChildItem -LiteralPath '{sc_esc}' | Copy-Item -Destination 'C:\\ProgramData\\Netd\\sidecars' -Recurse -Force"));
     }
-    ps_lines.push("  $sidSystem = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')".to_owned());
-    ps_lines.push("  $sidAdmins = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')".to_owned());
-    ps_lines.push("  $acl = New-Object System.Security.AccessControl.DirectorySecurity".to_owned());
-    ps_lines.push("  $acl.SetOwner($sidAdmins)".to_owned());
-    ps_lines.push("  $acl.SetAccessRuleProtection($true, $false)".to_owned());
-    ps_lines.push("  $inh = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit".to_owned());
-    ps_lines.push("  $prop = [System.Security.AccessControl.PropagationFlags]::None".to_owned());
-    ps_lines.push("  $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidSystem, [System.Security.AccessControl.FileSystemRights]::FullControl, $inh, $prop, [System.Security.AccessControl.AccessControlType]::Allow)))".to_owned());
-    ps_lines.push("  $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidAdmins, [System.Security.AccessControl.FileSystemRights]::FullControl, $inh, $prop, [System.Security.AccessControl.AccessControlType]::Allow)))".to_owned());
-    ps_lines.push("  Set-Acl -LiteralPath 'C:\\ProgramData\\Netd' -AclObject $acl".to_owned());
+    ps_lines.push("  & icacls.exe 'C:\\ProgramData\\Netd' /setowner '*S-1-5-32-544' /T /C | Out-Null".to_owned());
+    ps_lines.push("  if ($LASTEXITCODE -ne 0) { throw \"icacls /setowner failed ($LASTEXITCODE)\" }".to_owned());
+    ps_lines.push("  & icacls.exe 'C:\\ProgramData\\Netd' /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null".to_owned());
+    ps_lines.push("  if ($LASTEXITCODE -ne 0) { throw \"icacls /grant failed ($LASTEXITCODE)\" }".to_owned());
     // Copy netd.exe into protected Program Files\Netd so LocalSystem never executes from a user-writable portable folder
     ps_lines.push("  New-Item -ItemType Directory -Path 'C:\\Program Files\\Netd' -Force | Out-Null".to_owned());
     ps_lines.push(format!("  $srcNetd = '{netd_esc}'"));
@@ -1249,23 +1347,15 @@ pub fn install_singbox_sync(local_path: Option<String>) -> Result<String, String
     let _ = fs::remove_dir_all(&stage);
     fs::create_dir_all(&stage).map_err(|e| format!("创建临时目录失败: {e}"))?;
 
-    if let Some(raw_local) = local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let staged_exe = if let Some(raw_local) = local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let src = PathBuf::from(raw_local.trim_matches('"'));
         if !src.is_file() {
             let _ = fs::remove_dir_all(&stage);
             return Err(format!("未找到本地文件: {}", src.display()));
         }
-        fs::copy(&src, &user_exe).map_err(|e| format!("复制本地 sing-box.exe 失败: {e}"))?;
+        src
     } else {
-        let active_proxy = sysproxy_status().ok().and_then(|sp| {
-            if sp.enabled {
-                sp.server
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| if s.contains("://") { s } else { format!("http://{s}") })
-            } else {
-                None
-            }
-        });
+        let active_proxy = active_http_proxy();
         let zip = stage.join("sing-box.zip");
         let extract_dir = stage.join("ext");
         let _ = fs::create_dir_all(&extract_dir);
@@ -1290,10 +1380,13 @@ pub fn install_singbox_sync(local_path: Option<String>) -> Result<String, String
             let _ = fs::remove_dir_all(&stage);
             return Err("解压 sing-box 压缩包失败".to_owned());
         }
-        let found = find_file_recursive(&extract_dir, "sing-box.exe")
-            .ok_or_else(|| "压缩包中未找到 sing-box.exe".to_owned())?;
-        fs::copy(&found, &user_exe).map_err(|e| format!("写入 sing-box.exe 失败: {e}"))?;
-    }
+        find_file_recursive(&extract_dir, "sing-box.exe")
+            .ok_or_else(|| "压缩包中未找到 sing-box.exe".to_owned())?
+    };
+
+    // Stop any running local core before replacing user_exe so Windows doesn't throw sharing violation (OS Error 32)
+    stop_local_core();
+    fs::copy(&staged_exe, &user_exe).map_err(|e| format!("写入 sing-box.exe 失败: {e}"))?;
 
     let sha256 = sha256_file_certutil(&user_exe)?;
     let manifest = serde_json::json!({
@@ -1318,14 +1411,18 @@ pub fn install_singbox_sync(local_path: Option<String>) -> Result<String, String
         "$ErrorActionPreference = 'Stop'",
         "$wasRunning = $false",
         "$svc = Get-Service -Name 'NetdService' -ErrorAction SilentlyContinue",
-        "if ($svc -and $svc.Status -eq 'Running') { $wasRunning = $true; Stop-Service -Name 'NetdService' -Force -ErrorAction SilentlyContinue }",
+        "if ($svc -and $svc.Status -ne 'Stopped') { $wasRunning = ($svc.Status -eq 'Running'); Stop-Service -Name 'NetdService' -Force -ErrorAction SilentlyContinue; try { $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15)) } catch {} }",
         "New-Item -ItemType Directory -Path 'C:\\ProgramData\\Netd\\sidecars' -Force | Out-Null",
-        "icacls 'C:\\ProgramData\\Netd' /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null",
+        "& icacls.exe 'C:\\ProgramData\\Netd' /setowner '*S-1-5-32-544' /T /C | Out-Null",
+        "if ($LASTEXITCODE -ne 0) { throw \"icacls /setowner failed ($LASTEXITCODE)\" }",
+        "& icacls.exe 'C:\\ProgramData\\Netd' /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null",
+        "if ($LASTEXITCODE -ne 0) { throw \"icacls /grant failed ($LASTEXITCODE)\" }",
         &format!("Copy-Item -LiteralPath '{exe_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\sing-box.exe' -Force"),
         &format!("Copy-Item -LiteralPath '{mf_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\sing-box.manifest.json' -Force"),
         "if ($wasRunning) { Start-Service -Name 'NetdService' -ErrorAction SilentlyContinue }",
     ];
-    fs::write(&ps1, ps_lines.join("\r\n")).map_err(|e| format!("生成部署脚本失败: {e}"))?;
+    fs::write(&ps1, format!("\u{feff}{}", ps_lines.join("\r\n")))
+        .map_err(|e| format!("生成部署脚本失败: {e}"))?;
 
     let ps1_esc = ps1.display().to_string().replace('\'', "''");
     let run_cmd = format!(
@@ -1743,30 +1840,39 @@ pub fn update_geodata_sync() -> Result<String, String> {
             .map_err(|e| format!("写入用户目录 {name} 失败: {e}"))?;
     }
 
+    let mut pd_synced = false;
     let pd_sidecars = PathBuf::from(r"C:\ProgramData\Netd\sidecars");
     if pd_sidecars.is_dir() {
         let geoip_esc = stage.join("geoip.dat").to_string_lossy().replace('\'', "''");
         let geosite_esc = stage.join("geosite.dat").to_string_lossy().replace('\'', "''");
         let ps1 = stage.join("sync-geo.ps1");
-        let script = [
-            "$ErrorActionPreference = 'Stop'",
-            &format!("Copy-Item -LiteralPath '{geoip_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\geoip.dat' -Force"),
-            &format!("Copy-Item -LiteralPath '{geosite_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\geosite.dat' -Force"),
-        ]
-        .join("\r\n");
+        let script = format!(
+            "\u{feff}{}",
+            [
+                "$ErrorActionPreference = 'Stop'",
+                &format!("Copy-Item -LiteralPath '{geoip_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\geoip.dat' -Force"),
+                &format!("Copy-Item -LiteralPath '{geosite_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\geosite.dat' -Force"),
+            ]
+            .join("\r\n")
+        );
         if fs::write(&ps1, script).is_ok() {
             let ps1_esc = ps1.to_string_lossy().replace('\'', "''");
             let elevate_cmd = format!(
                 "$p = Start-Process powershell.exe -Verb RunAs -PassThru -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','\"{ps1_esc}\"'; exit $p.ExitCode"
             );
-            let _ = hidden_command("powershell.exe")
+            pd_synced = hidden_command("powershell.exe")
                 .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &elevate_cmd])
-                .status();
+                .status()
+                .is_ok_and(|s| s.success());
         }
     }
 
     let _ = fs::remove_dir_all(&stage);
-    Ok("已更新最新 GeoIP / GeoSite 规则库，下次切换节点或重启代理生效".to_owned())
+    if pd_sidecars.is_dir() && !pd_synced {
+        Ok("已更新用户目录 GeoIP / GeoSite 规则库（系统代理立即生效；TUN 服务目录未授权同步）".to_owned())
+    } else {
+        Ok("已更新最新 GeoIP / GeoSite 规则库，下次切换节点或重启代理生效".to_owned())
+    }
 }
 
 pub fn stop_local_core() {
@@ -1843,7 +1949,15 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
     fs::create_dir_all(&local_dir).map_err(|e| format!("创建本地内核目录失败: {e}"))?;
     let access_log_path = local_dir.join("xray.access.log");
     let _ = fs::write(&access_log_path, b"");
-    let clash_api_addr = "127.0.0.1:19090".to_owned();
+    let clash_api_addr = TcpListener::bind("127.0.0.1:0")
+        .ok()
+        .and_then(|l| l.local_addr().ok())
+        .map(|a| format!("127.0.0.1:{}", a.port()))
+        .unwrap_or_else(|| "127.0.0.1:19090".to_owned());
+    let singbox_cache_path = local_dir
+        .join("sing-box.cache.db")
+        .to_string_lossy()
+        .into_owned();
 
     let routing = &store.routing;
     let opts = RenderOptions {
@@ -1873,6 +1987,7 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         node_latencies: routing.node_latencies.clone(),
         xray_access_log: Some(access_log_path.to_string_lossy().into_owned()),
         singbox_clash_api: Some(clash_api_addr.clone()),
+        singbox_cache_file: Some(singbox_cache_path),
         ..RenderOptions::default()
     };
     let generated = render_node_configs_with_nodes(node, &store.nodes, &opts)
@@ -1885,7 +2000,7 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
     let (exe_path, cfg_path, subcmd) = match generated.engine {
         EngineKind::SingBox => {
             let exe = find_sidecar_exe("sing-box.exe").ok_or_else(|| {
-                "当前节点（或路由组/链式代理）需要 sing-box 扩展核心；请前往「设置 → 服务与环境」一键安装扩展核心 (sing-box) 或本地导入"
+                "当前节点（或路由组/链式代理）需要 sing-box 扩展核心；请前往「设置 → 维护与诊断」一键安装扩展核心 (sing-box) 或本地导入"
                     .to_owned()
             })?;
             (exe, local_dir.join("sing-box.local.json"), "run")
@@ -1931,15 +2046,31 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
 
     let mut cmd = hidden_command(&exe_path.to_string_lossy());
     cmd.args([subcmd, "-c", &cfg_path.to_string_lossy()]);
-    if let Some(sidecar_dir) = exe_path.parent() {
+    if generated.engine == EngineKind::SingBox {
+        // Keep sing-box CWD inside the writable user directory (never read-only Program Files).
+        cmd.current_dir(&local_dir);
+    } else if let Some(sidecar_dir) = exe_path.parent() {
         cmd.current_dir(sidecar_dir);
     }
+    if generated.engine == EngineKind::Xray {
+        let user_sidecars = private_user_work_dir("sidecars");
+        if user_sidecars.join("geoip.dat").is_file() && user_sidecars.join("geosite.dat").is_file() {
+            cmd.env("XRAY_LOCATION_ASSET", &user_sidecars);
+        }
+    }
     let stderr_path = local_dir.join("core.stderr.log");
-    let stderr_stdio = fs::File::create(&stderr_path)
-        .map(std::process::Stdio::from)
-        .unwrap_or_else(|_| std::process::Stdio::null());
+    let (stdout_stdio, stderr_stdio) = match fs::File::create(&stderr_path) {
+        Ok(f) => {
+            let out = f
+                .try_clone()
+                .map(std::process::Stdio::from)
+                .unwrap_or_else(|_| std::process::Stdio::null());
+            (out, std::process::Stdio::from(f))
+        }
+        Err(_) => (std::process::Stdio::null(), std::process::Stdio::null()),
+    };
     cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
+        .stdout(stdout_stdio)
         .stderr(stderr_stdio);
 
     #[cfg(target_os = "linux")]
@@ -1959,30 +2090,12 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         }
     };
 
-    let strip_ansi = |s: &str| -> String {
-        let mut out = String::with_capacity(s.len());
-        let mut chars = s.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '\x1b' && chars.peek() == Some(&'[') {
-                chars.next();
-                for ch in chars.by_ref() {
-                    if ch.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        out
-    };
-
     let read_core_err = || -> String {
         fs::read(&stderr_path)
             .ok()
             .map(|b| {
-                let start = b.len().saturating_sub(400);
-                let clean = strip_ansi(&String::from_utf8_lossy(&b[start..]));
+                let start = b.len().saturating_sub(600);
+                let clean = strip_ansi_codes(&String::from_utf8_lossy(&b[start..]));
                 clean
                     .lines()
                     .map(str::trim)
@@ -2062,23 +2175,26 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
 
 #[cfg(windows)]
 pub async fn apply_takeover_mode(mode: &str) -> Result<String, String> {
-    let mut store = load_profiles().unwrap_or_default();
+    let store = load_profiles().unwrap_or_default();
+    let prev_mode = store.routing.takeover_mode.clone();
     match mode {
         "off" => {
             stop_local_core();
             if let Ok(d) = fetch_diagnostics().await {
                 if d.phase == Phase::Active {
-                    let _ = netd_stop().await;
+                    netd_stop().await?;
                 }
             }
-            let _ = tokio::task::spawn_blocking(sysproxy_disable).await;
+            tokio::task::spawn_blocking(sysproxy_disable)
+                .await
+                .map_err(|e| e.to_string())??;
             // Preserve store.routing.takeover_mode ("sysproxy" or "tun") so the UI pill and power button stay aligned.
             Ok("已断开接管，系统网络已还原".to_owned())
         }
         "sysproxy" => {
             if let Ok(d) = fetch_diagnostics().await {
                 if d.phase == Phase::Active {
-                    let _ = netd_stop().await;
+                    netd_stop().await?;
                 }
             }
             let store_for_core = store.clone();
@@ -2092,14 +2208,16 @@ pub async fn apply_takeover_mode(mode: &str) -> Result<String, String> {
             })
             .await
             .map_err(|e| e.to_string())??;
-            store.routing.takeover_mode = "sysproxy".to_owned();
-            let _ = save_routing_prefs(store.routing);
+            if let Ok(mut fresh) = load_profiles() {
+                fresh.routing.takeover_mode = "sysproxy".to_owned();
+                let _ = save_routing_prefs(fresh.routing);
+            }
             Ok("已开启系统代理（127.0.0.1:10809 · 浏览器即时生效）".to_owned())
         }
         "port" => {
             if let Ok(d) = fetch_diagnostics().await {
                 if d.phase == Phase::Active {
-                    let _ = netd_stop().await;
+                    netd_stop().await?;
                 }
             }
             let store_for_core = store.clone();
@@ -2110,22 +2228,54 @@ pub async fn apply_takeover_mode(mode: &str) -> Result<String, String> {
             })
             .await
             .map_err(|e| e.to_string())??;
-            store.routing.takeover_mode = "port".to_owned();
-            let _ = save_routing_prefs(store.routing);
+            if let Ok(mut fresh) = load_profiles() {
+                fresh.routing.takeover_mode = "port".to_owned();
+                let _ = save_routing_prefs(fresh.routing);
+            }
             Ok("已开启仅本地端口模式（SOCKS5 :10808 / HTTP :10809，不改系统代理）".to_owned())
         }
         "tun" => {
             stop_local_core();
             let _ = tokio::task::spawn_blocking(sysproxy_disable).await;
-            store.routing.takeover_mode = "tun".to_owned();
-            if let Some(active_id) = store.active_id {
-                switch_node_now(active_id, store.routing).await?;
+            let mut next_routing = store.routing.clone();
+            next_routing.takeover_mode = "tun".to_owned();
+            if let Some(active_id) = store.active_id.clone() {
+                // Pre-check sing-box manifest if the active node/groups require sing-box for TUN
+                if let Some(node) = store.nodes.iter().find(|n| n.id == active_id) {
+                    let preview_opts = RenderOptions {
+                        route_groups: next_routing.route_groups.clone(),
+                        ..RenderOptions::default()
+                    };
+                    if let Ok(rendered) =
+                        render_node_configs_with_nodes(node, &store.nodes, &preview_opts)
+                    {
+                        if rendered.engine == EngineKind::SingBox
+                            && !PathBuf::from(r"C:\ProgramData\Netd\sidecars\sing-box.manifest.json")
+                                .is_file()
+                        {
+                            return Err(
+                                "当前节点（或路由组/链式代理）需要 sing-box 扩展核心；请前往「设置 → 维护与诊断」点击「安装扩展核心 (sing-box)」"
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                }
+                switch_node_now(active_id, next_routing).await?;
                 if !fetch_diagnostics().await.is_ok_and(|d| d.phase == Phase::Active) {
-                    netd_start().await?;
+                    if let Err(e) = netd_start().await {
+                        if let Ok(mut fresh) = load_profiles() {
+                            fresh.routing.takeover_mode = prev_mode;
+                            let _ = save_routing_prefs(fresh.routing);
+                        }
+                        return Err(e);
+                    }
                 }
             } else {
                 netd_start().await?;
-                save_routing_prefs(store.routing)?;
+                if let Ok(mut fresh) = load_profiles() {
+                    fresh.routing.takeover_mode = "tun".to_owned();
+                    save_routing_prefs(fresh.routing)?;
+                }
             }
             Ok("已开启 TUN 虚拟网卡全系统接管".to_owned())
         }
@@ -2449,9 +2599,13 @@ pub fn download_and_install_update_sync(
         return Err("安装包 SHA-256 校验不匹配，已中止更新".to_owned());
     }
 
+    // Cleanly stop local core and restore WinINet system proxy before installer kills desktop
+    stop_local_core();
+    restore_sysproxy_if_active();
+
     let exe_esc = exe_path.display().to_string().replace('\'', "''");
     let launch_cmd = format!(
-        "Start-Process -FilePath '{exe_esc}' -Verb RunAs -ArgumentList '/SILENT','/CLOSEAPPLICATIONS','/RESTARTAPPLICATIONS'"
+        "Start-Process -FilePath '{exe_esc}' -Verb RunAs -ArgumentList '/SILENT','/CLOSEAPPLICATIONS','/RESTARTAPPLICATIONS','/RELAUNCH'"
     );
     let st = hidden_command("powershell.exe")
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &launch_cmd])
@@ -2857,14 +3011,15 @@ impl PreparedImport {
 }
 
 pub fn prepare_import(input: String, is_url: bool) -> Result<serde_json::Value, String> {
+    let proxy = active_http_proxy();
     let (body, subscription) = if is_url {
-        let fetched = fetch_subscription_with_meta(&input).map_err(|e| e.to_string())?;
+        let fetched =
+            fetch_subscription_with_meta_proxy(&input, proxy.as_deref()).map_err(|e| e.to_string())?;
         (fetched.body, Some((input, fetched.traffic)))
     } else {
         (input, None)
     };
     let body = if body.contains("rule-providers:") && body.contains("RULE-SET,") {
-        let proxy = active_http_proxy();
         netd_profiles::expand_clash_rule_providers(&body, proxy.as_deref()).0
     } else {
         body
@@ -2974,7 +3129,9 @@ pub fn refresh_one_subscription(id: String) -> Result<ImportOutcome, String> {
         .find(|s| s.id == id)
         .cloned()
         .ok_or_else(|| "未找到该订阅源".to_owned())?;
-    let fetched = fetch_subscription_with_meta(&sub.url).map_err(|e| e.to_string())?;
+    let proxy = active_http_proxy();
+    let fetched =
+        fetch_subscription_with_meta_proxy(&sub.url, proxy.as_deref()).map_err(|e| e.to_string())?;
     let (imported_count, imported_groups, skipped) = apply_subscription_body(
         &mut store,
         &sub.id,
@@ -3108,7 +3265,7 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::*;
 #[cfg(target_os = "linux")]
-use linux::{recent_local_logs, spawn_local_child};
+use linux::spawn_local_child;
 
 #[cfg(test)]
 mod subscription_refresh_tests {

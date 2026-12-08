@@ -79,20 +79,20 @@ if (Test-Path $srcWintun) {
     Copy-Item -LiteralPath $srcWintun -Destination (Join-Path $dataDir "wintun.dll") -Force
 }
 $srcSidecars = Join-Path $SourceDir "sidecars"
-if (Test-Path $srcSidecars) {
-    Copy-Item -Path (Join-Path $srcSidecars "*") -Destination $dataSidecars -Recurse -Force
+if (Test-Path -LiteralPath $srcSidecars) {
+    Get-ChildItem -LiteralPath $srcSidecars | Copy-Item -Destination $dataSidecars -Recurse -Force
 }
-# Locale-independent owner + protected private DACL (SYSTEM + Administrators only; never relies on takeown /D Y)
-$sidSystem = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-18")
-$sidAdmins = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-544")
-$acl = New-Object System.Security.AccessControl.DirectorySecurity
-$acl.SetOwner($sidAdmins)
-$acl.SetAccessRuleProtection($true, $false)
-$inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
-$prop = [System.Security.AccessControl.PropagationFlags]::None
-$acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidSystem, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $prop, [System.Security.AccessControl.AccessControlType]::Allow)))
-$acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidAdmins, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $prop, [System.Security.AccessControl.AccessControlType]::Allow)))
-Set-Acl -LiteralPath $dataDir -AclObject $acl
+# Locale-independent owner + protected private DACL (SYSTEM + Administrators only;
+# icacls with numeric SIDs auto-enables SeTakeOwnershipPrivilege/SeRestorePrivilege
+# and works identically on Chinese/English Windows without takeown /D Y or Set-Acl 1307 errors).
+& icacls.exe $dataDir /setowner "*S-1-5-32-544" /T /C | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "icacls /setowner failed on $dataDir (exit code $LASTEXITCODE)"
+}
+& icacls.exe $dataDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "icacls /grant failed on $dataDir (exit code $LASTEXITCODE)"
+}
 $wintunPath = Join-Path $dataDir "wintun.dll"
 $configPath = Join-Path $dataDir "netd.local.toml"
 if (-not (Test-Path $wintunPath) -or -not (Test-Path $configPath)) {
