@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.6.1 (2026-12-08)
+
+- **Core, Daemon, sing-box & Windows Out-of-the-Box Fixes**: Fixed `validate_for_ipc` bounds, Hysteria2 direct `bindDevice` injection, dynamic `diagnostics()` data dir, 20s sing-box TUN startup readiness, `netd.exe` WFP self-bypass normalization, sing-box `experimental.cache_file` omission under daemon IPC, sing-box DNS circular deadlock (`default_domain_resolver: "dns-direct"`), OR-split mixed domain/IP rules, dual-stack WireGuard `local_address`, single-port Hysteria2 `server_ports`, locale-independent `icacls /setowner "*S-1-5-32-544"`, `runasoriginaluser` uninstaller cleanup, `/RELAUNCH` auto-update relaunch, TUN-mode real ephemeral HTTP 204 latency probing, transactional node/mode switching, and full `stdout`+`stderr` log capture.
+- **Desktop UI Overhaul ("No More Ornaments") & Full zh-CN / en-US i18n**: Upgraded Overview (clickable hero node pill, live route topology + telemetry bar, dual-trace RX/TX sparkline, mode-scoped switches), Nodes (real quota progress, host:port subtitles, `需 sing-box` chip, fixed import modal & node editor), Rules (`block_ips` input, route-group `↑`/`↓` priority reorder, missing-node warning), Activity (pause toggle, hide 7-day history on Logs tab, log timestamps & level badges), Settings (live Dev proxy command preview, version badge, 2-step network reset), and `Ctrl+K` Command Palette keyboard navigation.
+- **Documentation**: Rewrote `README.md` in Chinese for `v1.6+`.
+
 ## v1.6.0 (2026-12-08)
 
 - **Out-of-the-Box Windows Service & Core Fixes**: Fixed `C:\ProgramData\Netd` ownership (`takeown /A` + `icacls /setowner`) and PowerShell 5.1 `sc.exe config` exit `1639` / GBK mojibake; verified daemon IPC readiness before reporting setup success; fixed TUN CN DoH DNS loop, CLI/MCP DNS preservation, transactional Windows node-switch rollback, and unified subscription refresh pruning.

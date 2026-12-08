@@ -9,7 +9,7 @@
   const state = {
     page: "home",
     linux: false,
-    appVersion: "1.6.0",
+    appVersion: "1.6.1",
     actTab: "conns",
     sTab: "general",
     diag: null,
@@ -986,7 +986,7 @@
       : (isEn() ? "Git global proxy not configured" : "未配置 Git 全局代理");
     updateDevCmdPreview();
     if ($("maint-version-badge")) {
-      $("maint-version-badge").textContent = `v${state.appVersion || "1.6.0"}`;
+      $("maint-version-badge").textContent = `v${state.appVersion || "1.6.1"}`;
     }
 
     const proxyDom = r.proxy_domains || [];
@@ -1618,7 +1618,7 @@
     try {
       const b = await invoke("get_bootstrap");
       state.linux = b.platform === "linux";
-      state.appVersion = b.version || "1.6.0";
+      state.appVersion = b.version || "1.6.1";
       document.documentElement.dataset.platform = state.linux ? "linux" : "windows";
       if (state.linux) {
         state.closeToTray = false;
