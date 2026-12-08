@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.6.0 (2026-12-08)
+
+- **Out-of-the-Box Windows Service & Core Fixes**: Fixed `C:\ProgramData\Netd` ownership (`takeown /A` + `icacls /setowner`) and PowerShell 5.1 `sc.exe config` exit `1639` / GBK mojibake; verified daemon IPC readiness before reporting setup success; fixed TUN CN DoH DNS loop, CLI/MCP DNS preservation, transactional Windows node-switch rollback, and unified subscription refresh pruning.
+- **Standard Clash YAML (`serde_yaml_ng`) & `rule-providers`**: Adopted MIT-licensed `serde_yaml_ng` with full YAML anchor/alias/merge (`&`/`*`/`<<:`) support and automatic remote Clash `rule-providers` (`domain` / `ipcidr` / `classical`) expansion during import.
+- **Security Hardening**: Encrypted WebDAV credentials at rest using Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`, with `0600` permissions on Unix) and removed 4 unused legacy Tauri IPC commands.
+- **Unified Swiss Precision UI & Everyday UX**: Restored and unified the Swiss Precision design system across all 5 views (Braun hero switch, dot-matrix Asia-Pacific map, 2-line Connections telemetry rows, single-row Nodes toolbar, labeled Rules inputs, structured Maintenance cards, hydrated node latencies), plus **zh-CN / en-US i18n**, **3-step empty-state onboarding**, **7-day persistent traffic history chart**, **subscription quota/expiry alerts**, and an automated **Playwright UI regression suite** (`apps/desktop/tests/ui_regression.py`).
+
 ## v1.5.1-rc.5 (2026-12-08)
 
 - Fix `sc.exe config` exit `1639` (`ERROR_INVALID_COMMAND_LINE`) on PowerShell 5.1 during upgrade install and service repair by replacing `sc.exe config binPath=` with native `Set-ItemProperty ImagePath` + `Set-Service`, and emit UTF-8 BOM on generated PowerShell setup scripts to prevent GBK mojibake.
