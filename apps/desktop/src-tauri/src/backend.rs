@@ -905,13 +905,21 @@ pub fn speed_test_sync() -> SpeedTestResult {
 #[cfg(windows)]
 pub fn environment_status() -> EnvironmentStatus {
     let data = PathBuf::from(r"C:\ProgramData\Netd");
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from));
     let local_sb = private_user_work_dir("sidecars").join("sing-box.exe").is_file();
     let progdata_sb = data.join("sidecars").join("sing-box.exe").is_file()
         && data.join("sidecars").join("sing-box.manifest.json").is_file();
+    let bundled_wintun = exe_dir.as_ref().is_some_and(|d| d.join("wintun.dll").is_file());
+    let bundled_xray = exe_dir
+        .as_ref()
+        .is_some_and(|d| d.join("sidecars").join("xray.exe").is_file());
     EnvironmentStatus {
-        wintun_ready: data.join("wintun.dll").is_file(),
-        xray_ready: data.join("sidecars").join("xray.exe").is_file()
-            && data.join("sidecars").join("xray.manifest.json").is_file(),
+        wintun_ready: data.join("wintun.dll").is_file() || bundled_wintun,
+        xray_ready: (data.join("sidecars").join("xray.exe").is_file()
+            && data.join("sidecars").join("xray.manifest.json").is_file())
+            || bundled_xray,
         singbox_ready: progdata_sb || local_sb,
         config_ready: data.join("netd.local.toml").is_file(),
     }
@@ -971,11 +979,22 @@ fn private_user_work_dir(subdir: &str) -> PathBuf {
 #[cfg(windows)]
 pub fn setup_all_elevated() -> Result<String, String> {
     const WINTUN_SHA256: &str = "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce";
-    let env = environment_status();
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Netd"));
+
+    let netd_exe = {
+        let beside = exe_dir.join("netd.exe");
+        let installed = PathBuf::from(r"C:\Program Files\Netd\netd.exe");
+        if beside.is_file() {
+            beside
+        } else if installed.is_file() {
+            installed
+        } else {
+            return Err("未找到 netd.exe 服务程序，请重新运行 Netd 安装包".to_owned());
+        }
+    };
 
     // Stage in the current user's private LOCALAPPDATA directory (never world-writable C:\Users\Public)
     let stage = private_user_work_dir("stage");
@@ -993,8 +1012,8 @@ pub fn setup_all_elevated() -> Result<String, String> {
         }
     });
 
-    // Step 1: Prefer offline bundled Wintun 0.14.1 next to exe; fallback to curl download
-    if !env.wintun_ready {
+    // Step 1: Always stage bundled Wintun 0.14.1 next to exe (or download if not bundled)
+    {
         let bundled_dll = exe_dir.join("wintun.dll");
         if bundled_dll.is_file() {
             let hash = sha256_file_certutil(&bundled_dll)?;
@@ -1031,8 +1050,8 @@ pub fn setup_all_elevated() -> Result<String, String> {
         }
     }
 
-    // Step 2: Prefer offline bundled Xray-core v26.11.9 next to exe; fallback to curl download
-    if !env.xray_ready {
+    // Step 2: Always stage bundled Xray-core v26.11.9 next to exe (or download if not bundled)
+    {
         let bundled_sidecars = exe_dir.join("sidecars");
         if bundled_sidecars.join("xray.exe").is_file() {
             for name in ["xray.exe", "geoip.dat", "geosite.dat", "xray.manifest.json", "hysteria.exe", "hysteria.manifest.json"] {
@@ -1089,35 +1108,51 @@ pub fn setup_all_elevated() -> Result<String, String> {
 
     // Step 3: Clean elevated PowerShell script using single-quoted literals only (no PS expansion)
     let ps1 = stage.join("install-netd-components.ps1");
-    let netd_exe = exe_dir.join("netd.exe");
+    let err_log = stage.join("install-error.txt");
     let stage_esc = stage.display().to_string().replace('\'', "''");
     let sc_esc = stage_sidecars.display().to_string().replace('\'', "''");
     let netd_esc = netd_exe.display().to_string().replace('\'', "''");
+    let err_esc = err_log.display().to_string().replace('\'', "''");
     let mut ps_lines = vec![
         "$ErrorActionPreference = 'Stop'".to_owned(),
-        "if (Get-Service -Name 'NetdService' -ErrorAction SilentlyContinue) { Stop-Service -Name 'NetdService' -Force -ErrorAction SilentlyContinue }".to_owned(),
-        "New-Item -ItemType Directory -Path 'C:\\ProgramData\\Netd\\sidecars' -Force | Out-Null".to_owned(),
-        "icacls 'C:\\ProgramData\\Netd' /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null".to_owned(),
+        "try {".to_owned(),
+        "  $svc = Get-Service -Name 'NetdService' -ErrorAction SilentlyContinue".to_owned(),
+        "  if ($svc -and $svc.Status -ne 'Stopped') {".to_owned(),
+        "    Stop-Service -Name 'NetdService' -Force -ErrorAction SilentlyContinue".to_owned(),
+        "    try { $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15)) } catch {}".to_owned(),
+        "  }".to_owned(),
+        "  New-Item -ItemType Directory -Path 'C:\\ProgramData\\Netd\\sidecars' -Force | Out-Null".to_owned(),
     ];
     if stage.join("wintun.dll").is_file() {
-        ps_lines.push(format!("Copy-Item -LiteralPath '{stage_esc}\\wintun.dll' -Destination 'C:\\ProgramData\\Netd\\wintun.dll' -Force"));
+        ps_lines.push(format!("  Copy-Item -LiteralPath '{stage_esc}\\wintun.dll' -Destination 'C:\\ProgramData\\Netd\\wintun.dll' -Force"));
     }
     if stage_sidecars.join("xray.exe").is_file() {
-        ps_lines.push(format!("Copy-Item -Path '{sc_esc}\\*' -Destination 'C:\\ProgramData\\Netd\\sidecars\\' -Force"));
+        ps_lines.push(format!("  Copy-Item -Path '{sc_esc}\\*' -Destination 'C:\\ProgramData\\Netd\\sidecars\\' -Force"));
     }
-    if netd_exe.is_file() {
-        // Copy netd.exe into protected Program Files\Netd so LocalSystem never executes from a user-writable portable folder
-        ps_lines.push("New-Item -ItemType Directory -Path 'C:\\Program Files\\Netd' -Force | Out-Null".to_owned());
-        ps_lines.push(format!("$srcNetd = '{netd_esc}'"));
-        ps_lines.push("$dstNetd = 'C:\\Program Files\\Netd\\netd.exe'".to_owned());
-        ps_lines.push("if ($srcNetd.ToLowerInvariant() -ne $dstNetd.ToLowerInvariant()) { Copy-Item -LiteralPath $srcNetd -Destination $dstNetd -Force }".to_owned());
-        ps_lines.push("$quotedBin = '\"' + $dstNetd + '\"'".to_owned());
-        ps_lines.push("if (-not (Get-Service -Name 'NetdService' -ErrorAction SilentlyContinue)) {".to_owned());
-        ps_lines.push("  New-Service -Name 'NetdService' -BinaryPathName $quotedBin -DisplayName 'Netd Tunnel Service' -StartupType Automatic | Out-Null".to_owned());
-        ps_lines.push("  sc.exe failure NetdService reset= 86400 actions= restart/3000/restart/5000/restart/10000 | Out-Null".to_owned());
-        ps_lines.push("}".to_owned());
-        ps_lines.push("Start-Service -Name 'NetdService' -ErrorAction SilentlyContinue".to_owned());
-    }
+    ps_lines.push("  & takeown.exe /F 'C:\\ProgramData\\Netd' /A /R /D Y | Out-Null".to_owned());
+    ps_lines.push("  & icacls.exe 'C:\\ProgramData\\Netd' /setowner '*S-1-5-18' /T /C | Out-Null".to_owned());
+    ps_lines.push("  & icacls.exe 'C:\\ProgramData\\Netd' /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null".to_owned());
+    // Copy netd.exe into protected Program Files\Netd so LocalSystem never executes from a user-writable portable folder
+    ps_lines.push("  New-Item -ItemType Directory -Path 'C:\\Program Files\\Netd' -Force | Out-Null".to_owned());
+    ps_lines.push(format!("  $srcNetd = '{netd_esc}'"));
+    ps_lines.push("  $dstNetd = 'C:\\Program Files\\Netd\\netd.exe'".to_owned());
+    ps_lines.push("  if ($srcNetd.ToLowerInvariant() -ne $dstNetd.ToLowerInvariant()) { Copy-Item -LiteralPath $srcNetd -Destination $dstNetd -Force }".to_owned());
+    ps_lines.push("  $quotedBin = '\"' + $dstNetd + '\"'".to_owned());
+    ps_lines.push("  $scBin = '\\\"' + $dstNetd + '\\\"'".to_owned());
+    ps_lines.push("  if (Get-Service -Name 'NetdService' -ErrorAction SilentlyContinue) {".to_owned());
+    ps_lines.push("    & sc.exe config NetdService binPath= $scBin start= auto DisplayName= 'Netd Tunnel Service' | Out-Null".to_owned());
+    ps_lines.push("    if ($LASTEXITCODE -ne 0) { throw \"sc.exe config 失败 (exit $LASTEXITCODE)\" }".to_owned());
+    ps_lines.push("  } else {".to_owned());
+    ps_lines.push("    New-Service -Name 'NetdService' -BinaryPathName $quotedBin -DisplayName 'Netd Tunnel Service' -StartupType Automatic | Out-Null".to_owned());
+    ps_lines.push("  }".to_owned());
+    ps_lines.push("  & sc.exe failure NetdService reset= 86400 actions= restart/3000/restart/5000/restart/10000 | Out-Null".to_owned());
+    ps_lines.push("  & sc.exe failureflag NetdService 1 | Out-Null".to_owned());
+    ps_lines.push("  Start-Service -Name 'NetdService'".to_owned());
+    ps_lines.push("  (Get-Service -Name 'NetdService').WaitForStatus('Running', [TimeSpan]::FromSeconds(15))".to_owned(),);
+    ps_lines.push("} catch {".to_owned());
+    ps_lines.push(format!("  $_.Exception.Message | Out-File -FilePath '{err_esc}' -Encoding UTF8"));
+    ps_lines.push("  exit 1".to_owned());
+    ps_lines.push("}".to_owned());
     fs::write(&ps1, ps_lines.join("\r\n")).map_err(|e| format!("生成安装脚本失败: {e}"))?;
 
     let ps1_esc = ps1.display().to_string().replace('\'', "''");
@@ -1128,14 +1163,47 @@ pub fn setup_all_elevated() -> Result<String, String> {
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &run_cmd])
         .status()
         .map_err(|e| format!("请求管理员权限失败: {e}"))?;
+    let captured_err = fs::read_to_string(&err_log)
+        .ok()
+        .map(|s| s.trim().trim_start_matches('\u{feff}').to_owned())
+        .filter(|s| !s.is_empty());
     let _ = fs::remove_dir_all(&stage);
     if !st.success() {
+        if let Some(detail) = captured_err {
+            return Err(format!("部署 NetdService 失败：{detail}"));
+        }
         return Err("未完成管理员授权（请点击 UAC 弹窗中的“是”）".to_owned());
     }
 
-    // Give NetdService a brief moment to start, then verify via LocalSystem daemon diagnostics
-    std::thread::sleep(Duration::from_millis(600));
-    Ok("Wintun、Xray 与 NetdService 已部署完成！".to_owned())
+    // Verify NetdService is actually online and reports wintun + xray ready over IPC
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("初始化校验运行时失败: {e}"))?;
+    let mut last_err = String::new();
+    for _ in 0..20 {
+        match rt.block_on(send_command(Command::Diagnostics)) {
+            Ok(Response::Diagnostics { diagnostics }) => {
+                if diagnostics.wintun_ready && diagnostics.xray_ready {
+                    return Ok("TUN 服务已就绪！".to_owned());
+                }
+                let mut missing = Vec::new();
+                if !diagnostics.wintun_ready {
+                    missing.push("Wintun");
+                }
+                if !diagnostics.xray_ready {
+                    missing.push("Xray");
+                }
+                return Err(format!("NetdService 已启动，但仍缺少组件：{}", missing.join("、")));
+            }
+            Ok(_) => {}
+            Err(e) => last_err = e,
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    Err(format!(
+        "NetdService 未能建立 IPC 连接（{last_err}）。请查看 Windows 事件查看器或重新运行安装包。"
+    ))
 }
 
 fn find_file_recursive(dir: &std::path::Path, target_name: &str) -> Option<PathBuf> {

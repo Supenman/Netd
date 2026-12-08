@@ -64,7 +64,18 @@ if ($existing) {
 & sc.exe failureflag $ServiceName 1 | Out-Null
 
 $dataDir = "C:\ProgramData\Netd"
-New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
+$dataSidecars = Join-Path $dataDir "sidecars"
+New-Item -ItemType Directory -Path $dataSidecars -Force | Out-Null
+$srcWintun = Join-Path $SourceDir "wintun.dll"
+if (Test-Path $srcWintun) {
+    Copy-Item -LiteralPath $srcWintun -Destination (Join-Path $dataDir "wintun.dll") -Force
+}
+$srcSidecars = Join-Path $SourceDir "sidecars"
+if (Test-Path $srcSidecars) {
+    Copy-Item -Path (Join-Path $srcSidecars "*") -Destination $dataSidecars -Recurse -Force
+}
+& takeown.exe /F $dataDir /A /R /D Y | Out-Null
+& icacls.exe $dataDir /setowner "*S-1-5-18" /T /C | Out-Null
 & icacls.exe $dataDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
 $wintunPath = Join-Path $dataDir "wintun.dll"
 $configPath = Join-Path $dataDir "netd.local.toml"

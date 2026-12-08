@@ -49,48 +49,71 @@
     <main class="viewport">
       <!-- PAGE 1: 总览 -->
       <section class="page active" id="page-home">
-        <div class="setup-banner hidden" id="setup-banner">
-          <div class="setup-banner-info">
-            <div class="setup-banner-title">
-              <span class="dot-orange"></span>
-              <strong>运行组件尚未就绪</strong>
-              <span class="chip-warn hidden" id="pill-miss-wintun">Wintun 缺失</span>
-              <span class="chip-warn hidden" id="pill-miss-xray">Xray 缺失</span>
-              <span class="chip-err hidden" id="pill-miss-svc">服务未启动</span>
+        <!-- Top 2-Column Hero Row -->
+        <div class="home-top-grid">
+          <div class="card hero-switch-card">
+            <button class="hw-switch hero" id="hero-power-switch" role="switch" aria-checked="false" title="开启或断开代理接管">
+              <span class="hw-track">
+                <span class="hw-led"></span>
+                <span class="hw-knob"><span class="hw-knob-dish"></span></span>
+              </span>
+            </button>
+            <div class="hero-status-meta">
+              <div class="hero-status-title" id="hero-title" aria-live="polite">未接管 · 待机</div>
+              <div class="hero-status-row">
+                <span class="hero-status-sub" id="hero-sub">点击左侧开关开启保护</span>
+                <span class="hero-timer mono" id="hero-timer">00:00:00</span>
+              </div>
+              <div class="hero-takeover-row">
+                <span class="takeover-lbl">流量接管</span>
+                <div class="seg-group raised-active sm-seg" id="home-takeover-seg">
+                  <button class="seg-btn active" data-take="sysproxy" data-windows title="浏览器与日常应用即开即用，免 UAC">系统代理</button>
+                  <button class="seg-btn" data-take="port" title="仅启动本地 SOCKS5 :10808 / HTTP :10809 端口，不改动系统代理（适合 SwitchyOmega / 终端）">仅本地端口</button>
+                  <button class="seg-btn" data-take="tun" data-windows title="全局虚拟网卡，接管终端、游戏与 Docker 等全部应用">TUN 网卡</button>
+                </div>
+              </div>
             </div>
-            <div class="setup-banner-sub" id="setup-banner-sub">点击右侧按钮从内置包离线部署组件并启动 NetdService。</div>
           </div>
-          <button class="btn-jade" id="btn-setup-all">一键安装并启动</button>
+
+          <div class="card hero-map-card">
+            <svg id="swiss-map" viewBox="0 0 460 164" preserveAspectRatio="xMidYMid meet">
+              <defs>
+                <linearGradient id="arcGrad" x1="0%" y1="100%" x2="100%" y2="0%">
+                  <stop offset="0%" stop-color="#FF4F17" />
+                  <stop offset="55%" stop-color="#D97706" />
+                  <stop offset="100%" stop-color="#10B981" />
+                </linearGradient>
+              </defs>
+              <g id="map-dots"></g>
+              <path id="map-arc-hk" class="map-arc-secondary" d="M 248 84 Q 230 105 224 126" fill="none" />
+              <path id="map-arc-main" class="map-arc-main" d="M 248 84 Q 294 50 338 72" fill="none" />
+              <circle id="map-pulse" class="map-pulse hidden" r="3.4" fill="#10B981">
+                <animateMotion dur="2.2s" repeatCount="indefinite" path="M 248 84 Q 294 50 338 72" />
+              </circle>
+              <circle cx="248" cy="84" r="4" fill="#FF4F17" />
+              <text x="238" y="88" text-anchor="end" class="map-lbl">上海</text>
+              <g id="map-hk-static">
+                <circle cx="224" cy="126" r="3.6" fill="#FF4F17" opacity="0.82" />
+                <text x="224" y="142" text-anchor="middle" class="map-lbl">香港</text>
+              </g>
+              <circle id="map-dst-dot" cx="338" cy="72" r="4.2" fill="#10B981" />
+              <text id="map-dst-lbl" x="348" y="76" class="map-lbl">东京</text>
+              <!-- Swiss corner marks -->
+              <path d="M 434 18 L 444 18 L 444 28 M 444 18 L 434 28" stroke="var(--text-muted)" stroke-width="1" fill="none" opacity="0.45"/>
+              <g transform="translate(384, 146)">
+                <circle cx="0" cy="4" r="1.8" fill="var(--text-muted)" opacity="0.45"/>
+                <circle cx="8" cy="4" r="1.8" fill="var(--text-muted)" opacity="0.45"/>
+                <circle cx="18" cy="4" r="2.6" fill="#FF4F17"/>
+                <circle cx="29" cy="4" r="2.2" fill="var(--text)"/>
+                <rect x="37" y="2.2" width="16" height="3.6" rx="1.8" fill="var(--recessed)"/>
+              </g>
+            </svg>
+          </div>
         </div>
 
-        <div class="home-dashboard">
-          <div class="card connection-card">
-            <div class="connection-top">
-              <div>
-                <p class="card-title-sm">代理状态</p>
-                <h1 id="hero-title" aria-live="polite">未连接</h1>
-                <p id="hero-sub" class="hero-status-sub">请选择一个节点</p>
-                <p id="hero-help" class="connection-help" aria-live="polite"></p>
-              </div>
-              <button class="btn-jade" id="hero-power-switch" type="button">连接</button>
-            </div>
-            <div class="connection-controls">
-              <label for="home-takeover">接管方式</label>
-              <select id="home-takeover">
-                <option value="sysproxy">系统代理</option>
-                <option value="port">本地端口</option>
-                <option value="tun">TUN 网卡</option>
-              </select>
-              <span class="mono" id="hero-timer"></span>
-            </div>
-            <div class="connection-node">
-              <div class="flex-1">
-                <p class="card-title-sm">当前节点</p>
-                <p class="current-node-name" id="home-current-node">未选择节点</p>
-              </div>
-              <button class="btn-soft sm" id="btn-goto-nodes">选择节点</button>
-            </div>
-          </div>
+        <!-- Bottom 3-Column Telemetry & Control Row -->
+        <div class="home-bottom-grid">
+          <!-- Card 1: Live Speed + Jade Sparkline -->
           <div class="card speed-card">
             <div class="speed-header" data-windows>
               <div class="speed-metric">
@@ -125,6 +148,53 @@
             </div>
           </div>
 
+          <!-- Card 2: Active Nodes Quick Switch -->
+          <div class="card active-nodes-card">
+            <div class="card-head-row">
+              <span class="card-title-sm">活动节点</span>
+              <div class="mini-seg" id="home-strategy-seg">
+                <button class="mseg-btn active" data-strat="fixed">固定</button>
+                <button class="mseg-btn" data-strat="fastest">最快</button>
+                <button class="mseg-btn" data-strat="failover">备用</button>
+              </div>
+              <button class="link-btn" id="btn-goto-nodes">全部 →</button>
+            </div>
+            <div class="quick-node-list" id="home-node-list"></div>
+            <div class="card-foot-actions">
+              <button class="btn-jade sm" id="btn-home-fastest">自动选最快</button>
+              <button class="btn-soft sm" id="btn-home-ping">全部测速</button>
+            </div>
+          </div>
+
+          <!-- Card 3: 3 Braun Hardware Protection Switches -->
+          <div class="card switches-card">
+            <div class="hw-row" data-windows>
+              <span class="hw-label">防DNS泄漏</span>
+              <button class="hw-switch sm" id="sw-home-dns" role="switch" aria-checked="false">
+                <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
+              </button>
+            </div>
+            <div class="hairline" data-windows></div>
+            <div class="hw-row" data-windows>
+              <span class="hw-label">出口锁定</span>
+              <button class="hw-switch sm" id="sw-home-lock" role="switch" aria-checked="false">
+                <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
+              </button>
+            </div>
+            <div class="hairline" data-windows></div>
+            <div class="hw-row">
+              <span class="hw-label">分流</span>
+              <div class="seg-group raised-active sm-seg" id="home-rmode-seg">
+                <button class="seg-btn active" data-rmode="rule">规则</button>
+                <button class="seg-btn" data-rmode="global">全局</button>
+                <button class="seg-btn" data-rmode="direct">直连</button>
+              </div>
+            </div>
+            <div class="switches-foot">
+              <span id="home-mode-hint">绕过大陆 · 自动内网</span>
+              <span class="jade-tag" data-windows>免 UAC</span>
+            </div>
+          </div>
         </div>
       </section>
 

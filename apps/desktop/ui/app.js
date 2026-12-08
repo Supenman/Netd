@@ -193,6 +193,31 @@
     state.latHistory[id] = arr;
   }
 
+  // Generate crisp Swiss dot-matrix Asia-Pacific map silhouette once
+  function renderStaticMapDots() {
+    const g = $("map-dots");
+    if (!g) return;
+    const bands = [
+      [18, 22, 60, 290], [28, 32, 48, 315], [38, 42, 42, 330], [48, 52, 40, 325],
+      [58, 62, 55, 310], [68, 72, 70, 295], [78, 82, 95, 285], [88, 92, 118, 275],
+      [98, 102, 138, 265], [108, 112, 165, 255], [118, 122, 185, 245], [128, 132, 200, 238],
+      // Japan arc
+      [52, 56, 335, 355], [62, 66, 328, 350], [72, 76, 320, 344], [82, 86, 314, 334],
+      // SE Asia islands
+      [138, 142, 210, 275], [148, 152, 230, 290],
+    ];
+    let circles = "";
+    for (let y = 14; y <= 152; y += 7) {
+      for (let x = 22; x <= 438; x += 7) {
+        const hit = bands.some(([y0, y1, x0, x1]) => y >= y0 - 4 && y <= y1 + 4 && x >= x0 && x <= x1);
+        if (hit) {
+          circles += `<circle cx="${x}" cy="${y}" r="1.25" fill="var(--text)" opacity="0.16"/>`;
+        }
+      }
+    }
+    g.innerHTML = circles;
+  }
+
   function renderSparkline() {
     const data = state.rxHist;
     const peak = Math.max(...data, 0);
@@ -238,33 +263,82 @@
     const prefTake = active ? "tun" : spActive ? "sysproxy" : portActive || state.linux ? "port"
       : ["sysproxy", "port", "tun"].includes(preferred) ? preferred : "sysproxy";
 
-    const needsSetup = !state.linux && state.diagLoaded && (!state.env.xray_ready
-      || (prefTake === "tun" && (!state.env.wintun_ready || !phase)));
-    $("setup-banner").classList.toggle("hidden", !needsSetup);
-    $("pill-miss-wintun").classList.toggle("hidden", state.linux || prefTake !== "tun" || state.env.wintun_ready);
-    $("pill-miss-xray").classList.toggle("hidden", state.env.xray_ready);
-    $("pill-miss-svc").classList.toggle("hidden", !!phase || prefTake !== "tun");
-
     const power = $("hero-power-switch");
-    const activeNode = state.store.nodes.find((node) => node.id === state.store.active_id);
-    const problem = connectionProblem(engaged, prefTake, activeNode);
     power.disabled = state.busyPower || state.busySetup;
-    power.textContent = state.busySetup ? "安装中…" : state.busyPower ? "切换中…" : engaged ? "断开" : problem?.action || "连接";
-    power.classList.toggle("btn-jade", !engaged);
-    power.classList.toggle("btn-soft", engaged);
-    $("hero-title").textContent = active ? "TUN 已连接" : spActive ? "系统代理已开启"
-      : portActive ? "本地代理已开启" : "未连接";
-    $("hero-sub").textContent = state.diag?.last_error || (active ? "TUN 已接管系统流量"
-      : spActive ? (state.sysproxy?.server || "127.0.0.1:10809")
-      : portActive ? "HTTP 127.0.0.1:10809 · SOCKS5 127.0.0.1:10808"
-      : problem ? problem.title
-      : prefTake === "port" ? "应用需配置本地代理" : "连接后开始代理");
-    $("hero-help").textContent = problem?.detail || "";
-    $("home-current-node").textContent = activeNode?.name || "未选择节点";
-    $("home-takeover").value = prefTake;
-    $("home-takeover").disabled = state.busyPower || state.linux;
-    $("hero-timer").textContent = engaged ? fmtUptime(state.diag?.uptime_secs) : "";
+    setSwitch(power, engaged);
+
+    const activeNode = (state.store.nodes || []).find((n) => n.id === state.store.active_id);
+    const engineTag = state.diag?.engine ? ` · ${state.diag.engine}` : "";
+    const relayNode = activeNode?.dialer_proxy_id
+      ? (state.store.nodes || []).find((x) => x.id === activeNode.dialer_proxy_id || x.name === activeNode.dialer_proxy_id)
+      : null;
+    const chainTag = relayNode ? ` · 链式 ${relayNode.name} → 落地` : "";
+    const takeErr = state.takeoverError && state.takeoverError.mode === prefTake && state.takeoverError.nodeId === state.store.active_id
+      ? state.takeoverError.message
+      : null;
+
+    $("hero-title").textContent = state.busySetup
+      ? "正在初始化服务"
+      : state.busyPower
+        ? "正在切换接管"
+        : active
+          ? "TUN 已连接"
+          : spActive
+            ? "系统代理已开启"
+            : portActive
+              ? "本地代理已开启"
+              : "未接管 · 待机";
+    $("hero-sub").textContent = active
+      ? (state.diag?.last_error ? `已保护 · 提示：${state.diag.last_error}` : `Wintun TUN · 全系统接管${engineTag}${chainTag}`)
+      : spActive
+        ? `WinINet 系统代理 · ${state.sysproxy?.server || "127.0.0.1:10809"}${engineTag}${chainTag}`
+        : portActive
+          ? `本地端口 · SOCKS5 :10808 / HTTP :10809${engineTag}${chainTag}`
+          : takeErr
+            ? `连接失败 · ${takeErr}`
+            : state.diag?.last_error
+              ? `待机 · ${state.diag.last_error}`
+              : !activeNode
+                ? "导入或选择节点后拨动开关即可连接"
+                : prefTake === "port"
+                  ? "应用需配置本地代理 · 点击左侧开关开启"
+                  : "点击左侧开关开启保护";
+    $("home-takeover-seg")?.querySelectorAll("[data-take]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.take === prefTake);
+      b.disabled = state.busyPower || state.busySetup;
+    });
+    $("hero-timer").textContent = engaged && state.diag?.uptime_secs ? fmtUptime(state.diag.uptime_secs) : "00:00:00";
     $("page-home").classList.toggle("is-connected", engaged);
+
+    const mapCard = document.querySelector(".hero-map-card");
+    if (mapCard) {
+      mapCard.classList.toggle("connected", engaged);
+      $("map-pulse")?.classList.toggle("hidden", !engaged);
+      const reg = activeNode ? detectRegion(activeNode.name) : "日本";
+      const mapCoords = new Map([
+        ["香港", { lbl: "香港", x: 224, y: 126, cx: 230, cy: 105 }],
+        ["台湾", { lbl: "台北", x: 256, y: 112, cx: 264, cy: 96 }],
+        ["日本", { lbl: "东京", x: 338, y: 72, cx: 294, cy: 48 }],
+        ["新加坡", { lbl: "新加坡", x: 236, y: 148, cx: 262, cy: 118 }],
+        ["韩国", { lbl: "首尔", x: 292, y: 66, cx: 270, cy: 56 }],
+        ["美国", { lbl: "洛杉矶", x: 422, y: 58, cx: 340, cy: 26 }],
+        ["欧洲", { lbl: "法兰克福", x: 108, y: 46, cx: 178, cy: 28 }],
+      ]);
+      const tgt = mapCoords.get(reg) || mapCoords.get("日本");
+      const arcPath = `M 248 84 Q ${tgt.cx} ${tgt.cy} ${tgt.x} ${tgt.y}`;
+      $("map-arc-main")?.setAttribute("d", arcPath);
+      const animEl = $("map-pulse")?.querySelector("animateMotion");
+      if (animEl && animEl.getAttribute("path") !== arcPath) animEl.setAttribute("path", arcPath);
+      $("map-dst-dot")?.setAttribute("cx", tgt.x);
+      $("map-dst-dot")?.setAttribute("cy", tgt.y);
+      $("map-dst-lbl")?.setAttribute("x", tgt.x > 380 ? tgt.x - 10 : tgt.x + 9);
+      $("map-dst-lbl")?.setAttribute("y", tgt.y + 4);
+      $("map-dst-lbl")?.setAttribute("text-anchor", tgt.x > 380 ? "end" : "start");
+      if ($("map-dst-lbl")) $("map-dst-lbl").textContent = tgt.lbl;
+      const isHk = reg === "香港";
+      $("map-hk-static")?.classList.toggle("hidden", isHk);
+      $("map-arc-hk")?.classList.toggle("hidden", isHk);
+    }
 
     const rxP = fmtBytesParts(state.rxSpeed);
     const txP = fmtBytesParts(state.txSpeed);
@@ -291,35 +365,56 @@
       : "";
     $("home-exit-error").title = exitError ? state.exitProbe.error || "" : "";
 
+    const r = state.store.routing || {};
+    setSwitch($("sw-home-dns"), !!r.strict_dns);
+    setSwitch($("sw-home-lock"), !!r.exit_lock);
+    const rmode = r.routing_mode || (r.bypass_cn ? "rule" : "global");
+    $("home-rmode-seg")?.querySelectorAll("[data-rmode]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.rmode === rmode);
+    });
+    if ($("home-mode-hint")) {
+      $("home-mode-hint").textContent = rmode === "direct" ? "全部流量直连（不走代理）" : rmode === "global" ? "全部流量走代理出口" : "绕过大陆 · 自动内网";
+    }
+    const curStrat = r.node_strategy || (r.auto_failover ? "failover" : "fixed");
+    $("home-strategy-seg")?.querySelectorAll(".mseg-btn").forEach((b) => b.classList.toggle("active", b.dataset.strat === curStrat));
+
+    // Top 3 quick nodes
+    const list = $("home-node-list");
+    if (list) {
+      const top3 = sortedNodes().slice(0, 3);
+      if (!top3.length) {
+        list.innerHTML = `<div class="empty-box" style="padding:26px 8px"><div>尚未导入节点</div><button class="btn-jade sm" style="margin-top:10px" id="btn-empty-paste">从剪贴板导入</button></div>`;
+        $("btn-empty-paste")?.addEventListener("click", doPasteImport);
+      } else {
+        list.innerHTML = top3.map((n) => {
+          const isSel = n.id === state.store.active_id;
+          const lv = state.latencies[n.id];
+          const msTxt = typeof lv === "number" ? `${lv}ms` : lv === "timeout" ? "超时" : "--";
+          return `<div class="qnode-row ${isSel ? "active" : ""}" data-id="${escapeHtml(n.id)}">
+            <span class="qnode-name">${escapeHtml(n.name)}</span>
+            <span class="qnode-ms mono">${msTxt}</span>
+            ${buildSigBarsHTML(n.id)}
+            <span class="active-dot ${isSel ? "on" : ""}"></span>
+          </div>`;
+        }).join("");
+        list.querySelectorAll(".qnode-row").forEach((el) => {
+          el.addEventListener("click", () => doSwitchNode(el.dataset.id));
+        });
+      }
+    }
+
+    if ($("btn-home-fastest")) {
+      $("btn-home-fastest").disabled = state.busyPing || !state.store.nodes.length;
+      $("btn-home-fastest").textContent = state.busyPing ? "测速中…" : "自动选最快";
+    }
+    if ($("btn-home-ping")) {
+      $("btn-home-ping").disabled = state.busyPing || !state.store.nodes.length;
+      $("btn-home-ping").textContent = state.busyPing ? "测速中…" : "全部测速";
+    }
     $("btn-nodes-fastest").disabled = state.busyPing || !state.store.nodes.length;
     $("btn-nodes-ping").disabled = state.busyPing || !state.store.nodes.length;
     $("btn-nodes-fastest").textContent = state.busyPing ? "测速中…" : "自动选最快";
     $("btn-nodes-ping").textContent = state.busyPing ? "测速中…" : "全部测速";
-  }
-
-  function connectionProblem(engaged, mode, node) {
-    if (engaged) return null;
-    if (!node) {
-      return state.store.nodes.length
-        ? { title: "尚未选择节点", action: "选择节点" }
-        : { title: "还没有节点", detail: "导入订阅或节点链接后即可连接。", action: "导入节点" };
-    }
-    const error = state.takeoverError;
-    if (error?.mode === mode && error.nodeId === node.id) {
-      return { title: "连接未启动", detail: error.message, action: "重试连接" };
-    }
-    if (state.diagLoaded && state.linux && !state.env.xray_ready && !state.env.singbox_ready) {
-      return {
-        title: "未找到代理内核",
-        detail: "将可执行的 Xray 和规则库放入 sidecars 目录，再返回总览连接。",
-        action: "打开内核目录",
-        kind: "core",
-      };
-    }
-    if (state.diagLoaded && mode === "tun" && (!state.diag || !state.env.wintun_ready)) {
-      return { title: "TUN 组件未就绪", action: "安装并启动", kind: "tun" };
-    }
-    return null;
   }
 
   function renderNodes() {
@@ -679,13 +774,16 @@
   }
 
   async function doSetTakeover(mode) {
-    if (state.busyPower) return;
-    if (mode === "tun" && !state.diag) { toast("守护服务离线，请先点击右上角「一键安装并启动」", true); return; }
+    if (state.busyPower || state.busySetup) return;
     if (mode !== "off" && (!state.store.nodes.length || !state.store.active_id)) {
       toast("请先在「节点」页导入并选择一个节点，再开启接管", true);
       switchPage("nodes");
       $("import-drawer").classList.remove("hidden");
       return;
+    }
+    if (mode === "tun" && !state.linux && (!state.diag || !state.env.wintun_ready || !state.env.xray_ready)) {
+      const ok = await doSetupAll(true);
+      if (!ok) return;
     }
     const nodeId = state.store.active_id;
     state.takeoverError = null;
@@ -722,8 +820,8 @@
       const m = state.store.routing?.takeover_mode;
       const pref = state.linux ? "port" : (m === "tun" || m === "port") ? m : "sysproxy";
       const node = state.store.nodes.find((entry) => entry.id === state.store.active_id);
-      const problem = connectionProblem(false, pref, node);
       if (!node) {
+        toast("请先导入并选择一个节点", true);
         switchPage("nodes");
         if (!state.store.nodes.length) {
           $("import-drawer").classList.remove("hidden");
@@ -731,11 +829,11 @@
         }
         return;
       }
-      if (problem?.kind === "core") {
+      if (state.diagLoaded && state.linux && !state.env.xray_ready && !state.env.singbox_ready) {
+        toast("未找到代理内核，正在打开 sidecars 目录…", true);
         await invoke("open_data_dir", { sidecars: true }).catch((error) => toast(String(error), true));
         return;
       }
-      if (problem?.kind === "tun") return doSetupAll();
       await doSetTakeover(pref);
     }
   }
@@ -963,28 +1061,27 @@
     } catch (e) { toast(String(e)); }
   }
 
-  async function doSetupAll() {
-    if (state.busySetup) return;
+  async function doSetupAll(autoConnect = false) {
+    if (state.busySetup) return false;
     state.busySetup = true;
     renderHome();
-    $("btn-setup-all").disabled = true;
-    $("btn-setup-all").textContent = "安装中…";
-    toast("正在部署内置运行组件并启动服务…");
+    toast(autoConnect ? "正在初始化 TUN 服务…" : "正在部署运行组件并启动 NetdService…");
+    let ok = false;
     try {
       const msg = await invoke("setup_all");
-      toast(msg);
+      if (!autoConnect) toast(msg);
       await bootstrap();
       await pollDiag();
+      ok = !!state.diag;
+      if (!ok) toast("NetdService 启动后未能建立连接，请重试或重新运行安装包", true);
     } catch (e) {
-      $("setup-banner-sub").textContent = String(e);
       state.takeoverError = { mode: "tun", nodeId: state.store.active_id, message: String(e) };
       toast(String(e), true);
     } finally {
       state.busySetup = false;
-      $("btn-setup-all").disabled = false;
-      $("btn-setup-all").textContent = "一键安装并启动";
       renderHome();
     }
+    return ok;
   }
 
   async function doInstallSingbox(localPath) {
@@ -1224,27 +1321,61 @@
   });
 
   $("hero-power-switch").addEventListener("click", doTogglePower);
-  $("btn-setup-all").addEventListener("click", () => {
-    if (state.linux) invoke("open_data_dir").catch((error) => toast(String(error), true));
-    else doSetupAll();
-  });
   $("btn-probe-exit").addEventListener("click", doProbeExit);
   $("btn-speed-test").addEventListener("click", doSpeedTest);
   $("btn-goto-nodes").addEventListener("click", () => switchPage("nodes"));
   $("btn-act-switch-tun")?.addEventListener("click", () => doSetTakeover("tun"));
-  $("route-mode").querySelectorAll("[data-rmode]").forEach((button) => {
+  $("btn-home-fastest")?.addEventListener("click", () => doPingAll(true));
+  $("btn-home-ping")?.addEventListener("click", () => doPingAll(false));
+  $("sw-home-dns")?.addEventListener("click", () => doApplyRouting({ strict_dns: !state.store.routing.strict_dns }));
+  $("sw-home-lock")?.addEventListener("click", () => doApplyRouting({ exit_lock: !state.store.routing.exit_lock }));
+  $("home-rmode-seg")?.querySelectorAll("[data-rmode]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const m = b.dataset.rmode;
+      doApplyRouting({ routing_mode: m, bypass_cn: m === "rule" });
+    });
+  });
+  $("home-strategy-seg")?.querySelectorAll(".mseg-btn").forEach((b) => {
+    b.addEventListener("click", async () => {
+      const strat = b.dataset.strat;
+      if (strat === "fastest") {
+        await doSaveRouting({ node_strategy: "fastest", auto_failover: true });
+        doPingAll(true);
+      } else if (strat === "failover") {
+        await doSaveRouting({ node_strategy: "failover", auto_failover: true }, "已切换策略：异常自动切备用");
+      } else {
+        await doSaveRouting({ node_strategy: "fixed", auto_failover: false }, "已切换策略：固定当前节点");
+      }
+    });
+  });
+  const jumpMapRegion = () => {
+    const activeNode = (state.store.nodes || []).find((n) => n.id === state.store.active_id);
+    state.regionFilter = activeNode ? detectRegion(activeNode.name) : "all";
+    switchPage("nodes");
+  };
+  $("map-dst-dot")?.addEventListener("click", jumpMapRegion);
+  $("map-dst-lbl")?.addEventListener("click", jumpMapRegion);
+  $("route-mode")?.querySelectorAll("[data-rmode]").forEach((button) => {
     button.addEventListener("click", () => {
       const mode = button.dataset.rmode;
       doApplyRouting({ routing_mode: mode, bypass_cn: mode === "rule" });
     });
   });
-  $("home-takeover").addEventListener("change", async (event) => {
-    const mode = event.currentTarget.value;
-    if (isPhaseActive(state.diag?.phase) || state.sysproxy?.journal_active || state.localCoreRunning) {
-      await doSetTakeover(mode);
-    } else {
-      await doSaveRouting({ takeover_mode: mode });
-    }
+  $("home-takeover-seg")?.querySelectorAll("[data-take]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const target = b.dataset.take;
+      const engaged = isPhaseActive(state.diag?.phase) || !!state.sysproxy?.journal_active || !!state.localCoreRunning;
+      if (engaged) {
+        doSetTakeover(target);
+      } else {
+        const msg = target === "sysproxy"
+          ? "已设为系统代理模式（拨动开关生效）"
+          : target === "port"
+            ? "已设为仅本地端口模式（拨动开关生效）"
+            : "已设为 TUN 网卡模式（拨动开关生效）";
+        doSaveRouting({ takeover_mode: target }, msg);
+      }
+    });
   });
   window.__TAURI__?.event?.listen?.("netd://sync", () => { bootstrap().then(pollDiag); });
   window.__TAURI__?.event?.listen?.("netd://open-settings", () => { switchPage("settings"); });
@@ -1309,7 +1440,7 @@
   $("sub-refresh-seg").querySelectorAll("[data-hours]").forEach((b) => b.addEventListener("click", () => doSaveRouting({ sub_auto_update_hours: Number(b.dataset.hours) }, "已更新订阅自动刷新周期")));
   $("btn-gen-health").addEventListener("click", doHealthCheck);
   $("btn-maint-health").addEventListener("click", doHealthCheck);
-  $("btn-maint-setup").addEventListener("click", doSetupAll);
+  $("btn-maint-setup").addEventListener("click", () => doSetupAll(false));
   $("btn-install-singbox")?.addEventListener("click", () => doInstallSingbox(null));
   $("btn-toggle-sb-local")?.addEventListener("click", () => {
     $("singbox-local-row")?.classList.toggle("hidden");
@@ -2147,6 +2278,7 @@
     if (e.key === "Enter") runRouteTest();
   });
 
+  renderStaticMapDots();
   bootstrap().then(pollDiag);
   setInterval(pollDiag, 2000);
 })();
