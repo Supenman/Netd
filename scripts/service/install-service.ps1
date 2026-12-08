@@ -38,6 +38,8 @@ if ($existing -and $existing.Status -ne "Stopped") {
     Stop-Service -Name $ServiceName -Force
     $existing.WaitForStatus("Stopped", [TimeSpan]::FromSeconds(15))
 }
+Get-Process -Name "netd" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 300
 
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 $dstDaemon = Join-Path $InstallDir "netd.exe"
@@ -50,19 +52,34 @@ if ([IO.Path]::GetFullPath($srcCli) -ine [IO.Path]::GetFullPath($dstCli)) {
 }
 
 $quotedBinPath = "`"$(Join-Path $InstallDir 'netd.exe')`""
+$recreate = $false
 if ($existing) {
     $wmiSvc = Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'" -ErrorAction SilentlyContinue
     if ($wmiSvc) {
-        Invoke-CimMethod -InputObject $wmiSvc -MethodName Change -Arguments @{
+        $chg = Invoke-CimMethod -InputObject $wmiSvc -MethodName Change -Arguments @{
             PathName = $quotedBinPath
             StartMode = "Automatic"
             DisplayName = "Netd Tunnel Service"
-        } | Out-Null
+            StartName = "LocalSystem"
+            StartPassword = ""
+        }
+        if (-not $chg -or $chg.ReturnValue -ne 0) {
+            $recreate = $true
+        }
     } else {
-        Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName" -Name ImagePath -Value $quotedBinPath
-        Set-Service -Name $ServiceName -DisplayName "Netd Tunnel Service" -StartupType Automatic
+        $recreate = $true
     }
 } else {
+    $recreate = $true
+}
+if ($recreate) {
+    if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
+        & sc.exe delete $ServiceName | Out-Null
+        for ($i = 0; $i -lt 25; $i++) {
+            if (-not (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) { break }
+            Start-Sleep -Milliseconds 200
+        }
+    }
     New-Service -Name $ServiceName -BinaryPathName $quotedBinPath -DisplayName "Netd Tunnel Service" -StartupType Automatic | Out-Null
 }
 
@@ -93,6 +110,9 @@ if ($LASTEXITCODE -ne 0) {
 if ($LASTEXITCODE -ne 0) {
     throw "icacls /grant failed on $dataDir (exit code $LASTEXITCODE)"
 }
+Get-ChildItem -LiteralPath $dataDir -Force -ErrorAction SilentlyContinue | ForEach-Object {
+    & icacls.exe $_.FullName /reset /T /C | Out-Null
+}
 $wintunPath = Join-Path $dataDir "wintun.dll"
 $configPath = Join-Path $dataDir "netd.local.toml"
 if (-not (Test-Path $wintunPath) -or -not (Test-Path $configPath)) {
@@ -100,8 +120,24 @@ if (-not (Test-Path $wintunPath) -or -not (Test-Path $configPath)) {
 }
 
 if ($StartNow) {
-    Start-Service -Name $ServiceName
-    (Get-Service -Name $ServiceName).WaitForStatus("Running", [TimeSpan]::FromSeconds(15))
+    $errFile = Join-Path $dataDir "service-error.log"
+    Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue
+    try {
+        Start-Service -Name $ServiceName
+        (Get-Service -Name $ServiceName).WaitForStatus("Running", [TimeSpan]::FromSeconds(15))
+    } catch {
+        $msg = $_.Exception.Message
+        if ($_.Exception.InnerException -and $_.Exception.InnerException.Message) {
+            $msg += " | $($_.Exception.InnerException.Message)"
+        }
+        if (Test-Path -LiteralPath $errFile) {
+            $detail = (Get-Content -LiteralPath $errFile -Raw -ErrorAction SilentlyContinue)
+            if ($detail -and $detail.Trim()) {
+                $msg += " | daemon: $($detail.Trim())"
+            }
+        }
+        throw $msg
+    }
     Write-Host "$ServiceName is running. Normal users can now control it via `"$InstallDir\netd-cli.exe`" status|start|stop|recover." -ForegroundColor Green
 } else {
     Write-Host "$ServiceName installed at $InstallDir. Start it with: Start-Service $ServiceName" -ForegroundColor Green

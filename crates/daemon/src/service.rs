@@ -24,9 +24,14 @@ pub fn dispatch() -> io::Result<()> {
     service_dispatcher::start(SERVICE_NAME, ffi_service_main).map_err(service_error)
 }
 
+fn service_error_log_path() -> std::path::PathBuf {
+    std::path::Path::new(netd_netctl::JOURNAL_PATH).with_file_name("service-error.log")
+}
+
 fn service_main(_: Vec<OsString>) {
     if let Err(error) = run_service() {
         log::error!("{SERVICE_NAME}: {error}");
+        let _ = std::fs::write(service_error_log_path(), format!("{error}\n"));
     }
 }
 
@@ -62,7 +67,11 @@ fn run_service() -> io::Result<()> {
             .block_on(run(
                 Login::ActiveConsole,
                 Some(resume_rx),
-                || set_status(&status, ServiceState::Running, 0),
+                || {
+                    set_status(&status, ServiceState::Running, 0)?;
+                    let _ = std::fs::remove_file(service_error_log_path());
+                    Ok(())
+                },
                 async {
                     stopped.changed().await.map_err(io::Error::other)?;
                     set_status(&status, ServiceState::StopPending, 0)

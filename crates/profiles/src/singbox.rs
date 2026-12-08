@@ -214,15 +214,14 @@ pub fn build_singbox_config_with_nodes(
         }
 
         let mut rule_sets: Vec<Value> = Vec::new();
+        let ruleset_dir = opts.singbox_ruleset_dir.as_deref();
 
         if opts.block_ads {
-            rule_sets.push(json!({
-                "type": "remote",
-                "tag": "geosite-category-ads-all",
-                "format": "binary",
-                "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs",
-                "download_detour": "proxy"
-            }));
+            rule_sets.push(build_singbox_ruleset(
+                "geosite-category-ads-all",
+                "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs",
+                ruleset_dir,
+            ));
             rules.push(json!({
                 "rule_set": ["geosite-category-ads-all"],
                 "action": "reject"
@@ -230,20 +229,16 @@ pub fn build_singbox_config_with_nodes(
         }
 
         if opts.route_mode == RouteMode::BypassCn {
-            rule_sets.push(json!({
-                "type": "remote",
-                "tag": "geosite-cn",
-                "format": "binary",
-                "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
-                "download_detour": "proxy"
-            }));
-            rule_sets.push(json!({
-                "type": "remote",
-                "tag": "geoip-cn",
-                "format": "binary",
-                "url": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
-                "download_detour": "proxy"
-            }));
+            rule_sets.push(build_singbox_ruleset(
+                "geosite-cn",
+                "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
+                ruleset_dir,
+            ));
+            rule_sets.push(build_singbox_ruleset(
+                "geoip-cn",
+                "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
+                ruleset_dir,
+            ));
             rules.push(json!({
                 "domain_suffix": [".cn"],
                 "outbound": "direct"
@@ -418,6 +413,28 @@ fn append_app_inbounds(inbounds: &mut Vec<Value>, ports: &[Option<u16>]) {
     })));
 }
 
+fn build_singbox_ruleset(tag: &str, url: &str, ruleset_dir: Option<&str>) -> Value {
+    if let Some(dir) = ruleset_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let path = std::path::Path::new(dir).join(format!("{tag}.srs"));
+        if std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() >= 16) {
+            return json!({
+                "type": "local",
+                "tag": tag,
+                "format": "binary",
+                "path": path.to_string_lossy()
+            });
+        }
+    }
+    json!({
+        "type": "remote",
+        "tag": tag,
+        "format": "binary",
+        "url": url,
+        "download_detour": "proxy",
+        "update_interval": "7d"
+    })
+}
+
 fn build_singbox_dns(opts: &RenderOptions, split_cn: bool) -> Value {
     let parsed = crate::parse_dns_upstream(&opts.dns_server).ok();
     let needs_bootstrap = parsed
@@ -472,15 +489,15 @@ fn build_singbox_dns(opts: &RenderOptions, split_cn: bool) -> Value {
         }),
     };
 
-    // Always provide a direct (non-detoured) UDP resolver for `default_domain_resolver`
-    // and DoH/DoT/DoQ host bootstrapping so resolving proxy node hostnames never deadlocks
-    // on `proxy` itself.
+    // Use the OS local resolver (non-detoured direct dialer by default in sing-box 1.12+/1.14+)
+    // for `default_domain_resolver` and DoH/DoT/DoQ host bootstrapping so proxy node hostnames
+    // resolve reliably on all networks (domestic, overseas, corporate, DHCP) without stalling on 223.5.5.5.
+    // Never set `"detour": "direct"` on typed DNS servers (sing-box rejects empty direct detours).
     let mut servers = vec![
         remote_server,
         json!({
-            "type": "udp",
-            "tag": "dns-direct",
-            "server": "223.5.5.5"
+            "type": "local",
+            "tag": "dns-direct"
         }),
     ];
     if split_cn {
@@ -497,9 +514,8 @@ fn build_singbox_dns(opts: &RenderOptions, split_cn: bool) -> Value {
             }));
         } else {
             servers.push(json!({
-                "type": "udp",
-                "tag": "dns-local",
-                "server": "223.5.5.5"
+                "type": "local",
+                "tag": "dns-local"
             }));
         }
         json!({
@@ -1533,7 +1549,7 @@ mod tests {
         let (cfg, _) = build_singbox_config_with_nodes(&hy2, &[hy2.clone(), wg.clone()], &opts, &[]);
         // No `experimental` when both singbox_cache_file and singbox_clash_api are None
         assert!(cfg.get("experimental").is_none());
-        // Direct non-detoured dns-direct exists and is default_domain_resolver
+        // Direct non-detoured local dns-direct exists and is default_domain_resolver
         assert_eq!(cfg["route"]["default_domain_resolver"], "dns-direct");
         let dns_direct = cfg["dns"]["servers"]
             .as_array()
@@ -1541,7 +1557,9 @@ mod tests {
             .iter()
             .find(|s| s["tag"] == "dns-direct")
             .unwrap();
+        assert_eq!(dns_direct["type"], "local");
         assert!(dns_direct.get("detour").is_none());
+        assert!(dns_direct.get("server").is_none());
         // Mixed domain matchers emit separate rule objects (OR semantics, never AND-combined)
         let rules = cfg["route"]["rules"].as_array().unwrap();
         assert!(rules.iter().any(|r| r["action"] == "reject"
@@ -1567,5 +1585,40 @@ mod tests {
         let (cfg2, _) = build_singbox_config_with_nodes(&hy2, &[hy2.clone(), wg], &opts, &[]);
         assert_eq!(cfg2["experimental"]["cache_file"]["enabled"], true);
         assert_eq!(cfg2["experimental"]["cache_file"]["path"], "/tmp/sb.cache.db");
+    }
+
+    #[test]
+    fn singbox_uses_local_srs_rulesets_when_present_and_falls_back_to_remote() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["geosite-cn.srs", "geoip-cn.srs", "geosite-category-ads-all.srs"] {
+            std::fs::write(dir.path().join(name), vec![b'S'; 32]).unwrap();
+        }
+        let node = parse_node_uri("anytls://pw@edge.example.com:443?sni=edge.example.com#A").unwrap();
+        let mut opts = RenderOptions::default();
+        opts.route_mode = RouteMode::BypassCn;
+        opts.block_ads = true;
+        opts.singbox_ruleset_dir = Some(dir.path().to_string_lossy().into_owned());
+
+        let (cfg_local, _) = build_singbox_config_with_nodes(&node, std::slice::from_ref(&node), &opts, &[]);
+        let rs_local = cfg_local["route"]["rule_set"].as_array().unwrap();
+        assert_eq!(rs_local.len(), 3);
+        for entry in rs_local {
+            assert_eq!(entry["type"], "local");
+            assert_eq!(entry["format"], "binary");
+            assert!(entry["path"].as_str().unwrap().ends_with(".srs"));
+            assert!(entry.get("url").is_none());
+            assert!(entry.get("download_detour").is_none());
+        }
+
+        opts.singbox_ruleset_dir = None;
+        let (cfg_remote, _) = build_singbox_config_with_nodes(&node, std::slice::from_ref(&node), &opts, &[]);
+        let rs_remote = cfg_remote["route"]["rule_set"].as_array().unwrap();
+        assert_eq!(rs_remote.len(), 3);
+        for entry in rs_remote {
+            assert_eq!(entry["type"], "remote");
+            assert_eq!(entry["format"], "binary");
+            assert_eq!(entry["download_detour"], "proxy");
+            assert_eq!(entry["update_interval"], "7d");
+        }
     }
 }

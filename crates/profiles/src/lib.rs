@@ -226,6 +226,10 @@ pub struct RenderOptions {
     /// Optional explicit sing-box `experimental.cache_file.path` (only set for writable
     /// user-space local cores; omitted for daemon IPC / Low-IL TUN / ephemeral probes).
     pub singbox_cache_file: Option<String>,
+    /// Optional directory containing pre-downloaded sing-box binary `.srs` rule-sets
+    /// (`geosite-cn.srs`, `geoip-cn.srs`, `geosite-category-ads-all.srs`). When a
+    /// `.srs` file exists here, sing-box uses `"type": "local"` for instant offline startup.
+    pub singbox_ruleset_dir: Option<String>,
 }
 
 impl Default for RenderOptions {
@@ -259,6 +263,7 @@ impl Default for RenderOptions {
             xray_access_log: None,
             singbox_clash_api: None,
             singbox_cache_file: None,
+            singbox_ruleset_dir: None,
         }
     }
 }

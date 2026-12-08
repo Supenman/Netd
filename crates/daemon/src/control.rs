@@ -161,7 +161,7 @@ impl Control {
             let val: serde_json::Value = serde_json::from_str(xray).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid Xray JSON configuration")
             })?;
-            validate_sidecar_json_for_ipc(&val)?;
+            validate_sidecar_json_for_ipc(&val, protected_dir)?;
             let sidecar_dir = protected_dir.join("sidecars");
             std::fs::create_dir_all(&sidecar_dir)?;
             let xray_path = sidecar_dir.join("xray.local.json");
@@ -443,7 +443,7 @@ impl Control {
 
 /// Rejects dangerous sidecar JSON fields (file read/write primitives, RPC API)
 /// that must never be accepted from unprivileged IPC `Command::ApplyConfig`.
-fn validate_sidecar_json_for_ipc(value: &serde_json::Value) -> io::Result<()> {
+fn validate_sidecar_json_for_ipc(value: &serde_json::Value, protected_dir: &Path) -> io::Result<()> {
     let Some(obj) = value.as_object() else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -464,6 +464,60 @@ fn validate_sidecar_json_for_ipc(value: &serde_json::Value) -> io::Result<()> {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         format!("sidecar log.{field} file output is forbidden via IPC"),
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(rule_sets) = obj
+        .get("route")
+        .and_then(|r| r.get("rule_set"))
+        .and_then(serde_json::Value::as_array)
+    {
+        let sidecars_dir = protected_dir.join("sidecars");
+        let sidecars_norm = sidecars_dir
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        let expected_prefix = format!("{sidecars_norm}/");
+        for rs in rule_sets {
+            let Some(rs_obj) = rs.as_object() else {
+                continue;
+            };
+            if rs_obj
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|t| t.eq_ignore_ascii_case("local"))
+            {
+                let Some(raw_path) = rs_obj.get("path").and_then(serde_json::Value::as_str) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "local rule_set requires an explicit path under protected sidecars directory",
+                    ));
+                };
+                let trimmed = raw_path.trim();
+                let path_obj = Path::new(trimmed);
+                let has_parent_dir = path_obj
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                    || trimmed
+                        .split(['\\', '/'])
+                        .any(|seg| seg == ".." || seg == ".");
+                let norm = trimmed.replace('\\', "/");
+                let norm_lower = norm.to_ascii_lowercase();
+                let is_direct_child_srs = norm_lower
+                    .strip_prefix(&expected_prefix)
+                    .is_some_and(|child| {
+                        !child.is_empty()
+                            && !child.contains('/')
+                            && child.ends_with(".srs")
+                            && !trimmed.chars().any(char::is_control)
+                    });
+                if trimmed.is_empty() || has_parent_dir || !is_direct_child_srs {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "local rule_set path must be a direct .srs file inside C:\\ProgramData\\Netd\\sidecars",
                     ));
                 }
             }
@@ -542,23 +596,54 @@ mod tests {
 
     #[test]
     fn ipc_sidecar_json_validator_blocks_file_io_and_api() {
+        let protected = Path::new(r"C:\ProgramData\Netd");
         assert!(validate_sidecar_json_for_ipc(&json!({
             "log": { "loglevel": "warning" },
             "inbounds": [],
-            "outbounds": []
-        }))
+            "outbounds": [],
+            "route": {
+                "rule_set": [
+                    { "type": "local", "tag": "geosite-cn", "format": "binary", "path": r"C:\ProgramData\Netd\sidecars\geosite-cn.srs" }
+                ]
+            }
+        }), protected)
         .is_ok());
 
         assert_eq!(
             validate_sidecar_json_for_ipc(&json!({
-                "log": { "access": "C:\\Windows\\win.ini" }
-            }))
+                "route": {
+                    "rule_set": [
+                        { "type": "local", "tag": "bad", "format": "binary", "path": r"C:\Windows\win.ini" }
+                    ]
+                }
+            }), protected)
             .unwrap_err()
             .kind(),
             io::ErrorKind::PermissionDenied
         );
         assert_eq!(
-            validate_sidecar_json_for_ipc(&json!({ "api": { "tag": "api" } }))
+            validate_sidecar_json_for_ipc(&json!({
+                "route": {
+                    "rule_set": [
+                        { "type": "local", "tag": "trav", "format": "binary", "path": r"C:\ProgramData\Netd\sidecars\..\secret.srs" }
+                    ]
+                }
+            }), protected)
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        assert_eq!(
+            validate_sidecar_json_for_ipc(&json!({
+                "log": { "access": "C:\\Windows\\win.ini" }
+            }), protected)
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            validate_sidecar_json_for_ipc(&json!({ "api": { "tag": "api" } }), protected)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::PermissionDenied
@@ -566,7 +651,7 @@ mod tests {
         assert_eq!(
             validate_sidecar_json_for_ipc(&json!({
                 "outbounds": [{ "streamSettings": { "tlsSettings": { "keyFile": "C:\\secret.pem" } } }]
-            }))
+            }), protected)
             .unwrap_err()
             .kind(),
             io::ErrorKind::PermissionDenied

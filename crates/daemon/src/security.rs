@@ -292,6 +292,7 @@ pub fn ensure_journal_directory(journal: &Path, service: bool) -> io::Result<()>
         journal.to_path_buf(),
         journal.with_extension("lock"),
         journal.with_extension("json.tmp"),
+        journal.with_file_name("service-error.log"),
         journal.with_file_name("netd.local.toml"),
         journal.with_file_name("netd.local.toml.tmp"),
         journal.with_file_name("wintun.dll"),

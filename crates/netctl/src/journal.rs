@@ -86,12 +86,19 @@ impl Journal {
                 let snapshot: Snapshot = serde_json::from_slice(&bytes)
                     .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
                 if snapshot.phase == Phase::Idle {
-                    return Err(io::Error::new(
-                        ErrorKind::InvalidData,
-                        "unexpected idle journal",
-                    ));
+                    if snapshot.changes.is_empty() {
+                        log::warn!("removing stale empty idle journal {}", path.display());
+                        let _ = robust_remove(&path);
+                        snapshot
+                    } else {
+                        return Err(io::Error::new(
+                            ErrorKind::InvalidData,
+                            "unexpected idle journal",
+                        ));
+                    }
+                } else {
+                    snapshot
                 }
-                snapshot
             }
             Err(error) if error.kind() == ErrorKind::NotFound => Snapshot {
                 phase: Phase::Idle,

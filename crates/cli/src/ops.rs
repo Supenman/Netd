@@ -52,6 +52,7 @@ fn build_daemon_render_options(r: &netd_profiles::RoutingPreferences) -> RenderO
         fake_ip: r.fake_ip,
         fake_ip_excludes: r.fake_ip_excludes.clone(),
         dns_proxy_port: Some(10553),
+        singbox_ruleset_dir: Some(r"C:\ProgramData\Netd\sidecars".to_owned()),
         ..RenderOptions::default()
     }
 }
