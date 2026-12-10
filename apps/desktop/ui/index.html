@@ -303,12 +303,12 @@
 
           <div class="card settings-card route-test-card">
             <div class="card-head-row">
-              <h3 class="card-heading no-mb" data-i18n="rules.tester_title">规则测试</h3>
+              <h3 class="card-heading no-mb" data-i18n="rules.tester_title">查看规则命中</h3>
               <span class="hw-desc" data-i18n="rules.tester_desc">根据当前配置推算规则和出口</span>
             </div>
             <div class="import-row">
               <input type="text" id="input-route-test" class="mono" data-i18n-ph="rules.tester_ph" placeholder="输入域名、URL 或 IP，可带端口（如 example.com:8443）" />
-              <button class="btn-jade sm" id="btn-route-test" data-i18n="rules.btn_test">测试命中</button>
+              <button class="btn-jade sm" id="btn-route-test" data-i18n="rules.btn_test">查看命中</button>
             </div>
             <div class="route-test-res hidden" id="route-test-result"></div>
           </div>
@@ -528,7 +528,7 @@
                   </button>
                 </div>
                 <div class="hairline"></div>
-                <div class="hw-row">
+                <div class="hw-row dns-presets">
                   <span class="hw-label" data-i18n="set.enc_dns">加密 DNS 解析</span>
                   <div class="seg-group raised-active" id="dns-seg">
                     <button class="seg-btn mono active" data-dns="1.1.1.1">1.1.1.1</button>
@@ -537,7 +537,7 @@
                     <button class="seg-btn mono" data-dns="quic://dns.adguard-dns.com">DoQ</button>
                   </div>
                 </div>
-                <div class="hw-row" style="gap:8px;padding-top:2px">
+                <div class="hw-row dns-custom-row">
                   <input type="text" id="dns-custom-input" class="full-input mono flex-1" data-i18n-ph="set.dns_custom_ph" placeholder="自定义 IP 或 https:// / tls:// / quic:// 上游" />
                   <button class="btn-soft sm" id="btn-dns-custom-apply" data-i18n="set.apply">应用</button>
                 </div>
@@ -654,10 +654,10 @@
             <div class="hairline" data-windows></div>
             <div class="hw-row wrap-row" data-windows>
               <div class="flex-1">
-                <div class="hw-label" data-i18n="set.maint_recover_title">网络重置与恢复</div>
-                <div class="hw-desc" data-i18n="set.maint_recover_desc">遇到异常断网时一键还原系统路由表、WFP 防火墙与系统代理</div>
+                <div class="hw-label" data-i18n="set.maint_recover_title">恢复 TUN 网络</div>
+                <div class="hw-desc" data-i18n="set.maint_recover_desc">停止 TUN 并撤销 Netd 记录的网络变更。</div>
               </div>
-              <button class="btn-danger sm" id="btn-recover" data-i18n="set.maint_recover_btn">重置并恢复网络</button>
+              <button class="btn-danger sm" id="btn-recover" data-i18n="set.maint_recover_btn">恢复 TUN 网络</button>
             </div>
             <div id="health-results" class="health-list"></div>
           </div>

@@ -144,6 +144,9 @@ def run_browser(url):
         assert "42ms" in page.locator("#home-node-list").inner_text(), "Saved latencies not hydrated on Home"
         page.evaluate("document.getElementById('hero-sub').textContent = '连接失败 · ' + 'X'.repeat(240)")
         page.wait_for_timeout(50)
+        assert page.locator("#home-route-strip").evaluate(
+            "(route) => document.querySelector('.viewport').getBoundingClientRect().bottom - route.getBoundingClientRect().bottom < 30"
+        ), "Overview left unused space below the route strip"
         route_box = page.locator("#home-route-strip").bounding_box()
         assert route_box and route_box["x"] + route_box["width"] <= 1080, f"Route strip pushed off-screen: {route_box}"
         assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), "Horizontal overflow detected on Home"
@@ -190,6 +193,7 @@ def run_browser(url):
         rg_text = page.locator("#route-groups-list").inner_text()
         assert "节点已失效" in rg_text, f"Missing-node warning not shown for deleted node: {rg_text}"
         # Move second route group up and verify order swaps
+        page.locator("#route-groups-list .rg-more > summary").nth(1).click()
         page.locator('[data-rgmove="up"][data-rgid="grp-stale"]').click()
         page.wait_for_timeout(150)
         first_rg_title = page.locator("#route-groups-list .rg-title").first.inner_text()
@@ -202,6 +206,13 @@ def run_browser(url):
         act_box = page.locator(".conn-act-btn").first.bounding_box()
         assert dest_box and dest_box["width"] >= 180, f"Connection hostname squished: {dest_box}"
         assert act_box and act_box["height"] <= 28, f"Connection action button wrapped vertically: {act_box}"
+        rule_menu = page.locator(".conn-rule-actions > summary").first
+        rule_menu.click()
+        focused_rule = page.locator(".conn-rule-actions[open] [data-qrule=proxy]")
+        focused_rule.focus()
+        page.wait_for_timeout(2200)
+        assert focused_rule.evaluate("(button) => document.activeElement === button"), "Background polling stole rule action focus"
+        rule_menu.click()
         assert page.locator("#history-bars .hbar-col").count() == 7, "7-day traffic history chart missing bars"
         assert page.locator("#traffic-history-card").is_visible(), "7-day traffic history should be visible on Connections tab"
         page.click("#btn-pause-act")
@@ -230,6 +241,11 @@ def run_browser(url):
         page.wait_for_timeout(200)
         dns_radius = page.locator("#dns-custom-input").evaluate("el => parseFloat(getComputedStyle(el).borderRadius)")
         assert dns_radius >= 8.0, f"#dns-custom-input missing Swiss border-radius: {dns_radius}"
+        page.set_viewport_size({"width": 820, "height": 560})
+        assert page.locator("#btn-dns-custom-apply").evaluate(
+            "(button) => button.getBoundingClientRect().right <= document.querySelector('.viewport').getBoundingClientRect().right"
+        ), "Custom DNS apply button clipped at minimum window width"
+        page.set_viewport_size({"width": 1080, "height": 720})
 
         page.click('#settings-tabs [data-stab="devsync"]')
         page.wait_for_timeout(150)

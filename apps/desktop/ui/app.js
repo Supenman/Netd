@@ -818,16 +818,24 @@
               ${ruleBadge}
               ${outboundBadge}
             </div>
-            <span class="conn-acts">
-              <button class="conn-act-btn" data-qrule="proxy" data-host="${escapeHtml(ruleTarget)}">${isEn() ? "Proxy" : "代理"}</button>
-              <button class="conn-act-btn" data-qrule="direct" data-host="${escapeHtml(ruleTarget)}">${isEn() ? "Direct" : "直连"}</button>
-              <button class="conn-act-btn blk" data-qrule="block" data-host="${escapeHtml(ruleTarget)}">${isEn() ? "Block" : "拦截"}</button>
+            <div class="conn-acts">
+              <details class="row-actions conn-rule-actions">
+                <summary class="conn-act-btn">${isEn() ? "Add rule" : "添加规则"}</summary>
+                <div class="row-action-list">
+                  <button class="conn-act-btn" data-qrule="proxy" data-host="${escapeHtml(ruleTarget)}">${isEn() ? "Proxy" : "代理"}</button>
+                  <button class="conn-act-btn" data-qrule="direct" data-host="${escapeHtml(ruleTarget)}">${isEn() ? "Direct" : "直连"}</button>
+                  <button class="conn-act-btn blk" data-qrule="block" data-host="${escapeHtml(ruleTarget)}">${isEn() ? "Block" : "拦截"}</button>
+                </div>
+              </details>
               ${killBtn}
-            </span>
+            </div>
           </div>
         </div>`;
       }).join("");
       box.querySelectorAll("[data-qrule]").forEach((b) => b.addEventListener("click", () => {
+        const actions = b.closest("details");
+        actions.open = false;
+        actions.querySelector("summary").focus();
         quickRouteHost(b.dataset.host, b.dataset.qrule);
       }));
       box.querySelectorAll("[data-kill]").forEach((b) => b.addEventListener("click", async () => {
@@ -1531,14 +1539,22 @@
     }
     renderHome();
     if (state.page === "settings") renderSettings();
-    if (state.page === "activity" && !state.actPaused) pollActivity();
+    if (state.page === "activity" && !state.actPaused) pollActivity(true);
   }
 
-  async function pollActivity() {
+  async function pollActivity(background = false) {
     if (!invoke) return;
+    const tab = state.actTab;
     try {
-      if (state.actTab === "conns") state.conns = await invoke("get_connections");
-      else state.logs = await invoke("get_logs");
+      const rows = await invoke(tab === "conns" ? "get_connections" : "get_logs");
+      if (state.page !== "activity" || state.actTab !== tab) return;
+      const list = $("activity-list");
+      if (background && (
+        state.actPaused || list.contains(document.activeElement)
+        || $("act-subfilters").contains(document.activeElement) || list.querySelector("details[open]")
+      )) return;
+      if (tab === "conns") state.conns = rows;
+      else state.logs = rows;
       renderActivity();
     } catch {}
   }
@@ -1975,8 +1991,8 @@
   $("btn-recover").addEventListener("click", async () => {
     if (!state.confirmRecover) {
       state.confirmRecover = true;
-      $("btn-recover").textContent = isEn() ? "Confirm Reset?" : "确认重置恢复?";
-      setTimeout(() => { state.confirmRecover = false; $("btn-recover").textContent = tr("set.maint_recover_btn", "重置并恢复网络"); }, 4500);
+      $("btn-recover").textContent = isEn() ? "Confirm TUN recovery?" : "确认恢复 TUN？";
+      setTimeout(() => { state.confirmRecover = false; $("btn-recover").textContent = tr("set.maint_recover_btn", "恢复 TUN 网络"); }, 4500);
       return;
     }
     state.confirmRecover = false;
@@ -1988,7 +2004,7 @@
         toast(isEn() ? "Network routes & firewall restored" : "已完成网络状态恢复");
       } catch (e) { toast(String(e), true); }
     });
-    $("btn-recover").textContent = tr("set.maint_recover_btn", "重置并恢复网络");
+    $("btn-recover").textContent = tr("set.maint_recover_btn", "恢复 TUN 网络");
   });
 
   // Drag-and-drop Clash YAML / subscription text file directly onto window
@@ -2579,19 +2595,24 @@
           <button class="hw-switch sm${g.enabled ? " on" : ""}" data-rgtoggle="${escapeHtml(g.id)}" role="switch" aria-checked="${g.enabled ? "true" : "false"}">
             <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
           </button>
-          <div class="rg-order-group">
-            <button class="rg-order-btn" data-rgmove="up" data-rgid="${escapeHtml(g.id)}" title="${en ? "Move up (higher priority)" : "上移（提高优先级）"}"${idx === 0 ? " disabled" : ""}>↑</button>
-            <button class="rg-order-btn" data-rgmove="down" data-rgid="${escapeHtml(g.id)}" title="${en ? "Move down (lower priority)" : "下移（降低优先级）"}"${idx === groups.length - 1 ? " disabled" : ""}>↓</button>
-          </div>
           <div class="rg-info">
-            <div class="rg-title">${escapeHtml(g.name)} <span class="rg-count">${countText}</span> ${missingNode ? `<span class="chip-warn">${en ? "Missing Node" : "节点已失效"}</span>` : ""} ${latHtml}</div>
+            <div class="rg-title">${escapeHtml(g.name)} <span class="rg-count">${countText}</span> ${missingNode ? `<span class="chip-warn">${en ? "Missing Node" : "节点已失效"}</span>` : ""} ${latHtml} ${g.exit_lock ? `<span class="chip-warn">${en ? "Exit lock" : "出口已锁定"}</span>` : ""}</div>
             <div class="rg-preview mono" title="${escapeHtml(selectors.join(", "))}">${escapeHtml(preview || (en ? "No rules" : "暂无规则"))}</div>
           </div>
           <select class="rg-select" data-rgaction="${escapeHtml(g.id)}">${optsHtml}</select>
-          <button class="btn-soft sm" data-rgprobe="${escapeHtml(g.id)}" title="${en ? "Probe real HTTPS latency through current proxy" : "通过当前代理实测该路由组目标站点真实 HTTPS 延迟"}">${en ? "Probe" : "测速"}</button>
-          <button class="rg-lock-btn${g.exit_lock ? " active" : ""}" data-rglock="${escapeHtml(g.id)}" title="${en ? "Exit Lock: block instead of falling back to direct if node is unavailable" : "出口锁：直连模式不降级，指定节点不可用时自动阻断防泄漏"}">🔒 ${en ? "Lock" : "出口锁"}</button>
           <button class="btn-soft sm" data-rgedit="${escapeHtml(g.id)}">${en ? "Edit" : "编辑"}</button>
-          <button class="btn-soft sm" data-rgdel="${escapeHtml(g.id)}" title="${en ? "Delete route group" : "删除此路由组"}">✕</button>
+          <details class="row-actions rg-more">
+            <summary class="btn-soft sm">${en ? "More" : "更多"}</summary>
+            <div class="row-action-list">
+              <button class="btn-soft sm" data-rgprobe="${escapeHtml(g.id)}" title="${en ? "Probe real HTTPS latency through current proxy" : "通过当前代理实测该路由组目标站点真实 HTTPS 延迟"}">${en ? "Probe" : "测速"}</button>
+              <button class="rg-lock-btn${g.exit_lock ? " active" : ""}" data-rglock="${escapeHtml(g.id)}" title="${en ? "Exit Lock: block instead of falling back to direct if node is unavailable" : "出口锁：直连模式不降级，指定节点不可用时自动阻断防泄漏"}">🔒 ${en ? "Lock" : "出口锁"}</button>
+              <div class="rg-order-group">
+                <button class="rg-order-btn" data-rgmove="up" data-rgid="${escapeHtml(g.id)}" title="${en ? "Move up (higher priority)" : "上移（提高优先级）"}"${idx === 0 ? " disabled" : ""}>↑</button>
+                <button class="rg-order-btn" data-rgmove="down" data-rgid="${escapeHtml(g.id)}" title="${en ? "Move down (lower priority)" : "下移（降低优先级）"}"${idx === groups.length - 1 ? " disabled" : ""}>↓</button>
+              </div>
+              <button class="btn-soft sm" data-rgdel="${escapeHtml(g.id)}" title="${en ? "Delete route group" : "删除此路由组"}">${en ? "Delete" : "删除"}</button>
+            </div>
+          </details>
         </div>
         ${editHtml}
       </div>`;
