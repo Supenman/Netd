@@ -13,6 +13,8 @@ use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 #[cfg(windows)]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+#[cfg(windows)]
+use tauri::Listener;
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 
 #[derive(Debug, Clone, Serialize)]
@@ -810,6 +812,15 @@ fn main() {
                     }
                 })
                 .build(app)?;
+
+            let h_tray = handle.clone();
+            app.listen("netd://tray-sync", move |_| {
+                let h = h_tray.clone();
+                tauri::async_runtime::spawn(async move {
+                    let diag = backend::fetch_diagnostics().await.ok();
+                    sync_tray_state(&h, diag.as_ref());
+                });
+            });
             }
 
             Ok(())

@@ -262,6 +262,7 @@ pub fn spawn_background_subscription_updater(app: tauri::AppHandle) {
                         if tun_active || is_local_core_running() {
                             let _ = rt.block_on(switch_node_now(node.id, fresh.routing));
                             let _ = app.emit("netd://sync", ());
+                            let _ = app.emit("netd://tray-sync", ());
                         }
                     }
                 }
@@ -270,11 +271,64 @@ pub fn spawn_background_subscription_updater(app: tauri::AppHandle) {
     });
 }
 
+const FAILOVER_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
+const FAILOVER_COOLDOWN: Duration = Duration::from_secs(600);
+
+fn select_failover_peer<'a>(
+    results: &'a [PingResult],
+    active_id: &str,
+    cooldowns: &std::collections::HashMap<String, std::time::Instant>,
+    now: std::time::Instant,
+    cooldown: Duration,
+) -> Option<&'a PingResult> {
+    results
+        .iter()
+        .filter(|r| r.id != active_id && r.latency_ms.is_some())
+        .filter(|r| {
+            cooldowns
+                .get(&r.id)
+                .is_none_or(|ts| now.duration_since(*ts) >= cooldown)
+        })
+        .min_by_key(|r| r.latency_ms.unwrap_or(u64::MAX))
+        .or_else(|| {
+            results
+                .iter()
+                .filter(|r| r.id != active_id && r.latency_ms.is_some())
+                .min_by_key(|r| r.latency_ms.unwrap_or(u64::MAX))
+        })
+}
+
+fn should_reload_auto_fastest(
+    before_best: Option<&(String, u64)>,
+    results: &[PingResult],
+) -> bool {
+    let Some(best) = results
+        .iter()
+        .filter(|r| r.latency_ms.is_some())
+        .min_by_key(|r| r.latency_ms.unwrap_or(u64::MAX))
+    else {
+        return false;
+    };
+    let after_ms = best.latency_ms.unwrap_or(u64::MAX);
+    match before_best {
+        None => true,
+        Some((prev_id, _)) if prev_id != &best.id => {
+            let prev_new_ms = results
+                .iter()
+                .find(|r| &r.id == prev_id)
+                .and_then(|r| r.latency_ms);
+            prev_new_ms.map_or(true, |pms| pms > after_ms.saturating_add(30))
+        }
+        _ => false,
+    }
+}
+
 /// Periodic background health-check & automatic failover loop.
-/// When `routing.auto_failover` is enabled and proxy is active, probes the current
-/// active node on `failover_interval_secs` (default 300s). If unreachable, probes
-/// peers and switches automatically to the fastest reachable node; also refreshes
-/// cached latencies and hot-reloads when an enabled `AutoFastest` group's fastest node changes.
+/// When `routing.auto_failover` is enabled and proxy is active, probes the live
+/// active proxy/TUN route (`generate_204`) on `failover_interval_secs` (default 300s).
+/// On 2 consecutive failures, cools down the failed node, probes peers, and switches
+/// to the fastest reachable non-cooled-down node; also reloads when an enabled
+/// `AutoFastest` group's fastest node shifts by > 30ms.
 pub fn spawn_background_auto_failover(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -286,6 +340,8 @@ pub fn spawn_background_auto_failover(app: tauri::AppHandle) {
         let mut last_check = std::time::Instant::now()
             .checked_sub(Duration::from_secs(600))
             .unwrap_or_else(std::time::Instant::now);
+        let mut failed_cooldowns: std::collections::HashMap<String, std::time::Instant> =
+            std::collections::HashMap::new();
         loop {
             std::thread::sleep(Duration::from_secs(30));
             let Ok(path) = default_store_path() else {
@@ -304,9 +360,9 @@ pub fn spawn_background_auto_failover(app: tauri::AppHandle) {
             let Some(active_id) = store.active_id.clone() else {
                 continue;
             };
-            let Some(active_node) = store.nodes.iter().find(|n| n.id == active_id).cloned() else {
+            if !store.nodes.iter().any(|n| n.id == active_id) {
                 continue;
-            };
+            }
 
             let tun_active = rt
                 .block_on(fetch_diagnostics())
@@ -317,11 +373,22 @@ pub fn spawn_background_auto_failover(app: tauri::AppHandle) {
             }
             last_check = std::time::Instant::now();
 
-            let active_ms = rt.block_on(ping_one(
-                Some(active_node.id.clone()),
-                active_node.host.clone(),
-                active_node.port,
-            ));
+            let probe_live_route = || -> Option<u64> {
+                if tun_active {
+                    netd_profiles::probe_direct_http_latency_ms(FAILOVER_PROBE_URL)
+                } else {
+                    netd_profiles::probe_proxy_http_latency_ms(
+                        Some("http://127.0.0.1:10809"),
+                        FAILOVER_PROBE_URL,
+                    )
+                }
+            };
+            let mut active_ms = probe_live_route();
+            if active_ms.is_none() {
+                std::thread::sleep(Duration::from_secs(2));
+                active_ms = probe_live_route();
+            }
+
             let has_auto_group = store
                 .routing
                 .route_groups
@@ -350,40 +417,23 @@ pub fn spawn_background_auto_failover(app: tauri::AppHandle) {
                 continue;
             }
 
+            let now = std::time::Instant::now();
+            failed_cooldowns.retain(|_, ts| now.duration_since(*ts) < FAILOVER_COOLDOWN);
             if active_ms.is_none() {
-                if let Some(best) = results
-                    .iter()
-                    .filter(|r| r.id != active_id && r.latency_ms.is_some())
-                    .min_by_key(|r| r.latency_ms.unwrap_or(u64::MAX))
+                failed_cooldowns.insert(active_id.clone(), now);
+                if let Some(best) =
+                    select_failover_peer(&results, &active_id, &failed_cooldowns, now, FAILOVER_COOLDOWN)
                 {
                     let routing = fresh.routing.clone();
                     let _ = rt.block_on(switch_node_now(best.id.clone(), routing));
                     let _ = app.emit("netd://sync", ());
+                    let _ = app.emit("netd://tray-sync", ());
                 }
-            } else if has_auto_group {
-                if let Some(best) = results
-                    .iter()
-                    .filter(|r| r.latency_ms.is_some())
-                    .min_by_key(|r| r.latency_ms.unwrap_or(u64::MAX))
-                {
-                    let after_ms = best.latency_ms.unwrap_or(u64::MAX);
-                    let should_reload = match &before_best {
-                        None => true,
-                        Some((prev_id, _)) if prev_id != &best.id => {
-                            let prev_new_ms = results
-                                .iter()
-                                .find(|r| &r.id == prev_id)
-                                .and_then(|r| r.latency_ms);
-                            prev_new_ms.map_or(true, |pms| pms > after_ms.saturating_add(30))
-                        }
-                        _ => false,
-                    };
-                    if should_reload {
-                        let routing = fresh.routing.clone();
-                        let _ = rt.block_on(switch_node_now(active_id, routing));
-                        let _ = app.emit("netd://sync", ());
-                    }
-                }
+            } else if has_auto_group && should_reload_auto_fastest(before_best.as_ref(), &results) {
+                let routing = fresh.routing.clone();
+                let _ = rt.block_on(switch_node_now(active_id, routing));
+                let _ = app.emit("netd://sync", ());
+                let _ = app.emit("netd://tray-sync", ());
             }
         }
     });
@@ -611,7 +661,7 @@ fn recent_local_core_logs() -> Vec<LogEntry> {
                     LogEntry {
                         timestamp_secs: 0,
                         level: level.to_owned(),
-                        message: line.to_owned(),
+                        message: redact_support_text(line),
                     }
                 })
                 .collect(),
@@ -892,13 +942,25 @@ pub fn refresh_all_subscriptions() -> Result<ProfileStore, String> {
         return Err("尚未保存任何订阅链接".to_owned());
     }
     let proxy = active_http_proxy();
-    let updates = store.subscriptions.into_iter()
-        .map(|sub| prepare_subscription_refresh(sub, proxy.as_deref()))
-        .collect::<std::io::Result<Vec<_>>>()
-        .map_err(|e| e.to_string())?;
+    let mut succeeded = Vec::new();
+    let mut failed = Vec::new();
+    for sub in store.subscriptions {
+        match prepare_subscription_refresh(sub, proxy.as_deref()) {
+            Ok(update) => succeeded.push(update),
+            Err(err) => failed.push(err.to_string()),
+        }
+    }
+    if succeeded.is_empty() {
+        return Err(failed.join("；"));
+    }
+    if !failed.is_empty() {
+        eprintln!("partial subscription refresh failures: {}", failed.join("; "));
+    }
     ProfileStore::edit(&path, |store| {
-        for update in updates {
-            apply_subscription_refresh(store, update)?;
+        for update in succeeded {
+            if let Err(err) = apply_subscription_refresh(store, update) {
+                eprintln!("skipping stale subscription refresh: {err}");
+            }
         }
         Ok(())
     }).map(|(store, ())| store).map_err(|e| e.to_string())
@@ -939,18 +1001,35 @@ fn pick_adjacent_free_ports() -> Option<u16> {
 }
 
 /// Measures true end-to-end HTTP 204 latency for UDP-based proxy protocols
-/// (Hysteria2, TUIC, WireGuard, Hysteria1, Masque) or any node while TUN is active
-/// (avoiding fake 1ms local smoltcp SYN-ACK handshakes) by spawning an ephemeral
-/// localhost sidecar on free ports, probing `generate_204`, and tearing it down.
+/// (Hysteria2, TUIC, WireGuard, Hysteria1, Masque), chained `dialer_proxy_id` relays,
+/// or any node while TUN is active (avoiding fake 1ms local smoltcp SYN-ACK handshakes)
+/// by spawning an ephemeral localhost sidecar on free ports, probing `generate_204`,
+/// and tearing it down cleanly via RAII + JobObject.
 fn probe_udp_node_via_sidecar_sync(
     node: &NodeProfile,
     all_nodes: &[NodeProfile],
 ) -> Option<u64> {
+    struct ProbeChildGuard {
+        child: std::process::Child,
+        #[cfg(windows)]
+        _job: Option<netd_sidecar::JobObject>,
+        cfg_path: PathBuf,
+    }
+
+    impl Drop for ProbeChildGuard {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = fs::remove_file(&self.cfg_path);
+        }
+    }
+
     let socks_port = pick_adjacent_free_ports()?;
     let http_port = socks_port.saturating_add(1);
     let opts = RenderOptions {
         route_mode: RouteMode::Global,
         sidecar_socks_port: socks_port,
+        serve_local_proxy: true,
         ..RenderOptions::default()
     };
     let generated = render_node_configs_with_nodes(node, all_nodes, &opts).ok()?;
@@ -990,19 +1069,32 @@ fn probe_udp_node_via_sidecar_sync(
     let spawned = spawn_local_child(cmd);
     #[cfg(windows)]
     let spawned = cmd.spawn();
-    let mut child = match spawned {
+    let child = match spawned {
         Ok(c) => c,
         Err(_) => {
             let _ = fs::remove_file(&cfg_path);
             return None;
         }
     };
+    #[cfg(windows)]
+    let job = {
+        use std::os::windows::io::AsRawHandle;
+        netd_sidecar::JobObject::new().ok().inspect(|j| {
+            let _ = j.assign(child.as_raw_handle());
+        })
+    };
+    let mut guard = ProbeChildGuard {
+        child,
+        #[cfg(windows)]
+        _job: job,
+        cfg_path,
+    };
 
     // Wait briefly for the ephemeral HTTP inbound port to become ready.
     let deadline = std::time::Instant::now() + Duration::from_millis(1800);
     let mut ready = false;
     while std::time::Instant::now() < deadline {
-        if child.try_wait().ok().flatten().is_some() {
+        if guard.child.try_wait().ok().flatten().is_some() {
             break;
         }
         if std::net::TcpStream::connect_timeout(
@@ -1017,7 +1109,7 @@ fn probe_udp_node_via_sidecar_sync(
         std::thread::sleep(Duration::from_millis(60));
     }
 
-    let latency = if ready {
+    if ready {
         let proxy_url = format!("http://127.0.0.1:{http_port}");
         netd_profiles::probe_proxy_http_latency_ms(
             Some(&proxy_url),
@@ -1025,12 +1117,7 @@ fn probe_udp_node_via_sidecar_sync(
         )
     } else {
         None
-    };
-
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = fs::remove_file(&cfg_path);
-    latency
+    }
 }
 
 pub async fn ping_all(nodes: Vec<NodeProfile>) -> Vec<PingResult> {
@@ -1040,13 +1127,22 @@ pub async fn ping_all(nodes: Vec<NodeProfile>) -> Vec<PingResult> {
         .is_ok_and(|d| d.phase == Phase::Active);
 
     // When TUN is active, raw TCP connects enter Wintun/smoltcp and return a fake ~1ms
-    // local SYN-ACK handshake; use real ephemeral sidecar HTTP 204 probing instead.
+    // local SYN-ACK handshake; UDP protocols and chained relays also require an actual
+    // sidecar HTTP 204 probe to reflect true end-to-end latency.
     let (tcp_nodes, sidecar_nodes): (Vec<NodeProfile>, Vec<NodeProfile>) = if tun_active {
         (Vec::new(), nodes.clone())
     } else {
         (
-            nodes.iter().filter(|n| !n.is_udp_protocol()).cloned().collect(),
-            nodes.iter().filter(|n| n.is_udp_protocol()).cloned().collect(),
+            nodes
+                .iter()
+                .filter(|n| !n.is_udp_protocol() && n.dialer_proxy_id.is_none())
+                .cloned()
+                .collect(),
+            nodes
+                .iter()
+                .filter(|n| n.is_udp_protocol() || n.dialer_proxy_id.is_some())
+                .cloned()
+                .collect(),
         )
     };
 
@@ -1120,7 +1216,7 @@ pub async fn ping_one(id: Option<String>, host: String, port: u16) -> Option<u64
     if let Some(ref node_id) = id {
         if let Ok(store) = load_profiles() {
             if let Some(node) = store.nodes.iter().find(|n| n.id == *node_id).cloned() {
-                if node.is_udp_protocol() || tun_active {
+                if node.is_udp_protocol() || node.dialer_proxy_id.is_some() || tun_active {
                     let all_nodes = store.nodes;
                     let ms = tokio::task::spawn_blocking(move || {
                         probe_udp_node_via_sidecar_sync(&node, &all_nodes)
@@ -1199,7 +1295,8 @@ pub fn environment_status() -> EnvironmentStatus {
 }
 
 fn curl_download_file(url: &str, dest: &std::path::Path, proxy: Option<&str>) -> Result<(), String> {
-    let mut cmd = hidden_command("curl.exe");
+    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let mut cmd = hidden_command(curl);
     cmd.args([
         "-fsSL",
         "--proto",
@@ -1214,10 +1311,10 @@ fn curl_download_file(url: &str, dest: &std::path::Path, proxy: Option<&str>) ->
         "120",
     ]);
     if let Some(p) = proxy {
-        cmd.args(["-x", p]);
+        cmd.args(["--noproxy", "", "-x", p]);
     }
     cmd.args(["-o", &dest.to_string_lossy(), "--", url]);
-    let out = cmd.output().map_err(|e| format!("调用 curl.exe 失败: {e}"))?;
+    let out = cmd.output().map_err(|e| format!("调用 {curl} 失败: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         return Err(if err.is_empty() {
@@ -2290,8 +2387,8 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         strict_dns: routing.strict_dns,
         exit_lock: routing.exit_lock,
         auto_bypass_lan: routing.auto_bypass_lan,
-        allow_lan: cfg!(windows) && routing.allow_lan,
-        lan_auth: if cfg!(windows) { routing.lan_auth_pair() } else { None },
+        allow_lan: routing.allow_lan,
+        lan_auth: routing.lan_auth_pair(),
         route_mode: match routing.routing_mode.as_str() {
             "direct" => RouteMode::Direct,
             "global" => RouteMode::Global,
@@ -3504,6 +3601,7 @@ pub fn clear_all_nodes() -> Result<ProfileStore, String> {
     let (store, ()) = ProfileStore::edit(&path, |store| {
         store.nodes.clear();
         store.pinned_ids.clear();
+        store.routing.node_latencies.clear();
         store.active_id = None;
         Ok(())
     }).map_err(|e| e.to_string())?;
@@ -3799,11 +3897,20 @@ fn apply_subscription_refresh(
         node.source_id = Some(update.source.id.clone());
     }
     upsert_nodes_into(store, update.nodes);
-    let live_ids: std::collections::HashSet<&str> =
-        store.nodes.iter().map(|node| node.id.as_str()).collect();
-    store.pinned_ids.retain(|id| live_ids.contains(id.as_str()));
-    store.routing.node_latencies.retain(|id, _| live_ids.contains(id.as_str()));
-    if store.active_id.as_ref().is_some_and(|id| !live_ids.contains(id.as_str())) {
+    let live_ids: std::collections::HashSet<String> =
+        store.nodes.iter().map(|node| node.id.clone()).collect();
+    let live_names_lower: std::collections::HashSet<String> =
+        store.nodes.iter().map(|node| node.name.trim().to_ascii_lowercase()).collect();
+    store.pinned_ids.retain(|id| live_ids.contains(id));
+    store.routing.node_latencies.retain(|id, _| live_ids.contains(id));
+    for node in &mut store.nodes {
+        if let Some(dp) = node.dialer_proxy_id.as_deref() {
+            if !live_ids.contains(dp) && !live_names_lower.contains(&dp.trim().to_ascii_lowercase()) {
+                node.dialer_proxy_id = None;
+            }
+        }
+    }
+    if store.active_id.as_ref().is_some_and(|id| !live_ids.contains(id)) {
         store.active_id = store.nodes.first().map(|node| node.id.clone());
     }
     let imported_groups = if let Some(rules) = update.rules.filter(|_| import_routes) {
@@ -4083,5 +4190,70 @@ rules:
         assert!(!out.contains("11111111-2222-3333-4444-555555555555"));
         assert!(out.contains("socks5://[REDACTED]@1.2.3.4:1080"));
         assert!(out.contains("([REDACTED-UUID])"));
+    }
+
+    #[test]
+    fn failover_selector_prefers_non_cooled_down_peers_and_falls_back_when_all_cooled_down() {
+        let now = std::time::Instant::now();
+        let cooldown = Duration::from_secs(600);
+        let results = vec![
+            PingResult { id: "active".to_owned(), latency_ms: Some(10) },
+            PingResult { id: "peer-dead".to_owned(), latency_ms: None },
+            PingResult { id: "peer-cooled".to_owned(), latency_ms: Some(25) },
+            PingResult { id: "peer-fresh".to_owned(), latency_ms: Some(60) },
+        ];
+        let mut cooldowns = std::collections::HashMap::new();
+        cooldowns.insert("peer-cooled".to_owned(), now - Duration::from_secs(60));
+
+        // Picks fastest peer NOT in cooldown even if cooled peer has lower latency.
+        let picked = select_failover_peer(&results, "active", &cooldowns, now, cooldown).unwrap();
+        assert_eq!(picked.id, "peer-fresh");
+
+        // When all reachable peers are in cooldown, falls back to fastest reachable peer overall.
+        cooldowns.insert("peer-fresh".to_owned(), now - Duration::from_secs(30));
+        let fallback = select_failover_peer(&results, "active", &cooldowns, now, cooldown).unwrap();
+        assert_eq!(fallback.id, "peer-cooled");
+    }
+
+    #[test]
+    fn auto_fastest_reload_respects_30ms_hysteresis() {
+        let results = vec![
+            PingResult { id: "a".to_owned(), latency_ms: Some(70) },
+            PingResult { id: "b".to_owned(), latency_ms: Some(50) },
+        ];
+        assert!(should_reload_auto_fastest(None, &results));
+        // Difference is 70 - 50 = 20ms <= 30ms -> do not churn active config.
+        assert!(!should_reload_auto_fastest(Some(&("a".to_owned(), 55)), &results));
+        // Difference exceeds 30ms -> reload.
+        let bigger_gap = vec![
+            PingResult { id: "a".to_owned(), latency_ms: Some(90) },
+            PingResult { id: "b".to_owned(), latency_ms: Some(50) },
+        ];
+        assert!(should_reload_auto_fastest(Some(&("a".to_owned(), 55)), &bigger_gap));
+    }
+
+    #[test]
+    fn refresh_prunes_dangling_dialer_proxy_references() {
+        let mut store = ProfileStore::default();
+        store
+            .upsert_subscription_meta("Sub", "https://example.com/sub", None)
+            .unwrap();
+        let initial_yaml = "\
+proxies:
+  - {name: Relay-Sub, type: ss, server: r.example.com, port: 443, cipher: aes-256-gcm, password: pw}
+";
+        apply_fixture(&mut store, initial_yaml);
+        let mut manual_exit =
+            netd_profiles::parse_node_uri("trojan://pw@e.example.com:443#ManualExit").unwrap();
+        manual_exit.dialer_proxy_id = Some("Relay-Sub".to_owned());
+        store.nodes.push(manual_exit);
+
+        let updated_yaml = "\
+proxies:
+  - {name: Other-Sub, type: ss, server: o.example.com, port: 443, cipher: aes-256-gcm, password: pw}
+";
+        apply_fixture(&mut store, updated_yaml);
+        let surviving_exit = store.nodes.iter().find(|n| n.name == "ManualExit").unwrap();
+        assert_eq!(surviving_exit.dialer_proxy_id, None);
     }
 }

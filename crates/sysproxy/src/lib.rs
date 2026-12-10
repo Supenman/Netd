@@ -21,6 +21,16 @@ pub struct ProxyState {
     pub bypass: Option<String>,
 }
 
+impl ProxyState {
+    fn normalized(&self) -> Self {
+        Self {
+            enabled: self.enabled,
+            server: self.server.clone().filter(|s| !s.is_empty()),
+            bypass: self.bypass.clone().filter(|s| !s.is_empty()),
+        }
+    }
+}
+
 pub trait SysProxyBackend {
     fn read(&mut self) -> io::Result<ProxyState>;
     fn write(&mut self, state: &ProxyState) -> io::Result<()>;
@@ -151,7 +161,7 @@ impl SysProxyJournal {
             return Ok(RestoreOutcome::AlreadyIdle);
         };
         let current = backend.read()?;
-        let outcome = if current == record.expected_value {
+        let outcome = if current.normalized() == record.expected_value.normalized() {
             backend.write(&record.old_value)?;
             RestoreOutcome::Restored
         } else {
@@ -311,5 +321,30 @@ mod tests {
         assert!(SysProxyJournal::open(&path).is_err());
         drop(journal);
         assert!(!SysProxyJournal::open(&path).unwrap().is_active());
+    }
+
+    #[test]
+    fn restore_treats_empty_string_and_none_equivalently() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sysproxy-journal.json");
+        let mut backend = MockBackend::default();
+
+        let mut journal = SysProxyJournal::open(&path).unwrap();
+        journal
+            .apply(
+                &mut backend,
+                ProxyState {
+                    enabled: true,
+                    server: Some("127.0.0.1:10809".to_owned()),
+                    bypass: None,
+                },
+            )
+            .unwrap();
+        // WinINet may report an unset bypass field as an empty string instead of None.
+        backend.state.bypass = Some(String::new());
+        assert_eq!(
+            journal.restore(&mut backend).unwrap(),
+            RestoreOutcome::Restored
+        );
     }
 }

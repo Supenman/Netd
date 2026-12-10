@@ -1,7 +1,7 @@
 use std::env;
 use std::io::{self, ErrorKind};
 use std::path::PathBuf;
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::{
     Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
@@ -9,7 +9,8 @@ use windows_sys::Win32::{
         INTERNET_OPTION_PER_CONNECTION_OPTION, INTERNET_OPTION_REFRESH,
         INTERNET_OPTION_SETTINGS_CHANGED, INTERNET_PER_CONN_FLAGS, INTERNET_PER_CONN_OPTION_LISTW,
         INTERNET_PER_CONN_OPTIONW, INTERNET_PER_CONN_OPTIONW_0, INTERNET_PER_CONN_PROXY_BYPASS,
-        INTERNET_PER_CONN_PROXY_SERVER, InternetSetOptionW, PROXY_TYPE_DIRECT, PROXY_TYPE_PROXY,
+        INTERNET_PER_CONN_PROXY_SERVER, InternetQueryOptionW, InternetSetOptionW,
+        PROXY_TYPE_AUTO_DETECT, PROXY_TYPE_AUTO_PROXY_URL, PROXY_TYPE_DIRECT, PROXY_TYPE_PROXY,
     },
     System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_SZ,
@@ -44,6 +45,36 @@ impl Default for WindowsSysProxy {
     }
 }
 
+fn query_existing_conn_flags() -> u32 {
+    let mut option = INTERNET_PER_CONN_OPTIONW {
+        dwOption: INTERNET_PER_CONN_FLAGS,
+        Value: INTERNET_PER_CONN_OPTIONW_0 { dwValue: 0 },
+    };
+    let mut list = INTERNET_PER_CONN_OPTION_LISTW {
+        dwSize: size_of::<INTERNET_PER_CONN_OPTION_LISTW>() as u32,
+        pszConnection: null_mut(),
+        dwOptionCount: 1,
+        dwOptionError: 0,
+        pOptions: &mut option,
+    };
+    let mut len = size_of::<INTERNET_PER_CONN_OPTION_LISTW>() as u32;
+    // SAFETY: list and option are properly sized and initialized for INTERNET_PER_CONN_FLAGS query.
+    let ok = unsafe {
+        InternetQueryOptionW(
+            null(),
+            INTERNET_OPTION_PER_CONNECTION_OPTION,
+            std::ptr::from_mut(&mut list).cast(),
+            &mut len,
+        )
+    };
+    if ok != 0 {
+        // SAFETY: INTERNET_PER_CONN_FLAGS populates the dwValue union field.
+        unsafe { option.Value.dwValue }
+    } else {
+        0
+    }
+}
+
 impl SysProxyBackend for WindowsSysProxy {
     fn read(&mut self) -> io::Result<ProxyState> {
         let key = RegKey::open(KEY_QUERY_VALUE)?;
@@ -59,14 +90,18 @@ impl SysProxyBackend for WindowsSysProxy {
 
     fn write(&mut self, state: &ProxyState) -> io::Result<()> {
         // Atomically update WinINet per-connection options (syncs both registry and
-        // Connections\DefaultConnectionSettings so Chromium/Edge/Settings/UWP see it immediately).
+        // Connections\DefaultConnectionSettings so Chromium/Edge/Settings/UWP see it immediately),
+        // preserving existing PAC / WPAD auto-config bits.
         let mut server_wide = wide(state.server.as_deref().unwrap_or(""));
         let mut bypass_wide = wide(state.bypass.as_deref().unwrap_or(""));
-        let flags = if state.enabled {
-            PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY
-        } else {
-            PROXY_TYPE_DIRECT
-        };
+        let preserved_auto =
+            query_existing_conn_flags() & (PROXY_TYPE_AUTO_DETECT | PROXY_TYPE_AUTO_PROXY_URL);
+        let flags = preserved_auto
+            | if state.enabled {
+                PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY
+            } else {
+                PROXY_TYPE_DIRECT
+            };
         let mut options = [
             INTERNET_PER_CONN_OPTIONW {
                 dwOption: INTERNET_PER_CONN_FLAGS,

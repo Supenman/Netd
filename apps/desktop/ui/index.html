@@ -453,13 +453,13 @@
             <div class="settings-col">
               <div class="card settings-card">
                 <h3 class="card-heading" data-i18n="set.basic_title">基础与启动</h3>
-                <div data-windows class="hw-row">
+                <div class="hw-row">
                   <span class="hw-label" data-i18n="set.autostart">开机静默自启</span>
                   <button class="hw-switch sm" id="sw-autostart" role="switch" aria-checked="false">
                     <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
                   </button>
                 </div>
-                <div data-windows class="hairline"></div>
+                <div class="hairline"></div>
                 <div class="hw-row">
                   <span class="hw-label" data-i18n="set.autoconnect">启动时自动连接</span>
                   <button class="hw-switch sm" id="sw-autoconnect" role="switch" aria-checked="false">
@@ -571,8 +571,8 @@
                 <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
               </button>
             </div>
-            <div class="hairline" data-windows></div>
-            <div class="hw-row" data-windows>
+            <div class="hairline"></div>
+            <div class="hw-row">
               <div>
                 <div class="hw-label" data-i18n="set.lan_share">局域网共享代理 (LAN Sharing)</div>
                 <div class="hw-desc" id="lan-share-desc">允许同局域网设备连接本机代理端口</div>
@@ -581,7 +581,7 @@
                 <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
               </button>
             </div>
-            <div class="hw-row wrap-row hidden" id="lan-auth-row" data-windows>
+            <div class="hw-row wrap-row hidden" id="lan-auth-row">
               <input type="text" class="mini-input mono" id="lan-auth-user" data-i18n-ph="set.lan_user_ph" placeholder="局域网用户名" />
               <input type="text" class="mini-input mono" id="lan-auth-pass" data-i18n-ph="set.lan_pass_ph" placeholder="局域网密码" />
               <button class="btn-soft sm" id="btn-lan-auth-gen" type="button" data-i18n="set.lan_gen">生成密码</button>
@@ -683,17 +683,17 @@
             <div id="health-results" class="health-list"></div>
           </div>
 
-          <div class="card settings-card" data-windows>
+          <div class="card settings-card">
             <h3 class="card-heading" data-i18n="set.maint_core">服务与代理内核</h3>
-            <div class="hw-row wrap-row">
+            <div class="hw-row wrap-row" data-windows>
               <div class="flex-1">
                 <div class="hw-label" data-i18n="set.maint_svc_title">TUN 守护服务 (NetdService)</div>
                 <div class="hw-desc" data-i18n="set.maint_svc_desc">内置 Wintun、Xray-core v26.11.9 与 Hysteria2 v2.14.0 开箱即用</div>
               </div>
               <button class="btn-soft sm" id="btn-maint-setup" data-i18n="set.maint_svc_btn">修复 / 重装系统服务</button>
             </div>
-            <div class="hairline"></div>
-            <div class="hw-row wrap-row">
+            <div class="hairline" data-windows></div>
+            <div class="hw-row wrap-row" data-windows>
               <div class="flex-1">
                 <div class="hw-label" data-i18n="set.maint_sb_title">扩展协议核心 (sing-box)</div>
                 <div class="hw-desc" data-i18n="set.maint_sb_desc">AnyTLS / TUIC / ShadowTLS / Hysteria1 / SSH 等扩展协议按需启用</div>
@@ -705,7 +705,7 @@
               <input type="text" id="input-singbox-path" class="mono" placeholder="输入本机 sing-box.exe 完整路径（如 D:\Tools\sing-box.exe）" />
               <button class="btn-jade sm" id="btn-import-singbox" data-i18n="set.maint_sb_import">校验并导入</button>
             </div>
-            <div class="hairline"></div>
+            <div class="hairline" data-windows></div>
             <div class="hw-row wrap-row">
               <div class="flex-1">
                 <div class="hw-label" data-i18n="set.maint_geo_title">分流规则库 (GeoIP / GeoSite)</div>

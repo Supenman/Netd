@@ -22,7 +22,7 @@ pub fn build_singbox_config_with_nodes(
     all_nodes: &[NodeProfile],
     opts: &RenderOptions,
     app_ports: &[Option<u16>],
-) -> (Value, Vec<IpAddr>) {
+) -> std::io::Result<(Value, Vec<IpAddr>)> {
     let mut outbounds: Vec<Value> = Vec::new();
     let mut endpoints: Vec<Value> = Vec::new();
     let mut emitted_tags: HashSet<String> = HashSet::new();
@@ -41,9 +41,10 @@ pub fn build_singbox_config_with_nodes(
         &mut visiting,
     );
     if !primary_ok {
-        // Fallback direct tag if primary could not be emitted (should not happen).
-        outbounds.push(json!({ "type": "direct", "tag": "proxy" }));
-        emitted_tags.insert("proxy".to_owned());
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("sing-box cannot render primary node protocol: {}", node.protocol_label()),
+        ));
     }
 
     // Build per-group routing rules and lazily materialize secondary node outbounds.
@@ -309,7 +310,7 @@ pub fn build_singbox_config_with_nodes(
         if !endpoints.is_empty() {
             cfg["endpoints"] = Value::Array(endpoints);
         }
-        return (cfg, bypass_ips);
+        return Ok((cfg, bypass_ips));
     }
 
     let dns = build_singbox_dns(opts, false);
@@ -364,7 +365,7 @@ pub fn build_singbox_config_with_nodes(
     if !endpoints.is_empty() {
         cfg["endpoints"] = Value::Array(endpoints);
     }
-    (cfg, bypass_ips)
+    Ok((cfg, bypass_ips))
 }
 
 fn build_singbox_proxy_inbounds(opts: &RenderOptions) -> Vec<Value> {
@@ -1394,7 +1395,7 @@ mod tests {
         };
 
         let all = vec![relay.clone(), anytls.clone(), tuic.clone()];
-        let (cfg, bypass_ips) = build_singbox_config_with_nodes(&anytls, &all, &opts, &[]);
+        let (cfg, bypass_ips) = build_singbox_config_with_nodes(&anytls, &all, &opts, &[]).unwrap();
 
         // Verify v1.14 typed DNS servers & rule #0 sniff & reject action
         assert_eq!(cfg["dns"]["servers"][0]["type"], "udp");
@@ -1442,7 +1443,7 @@ mod tests {
             }],
             ..RenderOptions::default()
         };
-        let (cfg, _) = build_singbox_config_with_nodes(&ssh, &[ssh.clone()], &opts, &[]);
+        let (cfg, _) = build_singbox_config_with_nodes(&ssh, &[ssh.clone()], &opts, &[]).unwrap();
         assert_eq!(cfg["route"]["final"], "direct");
         let rules = cfg["route"]["rules"].as_array().unwrap();
         assert!(rules
@@ -1498,7 +1499,7 @@ mod tests {
             }],
             ..RenderOptions::default()
         };
-        let (cfg, _) = build_singbox_config_with_nodes(&stls, &[stls.clone(), wg.clone()], &opts, &[]);
+        let (cfg, _) = build_singbox_config_with_nodes(&stls, &[stls.clone(), wg.clone()], &opts, &[]).unwrap();
         let outbounds = cfg["outbounds"].as_array().unwrap();
         assert!(outbounds
             .iter()
@@ -1518,7 +1519,7 @@ mod tests {
         let mut opts = RenderOptions::default();
         opts.route_mode = RouteMode::BypassCn;
         opts.block_ads = true;
-        let (cfg, _) = build_singbox_config_with_nodes(&node, &[node.clone()], &opts, &[]);
+        let (cfg, _) = build_singbox_config_with_nodes(&node, &[node.clone()], &opts, &[]).unwrap();
         let rule_sets = cfg["route"]["rule_set"].as_array().unwrap();
         assert!(rule_sets.iter().any(|r| r["tag"] == "geosite-cn" && r["format"] == "binary"));
         assert!(rule_sets.iter().any(|r| r["tag"] == "geoip-cn" && r["format"] == "binary"));
@@ -1565,7 +1566,7 @@ mod tests {
             action: GroupAction::Node(wg.id.clone()),
             exit_lock: false,
         }];
-        let (cfg, _) = build_singbox_config_with_nodes(&hy2, &[hy2.clone(), wg.clone()], &opts, &[]);
+        let (cfg, _) = build_singbox_config_with_nodes(&hy2, &[hy2.clone(), wg.clone()], &opts, &[]).unwrap();
         // No `experimental` when both singbox_cache_file and singbox_clash_api are None
         assert!(cfg.get("experimental").is_none());
         // Direct non-detoured local dns-direct exists and is default_domain_resolver
@@ -1601,7 +1602,7 @@ mod tests {
 
         // Explicit singbox_cache_file emits experimental.cache_file with explicit path
         opts.singbox_cache_file = Some("/tmp/sb.cache.db".to_owned());
-        let (cfg2, _) = build_singbox_config_with_nodes(&hy2, &[hy2.clone(), wg], &opts, &[]);
+        let (cfg2, _) = build_singbox_config_with_nodes(&hy2, &[hy2.clone(), wg], &opts, &[]).unwrap();
         assert_eq!(cfg2["experimental"]["cache_file"]["enabled"], true);
         assert_eq!(cfg2["experimental"]["cache_file"]["path"], "/tmp/sb.cache.db");
     }
@@ -1618,7 +1619,7 @@ mod tests {
         opts.block_ads = true;
         opts.singbox_ruleset_dir = Some(dir.path().to_string_lossy().into_owned());
 
-        let (cfg_local, _) = build_singbox_config_with_nodes(&node, std::slice::from_ref(&node), &opts, &[]);
+        let (cfg_local, _) = build_singbox_config_with_nodes(&node, std::slice::from_ref(&node), &opts, &[]).unwrap();
         let rs_local = cfg_local["route"]["rule_set"].as_array().unwrap();
         assert_eq!(rs_local.len(), 3);
         for entry in rs_local {
@@ -1632,7 +1633,7 @@ mod tests {
         let empty = tempfile::tempdir().unwrap();
         opts.singbox_ruleset_dir = Some(empty.path().to_string_lossy().into_owned());
         opts.singbox_managed_rulesets = true;
-        let (cfg_managed, _) = build_singbox_config_with_nodes(&node, std::slice::from_ref(&node), &opts, &[]);
+        let (cfg_managed, _) = build_singbox_config_with_nodes(&node, std::slice::from_ref(&node), &opts, &[]).unwrap();
         let rs_managed = cfg_managed["route"]["rule_set"].as_array().unwrap();
         assert_eq!(rs_managed.len(), 3);
         for entry in rs_managed {
@@ -1643,7 +1644,7 @@ mod tests {
         }
 
         opts.singbox_managed_rulesets = false;
-        let (cfg_remote, _) = build_singbox_config_with_nodes(&node, std::slice::from_ref(&node), &opts, &[]);
+        let (cfg_remote, _) = build_singbox_config_with_nodes(&node, std::slice::from_ref(&node), &opts, &[]).unwrap();
         let rs_remote = cfg_remote["route"]["rule_set"].as_array().unwrap();
         assert_eq!(rs_remote.len(), 3);
         for entry in rs_remote {
@@ -1662,7 +1663,7 @@ mod tests {
             lan_auth: Some(("lanuser".to_owned(), "lanpass".to_owned())),
             ..RenderOptions::default()
         };
-        let (cfg, _) = build_singbox_config_with_nodes(&node, std::slice::from_ref(&node), &opts, &[]);
+        let (cfg, _) = build_singbox_config_with_nodes(&node, std::slice::from_ref(&node), &opts, &[]).unwrap();
         let inbounds = cfg["inbounds"].as_array().unwrap();
         let socks_in = inbounds.iter().find(|i| i["tag"] == "socks-in").unwrap();
         assert_eq!(socks_in["listen"], "127.0.0.1");
@@ -1679,5 +1680,32 @@ mod tests {
         assert_eq!(http_lan["listen"], "0.0.0.0");
         assert_eq!(http_lan["listen_port"], 10819);
         assert_eq!(http_lan["users"][0]["username"], "lanuser");
+    }
+
+    #[test]
+    fn singbox_fails_closed_when_primary_node_is_unsupported() {
+        let masque = NodeProfile {
+            id: "masque-1".to_owned(),
+            name: "MASQUE".to_owned(),
+            host: "203.0.113.99".to_owned(),
+            port: 443,
+            source_id: None,
+            dialer_proxy_id: None,
+            kind: NodeKind::Masque {
+                private_key: "sk".to_owned(),
+                public_key: "pk".to_owned(),
+                local_address: None,
+                mtu: None,
+                sni: Some("masque.example.com".to_owned()),
+            },
+        };
+        let err = build_singbox_config_with_nodes(
+            &masque,
+            std::slice::from_ref(&masque),
+            &RenderOptions::default(),
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
     }
 }

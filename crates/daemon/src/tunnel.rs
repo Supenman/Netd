@@ -528,9 +528,13 @@ impl Tunnel {
 }
 
 
-pub async fn wait_for_addresses(network: &WindowsNetwork, interface: &str) -> io::Result<()> {
+pub async fn wait_for_addresses(
+    network: &WindowsNetwork,
+    interface: &str,
+    check_ipv6: bool,
+) -> io::Result<()> {
     tokio::time::timeout(INIT_TIMEOUT, async {
-        while !network.addresses_ready(interface)? {
+        while !network.addresses_ready(interface, check_ipv6)? {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         Ok(())

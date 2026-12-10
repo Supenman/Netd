@@ -1053,6 +1053,118 @@ fn parse_json_subscription_with_report(text: &str) -> (Vec<NodeProfile>, Vec<Str
             });
         }
     }
+
+    // 3. Sing-box v1.11+ top-level endpoints: [ ... ] (e.g. WireGuard endpoints)
+    if let Some(endpoints) = val.get("endpoints").and_then(|v| v.as_array()) {
+        for ep in endpoints {
+            let ty = ep
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if ty.is_empty() {
+                continue;
+            }
+            if ty != "wireguard" {
+                if !skipped.iter().any(|x| x == &ty) {
+                    skipped.push(ty);
+                }
+                continue;
+            }
+            let private_key = ep
+                .get("private_key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            if private_key.is_empty() {
+                continue;
+            }
+            let first_peer = ep
+                .get("peers")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first());
+            let host = first_peer
+                .and_then(|p| p.get("address"))
+                .and_then(|v| v.as_str())
+                .or_else(|| ep.get("server").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let port = first_peer
+                .and_then(|p| p.get("port"))
+                .and_then(|v| v.as_u64())
+                .or_else(|| ep.get("server_port").and_then(|v| v.as_u64()))
+                .unwrap_or(0) as u16;
+            let public_key = first_peer
+                .and_then(|p| p.get("public_key"))
+                .and_then(|v| v.as_str())
+                .or_else(|| ep.get("peer_public_key").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            if host.is_empty() || port == 0 || public_key.is_empty() {
+                continue;
+            }
+            let tag = ep
+                .get("tag")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let name = if tag.is_empty() {
+                format!("{host}:{port}")
+            } else {
+                tag
+            };
+            let dialer_proxy_id = ep
+                .get("detour")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let local_address = ep
+                .get("address")
+                .and_then(|a| a.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .or_else(|| ep.get("local_address").and_then(|v| v.as_str()).map(str::to_owned))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "10.0.0.2/32".to_owned());
+            let mtu = ep.get("mtu").and_then(|v| v.as_u64()).map(|m| m as u16);
+            let reserved = first_peer
+                .and_then(|p| p.get("reserved"))
+                .or_else(|| ep.get("reserved"))
+                .and_then(|v| {
+                    v.as_array().map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_u64().and_then(|n| u8::try_from(n).ok()))
+                            .collect::<Vec<u8>>()
+                    })
+                })
+                .filter(|v| !v.is_empty());
+
+            nodes.push(NodeProfile {
+                id: make_id_unique("wg", &host, port, &name),
+                name,
+                host,
+                port,
+                source_id: None,
+                dialer_proxy_id,
+                kind: NodeKind::WireGuard {
+                    secret_key: private_key,
+                    public_key,
+                    local_address: Some(local_address),
+                    mtu,
+                    reserved,
+                },
+            });
+        }
+    }
     (nodes, skipped)
 }
 
@@ -2297,6 +2409,60 @@ hy2://pw4@203.0.113.13:443?sni=hy2.example.com#Hy2
         let (b64_nodes, b64_skipped) = parse_subscription_with_report(&b64).unwrap();
         assert_eq!(b64_nodes.len(), 4);
         assert_eq!(b64_skipped, vec!["snell".to_owned()]);
+    }
+
+    #[test]
+    fn parses_singbox_v111_wireguard_endpoints() {
+        let json = r#"{
+            "endpoints": [
+                {
+                    "type": "wireguard",
+                    "tag": "WG-Warp",
+                    "address": ["172.16.0.2/32", "2606:4700:110::2/128"],
+                    "private_key": "c2VjcmV0a2V5",
+                    "mtu": 1280,
+                    "detour": "Relay",
+                    "peers": [
+                        {
+                            "address": "engage.cloudflareclient.com",
+                            "port": 2408,
+                            "public_key": "bm90YXJlYWxrZXk=",
+                            "reserved": [12, 34, 56]
+                        }
+                    ]
+                },
+                {
+                    "type": "tailscale",
+                    "tag": "ts-main"
+                }
+            ]
+        }"#;
+        let (nodes, skipped) = parse_subscription_with_report(json).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(skipped, vec!["tailscale".to_owned()]);
+        assert_eq!(nodes[0].name, "WG-Warp");
+        assert_eq!(nodes[0].host, "engage.cloudflareclient.com");
+        assert_eq!(nodes[0].port, 2408);
+        assert_eq!(nodes[0].dialer_proxy_id.as_deref(), Some("Relay"));
+        match &nodes[0].kind {
+            NodeKind::WireGuard {
+                secret_key,
+                public_key,
+                local_address,
+                mtu,
+                reserved,
+            } => {
+                assert_eq!(secret_key, "c2VjcmV0a2V5");
+                assert_eq!(public_key, "bm90YXJlYWxrZXk=");
+                assert_eq!(
+                    local_address.as_deref(),
+                    Some("172.16.0.2/32, 2606:4700:110::2/128")
+                );
+                assert_eq!(*mtu, Some(1280));
+                assert_eq!(*reserved, Some(vec![12, 34, 56]));
+            }
+            other => panic!("expected WireGuard node, got {other:?}"),
+        }
     }
 }
 

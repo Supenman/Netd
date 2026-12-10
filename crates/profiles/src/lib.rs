@@ -691,12 +691,52 @@ impl ProfileStore {
         }
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
-        let mut file = File::create(&tmp)?;
-        serde_json::to_writer_pretty(&mut file, self).map_err(io::Error::other)?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(tmp, path)
+        let write_result = (|| -> io::Result<()> {
+            let mut file = File::create(&tmp)?;
+            serde_json::to_writer_pretty(&mut file, self).map_err(io::Error::other)?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+            drop(file);
+            robust_rename_file(&tmp, path)
+        })();
+        if write_result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        write_result
+    }
+
+    fn prune_removed_node_refs(
+        &mut self,
+        removed_ids: &std::collections::HashSet<String>,
+        removed_names_lower: &std::collections::HashSet<String>,
+    ) {
+        self.pinned_ids.retain(|p| !removed_ids.contains(p));
+        for id in removed_ids {
+            self.routing.node_latencies.remove(id);
+        }
+        let surviving_names_lower: std::collections::HashSet<String> = self
+            .nodes
+            .iter()
+            .map(|n| n.name.trim().to_ascii_lowercase())
+            .collect();
+        for node in &mut self.nodes {
+            if let Some(dp) = node.dialer_proxy_id.as_deref() {
+                let dp_lower = dp.trim().to_ascii_lowercase();
+                let removed_by_id = removed_ids.contains(dp);
+                let removed_by_name = removed_names_lower.contains(&dp_lower)
+                    && !surviving_names_lower.contains(&dp_lower);
+                if removed_by_id || removed_by_name {
+                    node.dialer_proxy_id = None;
+                }
+            }
+        }
+        if self
+            .active_id
+            .as_deref()
+            .is_some_and(|aid| removed_ids.contains(aid) || !self.nodes.iter().any(|n| n.id == aid))
+        {
+            self.active_id = self.nodes.first().map(|n| n.id.clone());
+        }
     }
 
     pub fn import_text(&mut self, input: &str) -> io::Result<usize> {
@@ -728,13 +768,22 @@ impl ProfileStore {
     }
 
     pub fn remove_node(&mut self, id: &str) -> bool {
-        let before = self.nodes.len();
-        self.nodes.retain(|n| n.id != id);
-        self.pinned_ids.retain(|p| p != id);
-        if self.active_id.as_deref() == Some(id) {
-            self.active_id = self.nodes.first().map(|n| n.id.clone());
+        let mut removed_ids = std::collections::HashSet::new();
+        let mut removed_names = std::collections::HashSet::new();
+        self.nodes.retain(|n| {
+            if n.id == id {
+                removed_ids.insert(n.id.clone());
+                removed_names.insert(n.name.trim().to_ascii_lowercase());
+                false
+            } else {
+                true
+            }
+        });
+        if removed_ids.is_empty() {
+            return false;
         }
-        self.nodes.len() != before
+        self.prune_removed_node_refs(&removed_ids, &removed_names);
+        true
     }
 
     pub fn toggle_pin(&mut self, id: &str) -> bool {
@@ -824,33 +873,21 @@ impl ProfileStore {
 
     pub fn remove_subscription_and_nodes(&mut self, id: &str) -> usize {
         self.subscriptions.retain(|s| s.id != id);
-        let removed_ids: std::collections::HashSet<String> = self
-            .nodes
-            .iter()
-            .filter(|n| n.source_id.as_deref() == Some(id))
-            .map(|n| n.id.clone())
-            .collect();
+        let mut removed_ids = std::collections::HashSet::new();
+        let mut removed_names = std::collections::HashSet::new();
+        self.nodes.retain(|n| {
+            if n.source_id.as_deref() == Some(id) {
+                removed_ids.insert(n.id.clone());
+                removed_names.insert(n.name.trim().to_ascii_lowercase());
+                false
+            } else {
+                true
+            }
+        });
         if removed_ids.is_empty() {
             return 0;
         }
-        self.nodes.retain(|n| !removed_ids.contains(&n.id));
-        self.pinned_ids.retain(|p| !removed_ids.contains(p));
-        for node in &mut self.nodes {
-            if node
-                .dialer_proxy_id
-                .as_deref()
-                .is_some_and(|dp| removed_ids.contains(dp))
-            {
-                node.dialer_proxy_id = None;
-            }
-        }
-        if self
-            .active_id
-            .as_deref()
-            .is_some_and(|active| removed_ids.contains(active) || !self.nodes.iter().any(|n| n.id == active))
-        {
-            self.active_id = self.nodes.first().map(|n| n.id.clone());
-        }
+        self.prune_removed_node_refs(&removed_ids, &removed_names);
         removed_ids.len()
     }
 
@@ -885,17 +922,22 @@ impl ProfileStore {
     }
 
     pub fn remove_nodes_by_ids(&mut self, ids: &[String]) -> usize {
-        let before = self.nodes.len();
-        self.nodes.retain(|n| !ids.iter().any(|id| id == &n.id));
-        self.pinned_ids.retain(|p| !ids.iter().any(|id| id == p));
-        if self
-            .active_id
-            .as_deref()
-            .is_some_and(|aid| !self.nodes.iter().any(|n| n.id == aid))
-        {
-            self.active_id = self.nodes.first().map(|n| n.id.clone());
+        let mut removed_ids = std::collections::HashSet::new();
+        let mut removed_names = std::collections::HashSet::new();
+        self.nodes.retain(|n| {
+            if ids.iter().any(|id| id == &n.id) {
+                removed_ids.insert(n.id.clone());
+                removed_names.insert(n.name.trim().to_ascii_lowercase());
+                false
+            } else {
+                true
+            }
+        });
+        if removed_ids.is_empty() {
+            return 0;
         }
-        before.saturating_sub(self.nodes.len())
+        self.prune_removed_node_refs(&removed_ids, &removed_names);
+        removed_ids.len()
     }
 
     pub fn export_json_pretty(&self) -> io::Result<String> {
@@ -926,6 +968,23 @@ impl ProfileStore {
         Ok(added)
     }
 
+}
+
+fn robust_rename_file(from: &Path, to: &Path) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut backoff = Duration::from_millis(1);
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if matches!(error.raw_os_error(), Some(5 | 32)) && Instant::now() < deadline =>
+            {
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(Duration::from_millis(100));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Measures TCP handshake latency in milliseconds to a node's host:port.
@@ -1362,7 +1421,7 @@ pub fn render_node_configs_with_nodes(
     let dns_str = dns_upstream.fallback_ip().to_string();
 
     if needs_singbox(node, all_nodes, opts) || (node.kind.is_unpinned_insecure_hy2() && has_extended_rules) {
-        let (sb_val, bypass_ips) = singbox::build_singbox_config_with_nodes(node, all_nodes, opts, &app_ports);
+        let (sb_val, bypass_ips) = singbox::build_singbox_config_with_nodes(node, all_nodes, opts, &app_ports)?;
         let sb_json = serde_json::to_string_pretty(&sb_val).map_err(io::Error::other)?;
         let mut toml = format!(
             "upstream = \"127.0.0.1:{}\"\ndns_server = \"{}\"\nstrict_dns = {}\nexit_lock = {}\nauto_bypass_lan = {}\n",
@@ -3653,6 +3712,75 @@ rules:
         assert_eq!(store.nodes[0].dialer_proxy_id, None);
         assert_eq!(store.active_id.as_deref(), Some(exit_id.as_str()));
         assert_eq!(store.pinned_ids, vec![exit_id]);
+    }
+
+    #[test]
+    fn remove_node_and_bulk_remove_clean_latencies_pins_and_named_relays() {
+        let mut store = ProfileStore::default();
+        let relay = parse_node_uri("trojan://pw1@203.0.113.1:443#RelayName").unwrap();
+        let mut exit1 = parse_node_uri("trojan://pw2@203.0.113.2:443#Exit1").unwrap();
+        exit1.dialer_proxy_id = Some("RelayName".to_owned());
+        let mut exit2 = parse_node_uri("trojan://pw3@203.0.113.3:443#Exit2").unwrap();
+        exit2.dialer_proxy_id = Some(exit1.id.clone());
+
+        let relay_id = relay.id.clone();
+        let exit1_id = exit1.id.clone();
+        let exit2_id = exit2.id.clone();
+        store.nodes = vec![relay, exit1, exit2];
+        store.active_id = Some(relay_id.clone());
+        store.pinned_ids = vec![relay_id.clone(), exit1_id.clone(), exit2_id.clone()];
+        store.routing.node_latencies.insert(relay_id.clone(), 12);
+        store.routing.node_latencies.insert(exit1_id.clone(), 20);
+        store.routing.node_latencies.insert(exit2_id.clone(), 30);
+
+        assert!(store.remove_node(&relay_id));
+        assert!(!store.pinned_ids.contains(&relay_id));
+        assert!(!store.routing.node_latencies.contains_key(&relay_id));
+        assert_eq!(store.nodes[0].dialer_proxy_id, None);
+        assert_eq!(store.active_id.as_deref(), Some(exit1_id.as_str()));
+
+        assert_eq!(store.remove_nodes_by_ids(&[exit1_id.clone()]), 1);
+        assert_eq!(store.pinned_ids, vec![exit2_id.clone()]);
+        assert!(!store.routing.node_latencies.contains_key(&exit1_id));
+        assert_eq!(store.routing.node_latencies.get(&exit2_id), Some(&30));
+        assert_eq!(store.nodes[0].dialer_proxy_id, None);
+        assert_eq!(store.active_id.as_deref(), Some(exit2_id.as_str()));
+    }
+
+    #[test]
+    fn masque_with_singbox_route_group_fails_closed_instead_of_leaking_direct() {
+        let masque = NodeProfile {
+            id: "masque-1".to_owned(),
+            name: "MASQUE".to_owned(),
+            host: "203.0.113.99".to_owned(),
+            port: 443,
+            source_id: None,
+            dialer_proxy_id: None,
+            kind: NodeKind::Masque {
+                private_key: "sk".to_owned(),
+                public_key: "pk".to_owned(),
+                local_address: None,
+                mtu: None,
+                sni: Some("masque.example.com".to_owned()),
+            },
+        };
+        let anytls = parse_node_uri("anytls://pw@203.0.113.50:443?sni=a.example.com#Any").unwrap();
+        let opts = RenderOptions {
+            route_groups: vec![RouteGroup {
+                id: "ai".to_owned(),
+                name: "AI".to_owned(),
+                enabled: true,
+                domains: vec!["domain:openai.com".to_owned()],
+                ips: Vec::new(),
+                apps: Vec::new(),
+                ports: Vec::new(),
+                action: GroupAction::Node(anytls.id.clone()),
+                exit_lock: false,
+            }],
+            ..RenderOptions::default()
+        };
+        let err = render_node_configs_with_nodes(&masque, &[masque.clone(), anytls], &opts).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
     }
 }
 

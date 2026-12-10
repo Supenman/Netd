@@ -8,7 +8,16 @@ use netd_sidecar::{SidecarManifest, SidecarProcess, SpawnConfig, verify_binary};
 use serde::Deserialize;
 
 const RESTART_WINDOW: Duration = Duration::from_secs(60);
+const HEALTHY_UPTIME: Duration = Duration::from_secs(10);
 const DEFAULT_MAX_RESTARTS: u32 = 5;
+
+fn compute_restart_backoff(recent_count: u32) -> Duration {
+    Duration::from_secs(1u64 << recent_count.min(4))
+}
+
+fn should_clear_backoff(uptime: Duration) -> bool {
+    uptime >= HEALTHY_UPTIME
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -105,6 +114,7 @@ pub struct SidecarSupervisor {
     stderr_log: PathBuf,
     restart_times: VecDeque<Instant>,
     next_restart_at: Option<Instant>,
+    last_started_at: Instant,
     total_restarts: u32,
 }
 
@@ -121,6 +131,7 @@ impl SidecarSupervisor {
             stderr_log,
             restart_times: VecDeque::new(),
             next_restart_at: None,
+            last_started_at: Instant::now(),
             total_restarts: 0,
         })
     }
@@ -131,7 +142,9 @@ impl SidecarSupervisor {
     /// the active Wintun tunnel.
     pub fn maintain(&mut self) -> io::Result<()> {
         if self.process.is_running()? {
-            self.next_restart_at = None;
+            if should_clear_backoff(self.last_started_at.elapsed()) {
+                self.next_restart_at = None;
+            }
             return Ok(());
         }
         let now = Instant::now();
@@ -178,9 +191,9 @@ impl SidecarSupervisor {
         self.manifest_name = manifest_name;
         self.process = process;
         self.restart_times.push_back(now);
+        self.last_started_at = now;
         self.total_restarts = self.total_restarts.saturating_add(1);
-        let backoff_secs = 1u64 << recent_count.min(4);
-        self.next_restart_at = Some(now + Duration::from_secs(backoff_secs));
+        self.next_restart_at = Some(now + compute_restart_backoff(recent_count));
         Ok(())
     }
 
@@ -198,6 +211,7 @@ impl SidecarSupervisor {
         self.manifest_name = manifest_name;
         self.process = process;
         self.next_restart_at = None;
+        self.last_started_at = Instant::now();
         Ok(())
     }
 
@@ -449,5 +463,20 @@ mod tests {
         assert_eq!(sb_parsed["route"]["default_interface"], "Ethernet");
         assert_eq!(sb_parsed["route"]["auto_detect_interface"], false);
         assert!(sb_parsed["outbounds"][0].get("streamSettings").is_none());
+    }
+
+    #[test]
+    fn sidecar_backoff_scales_and_resets_after_healthy_uptime() {
+        assert_eq!(compute_restart_backoff(0), Duration::from_secs(1));
+        assert_eq!(compute_restart_backoff(1), Duration::from_secs(2));
+        assert_eq!(compute_restart_backoff(2), Duration::from_secs(4));
+        assert_eq!(compute_restart_backoff(3), Duration::from_secs(8));
+        assert_eq!(compute_restart_backoff(4), Duration::from_secs(16));
+        assert_eq!(compute_restart_backoff(10), Duration::from_secs(16));
+
+        assert!(!should_clear_backoff(Duration::from_millis(200)));
+        assert!(!should_clear_backoff(Duration::from_secs(9)));
+        assert!(should_clear_backoff(Duration::from_secs(10)));
+        assert!(should_clear_backoff(Duration::from_secs(60)));
     }
 }

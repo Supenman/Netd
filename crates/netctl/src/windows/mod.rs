@@ -89,31 +89,50 @@ impl WindowsNetwork {
         &mut self,
         journal: &mut Journal,
         interface: &str,
-    ) -> io::Result<()> {
-        for ip in tunnel_addresses() {
-            let key = AddressKey {
-                interface: interface.to_owned(),
-                ip,
-            };
-            let prefix: u8 = if ip.is_ipv4() { 32 } else { 128 };
-            journal.apply(
-                self,
-                ChangeKind::InterfaceAddress,
-                &key_id(&key)?,
-                Some(json!(prefix)),
-            )?;
-        }
+    ) -> io::Result<bool> {
+        let v4 = TUNNEL_IPV4;
+        let v4_key = AddressKey {
+            interface: interface.to_owned(),
+            ip: IpAddr::V4(v4),
+        };
+        journal.apply(
+            self,
+            ChangeKind::InterfaceAddress,
+            &key_id(&v4_key)?,
+            Some(json!(32u8)),
+        )?;
+
+        let v6_key = AddressKey {
+            interface: interface.to_owned(),
+            ip: IpAddr::V6(TUNNEL_IPV6),
+        };
+        let ipv6_enabled = match journal.apply(
+            self,
+            ChangeKind::InterfaceAddress,
+            &key_id(&v6_key)?,
+            Some(json!(128u8)),
+        ) {
+            Ok(()) => true,
+            Err(error) => {
+                log::warn!(
+                    "IPv6 unavailable on Netd adapter, continuing in IPv4-only TUN mode: {error}"
+                );
+                false
+            }
+        };
+
         if let Err(error) = ip::configure_interface_mtu_and_metric(interface, 1400, 1) {
             log::warn!("could not configure Wintun MTU/metric: {error}");
         }
-        Ok(())
+        Ok(ipv6_enabled)
     }
 
-    pub fn addresses_ready(&self, interface: &str) -> io::Result<bool> {
-        for address in tunnel_addresses() {
-            if !ip::address_ready(interface, address)? {
-                return Ok(false);
-            }
+    pub fn addresses_ready(&self, interface: &str, check_ipv6: bool) -> io::Result<bool> {
+        if !ip::address_ready(interface, IpAddr::V4(TUNNEL_IPV4))? {
+            return Ok(false);
+        }
+        if check_ipv6 && !ip::address_ready(interface, IpAddr::V6(TUNNEL_IPV6))? {
+            return Ok(false);
         }
         Ok(true)
     }
@@ -123,6 +142,7 @@ impl WindowsNetwork {
         journal: &mut Journal,
         interface: &str,
         server: IpAddr,
+        ipv6_enabled: bool,
     ) -> io::Result<()> {
         let key = DnsKey {
             interface: interface.to_owned(),
@@ -133,7 +153,24 @@ impl WindowsNetwork {
             ChangeKind::InterfaceDns,
             &key_id(&key)?,
             Some(json!(server.to_string())),
-        )
+        )?;
+        if ipv6_enabled && server.is_ipv4() {
+            // Set companion Wintun IPv6 DNS so Windows SMHNR directs AAAA queries into
+            // the Wintun forwarder instead of leaking to the physical NIC's IPv6 DNS.
+            let v6_dns = DnsKey {
+                interface: interface.to_owned(),
+                ipv6: true,
+            };
+            if let Err(error) = journal.apply(
+                self,
+                ChangeKind::InterfaceDns,
+                &key_id(&v6_dns)?,
+                Some(json!("fd4e:6574:6400::53")),
+            ) {
+                log::warn!("could not set companion IPv6 DNS on Netd adapter: {error}");
+            }
+        }
+        Ok(())
     }
 
     pub fn open_device(
@@ -319,12 +356,9 @@ fn load_official_driver(path: &Path) -> io::Result<wintun::Wintun> {
     unsafe { wintun::load_from_library(library) }.map_err(io::Error::from)
 }
 
-fn tunnel_addresses() -> [IpAddr; 2] {
-    [
-        std::net::Ipv4Addr::new(198, 18, 0, 1).into(),
-        std::net::Ipv6Addr::new(0xfd4e, 0x6574, 0x6400, 0, 0, 0, 0, 1).into(),
-    ]
-}
+const TUNNEL_IPV4: std::net::Ipv4Addr = std::net::Ipv4Addr::new(198, 18, 0, 1);
+const TUNNEL_IPV6: std::net::Ipv6Addr =
+    std::net::Ipv6Addr::new(0xfd4e, 0x6574, 0x6400, 0, 0, 0, 0, 1);
 
 pub(super) fn check(status: u32) -> io::Result<()> {
     match status {

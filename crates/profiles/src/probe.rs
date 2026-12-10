@@ -180,6 +180,16 @@ pub(crate) fn parse_cloudflare_trace(raw: &str) -> (Option<String>, Option<Strin
 /// validates proxy credentials, TLS handshakes, UDP protocols (Hysteria2/WireGuard), and
 /// target-site reachability (e.g. AI / streaming endpoints).
 pub fn probe_proxy_http_latency_ms(proxy: Option<&str>, url: &str) -> Option<u64> {
+    run_http_latency_probe(proxy, false, url)
+}
+
+/// Measures direct end-to-end HTTPS round-trip latency (ms) bypassing any ambient
+/// proxy environment variables (`--noproxy *`), intended for live TUN health checks.
+pub fn probe_direct_http_latency_ms(url: &str) -> Option<u64> {
+    run_http_latency_probe(None, true, url)
+}
+
+fn run_http_latency_probe(proxy: Option<&str>, bypass_env_proxy: bool, url: &str) -> Option<u64> {
     let trimmed = url.trim();
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
         return None;
@@ -199,6 +209,8 @@ pub fn probe_proxy_http_latency_ms(proxy: Option<&str>, url: &str) -> Option<u64
     ]);
     if let Some(p) = proxy {
         cmd.args(["--noproxy", "", "-x", p]);
+    } else if bypass_env_proxy {
+        cmd.args(["--noproxy", "*"]);
     }
     cmd.args(["--", trimmed]);
     let out = cmd.output().ok()?;

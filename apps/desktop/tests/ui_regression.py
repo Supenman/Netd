@@ -397,6 +397,16 @@ def run_browser(url):
         linux_page.locator('.nav-tab[data-page="home"]').wait_for()
         wd_text = (linux_page.locator("#wd-note").text_content() or "").strip()
         assert wd_text and "DPAPI" not in wd_text, f"Unexpected Linux #wd-note: {wd_text}"
+        linux_page.click('.nav-tab[data-page="settings"]')
+        linux_page.click('#settings-tabs [data-stab="general"]')
+        linux_page.wait_for_timeout(150)
+        assert linux_page.locator("#sw-autostart").is_visible(), "#sw-autostart should be visible on Linux"
+        linux_page.locator("details.advanced-settings summary").click()
+        linux_page.wait_for_timeout(100)
+        assert linux_page.locator("#sw-allow-lan").is_visible(), "#sw-allow-lan should be visible on Linux"
+        linux_page.click('#settings-tabs [data-stab="maint"]')
+        linux_page.wait_for_timeout(150)
+        assert linux_page.locator("#btn-update-geodata").is_visible(), "#btn-update-geodata should be visible on Linux"
         assert linux_page.locator("[data-windows]:visible").count() == 0, "[data-windows] should be hidden on Linux"
 
         browser.close()

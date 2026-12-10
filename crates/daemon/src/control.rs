@@ -344,7 +344,8 @@ impl Control {
 
     async fn prepare(&mut self, config: &Config, bypass: Vec<BypassTarget>) -> io::Result<()> {
         let interface = self.network.create_adapter(&mut self.journal)?;
-        self.network
+        let mut ipv6_enabled = self
+            .network
             .configure_addresses(&mut self.journal, &interface)?;
         let device = self.network.open_device(&interface)?;
         let underlay_if_index = self.network.underlay_interface_index(Some(&interface)).ok();
@@ -357,25 +358,39 @@ impl Control {
             underlay_if_index,
             underlay_alias,
         )?);
-        wait_for_addresses(&self.network, &interface).await?;
+        wait_for_addresses(&self.network, &interface, ipv6_enabled).await?;
         let tunnel = self.tunnel.as_mut().unwrap();
         if tunnel.failed() {
             return Err(io::Error::other("TUN forwarder exited during preparation"));
         }
         tunnel.install_bypasses(&mut self.network, &mut self.journal)?;
         // A pair of more specific routes preserves the existing default gateway.
-        for prefix in ["0.0.0.0", "128.0.0.0", "::", "8000::"] {
+        for prefix in ["0.0.0.0", "128.0.0.0"] {
             let route = RouteKey::on_link(&interface, prefix.parse().unwrap(), 1);
             self.network
                 .apply_route(&mut self.journal, &route, Some(0))?;
+        }
+        if ipv6_enabled {
+            for prefix in ["::", "8000::"] {
+                let route = RouteKey::on_link(&interface, prefix.parse().unwrap(), 1);
+                if let Err(error) = self.network.apply_route(&mut self.journal, &route, Some(0)) {
+                    log::warn!("skipping IPv6 /1 TUN route on this host: {error}");
+                    ipv6_enabled = false;
+                    break;
+                }
+            }
         }
         if self.network.selected_interface(config.dns_server())? != interface {
             return Err(io::Error::other(
                 "the configured DNS server is routed outside the Netd adapter",
             ));
         }
-        self.network
-            .configure_dns(&mut self.journal, &interface, config.dns_server())?;
+        self.network.configure_dns(
+            &mut self.journal,
+            &interface,
+            config.dns_server(),
+            ipv6_enabled,
+        )?;
         let mut wfp_apps: Vec<String> = config
             .dns_bypass_apps()
             .iter()
@@ -513,8 +528,28 @@ fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
 
 fn replace_config(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("apply.tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(tmp, path)
+    let res = (|| -> io::Result<()> {
+        std::fs::write(&tmp, bytes)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut backoff = std::time::Duration::from_millis(2);
+        loop {
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if matches!(error.raw_os_error(), Some(5 | 32))
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(std::time::Duration::from_millis(100));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 fn restore_config(path: &Path, previous: Option<&[u8]>) -> io::Result<()> {
