@@ -229,6 +229,14 @@ impl Journal {
     /// Recover interrupted preparation, stop an active session, or retry a
     /// prior rollback. Keep failed entries in Restoring for a subsequent pass.
     pub fn restore(&mut self, backend: &mut impl NetworkBackend) -> io::Result<RestoreReport> {
+        self.restore_with_failures(backend, |_, _| {})
+    }
+
+    pub fn restore_with_failures(
+        &mut self,
+        backend: &mut impl NetworkBackend,
+        mut on_failure: impl FnMut(ChangeKind, &io::Error),
+    ) -> io::Result<RestoreReport> {
         let mut report = RestoreReport::default();
         if self.phase() == Phase::Idle {
             return Ok(report);
@@ -254,6 +262,7 @@ impl Journal {
                         change.kind,
                         change.resource_id
                     );
+                    on_failure(change.kind, &error);
                     report.failed += 1;
                     failed_resources.insert(resource);
                     continue;

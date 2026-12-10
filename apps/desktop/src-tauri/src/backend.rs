@@ -2968,7 +2968,11 @@ pub fn toggle_pin_node(id: String) -> Result<ProfileStore, String> {
 #[cfg(windows)]
 pub async fn run_network_health_check() -> Vec<(String, bool, String)> {
     let mut items = Vec::new();
-    let diag_res = fetch_diagnostics().await;
+    let diag_res = match send_command(Command::Diagnostics).await {
+        Ok(Response::Diagnostics { diagnostics }) => Ok(diagnostics),
+        Ok(Response::Error { message }) | Err(message) => Err(message),
+        Ok(_) => Err("意外的诊断响应".to_owned()),
+    };
     let (wintun_ok, xray_ok) = match &diag_res {
         Ok(d) => (d.wintun_ready, d.xray_ready),
         Err(_) => {
@@ -2986,21 +2990,42 @@ pub async fn run_network_health_check() -> Vec<(String, bool, String)> {
         ),
     ));
 
+    let tun_active = diag_res.as_ref().is_ok_and(|d| d.phase == Phase::Active);
     match diag_res {
-        Ok(d) => items.push((
-            "NetdService 守护进程".to_owned(),
-            true,
-            format!(
-                "在线（状态: {} · 严格 DNS: {} · 活跃会话: {}）",
-                d.phase,
-                if d.strict_dns { "开" } else { "关" },
-                d.active_sessions
-            ),
-        )),
-        Err(e) => items.push(("NetdService 守护进程".to_owned(), false, format!("离线：{e}"))),
+        Ok(d) => {
+            let restoring = d.phase == Phase::Restoring;
+            let detail = if restoring {
+                format!(
+                    "在线，恢复阻塞 · 待恢复 {} 项{}",
+                    d.pending_journal_changes,
+                    d.last_error.as_deref().map_or(String::new(), |error| format!(" · {error}"))
+                )
+            } else {
+                format!(
+                    "在线（状态: {} · 严格 DNS: {} · 活跃会话: {}）",
+                    d.phase,
+                    if d.strict_dns { "开" } else { "关" },
+                    d.active_sessions
+                )
+            };
+            items.push(("NetdService 守护进程".to_owned(), !restoring, detail));
+        }
+        Err(e) => items.push(("NetdService 守护进程".to_owned(), false, format!("诊断不可用：{e}"))),
     }
 
-    let probe = tokio::task::spawn_blocking(probe_exit_sync)
+    let local_running = is_local_core_running();
+    let (path, proxy) = if tun_active {
+        ("TUN（无显式代理）", None)
+    } else if local_running {
+        ("Netd 本地代理", Some("http://127.0.0.1:10809".to_owned()))
+    } else if let Some(proxy) = active_http_proxy() {
+        ("WinINet 配置的代理", Some(proxy))
+    } else {
+        ("系统路由（无显式代理）", None)
+    };
+    let probe = tokio::task::spawn_blocking(move || {
+        netd_profiles::probe_exit_connectivity_with_proxy(proxy.as_deref())
+    })
         .await
         .unwrap_or(ExitProbeResult {
             reachable: false,
@@ -3011,7 +3036,7 @@ pub async fn run_network_health_check() -> Vec<(String, bool, String)> {
         });
     if probe.reachable {
         items.push((
-            "端到端 HTTPS 出口".to_owned(),
+            format!("HTTPS 出口 · {path}"),
             true,
             format!(
                 "连通 · {} ({}) · {} ms",
@@ -3022,7 +3047,7 @@ pub async fn run_network_health_check() -> Vec<(String, bool, String)> {
         ));
     } else {
         items.push((
-            "端到端 HTTPS 出口".to_owned(),
+            format!("HTTPS 出口 · {path}"),
             false,
             probe.error.unwrap_or_else(|| "不可达".to_owned()),
         ));

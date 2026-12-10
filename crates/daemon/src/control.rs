@@ -236,7 +236,9 @@ impl Control {
         }
         if self.journal.phase() != Phase::Idle {
             return Err(io::Error::other(
-                "recover the pending network journal before starting",
+                self.last_error.clone().unwrap_or_else(|| {
+                    "recover the pending network journal before starting".to_owned()
+                }),
             ));
         }
         let config = Config::read(&self.config)?;
@@ -484,10 +486,14 @@ impl Control {
         if let Some(driver) = self.driver.take() {
             driver.stop();
         }
-        let report = self.journal.restore(&mut self.network)?;
+        let mut first_failure = None;
+        let report = self.journal.restore_with_failures(&mut self.network, |kind, error| {
+            first_failure.get_or_insert_with(|| format!("{kind:?}: {error}"));
+        })?;
         if report.remaining != 0 {
+            let detail = first_failure.as_deref().unwrap_or("unknown recovery error");
             return Err(io::Error::other(format!(
-                "recovery pending for {} network changes",
+                "recovery pending for {} network changes: {detail}",
                 report.remaining
             )));
         }

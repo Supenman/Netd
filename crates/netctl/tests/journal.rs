@@ -185,7 +185,12 @@ fn rollback_continues_on_other_resources_and_retries_failed_changes() {
     journal.activate().unwrap();
     network.writes.clear();
     network.fail_write_for = Some("blocked");
-    let report = journal.restore(&mut network).unwrap();
+    let mut failures = Vec::new();
+    let report = journal
+        .restore_with_failures(&mut network, |kind, error| failures.push((kind, error.kind())))
+        .unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].0, ChangeKind::Route);
     assert_eq!(
         report,
         RestoreReport {

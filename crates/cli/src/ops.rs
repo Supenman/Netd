@@ -1,6 +1,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use netd_profiles::{
@@ -58,7 +58,7 @@ fn build_daemon_render_options(r: &netd_profiles::RoutingPreferences) -> RenderO
     }
 }
 
-pub async fn apply_store_to_daemon(store: &ProfileStore) -> Result<String, String> {
+async fn apply_store_to_daemon(store: &ProfileStore) -> Result<String, String> {
     let Some(active_id) = store.active_id.as_deref() else {
         return Ok("saved (no active node selected)".to_owned());
     };
@@ -82,9 +82,41 @@ pub async fn apply_store_to_daemon(store: &ProfileStore) -> Result<String, Strin
     {
         Ok(Response::Ok { phase }) => Ok(format!("applied to NetdService (phase: {phase})")),
         Ok(Response::Error { message }) => Err(format!("NetdService rejected config: {message}")),
-        Ok(_) => Ok("applied".to_owned()),
-        Err(e) => Ok(format!("saved locally (NetdService offline: {e})")),
+        Err(error) if error.raw_os_error() == Some(2) => {
+            Ok(format!("saved locally (NetdService pipe unavailable: {error})"))
+        }
+        outcome => {
+            let detail = match outcome {
+                Ok(_) => "unexpected IPC reply".to_owned(),
+                Err(error) => error.to_string(),
+            };
+            Ok(format!(
+                "saved locally; NetdService apply unconfirmed: {detail}. Check diagnostics before retrying"
+            ))
+        }
     }
+}
+
+async fn save_and_apply(
+    path: &Path,
+    previous: &ProfileStore,
+    next: &ProfileStore,
+) -> Result<String, String> {
+    next.save_if_unchanged(path, previous)
+        .map_err(|error| format!("failed to save profiles: {error}"))?;
+    finish_apply(path, previous, next, apply_store_to_daemon(next).await)
+}
+
+fn finish_apply(
+    path: &Path,
+    previous: &ProfileStore,
+    next: &ProfileStore,
+    outcome: Result<String, String>,
+) -> Result<String, String> {
+    outcome.map_err(|error| match previous.save_if_unchanged(path, next) {
+        Ok(()) => format!("{error}; restored previous local profiles"),
+        Err(rollback) => format!("{error}; could not restore previous local profiles: {rollback}"),
+    })
 }
 
 pub async fn switch_node(query: &str) -> Result<Value, String> {
@@ -109,10 +141,7 @@ pub async fn switch_node(query: &str) -> Result<Value, String> {
         .ok_or_else(|| format!("node matching `{q}` not found"))?;
 
     store.active_id = Some(target.id.clone());
-    store
-        .save_if_unchanged(&path, &previous)
-        .map_err(|e| format!("failed to save profiles: {e}"))?;
-    let apply_status = apply_store_to_daemon(&store).await?;
+    let apply_status = save_and_apply(&path, &previous, &store).await?;
     Ok(json!({
         "active_id": target.id,
         "name": target.name,
@@ -131,10 +160,7 @@ pub async fn set_mode(mode: &str) -> Result<Value, String> {
     let mut store = previous.clone();
     store.routing.routing_mode = m.clone();
     store.routing.bypass_cn = m == "rule";
-    store
-        .save_if_unchanged(&path, &previous)
-        .map_err(|e| format!("failed to save profiles: {e}"))?;
-    let apply_status = apply_store_to_daemon(&store).await?;
+    let apply_status = save_and_apply(&path, &previous, &store).await?;
     Ok(json!({
         "routing_mode": m,
         "apply": apply_status,
@@ -154,10 +180,7 @@ pub async fn set_group_lock(group_id: &str, locked: bool) -> Result<Value, Strin
     grp.exit_lock = locked;
     let id = grp.id.clone();
     let name = grp.name.clone();
-    store
-        .save_if_unchanged(&path, &previous)
-        .map_err(|e| format!("failed to save profiles: {e}"))?;
-    let apply_status = apply_store_to_daemon(&store).await?;
+    let apply_status = save_and_apply(&path, &previous, &store).await?;
     Ok(json!({
         "group_id": id,
         "name": name,
@@ -212,5 +235,33 @@ mod tests {
         assert!(opts.fake_ip);
         assert_eq!(opts.fake_ip_excludes, vec!["corp.internal".to_owned()]);
         assert_eq!(opts.dns_proxy_port, Some(10553));
+    }
+
+    #[test]
+    fn rejected_apply_restores_previous_profiles_without_overwriting_new_edits() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("profiles.json");
+        let previous = ProfileStore::default();
+        let mut next = previous.clone();
+        next.routing.routing_mode = "global".to_owned();
+        next.save(&path).unwrap();
+        let reject = || Err("NetdService rejected config".to_owned());
+
+        let error = finish_apply(&path, &previous, &next, reject()).unwrap_err();
+        assert!(error.contains("restored previous local profiles"));
+        assert_eq!(
+            ProfileStore::load(&path).unwrap().routing.routing_mode,
+            previous.routing.routing_mode
+        );
+
+        let mut concurrent = next.clone();
+        concurrent.routing.routing_mode = "direct".to_owned();
+        concurrent.save(&path).unwrap();
+        let error = finish_apply(&path, &previous, &next, reject()).unwrap_err();
+        assert!(error.contains("could not restore"));
+        assert_eq!(
+            ProfileStore::load(&path).unwrap().routing.routing_mode,
+            "direct"
+        );
     }
 }

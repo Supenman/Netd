@@ -238,6 +238,8 @@ pub fn probe_exit_connectivity_with_proxy(proxy: Option<&str>) -> ExitProbeResul
     ]);
     if let Some(p) = proxy {
         cmd.args(["--noproxy", "", "-x", p]);
+    } else {
+        cmd.args(["--noproxy", "*"]);
     }
     cmd.args(["--", "https://cloudflare.com/cdn-cgi/trace"]);
     let output = cmd.output();
