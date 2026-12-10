@@ -12,8 +12,9 @@ use serde::{Deserialize, Serialize};
 pub use windows::{
     WindowsSysProxy, apply_win11_window_chrome, clear_user_proxy_env_vars, command_matches_exe,
     default_journal_path, force_disable_wininet_proxy, is_url_protocol_registered,
-    is_valid_protocol_scheme, list_running_process_names, protocol_command_for_exe,
-    read_clipboard_text, register_url_protocol, unregister_url_protocol, write_clipboard_text,
+    is_valid_protocol_scheme, list_running_process_names, open_external_url,
+    protocol_command_for_exe, read_clipboard_text, register_url_protocol,
+    unregister_url_protocol, unregister_url_protocol_for_exe, write_clipboard_text,
 };
 
 pub const DEFAULT_BYPASS: &str = "localhost;*.localhost;127.*;[::1];169.254.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;*.local;*.lan;*.internal;*.ts.net;*.home.arpa;<local>";
@@ -48,7 +49,7 @@ pub enum RestoreOutcome {
     SkippedExternalChange,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct JournalRecord {
     old_value: ProxyState,
@@ -139,8 +140,8 @@ impl SysProxyJournal {
             ));
         }
 
-        let had_record = self.record.is_some();
-        let old_value = match &self.record {
+        let previous_record = self.record.take();
+        let old_value = match &previous_record {
             Some(existing) => existing.old_value.clone(),
             None => backend.read()?,
         };
@@ -148,12 +149,23 @@ impl SysProxyJournal {
             old_value: old_value.clone(),
             expected_value: target.clone(),
         };
-        self.save(&next)?;
+        if let Err(error) = self.save(&next) {
+            self.record = previous_record;
+            return Err(error);
+        }
         if let Err(error) = backend.write(&target) {
-            // Best-effort rollback so a partial write never leaves WinINet stuck.
-            let _ = backend.write(&old_value);
-            if !had_record {
-                let _ = robust_remove(&self.path);
+            // Best-effort rollback so a partial write never leaves WinINet or journal inconsistent.
+            match previous_record {
+                Some(prev) => {
+                    let _ = backend.write(&prev.expected_value);
+                    let _ = self.save(&prev);
+                    self.record = Some(prev);
+                }
+                None => {
+                    let _ = backend.write(&old_value);
+                    let _ = robust_remove(&self.path);
+                    self.record = None;
+                }
             }
             return Err(error);
         }
@@ -351,5 +363,63 @@ mod tests {
             journal.restore(&mut backend).unwrap(),
             RestoreOutcome::Restored
         );
+    }
+
+    #[test]
+    fn reapply_failure_rolls_back_backend_and_preserves_previous_journal_record() {
+        struct FailSecondApplyBackend {
+            state: ProxyState,
+            fail_target_server: String,
+        }
+        impl SysProxyBackend for FailSecondApplyBackend {
+            fn read(&mut self) -> io::Result<ProxyState> {
+                Ok(self.state.clone())
+            }
+            fn write(&mut self, state: &ProxyState) -> io::Result<()> {
+                if state.server.as_deref() == Some(self.fail_target_server.as_str()) {
+                    return Err(io::Error::other("simulated write failure"));
+                }
+                self.state = state.clone();
+                Ok(())
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sysproxy-journal.json");
+        let original = ProxyState {
+            enabled: false,
+            server: Some("corp.proxy:8080".to_owned()),
+            bypass: Some("<local>".to_owned()),
+        };
+        let first_target = ProxyState {
+            enabled: true,
+            server: Some("127.0.0.1:10809".to_owned()),
+            bypass: Some("<local>".to_owned()),
+        };
+        let second_target = ProxyState {
+            enabled: true,
+            server: Some("127.0.0.1:10819".to_owned()),
+            bypass: Some("<local>".to_owned()),
+        };
+        let mut backend = FailSecondApplyBackend {
+            state: original.clone(),
+            fail_target_server: "127.0.0.1:10819".to_owned(),
+        };
+
+        let mut journal = SysProxyJournal::open(&path).unwrap();
+        journal.apply(&mut backend, first_target.clone()).unwrap();
+        assert!(journal.apply(&mut backend, second_target).is_err());
+
+        // Active state must remain rolled back to first_target (not original).
+        assert_eq!(backend.state, first_target);
+
+        // Re-opening from disk must still see first_target -> restore returns original.
+        drop(journal);
+        let mut recovered = SysProxyJournal::open(&path).unwrap();
+        assert_eq!(
+            recovered.restore(&mut backend).unwrap(),
+            RestoreOutcome::Restored
+        );
+        assert_eq!(backend.state, original);
     }
 }
