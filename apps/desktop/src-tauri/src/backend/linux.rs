@@ -341,7 +341,7 @@ pub fn setup_all_elevated() -> Result<String, String> {
     .to_owned())
 }
 pub fn install_singbox_sync(_: Option<String>) -> Result<String, String> { setup_all_elevated() }
-pub fn update_geodata_sync() -> Result<String, String> {
+pub fn update_geodata_sync(app: Option<&tauri::AppHandle>) -> Result<String, String> {
     let active_proxy = active_http_proxy();
     let user_sidecars = private_user_work_dir("sidecars");
     fs::create_dir_all(&user_sidecars)
@@ -353,7 +353,8 @@ pub fn update_geodata_sync() -> Result<String, String> {
 
     let download_res = (|| -> Result<(), String> {
         for name in ["geoip.dat", "geosite.dat"] {
-            let verified_dst = super::verify_downloaded_geodata(name, &stage, active_proxy.as_deref())?;
+            let verified_dst =
+                super::verify_downloaded_geodata(name, &stage, active_proxy.as_deref(), app)?;
             fs::copy(&verified_dst, user_sidecars.join(name))
                 .map_err(|e| format!("{} {name}: {e}", bi("写入用户目录失败", "Failed to write user data file")))?;
         }
@@ -365,6 +366,12 @@ pub fn update_geodata_sync() -> Result<String, String> {
     let srs_tags = ["geosite-cn", "geoip-cn", "geosite-category-ads-all"];
     let srs_ready =
         super::ensure_singbox_rulesets(&user_sidecars, active_proxy.as_deref(), &srs_tags, true);
+    if let Some(handle) = app {
+        let _ = handle.emit(
+            "netd://geodata-progress",
+            serde_json::json!({ "file": "", "stage": "done" }),
+        );
+    }
     Ok(if ui_is_en() {
         format!(
             "Verified & updated GeoIP/GeoSite and {srs_ready}/{} sing-box .srs rule-sets",

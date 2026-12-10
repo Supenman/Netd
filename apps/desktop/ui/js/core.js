@@ -22,9 +22,12 @@
     sysproxy: null,
     uwpText: "",
     gitProxy: null,
-    webdav: { url: "", username: "", password: "" },
+    webdav: { url: "", username: "", password: "", passphrase: "" },
     lanIp: null,
     crashNotice: null,
+    protocolStatus: { netd_registered: false, clash_registered: false },
+    pendingDeepLink: null,
+    lastSyncedTheme: null,
     latencies: {},      // id -> number | "timeout"
     latHistory: {},     // id -> Array<number|null> (max 10)
     conns: [],

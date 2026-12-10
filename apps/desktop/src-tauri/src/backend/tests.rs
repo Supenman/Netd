@@ -98,7 +98,8 @@ fn single_instance_lock_authenticates_wake_rejects_wrong_token_and_recovers_stal
     };
     fs::write(&lock_path, format!("{dead_port} deadtoken\n")).unwrap();
 
-    let handle = try_acquire_single_instance_at(lock_path.clone()).expect("must recover stale lock");
+    let handle =
+        try_acquire_single_instance_at(lock_path.clone(), None).expect("must recover stale lock");
     let port = handle.listener.local_addr().unwrap().port();
     let (tx, rx) = mpsc::channel();
     spawn_single_instance_listener(handle, tx);
@@ -116,8 +117,21 @@ fn single_instance_lock_authenticates_wake_rejects_wrong_token_and_recovers_stal
     assert!(rx.recv_timeout(Duration::from_millis(80)).is_err());
 
     // 3. Real second instance authenticates via lock file and wakes the first instance.
-    assert!(try_acquire_single_instance_at(lock_path.clone()).is_none());
+    assert!(try_acquire_single_instance_at(lock_path.clone(), None).is_none());
     assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), TrayAction::ShowWindow);
+
+    // 4. Second instance with deep-link forwards DeepLink action cleanly.
+    let link = "clash://install-config?url=https%3A%2F%2Fsub.example.com%2Fcfg&name=MySub";
+    assert!(try_acquire_single_instance_at(lock_path.clone(), Some(link)).is_none());
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        TrayAction::DeepLink(DeepLinkImport {
+            scheme: "clash".to_owned(),
+            input: "https://sub.example.com/cfg".to_owned(),
+            is_url: true,
+            name: Some("MySub".to_owned()),
+        })
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -330,4 +344,96 @@ fn network_rescue_options_default_enabled_and_report_localizes() {
     assert!(report.summary.starts_with("Network rescue complete:"));
     assert!(report.items.iter().any(|it| it.id == "rules_and_cores"));
     set_ui_language("zh-CN");
+}
+
+#[test]
+fn parses_and_validates_deep_link_import_urls() {
+    let dl1 = parse_deep_link_arg(
+        "netd://install-config?url=https%3A%2F%2Fexample.com%2Fsub%3Ft%3D1&name=Work%20Sub",
+    )
+    .unwrap();
+    assert_eq!(dl1.scheme, "netd");
+    assert_eq!(dl1.input, "https://example.com/sub?t=1");
+    assert!(dl1.is_url);
+    assert_eq!(dl1.name.as_deref(), Some("Work Sub"));
+
+    let dl2 = parse_deep_link_arg("clash://install-config?url=https://clash.example/a.yaml").unwrap();
+    assert_eq!(dl2.scheme, "clash");
+    assert!(dl2.is_url);
+
+    let dl3 = parse_deep_link_arg(
+        "netd://import?uri=vless%3A%2F%2F11111111-2222-3333-4444-555555555555%40203.0.113.1%3A443%23Node",
+    )
+    .unwrap();
+    assert!(!dl3.is_url);
+    assert!(dl3.input.starts_with("vless://"));
+
+    // Reject dangerous or non-deep-link arguments.
+    assert_eq!(parse_deep_link_arg("--minimized"), None);
+    assert_eq!(parse_deep_link_arg("clash://install-config?url=file:///etc/passwd"), None);
+    assert_eq!(parse_deep_link_arg("netd://install-config?url=javascript:alert(1)"), None);
+    assert_eq!(parse_deep_link_arg("clash://import?uri=vless://abc@1.1.1.1:443"), None);
+    assert_eq!(parse_deep_link_arg("netd://evil-host?url=https://example.com"), None);
+    assert_eq!(parse_deep_link_arg("netd://import?url=https://example.com\n"), None);
+}
+
+#[test]
+fn clamps_and_recovers_window_geometry_across_monitor_layouts() {
+    let monitors = [(0, 0, 1920, 1080), (1920, 0, 2560, 1440)];
+    let on_screen = WindowGeometry {
+        x: 2050,
+        y: 120,
+        width: 1100,
+        height: 760,
+        maximized: false,
+    };
+    assert_eq!(
+        clamp_window_geometry(&on_screen, &monitors),
+        (1100, 760, Some((2050, 120)))
+    );
+
+    let disconnected_monitor = WindowGeometry {
+        x: -2400,
+        y: 100,
+        width: 980,
+        height: 660,
+        maximized: false,
+    };
+    assert_eq!(
+        clamp_window_geometry(&disconnected_monitor, &monitors),
+        (980, 660, None)
+    );
+
+    let tiny = WindowGeometry {
+        x: 40,
+        y: 40,
+        width: 300,
+        height: 200,
+        maximized: true,
+    };
+    assert_eq!(
+        clamp_window_geometry(&tiny, &monitors),
+        (820, 560, Some((40, 40)))
+    );
+}
+
+#[test]
+fn classifies_conflicting_proxies_and_coexisting_vpns() {
+    let procs = vec![
+        "chrome.exe".to_owned(),
+        "Clash Verge.exe".to_owned(),
+        "v2rayn.exe".to_owned(),
+        "VERGE-MIHOMO.EXE".to_owned(),
+        "clash-verge.exe".to_owned(),
+        "tailscaled.exe".to_owned(),
+        "TAILSCALE-IPN.EXE".to_owned(),
+        "warp-svc.exe".to_owned(),
+    ];
+    let (proxies, vpns) = classify_conflicting_processes(&procs);
+    assert_eq!(proxies, vec!["v2rayN", "Clash Verge / Mihomo"]);
+    assert_eq!(vpns, vec!["Tailscale", "Cloudflare WARP"]);
+
+    let (clean_p, clean_v) = classify_conflicting_processes(&["explorer.exe".to_owned()]);
+    assert!(clean_p.is_empty());
+    assert!(clean_v.is_empty());
 }

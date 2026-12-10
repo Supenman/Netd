@@ -1,18 +1,22 @@
 use std::fs;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 use serde::{Deserialize, Serialize};
 
-use crate::hidden_command;
-use crate::secrets::{protect_secret, unprotect_secret};
+use crate::http::{HttpRequestOptions, basic_auth_header, http_get_text, http_put_bytes};
+use crate::secrets::{
+    decrypt_backup_payload, encrypt_backup_payload, is_encrypted_backup, protect_secret,
+    unprotect_secret,
+};
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct WebDavConfig {
     pub url: String,
     pub username: String,
     pub password: String,
+    #[serde(default)]
+    pub passphrase: String,
 }
 
 pub fn default_webdav_config_path() -> io::Result<PathBuf> {
@@ -27,6 +31,9 @@ impl WebDavConfig {
                     .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
                 if !cfg.password.is_empty() {
                     cfg.password = unprotect_secret(&cfg.password)?;
+                }
+                if !cfg.passphrase.is_empty() {
+                    cfg.passphrase = unprotect_secret(&cfg.passphrase)?;
                 }
                 Ok(cfg)
             }
@@ -43,6 +50,9 @@ impl WebDavConfig {
         if !to_store.password.is_empty() {
             to_store.password = protect_secret(&to_store.password)?;
         }
+        if !to_store.passphrase.is_empty() {
+            to_store.passphrase = protect_secret(&to_store.passphrase)?;
+        }
         let json = serde_json::to_string_pretty(&to_store).map_err(io::Error::other)?;
         fs::write(path, json)?;
         #[cfg(unix)]
@@ -58,7 +68,7 @@ impl WebDavConfig {
         if !(base.starts_with("https://") || base.starts_with("http://")) {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
-                "WebDAV 地址必须以 https:// 或 http:// 开头",
+                "WebDAV URL must start with https:// or http://",
             ));
         }
         if base.ends_with(".json") {
@@ -69,86 +79,75 @@ impl WebDavConfig {
     }
 }
 
-fn curl_quote_config_value(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 2);
-    out.push('"');
-    for ch in raw.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\r' | '\n' => {}
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn webdav_staging_dir() -> io::Result<PathBuf> {
-    let dir = crate::default_data_dir()?.join("tmp");
-    fs::create_dir_all(&dir)?;
-    Ok(dir)
-}
-
 pub fn webdav_upload_json(cfg: &WebDavConfig, json_body: &str) -> io::Result<String> {
     let remote = cfg.remote_backup_url()?;
-    let tmp_dir = webdav_staging_dir()?;
-    let tmp_file = tmp_dir.join(format!("webdav-upload-{}.json", std::process::id()));
-    fs::write(&tmp_file, json_body)?;
-    let auth = format!("{}:{}", cfg.username.trim(), cfg.password);
-    let curl_cfg = format!("user = {}\n", curl_quote_config_value(&auth));
-    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let mut child = hidden_command(curl)
-        .args([
-            "-fsSL",
-            "--max-time",
-            "15",
-            "-K",
-            "-",
-            "-T",
-            &tmp_file.to_string_lossy(),
-            "--",
-            &remote,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(curl_cfg.as_bytes());
+    let payload = if !cfg.passphrase.trim().is_empty() {
+        encrypt_backup_payload(json_body, cfg.passphrase.trim())?
+    } else {
+        json_body.to_owned()
+    };
+    let mut headers_owned: Vec<(&str, String)> = vec![(
+        "Content-Type",
+        "application/json; charset=utf-8".to_owned(),
+    )];
+    if !cfg.username.trim().is_empty() || !cfg.password.is_empty() {
+        headers_owned.push((
+            "Authorization",
+            basic_auth_header(cfg.username.trim(), &cfg.password),
+        ));
     }
-    let output = child.wait_with_output();
-    let _ = fs::remove_file(&tmp_file);
-    let out = output?;
-    if !out.status.success() {
-        return Err(io::Error::other(format!(
-            "WebDAV 上传失败: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
+    let header_refs: Vec<(&str, &str)> = headers_owned
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
+    let opts = HttpRequestOptions {
+        proxy: None,
+        direct: false,
+        https_only: false,
+        connect_timeout_ms: 10_000,
+        timeout_ms: 20_000,
+        max_bytes: None,
+        user_agent: "Netd-Desktop",
+        headers: &header_refs,
+    };
+    http_put_bytes(&remote, payload.as_bytes(), &opts)
+        .map_err(|e| io::Error::other(format!("WebDAV upload failed: {e}")))?;
     Ok(remote)
 }
 
 pub fn webdav_download_json(cfg: &WebDavConfig) -> io::Result<String> {
     let remote = cfg.remote_backup_url()?;
-    let auth = format!("{}:{}", cfg.username.trim(), cfg.password);
-    let curl_cfg = format!("user = {}\n", curl_quote_config_value(&auth));
-    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let mut child = hidden_command(curl)
-        .args(["-fsSL", "--max-time", "15", "-K", "-", "--", &remote])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(curl_cfg.as_bytes());
+    let mut headers_owned: Vec<(&str, String)> = Vec::new();
+    if !cfg.username.trim().is_empty() || !cfg.password.is_empty() {
+        headers_owned.push((
+            "Authorization",
+            basic_auth_header(cfg.username.trim(), &cfg.password),
+        ));
     }
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
-        return Err(io::Error::other(format!(
-            "WebDAV 下载失败: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
+    let header_refs: Vec<(&str, &str)> = headers_owned
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
+    let opts = HttpRequestOptions {
+        proxy: None,
+        direct: false,
+        https_only: false,
+        connect_timeout_ms: 10_000,
+        timeout_ms: 20_000,
+        max_bytes: Some(32 * 1024 * 1024),
+        user_agent: "Netd-Desktop",
+        headers: &header_refs,
+    };
+    let text = http_get_text(&remote, &opts)
+        .map_err(|e| io::Error::other(format!("WebDAV download failed: {e}")))?;
+    if is_encrypted_backup(&text) {
+        if cfg.passphrase.trim().is_empty() {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "cloud backup is encrypted; enter backup passphrase",
+            ));
+        }
+        return decrypt_backup_payload(&text, cfg.passphrase.trim());
     }
-    String::from_utf8(out.stdout).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))
+    Ok(text)
 }

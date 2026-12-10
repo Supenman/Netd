@@ -24,6 +24,10 @@
     $("btn-theme-light")?.classList.toggle("active", mode === "light");
     $("btn-theme-dark")?.classList.toggle("active", mode === "dark");
     $("btn-theme-system")?.classList.toggle("active", mode === "system");
+    if (state.lastSyncedTheme !== resolved) {
+      state.lastSyncedTheme = resolved;
+      invoke?.("sync_window_theme", { dark: resolved === "dark" }).catch(() => {});
+    }
   }
   function renderSettings() {
     const r = state.store.routing || {};
@@ -39,6 +43,8 @@
     App.setSwitch($("sw-fake-ip"), !!r.fake_ip);
     App.setSwitch($("sw-allow-lan"), !!r.allow_lan);
     App.setSwitch($("sw-block-ads"), !!r.block_ads);
+    App.setSwitch($("sw-proto-netd"), !!state.protocolStatus?.netd_registered);
+    App.setSwitch($("sw-proto-clash"), !!state.protocolStatus?.clash_registered);
 
     applyThemeUi(r.theme || "light");
 
@@ -86,7 +92,7 @@
     if ($("wd-note")) {
       $("wd-note").textContent = state.linux
         ? tr("set.wd_note_linux", "凭据以仅本用户可读权限 (0600) 保存于本地 webdav.json，不随备份外泄")
-        : tr("set.wd_note", "凭据使用 DPAPI 加密保存于本地 webdav.json，不随备份外泄");
+        : tr("set.wd_note", "凭据使用 DPAPI 加密保存于本地 webdav.json；填写口令后将以 AES-256-GCM 加密上传");
     }
     const sp = state.sysproxy;
     const spTxt = sp?.journal_active
@@ -459,6 +465,37 @@
       if (btn) btn.textContent = isEn() ? "Launching Installer…" : "正在启动安装程序…";
     }
   }
+  function handleGeodataProgress(payload) {
+    const stage = payload?.stage;
+    const wrap = $("geo-progress-wrap");
+    const fill = $("geo-progress-fill");
+    const txt = $("geo-progress-text");
+    if (!stage || !wrap || !fill || !txt) return;
+    if (stage === "done") {
+      wrap.classList.add("hidden");
+      fill.style.width = "0%";
+      txt.textContent = "";
+      return;
+    }
+    const file = payload.file ? `${payload.file} · ` : "";
+    wrap.classList.remove("hidden");
+    if (stage === "verifying") {
+      fill.style.width = "100%";
+      txt.textContent = isEn() ? `${file}Verifying SHA-256…` : `${file}正在校验 SHA-256…`;
+    } else if (stage === "downloading") {
+      const dl = Number(payload.downloaded_bytes);
+      const tot = Number(payload.total_bytes);
+      const pct = typeof payload.percent === "number" ? Math.max(0, Math.min(100, payload.percent)) : null;
+      fill.style.width = `${pct != null ? pct : 15}%`;
+      if (Number.isFinite(dl) && dl > 0) {
+        txt.textContent = pct != null && Number.isFinite(tot) && tot > 0
+          ? `${file}${pct}% · ${App.fmtBytes(dl)} / ${App.fmtBytes(tot)}`
+          : `${file}${App.fmtBytes(dl)}`;
+      } else {
+        txt.textContent = isEn() ? `${file}Downloading…` : `${file}正在下载…`;
+      }
+    }
+  }
 
   async function doCheckUpdates(silent = false) {
     if (!invoke) return;
@@ -601,5 +638,5 @@
     box.classList.remove("hidden");
   }
 
-  Object.assign(App, { anyModalOpen, applySettingsFilter, applyThemeUi, closeCmd, closeOobeModal, closeShortcutsModal, cmdEntries, doCheckUpdates, doInstallUpdate, doNetworkRescue, handleUpdateProgress, highlightCmdSelection, openCmd, openNetworkRecovery, openOobeModal, openShortcutsModal, refreshMcpState, renderCmdList, renderMcpPanel, renderOobeModal, renderSettings, renderSupportBundleResult, renderUpdateUI, resolveTheme, restoreModalFocus, switchPage, switchSettingsTab, updateDevCmdPreview });
+  Object.assign(App, { anyModalOpen, applySettingsFilter, applyThemeUi, closeCmd, closeOobeModal, closeShortcutsModal, cmdEntries, doCheckUpdates, doInstallUpdate, doNetworkRescue, handleGeodataProgress, handleUpdateProgress, highlightCmdSelection, openCmd, openNetworkRecovery, openOobeModal, openShortcutsModal, refreshMcpState, renderCmdList, renderMcpPanel, renderOobeModal, renderSettings, renderSupportBundleResult, renderUpdateUI, resolveTheme, restoreModalFocus, switchPage, switchSettingsTab, updateDevCmdPreview });
 })();

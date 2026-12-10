@@ -264,6 +264,34 @@ pub fn http_download_to_file<F: FnMut(u64, Option<u64>)>(
     res
 }
 
+pub fn basic_auth_header(username: &str, password: &str) -> String {
+    let raw = format!("{username}:{password}");
+    format!("Basic {}", crate::secrets::base64_encode(raw.as_bytes()))
+}
+
+pub fn http_put_bytes(
+    url: &str,
+    body: &[u8],
+    opts: &HttpRequestOptions<'_>,
+) -> io::Result<TransferStats> {
+    let parsed = parse_http_url(url, opts.https_only)?;
+    #[cfg(windows)]
+    {
+        if normalize_winhttp_proxy(opts.proxy, opts.direct) != WinHttpProxySpec::FallbackCurl {
+            let (_session, _conn, req, status, _cl, started) =
+                winhttp_open_request(&parsed, opts, false, "PUT", Some(body))?;
+            drop(req);
+            return Ok(TransferStats {
+                status,
+                bytes: body.len() as u64,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            });
+        }
+    }
+    let _ = parsed;
+    curl_put_bytes(url, body, opts)
+}
+
 fn transfer_with_options(
     url: &str,
     opts: &HttpRequestOptions<'_>,
@@ -350,6 +378,8 @@ fn winhttp_open_request(
     parsed: &ParsedUrl,
     opts: &HttpRequestOptions<'_>,
     allow_3xx: bool,
+    verb: &str,
+    body: Option<&[u8]>,
 ) -> io::Result<(
     WinHttpHandle,
     WinHttpHandle,
@@ -440,7 +470,7 @@ fn winhttp_open_request(
         "WinHttpConnect",
     )?;
 
-    let verb_w = wide("GET");
+    let verb_w = wide(verb);
     let path_w = wide(&parsed.path_and_query);
     let flags = if parsed.is_https {
         WINHTTP_FLAG_SECURE
@@ -491,8 +521,25 @@ fn winhttp_open_request(
         }
     }
 
-    // SAFETY: req.0 is valid for synchronous send + response.
-    if unsafe { WinHttpSendRequest(req.0, null(), 0, null(), 0, 0, 0) } == 0 {
+    let (opt_ptr, opt_len) = match body {
+        Some(bytes) => {
+            let len = u32::try_from(bytes.len()).map_err(|_| {
+                io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "request body exceeds WinHTTP u32 limit",
+                )
+            })?;
+            let ptr = if bytes.is_empty() {
+                null()
+            } else {
+                bytes.as_ptr().cast()
+            };
+            (ptr, len)
+        }
+        None => (null(), 0),
+    };
+    // SAFETY: req.0 and optional request body bytes stay valid for synchronous send + response.
+    if unsafe { WinHttpSendRequest(req.0, null(), 0, opt_ptr, opt_len, opt_len, 0) } == 0 {
         return Err(winhttp_last_error("WinHttpSendRequest"));
     }
     if unsafe { WinHttpReceiveResponse(req.0, null_mut()) } == 0 {
@@ -661,7 +708,7 @@ fn winhttp_get_response(
     allow_3xx: bool,
 ) -> io::Result<HttpResponse> {
     let (_session, _conn, req, status, content_length, started) =
-        winhttp_open_request(parsed, opts, allow_3xx)?;
+        winhttp_open_request(parsed, opts, allow_3xx, "GET", None)?;
     let headers = if want_headers {
         winhttp_query_raw_headers(&req)
     } else {
@@ -687,7 +734,7 @@ fn winhttp_stream_to_writer<W: Write, F: FnMut(u64, Option<u64>)>(
     on_progress: F,
 ) -> io::Result<TransferStats> {
     let (_session, _conn, req, status, content_length, started) =
-        winhttp_open_request(parsed, opts, allow_3xx)?;
+        winhttp_open_request(parsed, opts, allow_3xx, "GET", None)?;
     let bytes = winhttp_read_body(&req, opts, content_length, writer, on_progress)?;
     Ok(TransferStats {
         status,
@@ -701,6 +748,7 @@ fn build_curl_command(
     opts: &HttpRequestOptions<'_>,
     include_headers: bool,
     allow_3xx: bool,
+    extra_args: &[&str],
 ) -> std::process::Command {
     let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
     let mut cmd = hidden_command(curl);
@@ -740,6 +788,9 @@ fn build_curl_command(
         cmd.args(["--noproxy", "*"]);
     } else if let Some(p) = opts.proxy.map(str::trim).filter(|s| !s.is_empty()) {
         cmd.args(["--noproxy", "", "-x", p]);
+    }
+    if !extra_args.is_empty() {
+        cmd.args(extra_args);
     }
     cmd.args(["--", url]);
     cmd
@@ -782,7 +833,7 @@ fn curl_get_response(
 ) -> io::Result<HttpResponse> {
     let started = Instant::now();
     let include_headers = want_headers || allow_3xx;
-    let out = build_curl_command(url, opts, include_headers, allow_3xx).output()?;
+    let out = build_curl_command(url, opts, include_headers, allow_3xx, &[]).output()?;
     let elapsed_ms = started.elapsed().as_millis() as u64;
     if !out.status.success() {
         let msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
@@ -843,7 +894,7 @@ fn curl_stream_to_writer<W: Write, F: FnMut(u64, Option<u64>)>(
     mut on_progress: F,
 ) -> io::Result<TransferStats> {
     let started = Instant::now();
-    let mut cmd = build_curl_command(url, opts, false, allow_3xx);
+    let mut cmd = build_curl_command(url, opts, false, allow_3xx, &[]);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
     let mut stdout = child
@@ -904,6 +955,36 @@ fn curl_stream_to_writer<W: Write, F: FnMut(u64, Option<u64>)>(
     Ok(TransferStats {
         status: 200,
         bytes: total,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+fn curl_put_bytes(
+    url: &str,
+    body: &[u8],
+    opts: &HttpRequestOptions<'_>,
+) -> io::Result<TransferStats> {
+    let started = Instant::now();
+    let mut cmd = build_curl_command(url, opts, false, false, &["-X", "PUT", "--data-binary", "@-"]);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(body)?;
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(io::Error::other(if msg.is_empty() {
+            format!("HTTP PUT failed ({url})")
+        } else {
+            msg
+        }));
+    }
+    Ok(TransferStats {
+        status: 200,
+        bytes: body.len() as u64,
         elapsed_ms: started.elapsed().as_millis() as u64,
     })
 }

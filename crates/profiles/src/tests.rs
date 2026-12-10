@@ -149,6 +149,7 @@ fn parses_subscription_userinfo_headers_and_cloudflare_trace() {
         url: "https://dav.example.com/dav/netd/".to_owned(),
         username: "u".to_owned(),
         password: "p".to_owned(),
+        passphrase: String::new(),
     };
     assert_eq!(wd.remote_backup_url().unwrap(), "https://dav.example.com/dav/netd/netd-profiles-backup.json");
 }

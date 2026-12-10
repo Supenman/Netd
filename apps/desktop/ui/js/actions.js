@@ -511,18 +511,43 @@
       state.localCoreRunning = !!b.local_core_running;
       state.gitProxy = b.settings.git_proxy;
       state.uwpText = b.uwp_text;
-      state.webdav = b.webdav;
+      state.webdav = b.webdav || {};
       state.lanIp = b.lan_ip;
+      state.protocolStatus = b.protocol_status || { netd_registered: false, clash_registered: false };
       invoke("set_close_to_tray", { enabled: state.closeToTray }).catch(() => {});
       invoke("set_language", { lang: window.NetdI18n?.getLang?.() || "zh-CN" }).catch(() => {});
       $("wd-url").value = state.webdav.url || "";
       $("wd-user").value = state.webdav.username || "";
       $("wd-pass").value = state.webdav.password || "";
+      if ($("wd-passphrase")) $("wd-passphrase").value = state.webdav.passphrase || "";
       renderAll();
-      if (!state.linux && validIds.length === 0 && !localStorage.getItem(App.OOBE_DONE_KEY)) {
+      if (b.pending_deep_link) {
+        openDeepLinkModal(b.pending_deep_link);
+      } else if (!state.linux && validIds.length === 0 && !localStorage.getItem(App.OOBE_DONE_KEY)) {
         App.openOobeModal?.(1);
       }
     } catch (e) { App.toast(String(e), true); }
+  }
+  function openDeepLinkModal(payload) {
+    const dlg = $("deeplink-modal");
+    if (!dlg || !payload || !payload.input) return;
+    state.pendingDeepLink = payload;
+    const scheme = String(payload.scheme || "netd").toLowerCase();
+    if ($("deeplink-scheme")) $("deeplink-scheme").textContent = `${scheme}://`;
+    if ($("deeplink-url")) $("deeplink-url").textContent = payload.input;
+    const nameRow = $("deeplink-name-row");
+    const nameEl = $("deeplink-name");
+    if (nameRow && nameEl) {
+      const hasName = !!(payload.name && payload.name.trim());
+      nameRow.classList.toggle("hidden", !hasName);
+      nameEl.textContent = hasName ? payload.name.trim() : "";
+    }
+    if (!dlg.open) dlg.showModal();
+  }
+  function closeDeepLinkModal() {
+    const dlg = $("deeplink-modal");
+    state.pendingDeepLink = null;
+    if (dlg?.open) dlg.close();
   }
   async function applyBatchConnRule(action) {
     const targets = Array.from(state.selectedConnTargets || []);
@@ -548,5 +573,5 @@
     App.renderUpdateUI();
   }
 
-  Object.assign(App, { applyBatchConnRule, applyLanguageChange, bootstrap, chooseImportMode, doApplyRouting, doHealthCheck, doInstallSingbox, doPasteImport, doProbeExit, doSaveRouting, doSetTakeover, doSetupAll, doSpeedTest, doSwitchNode, doTogglePower, ensureActiveNodeAfterImport, importWithPreview, pollActivity, pollDiag, refreshQuickState, renderAll, runNodeLatencyBatch });
+  Object.assign(App, { applyBatchConnRule, applyLanguageChange, bootstrap, chooseImportMode, closeDeepLinkModal, doApplyRouting, doHealthCheck, doInstallSingbox, doPasteImport, doProbeExit, doSaveRouting, doSetTakeover, doSetupAll, doSpeedTest, doSwitchNode, doTogglePower, ensureActiveNodeAfterImport, importWithPreview, openDeepLinkModal, pollActivity, pollDiag, refreshQuickState, renderAll, runNodeLatencyBatch });
 })();

@@ -2158,3 +2158,63 @@ summary:focus-visible {
   font-weight: 600;
   margin-left: 4px;
 }
+
+.proto-toggles {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.proto-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+}
+
+#deeplink-modal {
+  margin: auto;
+  padding: 0;
+  width: min(520px, calc(100vw - 36px));
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--card-border);
+  border-radius: 16px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.24);
+  max-width: calc(100vw - 32px);
+  overflow: hidden;
+}
+#deeplink-modal::backdrop {
+  background: rgba(15, 17, 22, 0.42);
+  backdrop-filter: blur(4px);
+}
+#deeplink-modal .edit-modal {
+  width: 100%;
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  border-radius: 0;
+}
+#deeplink-modal .modal-foot {
+  margin: 0;
+  padding: 12px 18px;
+  border-top: 1px solid var(--hairline);
+}
+.deeplink-box p {
+  margin: 0;
+}
+.deeplink-url {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--recessed);
+  border: 1px solid var(--hairline);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text);
+  word-break: break-all;
+  max-height: 140px;
+  overflow: auto;
+}

@@ -465,6 +465,48 @@ pub fn decide_mcp_approval_sync(id: String, approve: bool) -> Result<McpDesktopS
     get_mcp_state_sync()
 }
 
+pub(crate) fn classify_conflicting_processes(
+    proc_names: &[String],
+) -> (Vec<&'static str>, Vec<&'static str>) {
+    let mut proxy_conflicts = Vec::new();
+    let mut vpn_coexist = Vec::new();
+    for raw in proc_names {
+        let exe = raw.trim().to_ascii_lowercase();
+        let proxy_hit = match exe.as_str() {
+            "clash-verge.exe" | "clash-verge-service.exe" | "verge-mihomo.exe" => {
+                Some("Clash Verge / Mihomo")
+            }
+            "clash-nyanpasu.exe" => Some("Clash Nyanpasu"),
+            "clash for windows.exe" | "clash-win64.exe" => Some("Clash for Windows"),
+            "v2rayn.exe" => Some("v2rayN"),
+            "flclash.exe" | "flclashcore.exe" => Some("FlClash"),
+            "hiddify.exe" | "hiddifycli.exe" => Some("Hiddify"),
+            "nekoray.exe" | "nekobox.exe" => Some("NekoBox / NekoRay"),
+            "mihomo.exe" => Some("Mihomo"),
+            _ => None,
+        };
+        if let Some(label) = proxy_hit
+            && !proxy_conflicts.contains(&label)
+        {
+            proxy_conflicts.push(label);
+        }
+        let vpn_hit = match exe.as_str() {
+            "tailscaled.exe" | "tailscale-ipn.exe" => Some("Tailscale"),
+            "warp-svc.exe" | "cloudflare warp.exe" => Some("Cloudflare WARP"),
+            "zerotier-one_x64.exe" | "zerotier-one_x86.exe" => Some("ZeroTier"),
+            "wireguard.exe" => Some("WireGuard"),
+            "openvpn.exe" | "openvpn-gui.exe" => Some("OpenVPN"),
+            _ => None,
+        };
+        if let Some(label) = vpn_hit
+            && !vpn_coexist.contains(&label)
+        {
+            vpn_coexist.push(label);
+        }
+    }
+    (proxy_conflicts, vpn_coexist)
+}
+
 #[cfg(windows)]
 pub async fn run_network_health_check() -> Vec<(String, bool, String)> {
     let mut items = Vec::new();
@@ -737,6 +779,65 @@ pub async fn run_network_health_check() -> Vec<(String, bool, String)> {
             },
         )),
         Err(e) => items.push((bi("WinINet 系统代理", "WinINet System Proxy").to_owned(), false, e)),
+    }
+
+    if let Ok(procs) = tokio::task::spawn_blocking(netd_sysproxy::list_running_process_names)
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
+    {
+        let (proxy_conflicts, vpn_coexist) = classify_conflicting_processes(&procs);
+        let (ok, detail) = if !proxy_conflicts.is_empty() {
+            let vpns = if vpn_coexist.is_empty() {
+                String::new()
+            } else if ui_is_en() {
+                format!(" · Active VPN(s): {}", vpn_coexist.join(", "))
+            } else {
+                format!(" · 同时检测到 VPN：{}", vpn_coexist.join("、"))
+            };
+            (
+                false,
+                if ui_is_en() {
+                    format!(
+                        "Conflicting proxy client(s) running: {}{vpns}",
+                        proxy_conflicts.join(", ")
+                    )
+                } else {
+                    format!(
+                        "检测到冲突代理客户端：{}{vpns}",
+                        proxy_conflicts.join("、")
+                    )
+                },
+            )
+        } else if !vpn_coexist.is_empty() {
+            (
+                true,
+                if ui_is_en() {
+                    format!(
+                        "Active VPN/mesh ({}): check route coexistence if using TUN mode",
+                        vpn_coexist.join(", ")
+                    )
+                } else {
+                    format!(
+                        "检测到共存 VPN/组网工具（{}）：TUN 模式下请注意路由共存",
+                        vpn_coexist.join("、")
+                    )
+                },
+            )
+        } else {
+            (
+                true,
+                bi(
+                    "未发现冲突代理客户端或 VPN 进程",
+                    "No conflicting proxy clients or VPN processes detected",
+                )
+                .to_owned(),
+            )
+        };
+        items.push((
+            bi("代理 / VPN 冲突检测", "Proxy / VPN Conflict Check").to_owned(),
+            ok,
+            detail,
+        ));
     }
 
     items

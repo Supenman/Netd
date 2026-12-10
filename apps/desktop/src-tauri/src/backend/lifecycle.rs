@@ -15,14 +15,180 @@ pub struct EnvironmentStatus {
     pub config_ready: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DeepLinkImport {
+    pub scheme: String,
+    pub input: String,
+    pub is_url: bool,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct WindowGeometry {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayAction {
     ShowWindow,
+    DeepLink(DeepLinkImport),
     ToggleTunnel,
     ModeBypassCn,
     ModeGlobal,
     SwitchFastest,
     Quit,
+}
+
+pub fn parse_deep_link_arg(raw: &str) -> Option<DeepLinkImport> {
+    if raw.len() > 4096 || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "netd" | "clash") {
+        return None;
+    }
+    let host = parsed.host_str().map(str::to_ascii_lowercase).unwrap_or_default();
+    let path = parsed.path().to_ascii_lowercase();
+    let valid_route = matches!(host.as_str(), "install-config" | "import")
+        || path.starts_with("/install-config")
+        || path.starts_with("/import");
+    if !valid_route {
+        return None;
+    }
+
+    let mut url_param: Option<String> = None;
+    let mut uri_param: Option<String> = None;
+    let mut name_param: Option<String> = None;
+    for (k, v) in parsed.query_pairs() {
+        match k.to_ascii_lowercase().as_str() {
+            "url" if url_param.is_none() => url_param = Some(v.into_owned()),
+            "uri" if uri_param.is_none() => uri_param = Some(v.into_owned()),
+            "name" | "remarks" if name_param.is_none() => name_param = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+
+    let name = name_param.and_then(|s| {
+        let cleaned: String = s
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(80)
+            .collect();
+        (!cleaned.is_empty()).then_some(cleaned)
+    });
+
+    if let Some(sub_url) = url_param {
+        let sub_trimmed = sub_url.trim().to_owned();
+        let lower = sub_trimmed.to_ascii_lowercase();
+        if (lower.starts_with("https://") || lower.starts_with("http://"))
+            && sub_trimmed.len() <= 4096
+            && !sub_trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Some(DeepLinkImport {
+                scheme,
+                input: sub_trimmed,
+                is_url: true,
+                name,
+            });
+        }
+        return None;
+    }
+
+    if scheme == "netd"
+        && let Some(node_uri) = uri_param
+    {
+        let uri_trimmed = node_uri.trim().to_owned();
+        let lower = uri_trimmed.to_ascii_lowercase();
+        const ALLOWED_URI_PREFIXES: &[&str] = &[
+            "vless://",
+            "vmess://",
+            "trojan://",
+            "ss://",
+            "ssr://",
+            "hy2://",
+            "hysteria2://",
+            "tuic://",
+            "anytls://",
+            "wireguard://",
+            "wg://",
+            "socks://",
+            "socks5://",
+            "http://",
+            "https://",
+        ];
+        if ALLOWED_URI_PREFIXES.iter().any(|p| lower.starts_with(p))
+            && uri_trimmed.len() <= 4096
+            && !uri_trimmed.chars().any(char::is_control)
+        {
+            return Some(DeepLinkImport {
+                scheme,
+                input: uri_trimmed,
+                is_url: false,
+                name,
+            });
+        }
+    }
+    None
+}
+
+pub fn clamp_window_geometry(
+    saved: &WindowGeometry,
+    monitors: &[(i32, i32, u32, u32)],
+) -> (u32, u32, Option<(i32, i32)>) {
+    let w = saved.width.clamp(820, 3840);
+    let h = saved.height.clamp(560, 2160);
+    let sx1 = i64::from(saved.x);
+    let sy1 = i64::from(saved.y);
+    let sx2 = sx1 + i64::from(w);
+    let sy2 = sy1 + i64::from(h);
+    let visible = monitors.iter().any(|&(mx, my, mw, mh)| {
+        let mx1 = i64::from(mx);
+        let my1 = i64::from(my);
+        let mx2 = mx1 + i64::from(mw);
+        let my2 = my1 + i64::from(mh);
+        let overlap_x = sx2.min(mx2) - sx1.max(mx1);
+        let overlap_y = sy2.min(my2) - sy1.max(my1);
+        overlap_x >= 120 && overlap_y >= 80
+    });
+    let pos = visible.then_some((saved.x, saved.y));
+    (w, h, pos)
+}
+
+pub fn load_window_geometry() -> Option<WindowGeometry> {
+    let path = default_data_dir().ok()?.join("window-state.json");
+    let raw = fs::read(path).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+pub fn save_window_geometry(geom: &WindowGeometry) {
+    let Ok(dir) = default_data_dir() else {
+        return;
+    };
+    let _ = fs::create_dir_all(&dir);
+    let path = dir.join("window-state.json");
+    let Ok(json) = serde_json::to_string_pretty(geom) else {
+        return;
+    };
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    if fs::write(&tmp, json.as_bytes()).is_ok() {
+        #[cfg(unix)]
+        let _ = fs::set_permissions(&tmp, PermissionsExt::from_mode(0o600));
+        if fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&tmp);
+            let _ = fs::write(&path, json.as_bytes());
+        }
+    }
 }
 
 pub fn install_panic_hook() {
@@ -106,16 +272,26 @@ fn parse_instance_lock(raw: &str) -> Option<(u16, String)> {
     Some((port, token.to_owned()))
 }
 
-pub fn try_acquire_single_instance_at(lock_path: PathBuf) -> Option<SingleInstanceHandle> {
+pub fn try_acquire_single_instance_at(
+    lock_path: PathBuf,
+    deep_link: Option<&str>,
+) -> Option<SingleInstanceHandle> {
     if let Ok(existing) = fs::read_to_string(&lock_path) {
         if let Some((port, token)) = parse_instance_lock(&existing) {
             let addr = SocketAddr::from(([127, 0, 0, 1], port));
             if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
                 let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
-                if stream.write_all(format!("SHOW {token}\n").as_bytes()).is_ok()
-                    && stream.flush().is_ok()
-                {
+                let cmd = match deep_link {
+                    Some(raw)
+                        if raw.len() <= 4096
+                            && !raw.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) =>
+                    {
+                        format!("OPEN {token} {raw}\n")
+                    }
+                    _ => format!("SHOW {token}\n"),
+                };
+                if stream.write_all(cmd.as_bytes()).is_ok() && stream.flush().is_ok() {
                     let mut reply = [0u8; 16];
                     if let Ok(n) = stream.read(&mut reply) {
                         if n > 0 && reply[..n].starts_with(b"OK") {
@@ -155,23 +331,44 @@ pub fn try_acquire_single_instance_at(lock_path: PathBuf) -> Option<SingleInstan
     })
 }
 
-pub fn try_acquire_single_instance() -> Option<SingleInstanceHandle> {
+pub fn try_acquire_single_instance(deep_link: Option<&str>) -> Option<SingleInstanceHandle> {
     let lock_path = default_data_dir().ok()?.join("instance.lock");
-    try_acquire_single_instance_at(lock_path)
+    try_acquire_single_instance_at(lock_path, deep_link)
 }
 
 pub fn spawn_single_instance_listener(handle: SingleInstanceHandle, tx: mpsc::Sender<TrayAction>) {
     std::thread::spawn(move || {
-        let expected = format!("SHOW {}", handle.token);
+        let expected_show = format!("SHOW {}", handle.token);
+        let expected_open_prefix = format!("OPEN {} ", handle.token);
         for mut stream in handle.listener.incoming().flatten() {
             let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
             let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-            let mut buf = [0u8; 128];
-            if let Ok(n) = stream.read(&mut buf) {
-                if std::str::from_utf8(&buf[..n]).is_ok_and(|t| t.trim() == expected) {
+            let mut buf = Vec::with_capacity(512);
+            let mut chunk = [0u8; 512];
+            while buf.len() < 4608 {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.contains(&b'\n') {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            if let Ok(text) = std::str::from_utf8(&buf) {
+                let line = text.trim();
+                if line == expected_show {
                     let _ = stream.write_all(b"OK\n");
                     let _ = stream.flush();
                     let _ = tx.send(TrayAction::ShowWindow);
+                } else if let Some(arg) = line.strip_prefix(&expected_open_prefix)
+                    && let Some(dl) = parse_deep_link_arg(arg)
+                {
+                    let _ = stream.write_all(b"OK\n");
+                    let _ = stream.flush();
+                    let _ = tx.send(TrayAction::DeepLink(dl));
                 }
             }
         }

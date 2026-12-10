@@ -337,33 +337,17 @@ fn fetch_rule_provider_url(url: &str, proxy: Option<&str>) -> io::Result<String>
             "rule-provider URL must start with https:// or http://",
         ));
     }
-    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let mut cmd = crate::hidden_command(curl);
-    cmd.args([
-        "-fsSL",
-        "--proto",
-        "=http,https",
-        "--proto-redir",
-        "=http,https",
-        "--max-time",
-        "12",
-        "--max-filesize",
-        "16777216",
-        "-A",
-        "ClashMeta/1.18",
-    ]);
-    if let Some(p) = proxy.filter(|s| !s.trim().is_empty()) {
-        cmd.args(["-x", p]);
-    }
-    cmd.args(["--", trimmed]);
-    let out = cmd.output()?;
-    if !out.status.success() {
-        return Err(io::Error::other(format!(
-            "fetch rule-provider failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    let opts = crate::http::HttpRequestOptions {
+        proxy,
+        direct: false,
+        https_only: false,
+        connect_timeout_ms: 8_000,
+        timeout_ms: 12_000,
+        max_bytes: Some(16 * 1024 * 1024),
+        user_agent: "ClashMeta/1.18",
+        headers: &[],
+    };
+    crate::http::http_get_text(trimmed, &opts)
 }
 
 /// Expand providers for a stored subscription only when all referenced providers returned rules.
@@ -373,7 +357,7 @@ pub fn expand_clash_rule_providers_for_refresh(text: &str, proxy: Option<&str>) 
     complete.then_some(expanded)
 }
 
-/// Fetches and expands remote Clash `rule-providers` over HTTP(S) using `curl`.
+/// Fetches and expands remote Clash `rule-providers` over HTTP(S).
 pub fn expand_clash_rule_providers(text: &str, proxy: Option<&str>) -> (String, usize) {
     expand_clash_rule_providers_with(text, |url| fetch_rule_provider_url(url, proxy))
 }

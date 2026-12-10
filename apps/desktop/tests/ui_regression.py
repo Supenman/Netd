@@ -63,6 +63,8 @@ MOCK_INIT_JS = r"""
   let tick = 0;
   window.mockTrayEvent = {};
   window.mockSetLanguages = [];
+  window.mockSyncedThemes = [];
+  window.mockProtocolStatus = { netd_registered: true, clash_registered: false };
   window.__TAURI__ = {
     event: { listen: (event, handler) => {
       window.mockTrayEvent[event] = handler;
@@ -80,9 +82,26 @@ MOCK_INIT_JS = r"""
             summary: "[1765140000] thread=main panic at src/main.rs:42: simulated panic",
             log_path: "C:\\Users\\demo\\AppData\\Local\\Netd\\crash.log"
           },
-          webdav: { url: "", username: "", password: "" },
+          protocol_status: window.mockProtocolStatus,
+          pending_deep_link: null,
+          webdav: { url: "", username: "", password: "", passphrase: "" },
           settings: { autostart: true, git_proxy: null, sysproxy: { enabled: false, journal_active: false, server: null } }
         };
+        if (cmd === "sync_window_theme") {
+          window.mockSyncedThemes.push(!!args?.dark);
+          return null;
+        }
+        if (cmd === "get_protocol_status") {
+          return window.mockProtocolStatus;
+        }
+        if (cmd === "set_protocol_handler") {
+          if (args?.scheme === "netd") window.mockProtocolStatus = { ...window.mockProtocolStatus, netd_registered: !!args.enabled };
+          if (args?.scheme === "clash") window.mockProtocolStatus = { ...window.mockProtocolStatus, clash_registered: !!args.enabled };
+          return window.mockProtocolStatus;
+        }
+        if (cmd === "update_geodata") {
+          return store.routing.language === "en-US" ? "GeoData updated" : "规则库已更新";
+        }
         if (cmd === "dismiss_crash_notice") {
           window.mockCrashDismissed = true;
           return null;
@@ -511,6 +530,15 @@ def run_browser(url):
         page.click('#upd-channel-seg [data-uchan="stable"]')
         page.wait_for_timeout(150)
 
+        # Batch 3 Geodata live progress bar & done auto-hide
+        page.evaluate("window.mockTrayEvent['netd://geodata-progress']({payload:{stage:'downloading',file:'geoip.dat',downloaded_bytes:4194304,total_bytes:10485760,percent:40}})")
+        page.wait_for_timeout(100)
+        assert page.locator("#geo-progress-wrap").is_visible(), "Geodata progress bar did not appear"
+        assert "40%" in page.locator("#geo-progress-text").inner_text(), "Geodata progress text missing 40%"
+        page.evaluate("window.mockTrayEvent['netd://geodata-progress']({payload:{stage:'done',file:'geosite.dat',percent:100}})")
+        page.wait_for_timeout(100)
+        assert not page.locator("#geo-progress-wrap").is_visible(), "Geodata progress bar did not hide on done"
+
         # Batch 3 Support bundle export card
         page.click("#btn-support")
         page.wait_for_timeout(150)
@@ -518,6 +546,13 @@ def run_browser(url):
         assert "netd-support-bundle.json" in page.locator("#support-bundle-result").inner_text()
         assert page.locator("#btn-support-copy").is_visible()
         assert page.locator("#btn-support-open").is_visible()
+
+        # Tray open-rescue switches from Home back to Settings -> Maintenance
+        page.click('.nav-tab[data-page="home"]')
+        page.wait_for_timeout(80)
+        page.evaluate("window.mockTrayEvent['netd://open-rescue']({})")
+        page.wait_for_timeout(150)
+        assert page.locator("#btn-update-geodata").is_visible(), "netd://open-rescue did not navigate to Settings Maintenance tab"
 
         page.click('#settings-tabs [data-stab="general"]')
         page.wait_for_timeout(120)
@@ -543,6 +578,7 @@ def run_browser(url):
         page.fill("#settings-search", "WebDAV")
         page.wait_for_timeout(150)
         assert page.locator("#wd-url").is_visible(), "Settings search for WebDAV should reveal #wd-url across tabs"
+        assert page.locator("#wd-passphrase").is_visible(), "Settings search for WebDAV should reveal #wd-passphrase on Windows"
         assert not page.locator("#sw-autostart").is_visible(), "Settings search for WebDAV should hide general settings"
         page.click("#btn-settings-search-clear")
         page.wait_for_timeout(150)
@@ -558,12 +594,23 @@ def run_browser(url):
         page.click("#btn-theme-dark")
         page.wait_for_timeout(150)
         assert page.evaluate("document.documentElement.getAttribute('data-theme')") == "dark"
+        assert page.evaluate("Array.isArray(window.mockSyncedThemes) && window.mockSyncedThemes.includes(false) && window.mockSyncedThemes.includes(true)"), f"Expected sync_window_theme calls for both light and dark, got: {page.evaluate('window.mockSyncedThemes')}"
 
         page.click("#btn-lang-en")
         page.wait_for_timeout(150)
         assert page.locator('.nav-tab[data-page="home"]').inner_text().strip() == "Overview"
         assert "en-US" in (page.evaluate("window.mockSetLanguages") or []), "set_language('en-US') was not invoked"
         assert_no_visible_en_cjk(page, "settings-general")
+
+        # Deep-link confirmation modal in EN (zero CJK check)
+        page.evaluate("window.mockTrayEvent['netd://deep-link']({payload:{scheme:'netd',input:'https://example.com/sub?token=abc',is_url:true,name:'Example Sub'}})")
+        page.wait_for_timeout(120)
+        assert page.locator("#deeplink-modal").is_visible(), "Deep-link modal did not open in EN"
+        assert "https://example.com/sub?token=abc" in (page.locator("#deeplink-url").text_content() or "")
+        assert_no_visible_en_cjk(page, "deeplink-modal-en")
+        page.click("#btn-deeplink-cancel")
+        page.wait_for_timeout(100)
+        assert not page.locator("#deeplink-modal").is_visible(), "Cancel did not close deep-link modal"
         page.click("#btn-open-oobe")
         page.wait_for_timeout(120)
         assert_no_visible_en_cjk(page, "oobe-step1")
@@ -651,6 +698,12 @@ def run_browser(url):
         page.click('#settings-tabs [data-stab="general"]')
         page.locator("details.advanced-settings summary").click()
         page.wait_for_timeout(150)
+        assert page.locator("#sw-proto-netd").get_attribute("aria-checked") == "true", "#sw-proto-netd should start registered"
+        assert page.locator("#sw-proto-clash").get_attribute("aria-checked") == "false", "#sw-proto-clash should start unregistered"
+        page.click("#sw-proto-clash")
+        page.wait_for_timeout(120)
+        assert page.locator("#sw-proto-clash").get_attribute("aria-checked") == "true", "#sw-proto-clash did not toggle to registered"
+        assert page.evaluate("Boolean(window.mockProtocolStatus && window.mockProtocolStatus.clash_registered)"), "mockProtocolStatus.clash_registered not updated"
         page.click("#sw-allow-lan")
         page.wait_for_timeout(150)
         assert page.locator("#lan-auth-row").is_visible()
@@ -658,6 +711,18 @@ def run_browser(url):
         assert len(lan_pass) >= 8, f"Expected auto-generated LAN auth password, got: {lan_pass!r}"
         lan_desc = page.locator("#lan-share-desc").inner_text()
         assert ":10818" in lan_desc and ":10819" in lan_desc, f"Expected :10818 and :10819 in {lan_desc!r}"
+
+        # ZH deep-link modal check + cancel leaves subscriptions untouched
+        sub_count_before = page.locator("#sub-select option").count()
+        page.evaluate("window.mockTrayEvent['netd://deep-link']({payload:{scheme:'netd',input:'https://example.com/zh-sub',is_url:true,name:'ZH Sub'}})")
+        page.wait_for_timeout(120)
+        assert page.locator("#deeplink-modal").is_visible(), "Deep-link modal did not open in ZH"
+        dl_text = page.locator("#deeplink-modal").inner_text()
+        assert "netd://" in dl_text and "https://example.com/zh-sub" in dl_text, f"Unexpected ZH deep-link modal text: {dl_text}"
+        page.click("#btn-deeplink-cancel")
+        page.wait_for_timeout(100)
+        assert not page.locator("#deeplink-modal").is_visible(), "Cancel did not close ZH deep-link modal"
+        assert page.locator("#sub-select option").count() == sub_count_before, "Cancelling deep-link modal should not add subscriptions"
 
         page.fill("#input-socks-port", "10828")
         page.fill("#input-http-port", "10829")
@@ -754,6 +819,10 @@ def run_browser(url):
         linux_page.locator("details.advanced-settings summary").click()
         linux_page.wait_for_timeout(100)
         assert linux_page.locator("#sw-allow-lan").is_visible(), "#sw-allow-lan should be visible on Linux"
+        assert not linux_page.locator("#sw-proto-netd").is_visible(), "#sw-proto-netd should be hidden on Linux"
+        linux_page.click('#settings-tabs [data-stab="devsync"]')
+        linux_page.wait_for_timeout(120)
+        assert not linux_page.locator("#wd-passphrase").is_visible(), "#wd-passphrase should be hidden on Linux"
         linux_page.click('#settings-tabs [data-stab="maint"]')
         linux_page.wait_for_timeout(150)
         assert linux_page.locator("#btn-update-geodata").is_visible(), "#btn-update-geodata should be visible on Linux"

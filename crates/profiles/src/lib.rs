@@ -48,6 +48,7 @@ pub use routing::{
     group_probe_url, pick_fastest_xray_node, test_route_target, test_route_target_with_app,
     validate_route_groups,
 };
+pub use secrets::{decrypt_backup_payload, encrypt_backup_payload, is_encrypted_backup};
 #[allow(unused_imports)]
 pub(crate) use share::encode_base64_std;
 pub use store::{

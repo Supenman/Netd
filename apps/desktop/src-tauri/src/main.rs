@@ -39,8 +39,13 @@ struct AppBootstrap {
     webdav: WebDavConfig,
     lan_ip: Option<String>,
     crash_notice: Option<backend::CrashNotice>,
+    protocol_status: backend::ProtocolRegistrationStatus,
+    pending_deep_link: Option<backend::DeepLinkImport>,
     version: String,
 }
+
+struct PendingDeepLink(std::sync::Mutex<Option<backend::DeepLinkImport>>);
+struct TrackedWindowGeom(std::sync::Mutex<Option<backend::WindowGeometry>>);
 
 fn make_window_icon() -> Image<'static> {
     const RAW48: &[u8] = include_bytes!("../icons/icon48.rgba");
@@ -60,6 +65,8 @@ struct TrayMenuHandles {
     mode_global: CheckMenuItem<tauri::Wry>,
     mode_direct: CheckMenuItem<tauri::Wry>,
     nodes_submenu: Submenu<tauri::Wry>,
+    copy_proxy: MenuItem<tauri::Wry>,
+    network_rescue: MenuItem<tauri::Wry>,
     show: MenuItem<tauri::Wry>,
     open_settings: MenuItem<tauri::Wry>,
     quit: MenuItem<tauri::Wry>,
@@ -76,6 +83,17 @@ fn make_tray_rgba(state: &str) -> Image<'static> {
         _ => TRAY_OFF,
     };
     Image::new_owned(raw.to_vec(), 32, 32)
+}
+
+#[cfg(windows)]
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_owned()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
 }
 
 #[cfg(windows)]
@@ -171,9 +189,25 @@ fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
         _ => backend::bi("规则模式", "Rule-Based"),
     };
 
+    let node_part = store
+        .active_id
+        .as_deref()
+        .and_then(|id| store.nodes.iter().find(|n| n.id == id))
+        .map(|n| {
+            if let Some(ms) = store.routing.node_latencies.get(&n.id) {
+                format!(" · {} ({ms} ms)", n.name)
+            } else {
+                format!(" · {}", n.name)
+            }
+        })
+        .unwrap_or_default();
+
     if let Some(tray) = app.tray_by_id("main-tray") {
         let _ = tray.set_icon(Some(make_tray_rgba(visual)));
-        let _ = tray.set_tooltip(Some(format!("Netd · {take_lbl} · {mode_lbl}")));
+        let _ = tray.set_tooltip(Some(truncate_chars(
+            &format!("Netd · {take_lbl} · {mode_lbl}{node_part}"),
+            120,
+        )));
     }
     if let Some(h) = app.try_state::<TrayMenuHandles>() {
         let _ = h.status_hdr.set_text(take_lbl);
@@ -200,6 +234,8 @@ fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
         let _ = h.mode_global.set_text(backend::bi("全局模式", "Global Proxy"));
         let _ = h.mode_direct.set_text(backend::bi("直连模式", "Direct"));
         let _ = h.nodes_submenu.set_text(backend::bi("节点", "Nodes"));
+        let _ = h.copy_proxy.set_text(backend::bi("复制终端代理命令", "Copy Terminal Proxy Cmd"));
+        let _ = h.network_rescue.set_text(backend::bi("网络急救箱", "Network Rescue Kit"));
         let _ = h.show.set_text(backend::bi("打开 Netd", "Show Netd"));
         let _ = h.open_settings.set_text(backend::bi("设置", "Settings"));
         let _ = h.quit.set_text(backend::bi("退出 Netd", "Quit Netd"));
@@ -211,6 +247,15 @@ fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
         let _ = h.mode_global.set_checked(rmode == "global");
         let _ = h.mode_direct.set_checked(rmode == "direct");
         rebuild_tray_nodes_submenu(app, &h.nodes_submenu, &store);
+    }
+}
+
+fn flush_window_geometry(app: &AppHandle) {
+    if let Some(state) = app.try_state::<TrackedWindowGeom>()
+        && let Ok(guard) = state.0.lock()
+        && let Some(geom) = guard.as_ref()
+    {
+        backend::save_window_geometry(geom);
     }
 }
 
@@ -240,14 +285,16 @@ fn win_hide(window: tauri::WebviewWindow) -> Result<(), String> {
 
 #[tauri::command]
 fn win_quit(app: AppHandle) {
+    flush_window_geometry(&app);
     backend::stop_local_core();
-                        backend::restore_sysproxy_if_active();
+    backend::restore_sysproxy_if_active();
     app.exit(0);
 }
 
 #[tauri::command]
-async fn get_bootstrap() -> Result<AppBootstrap, String> {
-    tokio::task::spawn_blocking(|| {
+async fn get_bootstrap(pending: tauri::State<'_, PendingDeepLink>) -> Result<AppBootstrap, String> {
+    let pending_dl = pending.0.lock().ok().and_then(|mut g| g.take());
+    tokio::task::spawn_blocking(move || {
         let store = backend::load_profiles().unwrap_or_default();
         backend::set_ui_language(store.routing.language.as_deref().unwrap_or("zh-CN"));
         let settings = backend::load_settings_snapshot();
@@ -279,6 +326,8 @@ async fn get_bootstrap() -> Result<AppBootstrap, String> {
             webdav: backend::load_webdav_config(),
             lan_ip: backend::detect_lan_ipv4(),
             crash_notice: backend::pending_crash_notice(),
+            protocol_status: backend::protocol_registration_status(),
+            pending_deep_link: pending_dl,
             version: env!("CARGO_PKG_VERSION").to_owned(),
         }
     })
@@ -547,8 +596,8 @@ async fn install_singbox(local_path: Option<String>) -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn update_geodata() -> Result<String, String> {
-    tokio::task::spawn_blocking(backend::update_geodata_sync)
+async fn update_geodata(app: AppHandle) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || backend::update_geodata_sync(Some(&app)))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -720,6 +769,42 @@ async fn decide_mcp_approval(id: String, approve: bool) -> Result<backend::McpDe
         .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+fn sync_window_theme(window: tauri::WebviewWindow, dark: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let _ = window.set_theme(Some(if dark {
+            tauri::Theme::Dark
+        } else {
+            tauri::Theme::Light
+        }));
+        let hwnd = window.hwnd().map_err(|e| e.to_string())?;
+        netd_sysproxy::apply_win11_window_chrome(hwnd.0, dark).map_err(|e| e.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, dark);
+        Ok(())
+    }
+}
+
+#[tauri::command]
+async fn get_protocol_status() -> Result<backend::ProtocolRegistrationStatus, String> {
+    tokio::task::spawn_blocking(backend::protocol_registration_status)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_protocol_handler(
+    scheme: String,
+    enabled: bool,
+) -> Result<backend::ProtocolRegistrationStatus, String> {
+    tokio::task::spawn_blocking(move || backend::set_protocol_handler_sync(&scheme, enabled))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
@@ -737,7 +822,17 @@ fn main() {
         std::process::exit(1);
     }
 
-    let Some(instance_listener) = backend::try_acquire_single_instance() else {
+    let mut raw_deep_link: Option<String> = None;
+    let mut parsed_deep_link: Option<backend::DeepLinkImport> = None;
+    for arg in std::env::args().skip(1) {
+        if let Some(dl) = backend::parse_deep_link_arg(&arg) {
+            raw_deep_link = Some(arg);
+            parsed_deep_link = Some(dl);
+            break;
+        }
+    }
+
+    let Some(instance_listener) = backend::try_acquire_single_instance(raw_deep_link.as_deref()) else {
         return;
     };
 
@@ -747,30 +842,74 @@ fn main() {
     let minimized = cfg!(windows) && std::env::args().any(|a| a == "--minimized");
 
     tauri::Builder::default()
+        .manage(PendingDeepLink(std::sync::Mutex::new(parsed_deep_link)))
+        .manage(TrackedWindowGeom(std::sync::Mutex::new(
+            backend::load_window_geometry(),
+        )))
         .setup(move |app| {
-            let startup_lang = backend::load_profiles()
-                .ok()
-                .and_then(|s| s.routing.language)
+            let startup_routing = backend::load_profiles().ok().map(|s| s.routing);
+            let startup_lang = startup_routing
+                .as_ref()
+                .and_then(|r| r.language.clone())
                 .unwrap_or_else(|| "zh-CN".to_owned());
+            let startup_theme = startup_routing
+                .as_ref()
+                .and_then(|r| r.theme.clone())
+                .unwrap_or_else(|| "light".to_owned());
             backend::set_ui_language(&startup_lang);
             let handle = app.handle().clone();
             backend::spawn_background_subscription_updater(handle.clone());
             backend::spawn_background_auto_failover(handle.clone());
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.set_icon(make_window_icon());
+                if let Some(geom) = app
+                    .try_state::<TrackedWindowGeom>()
+                    .and_then(|s| s.0.lock().ok().and_then(|g| g.clone()))
+                {
+                    let monitors: Vec<(i32, i32, u32, u32)> = w
+                        .available_monitors()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|m| {
+                            let p = m.position();
+                            let sz = m.size();
+                            (p.x, p.y, sz.width, sz.height)
+                        })
+                        .collect();
+                    let (bw, bh, pos_opt) = backend::clamp_window_geometry(&geom, &monitors);
+                    let _ = w.set_size(tauri::PhysicalSize::new(bw, bh));
+                    if let Some((px, py)) = pos_opt {
+                        let _ = w.set_position(tauri::PhysicalPosition::new(px, py));
+                    }
+                    if geom.maximized {
+                        let _ = w.maximize();
+                    }
+                }
+                #[cfg(windows)]
+                if let Ok(hwnd) = w.hwnd() {
+                    let dark = startup_theme.eq_ignore_ascii_case("dark");
+                    let _ = netd_sysproxy::apply_win11_window_chrome(hwnd.0, dark);
+                }
+                #[cfg(not(windows))]
+                let _ = startup_theme;
                 if minimized {
                     let _ = w.hide();
                 }
             }
 
-            // Single-instance handover listener -> bring main window to front
+            // Single-instance handover listener -> bring main window to front or forward deep link
             let (tx, rx) = std::sync::mpsc::channel::<backend::TrayAction>();
             backend::spawn_single_instance_listener(instance_listener, tx);
             let h_si = handle.clone();
             std::thread::spawn(move || {
                 while let Ok(act) = rx.recv() {
-                    if matches!(act, backend::TrayAction::ShowWindow) {
-                        show_main_window(&h_si);
+                    match act {
+                        backend::TrayAction::ShowWindow => show_main_window(&h_si),
+                        backend::TrayAction::DeepLink(dl) => {
+                            show_main_window(&h_si);
+                            let _ = h_si.emit("netd://deep-link", dl);
+                        }
+                        _ => {}
                     }
                 }
             });
@@ -808,6 +947,8 @@ fn main() {
             )?;
             let nodes_submenu = Submenu::with_id(app, "nodes_submenu", backend::bi("节点", "Nodes"), true)?;
             rebuild_tray_nodes_submenu(app.handle(), &nodes_submenu, &backend::load_profiles().unwrap_or_default());
+            let copy_proxy = MenuItem::with_id(app, "copy_proxy", backend::bi("复制终端代理命令", "Copy Terminal Proxy Cmd"), true, None::<&str>)?;
+            let network_rescue = MenuItem::with_id(app, "network_rescue", backend::bi("网络急救箱", "Network Rescue Kit"), true, None::<&str>)?;
             let show = MenuItem::with_id(app, "show", backend::bi("打开 Netd", "Show Netd"), true, None::<&str>)?;
             let open_settings = MenuItem::with_id(app, "open_settings", backend::bi("设置", "Settings"), true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", backend::bi("退出 Netd", "Quit Netd"), true, None::<&str>)?;
@@ -816,6 +957,7 @@ fn main() {
                 &[
                     &status_hdr, &take_toggle, &PredefinedMenuItem::separator(app)?,
                     &nodes_submenu, &takeover_submenu, &routing_submenu, &PredefinedMenuItem::separator(app)?,
+                    &copy_proxy, &network_rescue, &PredefinedMenuItem::separator(app)?,
                     &show, &open_settings, &PredefinedMenuItem::separator(app)?, &quit,
                 ],
             )?;
@@ -831,6 +973,8 @@ fn main() {
                 mode_global,
                 mode_direct,
                 nodes_submenu,
+                copy_proxy,
+                network_rescue,
                 show,
                 open_settings,
                 quit,
@@ -846,6 +990,17 @@ fn main() {
                     "open_settings" => {
                         show_main_window(app);
                         let _ = app.emit("netd://open-settings", ());
+                    }
+                    "copy_proxy" => {
+                        let (socks, http) = backend::local_core_ports();
+                        let cmd = format!(
+                            "$env:HTTP_PROXY=\"http://127.0.0.1:{http}\"; $env:HTTPS_PROXY=\"http://127.0.0.1:{http}\"; $env:ALL_PROXY=\"socks5h://127.0.0.1:{socks}\""
+                        );
+                        let _ = backend::write_clipboard_sync(&cmd);
+                    }
+                    "network_rescue" => {
+                        show_main_window(app);
+                        let _ = app.emit("netd://open-rescue", ());
                     }
                     "take_toggle" | "take_sysproxy" | "take_port" | "take_tun" => {
                         let action = ev.id().as_ref().to_owned();
@@ -916,6 +1071,7 @@ fn main() {
                         });
                     }
                     "quit" => {
+                        flush_window_geometry(app);
                         backend::stop_local_core();
                         backend::restore_sysproxy_if_active();
                         app.exit(0);
@@ -959,14 +1115,51 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                if CLOSE_TO_TRAY.load(Ordering::Relaxed) {
-                    api.prevent_close();
-                    let _ = window.hide();
-                } else {
-                    backend::stop_local_core();
-                    backend::restore_sysproxy_if_active();
+            match event {
+                WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                    if !window.is_minimized().unwrap_or(false)
+                        && let Some(state) = window.app_handle().try_state::<TrackedWindowGeom>()
+                        && let Ok(mut guard) = state.0.lock()
+                    {
+                        let maximized = window.is_maximized().unwrap_or(false);
+                        if maximized {
+                            let existing = guard.clone().unwrap_or(backend::WindowGeometry {
+                                x: 100,
+                                y: 100,
+                                width: 980,
+                                height: 660,
+                                maximized: true,
+                            });
+                            *guard = Some(backend::WindowGeometry {
+                                maximized: true,
+                                ..existing
+                            });
+                        } else if let (Ok(pos), Ok(size)) =
+                            (window.outer_position(), window.inner_size())
+                            && size.width >= 400
+                            && size.height >= 300
+                        {
+                            *guard = Some(backend::WindowGeometry {
+                                x: pos.x,
+                                y: pos.y,
+                                width: size.width,
+                                height: size.height,
+                                maximized: false,
+                            });
+                        }
+                    }
                 }
+                WindowEvent::CloseRequested { api, .. } => {
+                    flush_window_geometry(window.app_handle());
+                    if CLOSE_TO_TRAY.load(Ordering::Relaxed) {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    } else {
+                        backend::stop_local_core();
+                        backend::restore_sysproxy_if_active();
+                    }
+                }
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -975,6 +1168,7 @@ fn main() {
             win_toggle_maximize,
             win_hide,
             win_quit,
+            sync_window_theme,
             get_bootstrap,
             dismiss_crash_notice,
             set_language,
@@ -1014,6 +1208,8 @@ fn main() {
             set_autostart,
             exempt_uwp,
             set_git_proxy,
+            get_protocol_status,
+            set_protocol_handler,
             webdav_upload,
             webdav_download,
             run_health_check,

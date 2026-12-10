@@ -243,6 +243,7 @@ pub(crate) fn verify_downloaded_geodata(
     name: &str,
     stage_dir: &std::path::Path,
     proxy: Option<&str>,
+    app: Option<&tauri::AppHandle>,
 ) -> Result<PathBuf, String> {
     let url = format!(
         "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/{name}"
@@ -250,7 +251,55 @@ pub(crate) fn verify_downloaded_geodata(
     let sum_url = format!("{url}.sha256sum");
     let dst = stage_dir.join(name);
     let sum_dst = stage_dir.join(format!("{name}.sha256sum"));
-    curl_download_file(&url, &dst, proxy)?;
+    if let Some(handle) = app {
+        let _ = handle.emit(
+            "netd://geodata-progress",
+            serde_json::json!({
+                "file": name,
+                "stage": "downloading",
+                "downloaded_bytes": 0,
+                "total_bytes": Option::<u64>::None,
+                "percent": Option::<u8>::None,
+            }),
+        );
+    }
+    let mut last_pct: Option<u8> = None;
+    let mut last_emit = std::time::Instant::now();
+    download_file_with_progress(&url, &dst, proxy, |downloaded, total| {
+        if let Some(handle) = app {
+            let pct = total
+                .filter(|&t| t > 0)
+                .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
+            let should_emit = match (pct, last_pct) {
+                (Some(p), Some(prev)) if p != prev => true,
+                (Some(_), None) => true,
+                _ => last_emit.elapsed() >= Duration::from_millis(200),
+            };
+            if should_emit {
+                last_pct = pct;
+                last_emit = std::time::Instant::now();
+                let _ = handle.emit(
+                    "netd://geodata-progress",
+                    serde_json::json!({
+                        "file": name,
+                        "stage": "downloading",
+                        "downloaded_bytes": downloaded,
+                        "total_bytes": total,
+                        "percent": pct,
+                    }),
+                );
+            }
+        }
+    })?;
+    if let Some(handle) = app {
+        let _ = handle.emit(
+            "netd://geodata-progress",
+            serde_json::json!({
+                "file": name,
+                "stage": "verifying",
+            }),
+        );
+    }
     curl_download_file(&sum_url, &sum_dst, proxy).map_err(|e| {
         if ui_is_en() {
             format!("Failed to download {name}.sha256sum: {e}")
@@ -745,7 +794,7 @@ pub fn install_singbox_sync(local_path: Option<String>) -> Result<String, String
 /// (verified against `.sha256sum`) into `%LOCALAPPDATA%\Netd\sidecars\` and syncs to
 /// `C:\ProgramData\Netd\sidecars\` when present.
 #[cfg(windows)]
-pub fn update_geodata_sync() -> Result<String, String> {
+pub fn update_geodata_sync(app: Option<&tauri::AppHandle>) -> Result<String, String> {
     let active_proxy = active_http_proxy();
     let user_sidecars = private_user_work_dir("sidecars");
     fs::create_dir_all(&user_sidecars)
@@ -757,7 +806,8 @@ pub fn update_geodata_sync() -> Result<String, String> {
 
     let download_res = (|| -> Result<(), String> {
         for name in ["geoip.dat", "geosite.dat"] {
-            let verified_dst = verify_downloaded_geodata(name, &stage, active_proxy.as_deref())?;
+            let verified_dst =
+                verify_downloaded_geodata(name, &stage, active_proxy.as_deref(), app)?;
             fs::copy(&verified_dst, user_sidecars.join(name))
                 .map_err(|e| format!("{} {name}: {e}", bi("写入用户目录失败", "Failed to write user data file")))?;
         }
@@ -806,6 +856,12 @@ pub fn update_geodata_sync() -> Result<String, String> {
     }
 
     let _ = fs::remove_dir_all(&stage);
+    if let Some(handle) = app {
+        let _ = handle.emit(
+            "netd://geodata-progress",
+            serde_json::json!({ "file": "", "stage": "done" }),
+        );
+    }
     if pd_sidecars.is_dir() && !pd_synced {
         Ok(if ui_is_en() {
             format!("Verified & updated user GeoIP/GeoSite and {srs_ready}/{} .srs sets (TUN service directory sync not authorized)", srs_tags.len())

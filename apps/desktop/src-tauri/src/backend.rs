@@ -89,7 +89,9 @@ pub(crate) use setup::{
     private_user_work_dir, sha256_file, verify_downloaded_geodata,
 };
 #[cfg(test)]
-pub(crate) use support::{dismiss_crash_notice_in, pending_crash_notice_in};
+pub(crate) use support::{
+    classify_conflicting_processes, dismiss_crash_notice_in, pending_crash_notice_in,
+};
 
 #[cfg(target_os = "linux")]
 mod linux;

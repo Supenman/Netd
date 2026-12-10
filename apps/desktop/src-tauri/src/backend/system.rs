@@ -454,15 +454,81 @@ pub fn open_release_url(url: &str) -> Result<(), String> {
 
 #[cfg(windows)]
 pub fn read_clipboard_sync() -> Result<String, String> {
-    let out = hidden_command("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-Command",
-            "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Clipboard -Raw",
-        ])
-        .output()
-        .map_err(|e| format!("{}: {e}", bi("读取剪贴板失败", "Failed to read clipboard")))?;
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    netd_sysproxy::read_clipboard_text()
+        .map_err(|e| format!("{}: {e}", bi("读取剪贴板失败", "Failed to read clipboard")))
+}
+
+#[cfg(windows)]
+pub fn write_clipboard_sync(text: &str) -> Result<(), String> {
+    netd_sysproxy::write_clipboard_text(text)
+        .map_err(|e| format!("{}: {e}", bi("写入剪贴板失败", "Failed to write clipboard")))
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct ProtocolRegistrationStatus {
+    pub netd_registered: bool,
+    pub clash_registered: bool,
+}
+
+pub fn protocol_registration_status() -> ProtocolRegistrationStatus {
+    #[cfg(windows)]
+    {
+        let Ok(exe) = std::env::current_exe() else {
+            return ProtocolRegistrationStatus::default();
+        };
+        ProtocolRegistrationStatus {
+            netd_registered: netd_sysproxy::is_url_protocol_registered("netd", &exe),
+            clash_registered: netd_sysproxy::is_url_protocol_registered("clash", &exe),
+        }
+    }
+    #[cfg(not(windows))]
+    ProtocolRegistrationStatus::default()
+}
+
+pub fn set_protocol_handler_sync(
+    scheme: &str,
+    enabled: bool,
+) -> Result<ProtocolRegistrationStatus, String> {
+    let normalized = scheme.trim().to_ascii_lowercase();
+    if !matches!(normalized.as_str(), "netd" | "clash") {
+        return Err(bi("不支持的 URL 协议类型", "Unsupported URL protocol scheme").to_owned());
+    }
+    #[cfg(windows)]
+    {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        if enabled {
+            let desc = if normalized == "netd" {
+                "URL:Netd Protocol"
+            } else {
+                "URL:Clash Import Protocol (Netd)"
+            };
+            netd_sysproxy::register_url_protocol(&normalized, &exe, desc).map_err(|e| {
+                if ui_is_en() {
+                    format!("Failed to register {normalized}:// handler: {e}")
+                } else {
+                    format!("注册 {normalized}:// 协议失败：{e}")
+                }
+            })?;
+        } else {
+            netd_sysproxy::unregister_url_protocol(&normalized).map_err(|e| {
+                if ui_is_en() {
+                    format!("Failed to unregister {normalized}:// handler: {e}")
+                } else {
+                    format!("取消 {normalized}:// 协议失败：{e}")
+                }
+            })?;
+        }
+        Ok(protocol_registration_status())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Err(bi(
+            "仅支持 Windows 端注册 URL 协议",
+            "URL protocol registration is Windows-only",
+        )
+        .to_owned())
+    }
 }
 
 pub fn proto_label(kind: &NodeKind) -> &'static str {
@@ -566,22 +632,48 @@ pub fn load_webdav_config() -> WebDavConfig {
         .unwrap_or_default()
 }
 
+fn format_webdav_error(err: &std::io::Error) -> String {
+    let msg = err.to_string();
+    if err.kind() == std::io::ErrorKind::PermissionDenied || msg.contains("enter backup passphrase") {
+        bi(
+            "云端备份已加密，请输入备份加密口令",
+            "Cloud backup is encrypted; enter backup passphrase",
+        )
+        .to_owned()
+    } else if msg.contains("incorrect backup passphrase") {
+        bi(
+            "备份加密口令错误或云端数据已损坏",
+            "Incorrect backup passphrase or corrupted encrypted backup",
+        )
+        .to_owned()
+    } else if msg.contains("requires Windows CNG") {
+        bi(
+            "云端加密备份仅支持 Windows 端",
+            "Encrypted cloud backup requires Windows",
+        )
+        .to_owned()
+    } else {
+        msg
+    }
+}
+
 pub fn webdav_sync_upload(cfg: WebDavConfig) -> Result<String, String> {
     let wd_path = default_webdav_config_path().map_err(|e| e.to_string())?;
     cfg.save(&wd_path).map_err(|e| e.to_string())?;
     let p_path = default_store_path().map_err(|e| e.to_string())?;
     let store = ProfileStore::load(&p_path).map_err(|e| e.to_string())?;
     let json = store.export_json_pretty().map_err(|e| e.to_string())?;
-    webdav_upload_json(&cfg, &json).map_err(|e| e.to_string())
+    webdav_upload_json(&cfg, &json).map_err(|e| format_webdav_error(&e))
 }
 
 pub fn webdav_sync_download(cfg: WebDavConfig) -> Result<ProfileStore, String> {
     let wd_path = default_webdav_config_path().map_err(|e| e.to_string())?;
     cfg.save(&wd_path).map_err(|e| e.to_string())?;
-    let text = webdav_download_json(&cfg).map_err(|e| e.to_string())?;
+    let text = webdav_download_json(&cfg).map_err(|e| format_webdav_error(&e))?;
     let p_path = default_store_path().map_err(|e| e.to_string())?;
     ProfileStore::edit(&p_path, |store| store.import_json_backup(&text))
-        .map(|(store, _)| store).map_err(|e| e.to_string())
+        .map(|(store, _)| store)
+        .map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -613,7 +705,7 @@ pub fn detect_installed_apps() -> Vec<DetectedApp> {
     let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_owned());
     let pf86 = std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".to_owned());
     let candidates: Vec<(&str, Vec<String>)> = vec![
-        ("微信 (WeChat)", vec![
+        (bi("微信 (WeChat)", "WeChat"), vec![
             format!(r"{pf}\Tencent\WeChat\WeChat.exe"),
             format!(r"{pf86}\Tencent\WeChat\WeChat.exe"),
             format!(r"{pf}\Tencent\Weixin\Weixin.exe"),
@@ -635,6 +727,42 @@ pub fn detect_installed_apps() -> Vec<DetectedApp> {
             format!(r"{pf86}\Battle.net\Battle.net Launcher.exe"),
             format!(r"{pf86}\Battle.net\Battle.net.exe"),
         ]),
+        ("VS Code", vec![
+            format!(r"{local}\Programs\Microsoft VS Code\Code.exe"),
+            format!(r"{pf}\Microsoft VS Code\Code.exe"),
+        ]),
+        ("Cursor", vec![
+            format!(r"{local}\Programs\cursor\Cursor.exe"),
+            format!(r"{local}\Programs\Cursor\Cursor.exe"),
+        ]),
+        ("Google Chrome", vec![
+            format!(r"{pf}\Google\Chrome\Application\chrome.exe"),
+            format!(r"{pf86}\Google\Chrome\Application\chrome.exe"),
+            format!(r"{local}\Google\Chrome\Application\chrome.exe"),
+        ]),
+        ("Microsoft Edge", vec![
+            format!(r"{pf86}\Microsoft\Edge\Application\msedge.exe"),
+            format!(r"{pf}\Microsoft\Edge\Application\msedge.exe"),
+        ]),
+        ("Mozilla Firefox", vec![
+            format!(r"{pf}\Mozilla Firefox\firefox.exe"),
+            format!(r"{pf86}\Mozilla Firefox\firefox.exe"),
+        ]),
+        ("Discord", vec![
+            format!(r"{local}\Discord\Update.exe"),
+            format!(r"{local}\Discord\app-1.0.9163\Discord.exe"),
+        ]),
+        ("Telegram", vec![
+            format!(r"{roaming}\Telegram Desktop\Telegram.exe"),
+            format!(r"{pf}\Telegram Desktop\Telegram.exe"),
+        ]),
+        ("Spotify", vec![
+            format!(r"{roaming}\Spotify\Spotify.exe"),
+            format!(r"{local}\Microsoft\WindowsApps\Spotify.exe"),
+        ]),
+        ("Windows Terminal", vec![
+            format!(r"{local}\Microsoft\WindowsApps\wt.exe"),
+        ]),
         ("Docker Desktop", vec![
             format!(r"{pf}\Docker\Docker\Docker Desktop.exe"),
             format!(r"{local}\Docker\Docker Desktop.exe"),
@@ -642,6 +770,13 @@ pub fn detect_installed_apps() -> Vec<DetectedApp> {
         ("Tailscale", vec![
             format!(r"{pf}\Tailscale\tailscaled.exe"),
             format!(r"{pf}\Tailscale\tailscale-ipn.exe"),
+        ]),
+        ("Cloudflare WARP", vec![
+            format!(r"{pf}\Cloudflare\Cloudflare WARP\Cloudflare WARP.exe"),
+        ]),
+        ("Clash Verge", vec![
+            format!(r"{pf}\Clash Verge\clash-verge.exe"),
+            format!(r"{local}\Clash Verge\clash-verge.exe"),
         ]),
         ("OneDrive", vec![
             format!(r"{local}\Microsoft\OneDrive\OneDrive.exe"),

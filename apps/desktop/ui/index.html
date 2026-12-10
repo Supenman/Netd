@@ -677,6 +677,27 @@
               <button class="btn-soft sm" id="btn-sp-off" data-i18n="set.sp_off">还原</button>
               <button class="btn-soft sm" id="btn-uwp" data-i18n="set.uwp">UWP 豁免</button>
             </div>
+            <div class="hairline" data-windows></div>
+            <div class="hw-row wrap-row" data-windows data-keywords="protocol deeplink clash netd url 浏览器 协议 一键导入">
+              <div class="flex-1">
+                <div class="hw-label" data-i18n="set.proto_title">URL 协议接管（浏览器一键导入）</div>
+                <div class="hw-desc" data-i18n="set.proto_desc">注册 netd:// 或 clash:// 协议，支持在网页点击链接直接拉起 Netd 导入</div>
+              </div>
+              <div class="proto-toggles">
+                <label class="proto-toggle">
+                  <span class="mono">netd://</span>
+                  <button class="hw-switch sm" id="sw-proto-netd" role="switch" aria-checked="false" aria-label="netd:// URL protocol">
+                    <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
+                  </button>
+                </label>
+                <label class="proto-toggle">
+                  <span class="mono">clash://</span>
+                  <button class="hw-switch sm" id="sw-proto-clash" role="switch" aria-checked="false" aria-label="clash:// URL protocol">
+                    <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
+                  </button>
+                </label>
+              </div>
+            </div>
           </details>
 
         </div>
@@ -713,8 +734,9 @@
               <input type="text" id="wd-user" data-i18n-ph="set.wd_user_ph" placeholder="用户名" />
               <input type="password" id="wd-pass" data-i18n-ph="set.wd_pass_ph" placeholder="应用专用密码" />
             </div>
+            <input type="password" class="full-input" id="wd-passphrase" data-windows data-i18n-ph="set.wd_passphrase_ph" placeholder="可选：备份加密口令（使用 Windows CNG AES-256-GCM 端到端加密后上传）" />
             <div class="hw-row">
-              <span class="hw-desc" id="wd-note" data-i18n="set.wd_note">凭据使用 DPAPI 加密保存于本地 webdav.json，不随备份外泄</span>
+              <span class="hw-desc" id="wd-note" data-i18n="set.wd_note">凭据使用 DPAPI 加密保存于本地 webdav.json；填写口令后将以 AES-256-GCM 加密上传</span>
               <div class="pill-group">
                 <button class="btn-jade sm" id="btn-wd-up" data-i18n="set.wd_up">上传至云端</button>
                 <button class="btn-soft sm" id="btn-wd-down" data-i18n="set.wd_down">从云端恢复</button>
@@ -822,6 +844,10 @@
               <div class="flex-1">
                 <div class="hw-label" data-i18n="set.maint_geo_title">分流规则库 (GeoIP / GeoSite)</div>
                 <div class="hw-desc" data-i18n="set.maint_geo_desc">更新国内直连与广告拦截规则数据</div>
+                <div class="upd-progress-wrap hidden" id="geo-progress-wrap">
+                  <div class="upd-progress-track"><div class="upd-progress-fill" id="geo-progress-fill"></div></div>
+                  <span class="hw-desc mono" id="geo-progress-text"></span>
+                </div>
               </div>
               <button class="btn-soft sm" id="btn-update-geodata" data-i18n="set.maint_geo_btn">更新规则库</button>
             </div>
@@ -1014,6 +1040,25 @@
         </div>
       </div>
     </div>
+
+    <!-- Deep-Link Import Confirmation Dialog -->
+    <dialog class="cmd-modal" id="deeplink-modal" aria-labelledby="deeplink-title">
+      <div class="edit-modal">
+        <div class="modal-head">
+          <h3 id="deeplink-title" data-i18n="dl.title">外部链接一键导入</h3>
+          <span class="scope-pill mono" id="deeplink-scheme">netd://</span>
+        </div>
+        <div class="modal-body deeplink-box">
+          <p class="hw-desc" data-i18n="dl.desc">检测到外部应用拉起的订阅/节点导入请求，请核对目标地址后再确认拉取。</p>
+          <div class="hw-desc hidden" id="deeplink-name-row"><strong id="deeplink-name" class="user-data"></strong></div>
+          <div class="deeplink-url mono user-data" id="deeplink-url"></div>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn-soft sm" id="btn-deeplink-cancel" data-i18n="dl.cancel">取消</button>
+          <button type="button" class="btn-jade sm" id="btn-deeplink-confirm" data-i18n="dl.confirm">拉取并预览</button>
+        </div>
+      </div>
+    </dialog>
 
     <!-- 3-Step Windows OOBE Onboarding Modal -->
     <div class="cmd-backdrop hidden" id="oobe-modal-backdrop">

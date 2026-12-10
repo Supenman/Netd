@@ -391,7 +391,11 @@
     try {
       const msg = await invoke("update_geodata");
       App.toast(msg);
-    } catch (e) { App.toast(String(e), true); }
+    } catch (e) {
+      App.toast(String(e), true);
+    } finally {
+      App.handleGeodataProgress?.({ stage: "done" });
+    }
   }));
 
   $("btn-crash-export")?.addEventListener("click", () => App.withButtonBusy($("btn-crash-export"), isEn() ? "Exporting…" : "导出中…", async () => {
@@ -464,7 +468,32 @@
   $("btn-git-on").addEventListener("click", async () => { try { const a = $("input-sysproxy").value.trim() || `127.0.0.1:${App.localPorts().http}`; state.gitProxy = await invoke("set_git_proxy", { url: `http://${a}` }); App.toast(isEn() ? "Git global proxy enabled" : "已启用 Git 全局代理"); App.renderSettings(); } catch (e) { App.toast(String(e), true); } });
   $("btn-git-off").addEventListener("click", async () => { try { state.gitProxy = await invoke("set_git_proxy", { url: null }); App.toast(isEn() ? "Git global proxy cleared" : "已清除 Git 全局代理"); App.renderSettings(); } catch (e) { App.toast(String(e), true); } });
 
-  const getWd = () => ({ url: $("wd-url").value.trim(), username: $("wd-user").value.trim(), password: $("wd-pass").value });
+  const bindProtocolSwitch = (id, scheme) => {
+    $(id)?.addEventListener("click", () => {
+      const currentlyOn = $(id)?.getAttribute("aria-checked") === "true";
+      const next = !currentlyOn;
+      App.withButtonBusy($(id), null, async () => {
+        try {
+          state.protocolStatus = await invoke("set_protocol_handler", { scheme, enabled: next });
+          App.renderSettings();
+          App.toast(
+            next
+              ? (isEn() ? `Registered ${scheme}:// URL handler` : `已注册 ${scheme}:// 协议接管`)
+              : (isEn() ? `Unregistered ${scheme}:// URL handler` : `已取消注册 ${scheme}:// 协议`)
+          );
+        } catch (e) { App.toast(String(e), true); }
+      });
+    });
+  };
+  bindProtocolSwitch("sw-proto-netd", "netd");
+  bindProtocolSwitch("sw-proto-clash", "clash");
+
+  const getWd = () => ({
+    url: $("wd-url").value.trim(),
+    username: $("wd-user").value.trim(),
+    password: $("wd-pass").value,
+    passphrase: $("wd-passphrase")?.value || "",
+  });
   $("btn-wd-up").addEventListener("click", () => App.withButtonBusy($("btn-wd-up"), isEn() ? "Uploading…" : "上传中…", async () => {
     App.toast(isEn() ? "Uploading to WebDAV…" : "正在上传到 WebDAV…");
     try { const u = await invoke("webdav_upload", { cfg: getWd() }); App.toast(isEn() ? `Synced: ${u}` : `同步成功：${u}`); } catch (e) { App.toast(String(e), true); }
@@ -935,8 +964,33 @@
     App.renderOobeModal();
   });
 
+  $("btn-deeplink-cancel")?.addEventListener("click", () => App.closeDeepLinkModal?.());
+  $("deeplink-modal")?.addEventListener("cancel", (e) => {
+    e.preventDefault();
+    App.closeDeepLinkModal?.();
+  });
+  $("btn-deeplink-confirm")?.addEventListener("click", async () => {
+    const payload = state.pendingDeepLink;
+    App.closeDeepLinkModal?.();
+    if (!payload?.input) return;
+    if (await App.importWithPreview(payload.input, !!payload.is_url)) {
+      App.switchPage("nodes");
+    }
+  });
+
   window.__TAURI__?.event?.listen?.("netd://update-progress", (e) => {
     App.handleUpdateProgress?.(e?.payload);
+  });
+  window.__TAURI__?.event?.listen?.("netd://geodata-progress", (e) => {
+    App.handleGeodataProgress?.(e?.payload);
+  });
+  window.__TAURI__?.event?.listen?.("netd://deep-link", (e) => {
+    App.openDeepLinkModal?.(e?.payload);
+  });
+  window.__TAURI__?.event?.listen?.("netd://open-rescue", () => {
+    App.switchPage("settings");
+    App.switchSettingsTab("maint");
+    setTimeout(() => $("btn-network-rescue")?.focus(), 40);
   });
 
   window.NetdI18n?.applyI18n(window.NetdI18n?.getLang());

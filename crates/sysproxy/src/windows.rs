@@ -1,6 +1,6 @@
 use std::env;
 use std::io::{self, ErrorKind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::{
@@ -392,4 +392,379 @@ fn check_reg(status: u32) -> io::Result<()> {
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain([0]).collect()
+}
+
+pub fn is_valid_protocol_scheme(scheme: &str) -> bool {
+    matches!(scheme, "netd" | "clash")
+}
+
+pub fn protocol_command_for_exe(exe_path: &Path) -> String {
+    format!("\"{}\" \"%1\"", exe_path.display())
+}
+
+pub fn command_matches_exe(cmd: &str, exe_path: &Path) -> bool {
+    let norm = |s: &str| s.replace('/', "\\").to_ascii_lowercase();
+    let needle = norm(&exe_path.display().to_string());
+    if needle.is_empty() {
+        return false;
+    }
+    let hay = norm(cmd);
+    let Some(idx) = hay.find(&needle) else {
+        return false;
+    };
+    let after = idx + needle.len();
+    hay[after..]
+        .chars()
+        .next()
+        .is_none_or(|c| c == '"' || c.is_ascii_whitespace())
+}
+
+pub fn apply_win11_window_chrome(hwnd: *mut core::ffi::c_void, dark: bool) -> io::Result<()> {
+    if hwnd.is_null() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Graphics::Dwm::{
+            DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+            DwmSetWindowAttribute,
+        };
+        let dark_val: i32 = i32::from(dark);
+        let corner: i32 = DWMWCP_ROUND;
+        // SAFETY: hwnd is a valid non-null HWND cast from Tauri's WebviewWindow.
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+                std::ptr::from_ref(&dark_val).cast(),
+                size_of::<i32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                std::ptr::from_ref(&corner).cast(),
+                size_of::<i32>() as u32,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = dark;
+    Ok(())
+}
+
+#[cfg(windows)]
+struct ClipboardGuard;
+
+#[cfg(windows)]
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        // SAFETY: paired with a successful OpenClipboard call.
+        unsafe {
+            windows_sys::Win32::System::DataExchange::CloseClipboard();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn open_clipboard_with_retry() -> io::Result<ClipboardGuard> {
+    use windows_sys::Win32::System::DataExchange::OpenClipboard;
+    for attempt in 0..5 {
+        // SAFETY: null HWND opens the clipboard for the current thread.
+        if unsafe { OpenClipboard(null_mut()) } != 0 {
+            return Ok(ClipboardGuard);
+        }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+    Err(io::Error::last_os_error())
+}
+
+pub fn read_clipboard_text() -> io::Result<String> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::DataExchange::GetClipboardData;
+        use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+        use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+
+        let _guard = open_clipboard_with_retry()?;
+        // SAFETY: clipboard is open and CF_UNICODETEXT returns an OS-owned memory handle.
+        let handle = unsafe { GetClipboardData(u32::from(CF_UNICODETEXT)) };
+        if handle.is_null() {
+            return Ok(String::new());
+        }
+        // SAFETY: GlobalLock returns a locked pointer to NUL-terminated UTF-16LE text or null.
+        let ptr = unsafe { GlobalLock(handle) }.cast::<u16>();
+        if ptr.is_null() {
+            return Ok(String::new());
+        }
+        const MAX_CLIPBOARD_U16: usize = 4 * 1024 * 1024;
+        let mut len = 0usize;
+        // SAFETY: scans locked UTF-16 buffer until NUL terminator within 4M char safety bound.
+        unsafe {
+            while len < MAX_CLIPBOARD_U16 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let text = String::from_utf16_lossy(slice);
+            let _ = GlobalUnlock(handle);
+            Ok(text)
+        }
+    }
+    #[cfg(not(windows))]
+    Err(io::Error::new(
+        ErrorKind::Unsupported,
+        "Win32 clipboard requires Windows",
+    ))
+}
+
+pub fn write_clipboard_text(text: &str) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::GlobalFree;
+        use windows_sys::Win32::System::DataExchange::{EmptyClipboard, SetClipboardData};
+        use windows_sys::Win32::System::Memory::{
+            GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+        };
+        use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+
+        let _guard = open_clipboard_with_retry()?;
+        // SAFETY: clipboard is open via _guard.
+        if unsafe { EmptyClipboard() } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let utf16 = wide(text);
+        let byte_len = utf16.len() * size_of::<u16>();
+        // SAFETY: GMEM_MOVEABLE global block sized for utf16 including NUL terminator.
+        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_len) };
+        if hmem.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: hmem is newly allocated and holds byte_len bytes.
+        let dst = unsafe { GlobalLock(hmem) }.cast::<u16>();
+        if dst.is_null() {
+            let err = io::Error::last_os_error();
+            // SAFETY: hmem failed to lock and has not been transferred to clipboard.
+            unsafe {
+                GlobalFree(hmem);
+            }
+            return Err(err);
+        }
+        // SAFETY: dst points to byte_len bytes and utf16.len() u16s fit cleanly.
+        unsafe {
+            std::ptr::copy_nonoverlapping(utf16.as_ptr(), dst, utf16.len());
+            let _ = GlobalUnlock(hmem);
+        }
+        // SAFETY: SetClipboardData takes ownership of hmem on non-null return; free on failure.
+        if unsafe { SetClipboardData(u32::from(CF_UNICODETEXT), hmem) }.is_null() {
+            let err = io::Error::last_os_error();
+            // SAFETY: ownership did not transfer to clipboard.
+            unsafe {
+                GlobalFree(hmem);
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "Win32 clipboard requires Windows",
+        ))
+    }
+}
+
+#[cfg(windows)]
+impl RegKey {
+    fn create_subkey(subkey_str: &str, access: u32) -> io::Result<Self> {
+        use windows_sys::Win32::System::Registry::{REG_OPTION_NON_VOLATILE, RegCreateKeyExW};
+        let subkey = wide(subkey_str);
+        let mut handle: HKEY = null_mut();
+        // SAFETY: subkey is NUL-terminated UTF-16 and handle points to writable HKEY.
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                null(),
+                REG_OPTION_NON_VOLATILE,
+                access,
+                null(),
+                &mut handle,
+                null_mut(),
+            )
+        };
+        check_reg(status)?;
+        Ok(Self(handle))
+    }
+}
+
+pub fn is_url_protocol_registered(scheme: &str, exe_path: &Path) -> bool {
+    if !is_valid_protocol_scheme(scheme) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let subkey = format!("Software\\Classes\\{scheme}\\shell\\open\\command");
+        RegKey::open_subkey(&subkey, KEY_QUERY_VALUE)
+            .ok()
+            .and_then(|key| key.read_string("").ok().flatten())
+            .is_some_and(|cmd| command_matches_exe(&cmd, exe_path))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = exe_path;
+        false
+    }
+}
+
+pub fn register_url_protocol(scheme: &str, exe_path: &Path, description: &str) -> io::Result<()> {
+    if !is_valid_protocol_scheme(scheme) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "unsupported URL protocol scheme",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        let base = format!("Software\\Classes\\{scheme}");
+        let root = RegKey::create_subkey(&base, KEY_SET_VALUE)?;
+        root.write_string("", description)?;
+        root.write_string("URL Protocol", "")?;
+
+        let icon_key = RegKey::create_subkey(&format!("{base}\\DefaultIcon"), KEY_SET_VALUE)?;
+        icon_key.write_string("", &format!("\"{}\",0", exe_path.display()))?;
+
+        let cmd_key =
+            RegKey::create_subkey(&format!("{base}\\shell\\open\\command"), KEY_SET_VALUE)?;
+        cmd_key.write_string("", &protocol_command_for_exe(exe_path))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (exe_path, description);
+        Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "URL protocol registration requires Windows",
+        ))
+    }
+}
+
+pub fn unregister_url_protocol(scheme: &str) -> io::Result<()> {
+    if !is_valid_protocol_scheme(scheme) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "unsupported URL protocol scheme",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Registry::RegDeleteTreeW;
+        let subkey = wide(&format!("Software\\Classes\\{scheme}"));
+        // SAFETY: subkey is NUL-terminated UTF-16 under HKEY_CURRENT_USER.
+        let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, subkey.as_ptr()) };
+        if status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(status as i32))
+        }
+    }
+    #[cfg(not(windows))]
+    Err(io::Error::new(
+        ErrorKind::Unsupported,
+        "URL protocol registration requires Windows",
+    ))
+}
+
+pub fn list_running_process_names() -> io::Result<Vec<String>> {
+    #[cfg(windows)]
+    {
+        use std::collections::BTreeSet;
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        };
+
+        struct SnapGuard(HANDLE);
+        impl Drop for SnapGuard {
+            fn drop(&mut self) {
+                // SAFETY: handle returned by CreateToolhelp32Snapshot.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+
+        // SAFETY: enumerating running processes with TH32CS_SNAPPROCESS.
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let _guard = SnapGuard(snap);
+
+        // SAFETY: PROCESSENTRY32W is POD and dwSize is set to exact struct size.
+        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut names = BTreeSet::new();
+        // SAFETY: snap is valid and entry.dwSize is initialized.
+        if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let exe = String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase();
+                if !exe.is_empty() {
+                    names.insert(exe);
+                }
+                entry.szExeFile.fill(0);
+                // SAFETY: snap and entry remain valid across iteration.
+                if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+                    break;
+                }
+            }
+        }
+        Ok(names.into_iter().collect())
+    }
+    #[cfg(not(windows))]
+    Ok(Vec::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_protocol_scheme_allowlist() {
+        assert!(is_valid_protocol_scheme("netd"));
+        assert!(is_valid_protocol_scheme("clash"));
+        assert!(!is_valid_protocol_scheme("http"));
+        assert!(!is_valid_protocol_scheme("javascript"));
+        assert!(!is_valid_protocol_scheme("Netd"));
+        assert!(!is_valid_protocol_scheme(""));
+    }
+
+    #[test]
+    fn builds_and_matches_protocol_commands() {
+        let exe = Path::new(r"C:\Program Files\Netd\netd-desktop.exe");
+        let cmd = protocol_command_for_exe(exe);
+        assert_eq!(cmd, r#""C:\Program Files\Netd\netd-desktop.exe" "%1""#);
+        assert!(command_matches_exe(&cmd, exe));
+        assert!(command_matches_exe(
+            r#""c:/program files/netd/netd-desktop.exe" "%1""#,
+            exe
+        ));
+        assert!(!command_matches_exe(
+            r#""C:\Program Files\Netd\netd.exe" "%1""#,
+            exe
+        ));
+        assert!(!command_matches_exe(
+            r#""C:\Program Files\Netd\netd-desktop.exe.bak" "%1""#,
+            exe
+        ));
+    }
 }

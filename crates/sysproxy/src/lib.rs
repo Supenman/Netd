@@ -10,7 +10,10 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 pub use windows::{
-    WindowsSysProxy, clear_user_proxy_env_vars, default_journal_path, force_disable_wininet_proxy,
+    WindowsSysProxy, apply_win11_window_chrome, clear_user_proxy_env_vars, command_matches_exe,
+    default_journal_path, force_disable_wininet_proxy, is_url_protocol_registered,
+    is_valid_protocol_scheme, list_running_process_names, protocol_command_for_exe,
+    read_clipboard_text, register_url_protocol, unregister_url_protocol, write_clipboard_text,
 };
 
 pub const DEFAULT_BYPASS: &str = "localhost;*.localhost;127.*;[::1];169.254.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;*.local;*.lan;*.internal;*.ts.net;*.home.arpa;<local>";

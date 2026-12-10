@@ -408,3 +408,100 @@ fn real_xray_binary_routes_traffic_and_blocks_blackhole_domains() {
     let _ = echo_handle.join();
     let _ = socks_handle.join();
 }
+
+#[test]
+fn webdav_http_put_and_get_roundtrip_with_basic_auth() {
+    use netd_profiles::{WebDavConfig, webdav_download_json, webdav_upload_json};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stored_body = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let seen_put_auth = Arc::new(std::sync::Mutex::new(String::new()));
+    let stored_srv = stored_body.clone();
+    let auth_srv = seen_put_auth.clone();
+
+    let server = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 2048];
+            let hdr_end = loop {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0, "unexpected EOF reading WebDAV request headers");
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let hdr_text = String::from_utf8_lossy(&raw[..hdr_end]).into_owned();
+            let first_line = hdr_text.lines().next().unwrap_or("");
+            let content_len = hdr_text
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            let mut body = raw[hdr_end..].to_vec();
+            while body.len() < content_len {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0, "unexpected EOF reading WebDAV request body");
+                body.extend_from_slice(&buf[..n]);
+            }
+            body.truncate(content_len);
+
+            if first_line.starts_with("PUT ") {
+                let auth_val = hdr_text
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("authorization")
+                            .then(|| v.trim().to_owned())
+                    })
+                    .unwrap_or_default();
+                *auth_srv.lock().unwrap() = auth_val;
+                *stored_srv.lock().unwrap() = body;
+                let _ = stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            } else if first_line.starts_with("GET ") {
+                let data = stored_srv.lock().unwrap().clone();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    data.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(&data);
+            } else {
+                panic!("unexpected HTTP method line: {first_line}");
+            }
+            let _ = stream.flush();
+        }
+    });
+
+    let cfg = WebDavConfig {
+        url: format!("http://{addr}/dav/netd"),
+        username: "alice".to_owned(),
+        password: "secret-password".to_owned(),
+        passphrase: String::new(),
+    };
+    let sample_json = r#"{"nodes":[{"id":"n1","name":"Node 1"}],"subscriptions":[]}"#;
+    let uploaded_url = webdav_upload_json(&cfg, sample_json).unwrap();
+    assert_eq!(
+        uploaded_url,
+        format!("http://{addr}/dav/netd/netd-profiles-backup.json")
+    );
+    // "alice:secret-password" in base64 is "YWxpY2U6c2VjcmV0LXBhc3N3b3Jk"
+    assert_eq!(
+        seen_put_auth.lock().unwrap().as_str(),
+        "Basic YWxpY2U6c2VjcmV0LXBhc3N3b3Jk"
+    );
+
+    let downloaded = webdav_download_json(&cfg).unwrap();
+    assert_eq!(downloaded, sample_json);
+
+    server.join().unwrap();
+}
