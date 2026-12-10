@@ -195,15 +195,21 @@ pub fn ensure_journal_directory(journal: &Path, service: bool) -> io::Result<()>
         CONSOLE_DIRECTORY
     })?;
 
-    // SAFETY: the path and descriptor are valid for this synchronous call.
-    if unsafe { CreateDirectoryW(path.as_ptr(), &descriptor.attributes()) } == 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
-            return Err(error);
+    let metadata = match fs::symlink_metadata(directory) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            // SAFETY: the path and descriptor are valid for this synchronous call.
+            if unsafe { CreateDirectoryW(path.as_ptr(), &descriptor.attributes()) } == 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
+                    return Err(directory_error("create directory", error));
+                }
+            }
+            fs::symlink_metadata(directory).map_err(|error| directory_error("inspect directory", error))?
         }
-    }
+        Err(error) => return Err(directory_error("inspect directory", error)),
+    };
 
-    let metadata = fs::symlink_metadata(directory)?;
     if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
@@ -225,15 +231,19 @@ pub fn ensure_journal_directory(journal: &Path, service: bool) -> io::Result<()>
         )
     };
     if result != 0 {
-        return Err(io::Error::from_raw_os_error(result as i32));
+        return Err(directory_error("read permissions", io::Error::from_raw_os_error(result as i32)));
     }
     let existing = SecurityDescriptor(LocalAllocation(existing)).owner_and_dacl()?;
-    // Auto-inheritance bookkeeping flags do not change this protected ACL.
-    let existing = existing.replace("D:PAI(", "D:P(");
-    let service_acl = SecurityDescriptor::parse(SERVICE_DIRECTORY)?.owner_and_dacl()?;
-    let console_acl = SecurityDescriptor::parse(CONSOLE_DIRECTORY)?.owner_and_dacl()?;
-    if existing != service_acl && existing != console_acl {
-        if existing.starts_with("O:SY") || existing.starts_with("O:BA") {
+    let (owner, dacl) = existing.split_once("D:").unwrap_or_default();
+    let trusted_owner = matches!(owner, "O:SY" | "O:BA");
+    // icacls may put either full-access ACE first. Auto-inheritance
+    // bookkeeping does not change the protected ACL.
+    let dacl = dacl.strip_prefix("PAI").or_else(|| dacl.strip_prefix('P'));
+    let private = matches!(dacl, Some(
+        "(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" | "(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"
+    ));
+    if !trusted_owner || !private {
+        if trusted_owner {
             // Directory was created by an elevated installer/setup script with inherited
             // ProgramData ACLs; atomically harden it to the protected private DACL.
             let mut present = 0;
@@ -249,7 +259,8 @@ pub fn ensure_journal_directory(journal: &Path, service: bool) -> io::Result<()>
             let dir_handle = OpenOptions::new()
                 .access_mode(WRITE_DAC)
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(directory)?;
+                .open(directory)
+                .map_err(|error| directory_error("open directory for permission update", error))?;
             // SAFETY: dir_handle and dacl remain alive across the call.
             let set_res = unsafe {
                 SetSecurityInfo(
@@ -263,7 +274,7 @@ pub fn ensure_journal_directory(journal: &Path, service: bool) -> io::Result<()>
                 )
             };
             if set_res != 0 {
-                return Err(io::Error::from_raw_os_error(set_res as i32));
+                return Err(directory_error("protect directory permissions", io::Error::from_raw_os_error(set_res as i32)));
             }
         } else {
             return Err(io::Error::new(
@@ -315,6 +326,10 @@ pub fn ensure_journal_directory(journal: &Path, service: bool) -> io::Result<()>
         }
     }
     Ok(())
+}
+
+fn directory_error(operation: &str, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{operation}: {error}"))
 }
 
 pub fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
