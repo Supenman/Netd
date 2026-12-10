@@ -266,6 +266,20 @@ pub fn inject_xray_outbound_interface(cfg_path: &Path, iface_alias: &str) -> io:
         route_obj.insert("default_interface".to_owned(), serde_json::json!(trimmed));
         route_obj.insert("auto_detect_interface".to_owned(), serde_json::json!(false));
         modified = true;
+    } else if doc.get("server").is_some() && doc.get("socks5").is_some() {
+        // Hysteria2 client config: bind direct ACL outbound to physical underlay device.
+        // Check this BEFORE `outbounds` because subsequent rebinds find an existing `outbounds` array!
+        if let Some(root) = doc.as_object_mut() {
+            root.insert(
+                "outbounds".to_owned(),
+                serde_json::json!([{
+                    "name": "direct",
+                    "type": "direct",
+                    "direct": { "bindDevice": trimmed }
+                }]),
+            );
+            modified = true;
+        }
     } else if let Some(outbounds) = doc
         .get_mut("outbounds")
         .and_then(serde_json::Value::as_array_mut)
@@ -294,25 +308,31 @@ pub fn inject_xray_outbound_interface(cfg_path: &Path, iface_alias: &str) -> io:
                 }
             }
         }
-    } else if doc.get("server").is_some() && doc.get("socks5").is_some() {
-        // Hysteria2 client config: bind direct ACL outbound to physical underlay device
-        if let Some(root) = doc.as_object_mut() {
-            root.insert(
-                "outbounds".to_owned(),
-                serde_json::json!([{
-                    "name": "direct",
-                    "type": "direct",
-                    "direct": { "bindDevice": trimmed }
-                }]),
-            );
-            modified = true;
-        }
     }
     if modified {
         let rendered = serde_json::to_string_pretty(&doc).map_err(io::Error::other)?;
         let tmp = cfg_path.with_extension("json.ifbind.tmp");
-        std::fs::write(&tmp, rendered)?;
-        std::fs::rename(&tmp, cfg_path)?;
+        let write_res = (|| -> io::Result<()> {
+            std::fs::write(&tmp, rendered)?;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut backoff = Duration::from_millis(1);
+            loop {
+                match std::fs::rename(&tmp, cfg_path) {
+                    Ok(()) => return Ok(()),
+                    Err(e)
+                        if matches!(e.raw_os_error(), Some(5 | 32)) && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(backoff);
+                        backoff = (backoff * 2).min(Duration::from_millis(100));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        })();
+        if write_res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        write_res?;
     }
     Ok(modified)
 }
@@ -463,6 +483,19 @@ mod tests {
         assert_eq!(sb_parsed["route"]["default_interface"], "Ethernet");
         assert_eq!(sb_parsed["route"]["auto_detect_interface"], false);
         assert!(sb_parsed["outbounds"][0].get("streamSettings").is_none());
+
+        let hy_cfg = dir.path().join("hysteria.local.json");
+        std::fs::write(
+            &hy_cfg,
+            r#"{ "server": "1.2.3.4:443", "socks5": { "listen": "127.0.0.1:10808" } }"#,
+        )
+        .unwrap();
+        assert!(inject_xray_outbound_interface(&hy_cfg, "Wi-Fi").unwrap());
+        assert!(inject_xray_outbound_interface(&hy_cfg, "Ethernet").unwrap());
+        let hy_parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&hy_cfg).unwrap()).unwrap();
+        assert_eq!(hy_parsed["outbounds"][0]["direct"]["bindDevice"], "Ethernet");
+        assert!(hy_parsed["outbounds"][0].get("streamSettings").is_none());
     }
 
     #[test]

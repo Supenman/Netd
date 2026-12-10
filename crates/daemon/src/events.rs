@@ -228,7 +228,8 @@ fn redact_kv_secrets(raw: &str) -> String {
 fn redact_token(tok: &str) -> String {
     if let Some(scheme_pos) = tok.find("://") {
         let rest = &tok[scheme_pos + 3..];
-        if let Some(at_pos) = rest.find('@') {
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        if let Some(at_pos) = rest[..auth_end].rfind('@') {
             return format!("{}://[REDACTED]@{}", &tok[..scheme_pos], &rest[at_pos + 1..]);
         }
     }
@@ -341,5 +342,10 @@ mod tests {
         assert!(!sanitized.contains("s1"));
         assert!(sanitized.contains("bypass=true"));
         assert!(sanitized.contains("?pbk=[REDACTED]&sid=[REDACTED]"));
+
+        let at_pw = sanitize_log_message("connect trojan://p@ssw0rd@edge.example.com:443/ws?a@b");
+        assert!(!at_pw.contains("p@ssw0rd"));
+        assert!(!at_pw.contains("ssw0rd"));
+        assert!(at_pw.contains("trojan://[REDACTED]@edge.example.com:443/ws?a@b"));
     }
 }

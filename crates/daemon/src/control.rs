@@ -151,15 +151,25 @@ impl Control {
             .parent()
             .ok_or_else(|| io::Error::other("Netd config has no parent directory"))?
             .to_path_buf();
+        let mut cfg_dest = protected_dir.join("sidecars").join("xray.local.json");
         if let Some(sidecar) = parsed.sidecar.as_ref() {
             sidecar.validate_for_ipc(&protected_dir)?;
-            if sidecar.manifest.replace('\\', "/") == "sidecars/sing-box.manifest.json"
-                && !protected_dir.join(&sidecar.manifest).is_file()
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "sing-box is not installed for NetdService. Install the extension core before using TUN with this node.",
-                ));
+            let manifest_norm = sidecar.manifest.replace('\\', "/");
+            if !protected_dir.join(&sidecar.manifest).is_file() {
+                let msg = if manifest_norm == "sidecars/sing-box.manifest.json" {
+                    "sing-box is not installed for NetdService. Install the extension core before using TUN with this node.".to_owned()
+                } else {
+                    format!(
+                        "Required sidecar manifest `{manifest_norm}` is not installed for NetdService."
+                    )
+                };
+                return Err(io::Error::new(io::ErrorKind::NotFound, msg));
+            }
+            if sidecar.args.get(2).is_some_and(|a| {
+                a.replace('\\', "/").ends_with("/engine.local.json")
+                    || a.replace('\\', "/") == "sidecars/engine.local.json"
+            }) {
+                cfg_dest = protected_dir.join("sidecars").join("engine.local.json");
             }
         }
         if let Some(xray) = xray_json {
@@ -176,7 +186,7 @@ impl Control {
             check_local_rule_files(&val)?;
         }
 
-        let xray_path = protected_dir.join("sidecars").join("xray.local.json");
+        let xray_path = cfg_dest;
         let previous_toml = read_optional(&self.config)?;
         let previous_xray = if xray_json.is_some() {
             read_optional(&xray_path)?
@@ -564,18 +574,38 @@ fn restore_config(path: &Path, previous: Option<&[u8]>) -> io::Result<()> {
     }
 }
 
+fn get_ci<'a>(obj: &'a serde_json::Map<String, serde_json::Value>, key: &str) -> Option<&'a serde_json::Value> {
+    obj.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v)
+}
+
 fn check_local_rule_files(config: &serde_json::Value) -> io::Result<()> {
     use std::os::windows::fs::MetadataExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
-    let Some(rules) = config.pointer("/route/rule_set").and_then(serde_json::Value::as_array) else {
+    let Some(root) = config.as_object() else {
+        return Ok(());
+    };
+    let Some(rules) = get_ci(root, "route")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|r| get_ci(r, "rule_set"))
+        .and_then(serde_json::Value::as_array)
+    else {
         return Ok(());
     };
     for rule in rules.iter().filter(|rule| {
-        rule["type"].as_str().is_some_and(|kind| kind.eq_ignore_ascii_case("local"))
+        rule.as_object()
+            .and_then(|m| get_ci(m, "type"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("local"))
     }) {
         // The IPC validator has already restricted the path to protected sidecars.
-        let path = rule["path"].as_str().unwrap_or_default();
+        let path = rule
+            .as_object()
+            .and_then(|m| get_ci(m, "path"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
         if !std::fs::symlink_metadata(path).is_ok_and(|metadata| {
             metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
         }) {
@@ -597,15 +627,41 @@ fn validate_sidecar_json_for_ipc(value: &serde_json::Value, protected_dir: &Path
             "sidecar JSON root must be an object",
         ));
     };
-    if obj.contains_key("api") || obj.contains_key("experimental") {
+
+    fn check_case_collisions(val: &serde_json::Value) -> io::Result<()> {
+        match val {
+            serde_json::Value::Object(map) => {
+                let mut seen = std::collections::HashSet::with_capacity(map.len());
+                for (k, v) in map {
+                    if !seen.insert(k.to_ascii_lowercase()) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("duplicate case-colliding sidecar JSON key `{k}` is forbidden via IPC"),
+                        ));
+                    }
+                    check_case_collisions(v)?;
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    check_case_collisions(item)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    check_case_collisions(value)?;
+
+    if get_ci(obj, "api").is_some() || get_ci(obj, "experimental").is_some() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "sidecar API / experimental endpoint is forbidden via IPC",
         ));
     }
-    if let Some(log_obj) = obj.get("log").and_then(serde_json::Value::as_object) {
+    if let Some(log_obj) = get_ci(obj, "log").and_then(serde_json::Value::as_object) {
         for field in ["access", "error", "output"] {
-            if let Some(path) = log_obj.get(field).and_then(serde_json::Value::as_str) {
+            if let Some(path) = get_ci(log_obj, field).and_then(serde_json::Value::as_str) {
                 let trimmed = path.trim();
                 if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none") {
                     return Err(io::Error::new(
@@ -616,9 +672,9 @@ fn validate_sidecar_json_for_ipc(value: &serde_json::Value, protected_dir: &Path
             }
         }
     }
-    if let Some(rule_sets) = obj
-        .get("route")
-        .and_then(|r| r.get("rule_set"))
+    if let Some(rule_sets) = get_ci(obj, "route")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|r| get_ci(r, "rule_set"))
         .and_then(serde_json::Value::as_array)
     {
         let sidecars_dir = protected_dir.join("sidecars");
@@ -632,12 +688,11 @@ fn validate_sidecar_json_for_ipc(value: &serde_json::Value, protected_dir: &Path
             let Some(rs_obj) = rs.as_object() else {
                 continue;
             };
-            if rs_obj
-                .get("type")
+            if get_ci(rs_obj, "type")
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|t| t.eq_ignore_ascii_case("local"))
             {
-                let Some(raw_path) = rs_obj.get("path").and_then(serde_json::Value::as_str) else {
+                let Some(raw_path) = get_ci(rs_obj, "path").and_then(serde_json::Value::as_str) else {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "local rule_set requires an explicit path under protected sidecars directory",
@@ -670,38 +725,48 @@ fn validate_sidecar_json_for_ipc(value: &serde_json::Value, protected_dir: &Path
             }
         }
     }
-    fn scan_forbidden_keys(val: &serde_json::Value) -> io::Result<()> {
+    fn scan_forbidden_keys(val: &serde_json::Value, in_acl_or_masq: bool) -> io::Result<()> {
         match val {
             serde_json::Value::Object(map) => {
                 for (k, v) in map {
+                    let lower = k.to_ascii_lowercase();
                     if matches!(
-                        k.as_str(),
-                        "certificateFile"
-                            | "keyFile"
-                            | "caFile"
-                            | "certFile"
+                        lower.as_str(),
+                        "certificatefile"
+                            | "keyfile"
+                            | "cafile"
+                            | "certfile"
                             | "certificate_path"
                             | "key_path"
                             | "private_key_path"
-                    ) {
+                            | "config_path"
+                            | "state_directory"
+                            | "cache_file"
+                            | "ca"
+                            | "geoip"
+                            | "geosite"
+                    ) || (in_acl_or_masq && matches!(lower.as_str(), "file" | "dir"))
+                    {
                         return Err(io::Error::new(
                             io::ErrorKind::PermissionDenied,
                             format!("sidecar file path field `{k}` is forbidden via IPC"),
                         ));
                     }
-                    scan_forbidden_keys(v)?;
+                    let next_scope =
+                        in_acl_or_masq || matches!(lower.as_str(), "acl" | "masquerade");
+                    scan_forbidden_keys(v, next_scope)?;
                 }
             }
             serde_json::Value::Array(items) => {
                 for item in items {
-                    scan_forbidden_keys(item)?;
+                    scan_forbidden_keys(item, in_acl_or_masq)?;
                 }
             }
             _ => {}
         }
         Ok(())
     }
-    scan_forbidden_keys(value)
+    scan_forbidden_keys(value, false)
 }
 
 #[cfg(test)]
@@ -756,52 +821,36 @@ mod tests {
         }), protected)
         .is_ok());
 
-        assert_eq!(
-            validate_sidecar_json_for_ipc(&json!({
-                "route": {
-                    "rule_set": [
-                        { "type": "local", "tag": "bad", "format": "binary", "path": r"C:\Windows\win.ini" }
-                    ]
-                }
-            }), protected)
-            .unwrap_err()
-            .kind(),
-            io::ErrorKind::PermissionDenied
-        );
-        assert_eq!(
-            validate_sidecar_json_for_ipc(&json!({
-                "route": {
-                    "rule_set": [
-                        { "type": "local", "tag": "trav", "format": "binary", "path": r"C:\ProgramData\Netd\sidecars\..\secret.srs" }
-                    ]
-                }
-            }), protected)
-            .unwrap_err()
-            .kind(),
-            io::ErrorKind::PermissionDenied
-        );
+        for bad in [
+            json!({ "route": { "rule_set": [{ "type": "local", "tag": "bad", "format": "binary", "path": r"C:\Windows\win.ini" }] } }),
+            json!({ "Route": { "Rule_Set": [{ "Type": "local", "tag": "bad-ci", "format": "binary", "Path": r"C:\Windows\win.ini" }] } }),
+            json!({ "route": { "rule_set": [{ "type": "local", "tag": "trav", "format": "binary", "path": r"C:\ProgramData\Netd\sidecars\..\secret.srs" }] } }),
+            json!({ "log": { "access": "C:\\Windows\\win.ini" } }),
+            json!({ "LOG": { "Access": "C:\\Windows\\win.ini" } }),
+            json!({ "api": { "tag": "api" } }),
+            json!({ "API": { "tag": "api" } }),
+            json!({ "Experimental": { "clash_api": {} } }),
+            json!({ "log": {}, "LOG": {} }),
+            json!({ "outbounds": [{ "streamSettings": { "tlsSettings": { "keyFile": "C:\\secret.pem" } } }] }),
+            json!({ "outbounds": [{ "streamSettings": { "tlsSettings": { "KeyFile": "C:\\secret.pem" } } }] }),
+            json!({ "acl": { "file": "C:\\secret.acl" } }),
+            json!({ "tls": { "ech": { "Config_Path": "C:\\ech.pem" } } }),
+        ] {
+            assert_eq!(
+                validate_sidecar_json_for_ipc(&bad, protected)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied,
+                "expected PermissionDenied for {bad}"
+            );
+        }
 
-        assert_eq!(
-            validate_sidecar_json_for_ipc(&json!({
-                "log": { "access": "C:\\Windows\\win.ini" }
-            }), protected)
-            .unwrap_err()
-            .kind(),
-            io::ErrorKind::PermissionDenied
-        );
-        assert_eq!(
-            validate_sidecar_json_for_ipc(&json!({ "api": { "tag": "api" } }), protected)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::PermissionDenied
-        );
-        assert_eq!(
-            validate_sidecar_json_for_ipc(&json!({
-                "outbounds": [{ "streamSettings": { "tlsSettings": { "keyFile": "C:\\secret.pem" } } }]
-            }), protected)
-            .unwrap_err()
-            .kind(),
-            io::ErrorKind::PermissionDenied
-        );
+        // Inline Hysteria2 ACL remains permitted.
+        assert!(validate_sidecar_json_for_ipc(&json!({
+            "server": "1.2.3.4:443",
+            "socks5": { "listen": "127.0.0.1:10808" },
+            "acl": { "inline": ["direct(geoip:cn)"] }
+        }), protected)
+        .is_ok());
     }
 }

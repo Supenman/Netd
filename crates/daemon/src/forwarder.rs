@@ -835,6 +835,10 @@ async fn run_udp_loop(
                 };
                 if remote_addr.port() == DNS_PORT {
                     if let Some(resp) = config.fake_ip.as_ref().and_then(|pool| pool.answer(&payload)) {
+                        if tasks.len() >= max_sessions {
+                            stats.record_dropped();
+                            continue;
+                        }
                         let tx = udp_tx.clone();
                         let st = stats.clone();
                         let qlen = payload.len() as u64;
@@ -924,7 +928,7 @@ async fn handle_udp_nat(
 ) -> io::Result<()> {
     let first_fake_host = match config.fake_host(first_remote.ip()) {
         Some(Some(host)) => Some(host),
-        Some(None) => None,
+        Some(None) => return Ok(()),
         None => None,
     };
     let owner = netd_netctl::lookup_udp_owner(local_addr);

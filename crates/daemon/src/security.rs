@@ -306,9 +306,16 @@ pub fn ensure_journal_directory(journal: &Path, service: bool) -> io::Result<()>
         journal.with_file_name("service-error.log"),
         journal.with_file_name("netd.local.toml"),
         journal.with_file_name("netd.local.toml.tmp"),
+        journal.with_file_name("netd.local.apply.tmp"),
         journal.with_file_name("wintun.dll"),
         sidecars_dir.join("xray.local.json"),
         sidecars_dir.join("xray.local.json.tmp"),
+        sidecars_dir.join("xray.local.apply.tmp"),
+        sidecars_dir.join("xray.local.json.ifbind.tmp"),
+        sidecars_dir.join("engine.local.json"),
+        sidecars_dir.join("engine.local.apply.tmp"),
+        sidecars_dir.join("engine.local.json.ifbind.tmp"),
+        sidecars_dir.join("sidecar.stderr.log"),
     ] {
         match fs::symlink_metadata(path) {
             Ok(metadata)
@@ -323,6 +330,18 @@ pub fn ensure_journal_directory(journal: &Path, service: bool) -> io::Result<()>
             Ok(_) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error),
+        }
+    }
+    if let Ok(entries) = fs::read_dir(&sidecars_dir) {
+        for entry in entries.flatten() {
+            if let Ok(meta) = fs::symlink_metadata(entry.path()) {
+                if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        "invalid file or reparse point in Netd sidecars directory",
+                    ));
+                }
+            }
         }
     }
     Ok(())

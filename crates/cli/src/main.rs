@@ -320,16 +320,21 @@ async fn main() -> ExitCode {
             };
             #[cfg(not(windows))]
             let (sysproxy_ready, tun_ready, detail) = {
-                let local_sidecar = std::env::var_os("XDG_DATA_HOME")
-                    .map(std::path::PathBuf::from)
-                    .or_else(|| {
-                        std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local").join("share"))
-                    })
-                    .map(|d| d.join("netd").join("sidecars").join("sing-box"))
+                use std::os::unix::fs::PermissionsExt;
+                let local_sidecar = netd_profiles::default_data_dir()
+                    .ok()
+                    .map(|d| d.join("sidecars").join("sing-box"))
                     .is_some_and(|p| p.is_file());
-                let sys_bin = std::path::Path::new("/usr/bin/sing-box").is_file()
-                    || std::path::Path::new("/usr/local/bin/sing-box").is_file();
-                let ready = local_sidecar || sys_bin;
+                let path_bin = std::env::var_os("PATH").is_some_and(|paths| {
+                    std::env::split_paths(&paths)
+                        .filter(|dir| dir.is_absolute())
+                        .map(|dir| dir.join("sing-box"))
+                        .any(|p| {
+                            p.metadata()
+                                .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+                        })
+                });
+                let ready = local_sidecar || path_bin;
                 (
                     ready,
                     false,
