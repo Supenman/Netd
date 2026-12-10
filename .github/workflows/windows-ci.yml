@@ -94,6 +94,9 @@ jobs:
           node --check apps/desktop/ui/i18n.js
           node --check apps/desktop/ui/theme-init.js
 
+      - name: Check i18n coverage
+        run: python apps/desktop/tests/check_i18n.py
+
       - name: Test Tauri v2 desktop shell
         run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
 

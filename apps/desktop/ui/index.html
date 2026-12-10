@@ -14,13 +14,13 @@
     <div class="chrome-bar" id="chrome-bar">
       <div class="chrome-drag" id="chrome-drag" data-tauri-drag-region></div>
       <div class="win-ctrls">
-        <button class="win-btn" id="btn-min" title="最小化" aria-label="最小化">
+        <button class="win-btn" id="btn-min" title="最小化" aria-label="最小化" data-i18n-title="win.min" data-i18n-aria="win.min">
           <svg width="11" height="11" viewBox="0 0 12 12"><line x1="2" y1="6" x2="10" y2="6" stroke="currentColor" stroke-width="1.2"/></svg>
         </button>
-        <button class="win-btn" id="btn-max" title="最大化" aria-label="最大化">
+        <button class="win-btn" id="btn-max" title="最大化" aria-label="最大化" data-i18n-title="win.max" data-i18n-aria="win.max">
           <svg width="10" height="10" viewBox="0 0 12 12"><rect x="2" y="2" width="8" height="8" fill="none" stroke="currentColor" stroke-width="1.15"/></svg>
         </button>
-        <button class="win-btn close" id="btn-close" title="隐藏到托盘" aria-label="关闭">
+        <button class="win-btn close" id="btn-close" title="隐藏到托盘" aria-label="关闭" data-i18n-title="win.close_tray" data-i18n-aria="win.close">
           <svg width="11" height="11" viewBox="0 0 12 12"><line x1="2.5" y1="2.5" x2="9.5" y2="9.5" stroke="currentColor" stroke-width="1.25"/><line x1="9.5" y1="2.5" x2="2.5" y2="9.5" stroke="currentColor" stroke-width="1.25"/></svg>
         </button>
       </div>
@@ -39,8 +39,8 @@
         </nav>
       </div>
       <div class="nav-drag-spacer" id="nav-drag" data-tauri-drag-region></div>
-      <button class="upd-badge hidden" id="btn-top-update" title="发现新版本，点击前往应用内更新" data-i18n="nav.update">新版本</button>
-      <button class="search-pill" id="btn-cmd-open" title="全局快捷指令 (Ctrl+K)">
+      <button class="upd-badge hidden" id="btn-top-update" title="发现新版本，点击前往应用内更新" data-i18n-title="nav.update_title" data-i18n="nav.update">新版本</button>
+      <button class="search-pill" id="btn-cmd-open" title="全局快捷指令 (Ctrl+K)" data-i18n-title="nav.search_title">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7.5"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
         <span data-i18n="nav.search">搜索节点 / Ctrl K</span>
       </button>
@@ -51,7 +51,7 @@
       <!-- PAGE 1: 总览 -->
       <section class="page active" id="page-home">
         <div class="card hero-switch-card">
-          <button class="hw-switch hero" id="hero-power-switch" role="switch" aria-checked="false" title="开启或断开代理接管">
+          <button class="hw-switch hero" id="hero-power-switch" role="switch" aria-checked="false" title="开启或断开代理接管" data-i18n-title="home.power_title">
             <span class="hw-track">
               <span class="hw-led"></span>
               <span class="hw-knob"><span class="hw-knob-dish"></span></span>
@@ -59,30 +59,30 @@
           </button>
           <div class="hero-status-meta">
             <div class="hero-title-line">
-              <div class="hero-status-title" id="hero-title" aria-live="polite">未接管 · 待机</div>
-              <button class="hero-node-pill" id="hero-node-pill" title="点击前往节点列表">
+              <div class="hero-status-title" id="hero-title" aria-live="polite" data-i18n="home.status_idle">未接管 · 待机</div>
+              <button class="hero-node-pill" id="hero-node-pill" title="点击前往节点列表" data-i18n-title="home.node_pill_title">
                 <span class="hero-node-dot"></span>
-                <span id="hero-node-label" class="hero-node-name">未选节点</span>
+                <span id="hero-node-label" class="hero-node-name" data-i18n="home.no_node">未选节点</span>
                 <span id="hero-node-meta" class="mono hero-node-meta"></span>
               </button>
             </div>
             <div class="hero-status-row">
-              <span class="hero-status-sub" id="hero-sub">点击左侧开关开启保护</span>
+              <span class="hero-status-sub" id="hero-sub" data-i18n="home.hero_sub_idle">点击左侧开关开启保护</span>
               <span class="hero-timer mono" id="hero-timer">:10808 / :10809</span>
             </div>
             <div class="hero-takeover-row">
               <span class="takeover-lbl" data-i18n="home.takeover">流量接管</span>
               <div class="seg-group raised-active sm-seg" id="home-takeover-seg">
-                <button class="seg-btn active" data-take="sysproxy" data-windows data-i18n="home.take.sysproxy" title="浏览器与日常应用即开即用，免 UAC">系统代理</button>
-                <button class="seg-btn" data-take="port" data-i18n="home.take.port" title="仅启动本地 SOCKS5 :10808 / HTTP :10809 端口，不改动系统代理（适合 SwitchyOmega / 终端）">仅本地端口</button>
-                <button class="seg-btn" data-take="tun" data-windows data-i18n="home.take.tun" title="全局虚拟网卡，接管终端、游戏与 Docker 等全部应用">TUN 网卡</button>
+                <button class="seg-btn active" data-take="sysproxy" data-windows data-i18n="home.take.sysproxy" data-i18n-title="home.take.sysproxy_title" title="浏览器与日常应用即开即用，免 UAC">系统代理</button>
+                <button class="seg-btn" data-take="port" data-i18n="home.take.port" data-i18n-title="home.take.port_title" title="仅启动本地 SOCKS5 :10808 / HTTP :10809 端口，不改动系统代理（适合 SwitchyOmega / 终端）">仅本地端口</button>
+                <button class="seg-btn" data-take="tun" data-windows data-i18n="home.take.tun" data-i18n-title="home.take.tun_title" title="全局虚拟网卡，接管终端、游戏与 Docker 等全部应用">TUN 网卡</button>
               </div>
             </div>
           </div>
           <div class="hero-exit-meter">
             <div class="hero-exit-readout">
               <span class="sub-label" data-i18n="home.exit_check">出口检测</span>
-              <span class="exit-inline mono" id="home-exit-text" title="点击复制出口 IP" aria-live="polite">未验证出口</span>
+              <span class="exit-inline mono" id="home-exit-text" title="点击复制出口 IP" data-i18n-title="home.exit_copy_title" data-i18n="home.exit_unverified_short" aria-live="polite">未验证出口</span>
             </div>
             <p id="home-exit-error" class="connection-help" aria-live="polite"></p>
             <button class="btn-soft sm" id="btn-probe-exit" data-i18n="home.btn_probe">检测出口</button>
@@ -137,9 +137,9 @@
             <div class="card-head-row">
               <span class="card-title-sm"><span data-i18n="home.active_nodes">活动节点</span> <span class="card-count-badge mono" id="home-nodes-count"></span></span>
               <div class="mini-seg" id="home-strategy-seg">
-                <button class="mseg-btn active" data-strat="fixed" data-i18n="home.strat.fixed" title="固定使用当前手动选择的节点">固定</button>
-                <button class="mseg-btn" data-strat="fastest" data-i18n="home.strat.fastest" title="立即测速并切换到最低延迟节点，同时启用故障切换">最快</button>
-                <button class="mseg-btn" data-strat="failover" data-i18n="home.strat.failover" title="当前节点异常时自动切换至最快可用节点">备用</button>
+                <button class="mseg-btn active" data-strat="fixed" data-i18n="home.strat.fixed" data-i18n-title="home.strat.fixed_title" title="固定使用当前手动选择的节点">固定</button>
+                <button class="mseg-btn" data-strat="fastest" data-i18n="home.strat.fastest" data-i18n-title="home.strat.fastest_title" title="立即测速并切换到最低延迟节点，同时启用故障切换">最快</button>
+                <button class="mseg-btn" data-strat="failover" data-i18n="home.strat.failover" data-i18n-title="home.strat.failover_title" title="当前节点异常时自动切换至最快可用节点">备用</button>
               </div>
               <button class="link-btn" id="btn-goto-nodes" data-i18n="home.all_nodes">全部 →</button>
             </div>
@@ -175,7 +175,7 @@
               </div>
             </div>
             <div class="switches-foot">
-              <span id="home-mode-hint">绕过大陆 · 自动内网</span>
+              <span id="home-mode-hint" data-i18n="home.mode_hint_rule">绕过大陆 · 自动内网</span>
               <span class="jade-tag" id="home-mode-tag" data-windows data-i18n="home.no_uac">免 UAC</span>
             </div>
           </div>
@@ -226,8 +226,8 @@
           </div>
           <div class="toolbar-spacer"></div>
           <div class="nodes-toolbar-actions">
-            <button class="btn-soft" id="btn-nodes-ping" title="只更新节点延迟" data-i18n="home.btn_ping">全部测速</button>
-            <button class="btn-soft" id="btn-nodes-fastest" title="测速后切到延迟最低的节点" data-i18n="home.btn_fastest">测速并切换</button>
+            <button class="btn-soft" id="btn-nodes-ping" title="只更新节点延迟" data-i18n-title="nodes.ping_title" data-i18n="home.btn_ping">全部测速</button>
+            <button class="btn-soft" id="btn-nodes-fastest" title="测速后切到延迟最低的节点" data-i18n-title="nodes.fastest_title" data-i18n="home.btn_fastest">测速并切换</button>
           </div>
           <details class="row-actions nodes-manage">
             <summary class="btn-soft" data-i18n="nodes.manage_library">管理</summary>
@@ -258,7 +258,7 @@
             <button class="btn-soft sm" id="btn-refresh-subs" data-i18n="nodes.refresh_all">刷新全部</button>
           </div>
           <div class="sub-strip-bar">
-            <span class="sub-strip-label" id="sub-strip-label">主订阅源</span>
+            <span class="sub-strip-label" id="sub-strip-label" data-i18n="nodes.sub_strip_label">主订阅源</span>
             <div class="sub-progress-track" id="sub-progress-track"><div class="sub-progress-fill" id="sub-progress-fill"></div></div>
           </div>
         </div>
@@ -303,7 +303,7 @@
               <div class="rg-edit-box">
                 <label><span data-i18n="rules.lbl_domains">域名</span><input type="text" id="rg-new-domains" class="mono" placeholder="domain:example.com" /></label>
                 <label><span data-i18n="rules.lbl_ips">IP / CIDR</span><input type="text" id="rg-new-ips" class="mono" placeholder="192.0.2.0/24" /></label>
-                <label><span data-i18n="rules.lbl_apps">应用（TUN）</span><textarea id="rg-new-apps" class="mono" rows="2" placeholder="每行一个文件名或绝对路径"></textarea></label>
+                <label><span data-i18n="rules.lbl_apps">应用（TUN）</span><textarea id="rg-new-apps" class="mono" rows="2" data-i18n-ph="rules.apps_ph" placeholder="每行一个文件名或绝对路径"></textarea></label>
                 <label><span data-i18n="rules.lbl_ports">目标端口</span><input type="text" id="rg-new-ports" class="mono" placeholder="443, 8000-8100" /></label>
               </div>
               <div class="hw-row">
@@ -323,6 +323,7 @@
             </div>
             <div class="import-row">
               <input type="text" id="input-route-test" class="mono" data-i18n-ph="rules.tester_ph" placeholder="输入域名、URL 或 IP，可带端口（如 example.com:8443）" />
+              <input type="text" id="input-route-test-app" class="mono route-test-app-input" data-i18n-ph="rules.tester_app_ph" placeholder="可选：应用名或路径（如 chrome.exe）" />
               <button class="btn-jade sm" id="btn-route-test" data-i18n="rules.btn_test">查看命中</button>
             </div>
             <div class="route-test-res hidden" id="route-test-result"></div>
@@ -341,28 +342,28 @@
             </div>
             <div class="field-row">
               <label for="input-direct-domains" data-i18n="rules.direct_domains">直连域名（不走代理）</label>
-              <input type="text" class="full-input mono" id="input-direct-domains" placeholder="逗号分隔，如 example.cn, domain:steamcontent.com" />
+              <input type="text" class="full-input mono" id="input-direct-domains" data-i18n-ph="rules.direct_domains_ph" placeholder="逗号分隔，如 example.cn, domain:steamcontent.com" />
             </div>
             <div class="field-row">
               <label for="input-proxy-domains" data-i18n="rules.proxy_domains">强制代理域名</label>
-              <input type="text" class="full-input mono" id="input-proxy-domains" placeholder="逗号分隔，如 domain:openai.com, domain:github.com" />
+              <input type="text" class="full-input mono" id="input-proxy-domains" data-i18n-ph="rules.proxy_domains_ph" placeholder="逗号分隔，如 domain:openai.com, domain:github.com" />
             </div>
             <div class="field-row">
               <label for="input-block-domains" data-i18n="rules.block_domains">强制拦截域名</label>
-              <input type="text" class="full-input mono" id="input-block-domains" placeholder="逗号分隔，如 domain:ads.example.com（也可在连接页一键点选）" />
+              <input type="text" class="full-input mono" id="input-block-domains" data-i18n-ph="rules.block_domains_ph" placeholder="逗号分隔，如 domain:ads.example.com（也可在连接页一键点选）" />
             </div>
             <div class="field-3col">
               <div class="field-row">
                 <label for="input-direct-ips" data-i18n="rules.direct_ips">直连 IP / CIDR</label>
-                <input type="text" class="full-input mono" id="input-direct-ips" placeholder="如 10.0.0.0/8, 198.51.100.0/24" />
+                <input type="text" class="full-input mono" id="input-direct-ips" data-i18n-ph="rules.direct_ips_ph" placeholder="如 10.0.0.0/8, 198.51.100.0/24" />
               </div>
               <div class="field-row">
                 <label for="input-proxy-ips" data-i18n="rules.proxy_ips">强制代理 IP / CIDR</label>
-                <input type="text" class="full-input mono" id="input-proxy-ips" placeholder="如 149.154.160.0/20" />
+                <input type="text" class="full-input mono" id="input-proxy-ips" data-i18n-ph="rules.proxy_ips_ph" placeholder="如 149.154.160.0/20" />
               </div>
               <div class="field-row">
                 <label for="input-block-ips" data-i18n="rules.block_ips">强制拦截 IP / CIDR</label>
-                <input type="text" class="full-input mono" id="input-block-ips" placeholder="如 203.0.113.5/32" />
+                <input type="text" class="full-input mono" id="input-block-ips" data-i18n-ph="rules.block_ips_ph" placeholder="如 203.0.113.5/32" />
               </div>
             </div>
             <div class="hw-row wrap-row">
@@ -401,13 +402,28 @@
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7.5"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
             <input type="text" id="act-search" data-i18n-ph="act.search_ph" placeholder="过滤域名、IP 或规则…" />
           </div>
-          <button class="btn-soft" id="btn-pause-act" title="暂停实时刷新以便查看或点击操作">暂停刷新</button>
+          <button class="btn-soft" id="btn-pause-act" data-i18n="act.pause" data-i18n-title="act.pause_title" title="暂停实时刷新以便查看或点击操作">暂停刷新</button>
           <button class="btn-soft" id="btn-only-active"><span data-i18n="act.only_active">仅看活跃</span> <i class="mini-dot" id="dot-only-active"></i></button>
-          <button class="btn-soft" id="btn-sort-traffic" data-i18n="act.sort_traffic">按流量排序</button>
-          <button class="btn-soft" id="btn-kill-all-conns" data-i18n="act.kill_all" title="断开当前所有活跃连接">断开全部</button>
+          <select class="swiss-select sm" id="act-sort" data-i18n-aria="act.sort_aria" aria-label="连接排序">
+            <option value="recent" data-i18n="act.sort.recent">默认顺序</option>
+            <option value="traffic" data-i18n="act.sort.traffic">按流量</option>
+            <option value="host" data-i18n="act.sort.host">按目标</option>
+            <option value="process" data-i18n="act.sort.process">按进程</option>
+          </select>
+          <button class="btn-soft" id="btn-kill-all-conns" data-i18n="act.kill_all" data-i18n-title="act.kill_all_title" title="断开当前所有活跃连接">断开全部</button>
           <button class="btn-soft hidden" id="btn-copy-logs" data-i18n="act.copy_logs">复制日志</button>
         </div>
         <div class="nodes-subbar" id="act-subfilters"></div>
+
+        <div class="card conn-batch-bar hidden" id="conn-batch-bar">
+          <span class="conn-batch-count" id="conn-batch-count"></span>
+          <div class="pill-group">
+            <button class="btn-jade sm" id="btn-batch-proxy" data-i18n="act.batch_proxy">批量代理</button>
+            <button class="btn-soft sm" id="btn-batch-direct" data-i18n="act.batch_direct">批量直连</button>
+            <button class="btn-danger sm" id="btn-batch-block" data-i18n="act.batch_block">批量拦截</button>
+            <button class="btn-soft sm" id="btn-batch-clear" data-i18n="act.batch_clear">取消选择</button>
+          </div>
+        </div>
 
         <div class="upd-banner hidden" data-windows id="act-tun-hint" style="margin-bottom:10px">
           <div class="flex-1">
@@ -418,7 +434,7 @@
         </div>
 
         <div class="stat-strip" id="act-stats">
-          <div class="card stat-card"><span class="stat-k" id="stat-active-label">活跃会话</span><strong class="stat-v mono" id="stat-active">0</strong></div>
+          <div class="card stat-card"><span class="stat-k" id="stat-active-label" data-i18n="act.stat_active">活跃会话</span><strong class="stat-v mono" id="stat-active">0</strong></div>
           <div class="card stat-card" id="stat-ratio-card"><span class="stat-k" data-i18n="act.stat_ratio">活跃 / 已关闭</span><strong class="stat-v mono" id="stat-ratio">0 / 0</strong></div>
           <div class="card stat-card"><span class="stat-k" data-i18n="act.stat_total">本次累计</span><strong class="stat-v mono" id="stat-total">0 B</strong></div>
         </div>
@@ -427,7 +443,7 @@
           <div class="card-head-row" style="margin-bottom:8px">
             <div style="display:flex;align-items:baseline;gap:10px">
               <span class="card-title-sm" data-i18n="act.history_title">近 7 天历史流量</span>
-              <span class="hw-desc mono" id="history-summary-text">今日 0 B · 7 日累计 0 B</span>
+              <span class="hw-desc mono" id="history-summary-text" data-i18n="act.history_summary_init">今日 0 B · 7 日累计 0 B</span>
             </div>
             <button class="link-btn" id="btn-clear-traffic-hist" data-i18n="act.history_clear">清空记录</button>
           </div>
@@ -445,35 +461,41 @@
             <button class="seg-btn" data-stab="devsync" data-i18n="set.tab.devsync">开发与同步</button>
             <button class="seg-btn" data-stab="maint" data-i18n="set.tab.maint">维护与诊断</button>
           </div>
+          <div class="input-icon-wrap settings-filter-wrap">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7.5"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input type="text" id="settings-search" data-i18n-ph="set.search_ph" placeholder="过滤设置项…" />
+            <button type="button" class="settings-search-clear hidden" id="btn-settings-search-clear" data-i18n-aria="set.search_clear" aria-label="清空搜索">×</button>
+          </div>
         </div>
+        <div class="card empty-box hidden" id="settings-search-empty" data-i18n="set.search_empty">未找到匹配的设置项</div>
 
         <!-- Settings Tab 1: 常规 -->
         <div class="stab-panel active" id="stab-general">
           <div class="settings-2col">
             <div class="settings-col">
-              <div class="card settings-card">
+              <div class="card settings-card" data-keywords="general startup autostart autoconnect failover tray 开机 自启 故障 托盘">
                 <h3 class="card-heading" data-i18n="set.basic_title">基础与启动</h3>
-                <div class="hw-row">
+                <div class="hw-row" data-keywords="autostart login boot 开机 自启">
                   <span class="hw-label" data-i18n="set.autostart">开机静默自启</span>
                   <button class="hw-switch sm" id="sw-autostart" role="switch" aria-checked="false">
                     <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
                   </button>
                 </div>
                 <div class="hairline"></div>
-                <div class="hw-row">
+                <div class="hw-row" data-keywords="autoconnect startup connect 启动 自动连接">
                   <span class="hw-label" data-i18n="set.autoconnect">启动时自动连接</span>
                   <button class="hw-switch sm" id="sw-autoconnect" role="switch" aria-checked="false">
                     <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
                   </button>
                 </div>
                 <div class="hairline"></div>
-                <div class="hw-row">
+                <div class="hw-row" data-keywords="failover latency ping probe 自动 测速 故障 切换">
                   <span class="hw-label" data-i18n="set.failover">后台自动测速与故障切换</span>
                   <button class="hw-switch sm" id="sw-failover" role="switch" aria-checked="false">
                     <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
                   </button>
                 </div>
-                <div class="hw-row" id="failover-interval-row" style="padding-top:2px">
+                <div class="hw-row" id="failover-interval-row" style="padding-top:2px" data-keywords="failover interval probe 巡检 间隔">
                   <span class="hw-desc" data-i18n="set.failover_interval">巡检间隔</span>
                   <div class="seg-group raised-active" id="failover-interval-seg">
                     <button class="seg-btn mono" data-fint="60">1m</button>
@@ -482,7 +504,7 @@
                   </div>
                 </div>
                 <div data-windows class="hairline"></div>
-                <div data-windows class="hw-row">
+                <div data-windows class="hw-row" data-keywords="tray close minimize 托盘 关闭 最小化">
                   <span class="hw-label" data-i18n="set.close_tray">关闭窗口时最小化到托盘</span>
                   <button class="hw-switch sm" id="sw-close-tray" role="switch" aria-checked="true">
                     <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
@@ -490,50 +512,56 @@
                 </div>
               </div>
 
-              <div class="card settings-card compact">
-                <div class="hw-row">
+              <div class="card settings-card compact" data-keywords="theme appearance dark light system language shortcuts 主题 外观 语言 快捷键">
+                <div class="hw-row" data-keywords="theme appearance dark light system 主题 深色 浅色 系统">
                   <span class="hw-label" data-i18n="set.appearance">外观主题</span>
                   <div class="seg-group raised-active">
                     <button class="seg-btn active" id="btn-theme-light" data-i18n="set.theme.light">浅色仪表</button>
                     <button class="seg-btn" id="btn-theme-dark" data-i18n="set.theme.dark">深色暗夜</button>
+                    <button class="seg-btn" id="btn-theme-system" data-i18n="set.theme.system">跟随系统</button>
                   </div>
                 </div>
                 <div class="hairline"></div>
-                <div class="hw-row">
+                <div class="hw-row" data-keywords="language english chinese zh en 语言 中文">
                   <span class="hw-label" data-i18n="set.language">界面语言</span>
                   <div class="seg-group raised-active" id="lang-seg">
                     <button class="seg-btn active" id="btn-lang-zh">中文</button>
                     <button class="seg-btn" id="btn-lang-en">English</button>
                   </div>
                 </div>
+                <div class="hairline"></div>
+                <div class="hw-row" data-keywords="shortcuts hotkey keyboard ctrl+k ctrl+f 快捷键 键盘">
+                  <span class="hw-label" data-i18n="set.shortcuts_lbl">键盘快捷键</span>
+                  <button class="btn-soft sm" id="btn-open-shortcuts" data-i18n="set.shortcuts_btn">查看 (?)</button>
+                </div>
               </div>
             </div>
 
             <div class="settings-col">
-              <div class="card settings-card">
+              <div class="card settings-card" data-keywords="tunnel security dns doh dot doq fakeip wfp kill-switch lan 隧道 安全 加密 泄漏">
                 <h3 class="card-heading" data-i18n="set.tunnel_title">隧道与安全</h3>
-                <div data-windows class="hw-row">
+                <div data-windows class="hw-row" data-keywords="dns leak guard wfp 防泄漏">
                   <span class="hw-label" data-i18n="set.dns_guard">防 DNS 泄漏 (WFP)</span>
                   <button class="hw-switch sm" id="sw-set-dns" role="switch" aria-checked="false">
                     <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
                   </button>
                 </div>
                 <div data-windows class="hairline"></div>
-                <div data-windows class="hw-row">
+                <div data-windows class="hw-row" data-keywords="exit lock kill-switch 出口 锁定">
                   <span class="hw-label" data-i18n="set.exit_lock">出口锁定 (Kill-Switch)</span>
                   <button class="hw-switch sm" id="sw-set-lock" role="switch" aria-checked="false">
                     <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
                   </button>
                 </div>
                 <div data-windows class="hairline"></div>
-                <div class="hw-row">
+                <div class="hw-row" data-keywords="lan bypass 局域网 直连">
                   <span class="hw-label" data-i18n="set.lan_bypass">局域网直连</span>
                   <button class="hw-switch sm" id="sw-set-lan" role="switch" aria-checked="true">
                     <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
                   </button>
                 </div>
                 <div data-windows class="hairline"></div>
-                <div data-windows class="hw-row">
+                <div data-windows class="hw-row" data-keywords="fakeip fake ip virtual dns 虚拟 加速">
                   <div>
                     <span class="hw-label"><span data-i18n="set.fake_ip">FakeIP 加速</span> <span class="scope-pill" data-i18n="home.tun_only">仅 TUN</span></span>
                     <div class="hw-desc" data-i18n="set.fake_ip_desc">198.18.0.0/15 虚拟 IP，降低首包延迟并精准按域名分流</div>
@@ -543,7 +571,7 @@
                   </button>
                 </div>
                 <div class="hairline"></div>
-                <div class="hw-row dns-presets">
+                <div class="hw-row dns-presets" data-keywords="dns encrypted doh dot doq 1.1.1.1 上游">
                   <span class="hw-label" data-i18n="set.enc_dns">加密 DNS 解析</span>
                   <div class="seg-group raised-active" id="dns-seg">
                     <button class="seg-btn mono active" data-dns="1.1.1.1">1.1.1.1</button>
@@ -552,7 +580,7 @@
                     <button class="seg-btn mono" data-dns="quic://dns.adguard-dns.com">DoQ</button>
                   </div>
                 </div>
-                <div class="hw-row dns-custom-row">
+                <div class="hw-row dns-custom-row" data-keywords="dns custom 自定义">
                   <input type="text" id="dns-custom-input" class="full-input mono flex-1" data-i18n-ph="set.dns_custom_ph" placeholder="自定义 IP 或 https:// / tls:// / quic:// 上游" />
                   <button class="btn-soft sm" id="btn-dns-custom-apply" data-i18n="set.apply">应用</button>
                 </div>
@@ -560,9 +588,9 @@
               </div>
             </div>
           </div>
-          <details class="card settings-card advanced-settings">
+          <details class="card settings-card advanced-settings" data-keywords="advanced adblock lan sharing sysproxy uwp subscription 高级 去广告 局域网 共享 系统代理 订阅">
             <summary data-i18n="set.advanced">高级网络设置</summary>
-            <div class="hw-row">
+            <div class="hw-row" data-keywords="adblock tracker ads 广告 拦截">
               <div>
                 <div class="hw-label" data-i18n="set.adblock">去广告拦截 (AdBlock)</div>
                 <div class="hw-desc" data-i18n="set.adblock_desc">通过 geosite:category-ads-all 拦截常见广告与追踪域名</div>
@@ -572,23 +600,23 @@
               </button>
             </div>
             <div class="hairline"></div>
-            <div class="hw-row">
+            <div class="hw-row" data-keywords="lan sharing proxy port auth 局域网 共享">
               <div>
                 <div class="hw-label" data-i18n="set.lan_share">局域网共享代理 (LAN Sharing)</div>
-                <div class="hw-desc" id="lan-share-desc">允许同局域网设备连接本机代理端口</div>
+                <div class="hw-desc" id="lan-share-desc" data-i18n="set.lan_share_desc">允许同局域网设备连接本机代理端口</div>
               </div>
               <button class="hw-switch sm" id="sw-allow-lan" role="switch" aria-checked="false">
                 <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
               </button>
             </div>
-            <div class="hw-row wrap-row hidden" id="lan-auth-row">
+            <div class="hw-row wrap-row hidden" id="lan-auth-row" data-keywords="lan password username auth 局域网 密码">
               <input type="text" class="mini-input mono" id="lan-auth-user" data-i18n-ph="set.lan_user_ph" placeholder="局域网用户名" />
               <input type="text" class="mini-input mono" id="lan-auth-pass" data-i18n-ph="set.lan_pass_ph" placeholder="局域网密码" />
               <button class="btn-soft sm" id="btn-lan-auth-gen" type="button" data-i18n="set.lan_gen">生成密码</button>
               <button class="btn-jade sm" id="btn-lan-auth-apply" type="button" data-i18n="set.apply">应用</button>
             </div>
             <div class="hairline"></div>
-            <div class="hw-row">
+            <div class="hw-row" data-keywords="subscription refresh schedule 订阅 自动 刷新">
               <div>
                 <div class="hw-label" data-i18n="set.sub_auto">订阅定时自动刷新</div>
                 <div class="hw-desc" data-i18n="set.sub_auto_desc">托盘常驻期间按周期静默刷新已保存订阅</div>
@@ -601,10 +629,10 @@
               </div>
             </div>
             <div class="hairline" data-windows></div>
-            <div class="hw-row wrap-row" data-windows>
+            <div class="hw-row wrap-row" data-windows data-keywords="sysproxy wininet uwp loopback 系统代理 豁免">
               <div class="flex-1">
                 <div class="hw-label" data-i18n="set.sysproxy_title">WinINet 系统代理与 UWP 兼容</div>
-                <div class="hw-desc" id="sysproxy-desc">未接管当前用户系统代理</div>
+                <div class="hw-desc" id="sysproxy-desc" data-i18n="set.sysproxy_desc">未接管当前用户系统代理</div>
               </div>
               <input type="text" class="mini-input mono" id="input-sysproxy" value="127.0.0.1:10809" readonly title="本地 HTTP 代理监听地址（用于系统代理、终端环境变量与 Git 代理）" data-i18n-title="set.sysproxy_addr_title" />
               <button class="btn-jade sm" id="btn-sp-on" data-i18n="set.sp_on">接管</button>
@@ -617,7 +645,7 @@
 
         <!-- Settings Tab 2: 开发与同步 -->
         <div class="stab-panel" id="stab-devsync">
-          <div class="card settings-card">
+          <div class="card settings-card" data-keywords="terminal powershell cmd bash git proxy 终端 环境变量 全局代理">
             <h3 class="card-heading" data-i18n="set.dev_title">终端与 Git 全局代理</h3>
             <div class="hw-row wrap-row">
               <div class="flex-1">
@@ -633,14 +661,14 @@
             <div class="hw-row wrap-row">
               <div class="flex-1">
                 <div class="hw-label" data-i18n="set.dev_git_title">Git 全局代理</div>
-                <div class="hw-desc" id="git-proxy-desc">未配置 Git 全局代理</div>
+                <div class="hw-desc" id="git-proxy-desc" data-i18n="set.dev_git_desc">未配置 Git 全局代理</div>
               </div>
               <button class="btn-jade sm" id="btn-git-on" data-i18n="set.dev_git_on">启用 Git 代理</button>
               <button class="btn-soft sm" id="btn-git-off" data-i18n="set.dev_git_off">清除</button>
             </div>
           </div>
 
-          <div class="card settings-card">
+          <div class="card settings-card" data-keywords="webdav cloud sync upload restore 云同步 备份 恢复">
             <h3 class="card-heading" data-i18n="set.webdav_title">WebDAV 云同步</h3>
             <input type="text" class="full-input" id="wd-url" data-i18n-ph="set.wd_url_ph" placeholder="WebDAV 目录地址（如 https://dav.jianguoyun.com/dav/Netd）" />
             <div class="import-row">
@@ -655,11 +683,37 @@
               </div>
             </div>
           </div>
+
+          <div class="card settings-card" id="card-mcp" data-keywords="mcp server agent policy audit approval ask deny allow 权限 审批 审计">
+            <div class="card-head-row">
+              <div>
+                <h3 class="card-heading no-mb" data-i18n="set.mcp_title">MCP Server 权限与审计</h3>
+                <div class="hw-desc" data-i18n="set.mcp_desc">控制 AI Agent 通过 `netd-cli mcp` 发起的写操作授权策略（默认严格拒绝）</div>
+              </div>
+              <div class="seg-group raised-active sm-seg" id="mcp-policy-seg">
+                <button class="seg-btn active" data-mcp-pol="deny" data-i18n="set.mcp_pol_deny">拒绝</button>
+                <button class="seg-btn" data-mcp-pol="ask" data-i18n="set.mcp_pol_ask">每次询问</button>
+                <button class="seg-btn" data-mcp-pol="allow" data-i18n="set.mcp_pol_allow">允许</button>
+              </div>
+            </div>
+            <div class="mcp-subblock">
+              <div class="card-head-row">
+                <span class="hw-label" data-i18n="set.mcp_pending_title">待审批写操作请求</span>
+                <button class="btn-soft sm" id="btn-mcp-refresh" data-i18n="set.mcp_refresh">刷新</button>
+              </div>
+              <div id="mcp-pending-list" class="mcp-pending-list"></div>
+            </div>
+            <div class="hairline"></div>
+            <div class="mcp-subblock">
+              <span class="hw-label" data-i18n="set.mcp_audit_title">近期审计日志</span>
+              <div id="mcp-audit-list" class="mcp-audit-list"></div>
+            </div>
+          </div>
         </div>
 
         <!-- Settings Tab 3: 维护与诊断 -->
         <div class="stab-panel" id="stab-maint">
-          <div class="card settings-card">
+          <div class="card settings-card" data-keywords="diagnostics health support bundle recover tun 诊断 体检 恢复 诊断包">
             <div class="card-head-row">
               <h3 class="card-heading no-mb" data-i18n="set.maint_diag">系统状态与网络诊断</h3>
               <div class="pill-group" id="env-badges"></div>
@@ -672,6 +726,17 @@
               <button class="btn-jade sm" id="btn-maint-health" data-i18n="set.maint_health_btn">一键网络体检</button>
               <button class="btn-soft sm" id="btn-support" data-i18n="set.maint_support">导出诊断包</button>
             </div>
+            <div class="support-result-box hidden" id="support-bundle-result">
+              <div class="support-result-head">
+                <span class="tag-proxy" id="support-bundle-badge" data-i18n="set.support_redacted">已脱敏</span>
+                <span class="hw-desc mono" id="support-bundle-meta"></span>
+              </div>
+              <div class="support-result-path mono" id="support-bundle-path"></div>
+              <div class="pill-group">
+                <button class="btn-soft sm" id="btn-support-copy" data-i18n="set.support_copy">复制路径</button>
+                <button class="btn-soft sm" id="btn-support-open" data-i18n="set.support_open">打开所在目录</button>
+              </div>
+            </div>
             <div class="hairline" data-windows></div>
             <div class="hw-row wrap-row" data-windows>
               <div class="flex-1">
@@ -683,7 +748,7 @@
             <div id="health-results" class="health-list"></div>
           </div>
 
-          <div class="card settings-card">
+          <div class="card settings-card" data-keywords="service core sing-box xray geodata geoip geosite 服务 内核 规则库">
             <h3 class="card-heading" data-i18n="set.maint_core">服务与代理内核</h3>
             <div class="hw-row wrap-row" data-windows>
               <div class="flex-1">
@@ -702,7 +767,7 @@
               <button class="btn-soft sm" id="btn-toggle-sb-local" data-i18n="set.maint_sb_local">本地导入</button>
             </div>
             <div class="import-row hidden" id="singbox-local-row">
-              <input type="text" id="input-singbox-path" class="mono" placeholder="输入本机 sing-box.exe 完整路径（如 D:\Tools\sing-box.exe）" />
+              <input type="text" id="input-singbox-path" class="mono" data-i18n-ph="set.maint_sb_path_ph" placeholder="输入本机 sing-box.exe 完整路径（如 D:\Tools\sing-box.exe）" />
               <button class="btn-jade sm" id="btn-import-singbox" data-i18n="set.maint_sb_import">校验并导入</button>
             </div>
             <div class="hairline" data-windows></div>
@@ -715,7 +780,7 @@
             </div>
           </div>
 
-          <div class="card settings-card">
+          <div class="card settings-card" data-keywords="backup restore directory update version 备份 恢复 目录 更新 版本">
             <div class="card-head-row" style="margin-bottom:0">
               <h3 class="card-heading no-mb" data-i18n="set.maint_backup">配置备份与版本更新</h3>
               <span class="version-pill mono" id="maint-version-badge">v1.6.1</span>
@@ -739,8 +804,8 @@
             </div>
             <div class="upd-banner hidden" id="upd-banner">
               <div class="flex-1">
-                <strong id="upd-title">发现新版本</strong>
-                <div class="hw-desc" id="upd-desc">点击右侧按钮自动下载、校验 SHA-256 并覆盖升级</div>
+                <strong id="upd-title" data-i18n="set.upd_found">发现新版本</strong>
+                <div class="hw-desc" id="upd-desc" data-i18n="set.upd_found_desc">点击右侧按钮自动下载、校验 SHA-256 并覆盖升级</div>
               </div>
               <button class="btn-jade sm" id="btn-install-upd" data-i18n="set.btn_install_upd">立即下载并更新</button>
             </div>
@@ -788,7 +853,7 @@
     <div class="cmd-backdrop hidden" id="node-modal-backdrop">
       <div class="cmd-modal edit-modal" id="node-modal" role="dialog" aria-modal="true" aria-labelledby="node-modal-title">
         <div class="modal-head">
-          <h3 id="node-modal-title">编辑节点</h3>
+          <h3 id="node-modal-title" data-i18n="node.edit_title">编辑节点</h3>
           <button class="btn-soft sm" id="btn-node-modal-close" data-i18n="modal.cancel">取消</button>
         </div>
         <div class="modal-body">
@@ -857,6 +922,27 @@
         <div class="modal-foot">
           <span class="hw-desc" id="ed-node-proto-info"></span>
           <button class="btn-jade" id="btn-node-save" data-i18n="modal.save_apply">保存并生效</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Keyboard Shortcuts Modal -->
+    <div class="cmd-backdrop hidden" id="shortcuts-modal-backdrop">
+      <div class="cmd-modal edit-modal" id="shortcuts-modal" role="dialog" aria-modal="true" aria-labelledby="shortcuts-modal-title">
+        <div class="modal-head">
+          <h3 id="shortcuts-modal-title" data-i18n="shortcuts.title">键盘快捷键</h3>
+          <button class="btn-soft sm" id="btn-shortcuts-close" data-i18n="modal.close">关闭</button>
+        </div>
+        <div class="modal-body">
+          <div class="shortcuts-grid">
+            <div class="shortcut-row"><span data-i18n="shortcuts.cmd">打开 / 关闭全局快捷指令</span><kbd>Ctrl + K</kbd></div>
+            <div class="shortcut-row"><span data-i18n="shortcuts.search">聚焦当前页面搜索框</span><kbd>Ctrl + F</kbd></div>
+            <div class="shortcut-row"><span data-i18n="shortcuts.power">开启 / 断开代理接管</span><kbd>Ctrl + Shift + C</kbd></div>
+            <div class="shortcut-row"><span data-i18n="shortcuts.nav">切换主导航页</span><kbd>Ctrl + 1–5</kbd></div>
+            <div class="shortcut-row"><span data-i18n="shortcuts.refresh">立即刷新实时状态</span><kbd>Ctrl + R</kbd></div>
+            <div class="shortcut-row"><span data-i18n="shortcuts.help">显示快捷键列表</span><kbd>? / Ctrl + /</kbd></div>
+            <div class="shortcut-row"><span data-i18n="shortcuts.esc">关闭弹窗、菜单或清空聚焦搜索</span><kbd>Esc</kbd></div>
+          </div>
         </div>
       </div>
     </div>

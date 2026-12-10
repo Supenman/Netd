@@ -13,13 +13,15 @@ use std::time::Duration;
 use tauri::Emitter;
 
 use netd_profiles::{
-    ClashProxyGroup, EngineKind, ExitProbeResult, GroupAction, NodeKind, NodeProfile, PingResult,
-    ProfileStore, RouteGroup, SubscriptionTraffic,
-    RenderOptions, RouteMode, RouteTestResult, RoutingPreferences, SpeedTestResult, WebDavConfig,
-    default_data_dir, default_store_path, default_webdav_config_path, extract_clash_route_groups,
-    fetch_subscription_with_meta_proxy, hidden_command, inspect_clash_routes, parse_subscription_with_report, ping_all_nodes,
-    render_node_configs_with_nodes, tcp_ping_ms, test_route_target, webdav_download_json,
-    validate_route_groups, webdav_upload_json,
+    ClashProxyGroup, EngineKind, ExitProbeResult, GroupAction, McpApprovalTicket, McpAuditEntry,
+    NodeKind, NodeProfile, PingResult, ProfileStore, RenderOptions, RouteGroup, RouteMode,
+    RouteTestResult, RoutingPreferences, SpeedTestResult, SubscriptionTraffic, WebDavConfig,
+    append_mcp_audit_in, decide_approval, default_data_dir, default_store_path,
+    default_webdav_config_path, detect_rule_shadows, extract_clash_route_groups,
+    fetch_subscription_with_meta_proxy, hidden_command, inspect_clash_routes,
+    list_pending_approvals, normalize_mcp_policy, parse_subscription_with_report, ping_all_nodes,
+    read_recent_mcp_audit_in, render_node_configs_with_nodes, tcp_ping_ms,
+    test_route_target_with_app, validate_route_groups, webdav_download_json, webdav_upload_json,
 };
 use netd_protocol::{
     Command, ConnectionEntry, Diagnostics, LogEntry, Phase, Response,
@@ -574,7 +576,8 @@ fn estimated_connection_rule(connection: &ConnectionEntry, store: &ProfileStore)
         }
         destination.clone()
     };
-    Some(test_route_target(&target, &store.routing, &store.nodes, store.active_id.as_deref()).matched_rule)
+    let app = connection.process_name.as_deref().filter(|p| *p != "local-proxy");
+    Some(test_route_target_with_app(&target, app, &store.routing, &store.nodes, store.active_id.as_deref()).matched_rule)
 }
 
 pub async fn fetch_connections() -> Result<Vec<DesktopConnection>, String> {
@@ -870,14 +873,15 @@ pub async fn apply_routing_now(routing: RoutingPreferences) -> Result<ProfileSto
     save_routing_prefs(routing)
 }
 
-pub fn test_route_sync(target: String) -> Result<RouteTestResult, String> {
+pub fn test_route_sync(target: String, app: Option<String>) -> Result<RouteTestResult, String> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
         return Err("请输入域名、URL 或 IP 地址".to_owned());
     }
     let store = load_profiles()?;
-    Ok(test_route_target(
+    Ok(test_route_target_with_app(
         trimmed,
+        app.as_deref(),
         &store.routing,
         &store.nodes,
         store.active_id.as_deref(),
@@ -3311,12 +3315,70 @@ fn read_tail_redacted(path: &Path, max_bytes: usize) -> Option<String> {
     }
 }
 
-pub async fn export_support_bundle() -> Result<String, String> {
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SupportBundleResult {
+    pub path: String,
+    pub size_bytes: u64,
+    pub generated_at_secs: u64,
+    pub included_sections: Vec<String>,
+    pub redacted: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct McpDesktopState {
+    pub policy: String,
+    pub pending_approvals: Vec<McpApprovalTicket>,
+    pub recent_audit: Vec<McpAuditEntry>,
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+pub(crate) fn sanitize_dns_for_support(dns: Option<&str>) -> Option<String> {
+    let raw = dns?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some((scheme, rest)) = raw.split_once("://") {
+        let lower_scheme = scheme.to_ascii_lowercase();
+        if matches!(lower_scheme.as_str(), "https" | "http" | "tls" | "quic" | "h3") {
+            let (authority_raw, tail) = rest.split_once(['/', '?', '#']).map_or((rest, ""), |(a, _)| (a, &rest[a.len()..]));
+            let host_only = authority_raw
+                .rsplit_once('@')
+                .map_or(authority_raw.to_owned(), |(_, host)| format!("[REDACTED]@{host}"));
+            let path_part = tail.split(['?', '#']).next().unwrap_or("");
+            let sanitized_path = if path_part.is_empty() || path_part == "/" {
+                String::new()
+            } else if path_part == "/dns-query" && !tail.contains('?') && !tail.contains('#') {
+                "/dns-query".to_owned()
+            } else {
+                "/[REDACTED]".to_owned()
+            };
+            return Some(redact_support_text(&format!("{lower_scheme}://{host_only}{sanitized_path}")));
+        }
+    }
+    Some(redact_support_text(raw))
+}
+
+pub async fn export_support_bundle() -> Result<SupportBundleResult, String> {
     let env_status = environment_status();
-    let diag = fetch_diagnostics().await.ok();
+    let mut diag = fetch_diagnostics().await.ok();
+    if let Some(d) = diag.as_mut() {
+        d.last_error = d.last_error.as_deref().map(redact_support_text);
+    }
     let conns = fetch_connections().await.unwrap_or_default();
-    let logs = fetch_logs().await.unwrap_or_default();
+    let mut logs = fetch_logs().await.unwrap_or_default();
+    for entry in &mut logs {
+        entry.message = redact_support_text(&entry.message);
+    }
     let store = load_profiles().ok();
+    let shadows_count = store
+        .as_ref()
+        .map(|s| detect_rule_shadows(&s.routing, &s.nodes).len())
+        .unwrap_or(0);
     let routing_summary = store.as_ref().map(|s| {
         let r = &s.routing;
         serde_json::json!({
@@ -3332,7 +3394,9 @@ pub async fn export_support_bundle() -> Result<String, String> {
             "nodes_count": s.nodes.len(),
             "subscriptions_count": s.subscriptions.len(),
             "route_groups_count": r.route_groups.len(),
-            "dns_server": r.dns_server,
+            "rule_shadows_count": shadows_count,
+            "mcp_write_policy": normalize_mcp_policy(&r.mcp_write_policy).unwrap_or("deny"),
+            "dns_server": sanitize_dns_for_support(r.dns_server.as_deref()),
         })
     });
     let dir = default_data_dir().map_err(|e| e.to_string())?;
@@ -3341,6 +3405,7 @@ pub async fn export_support_bundle() -> Result<String, String> {
         &private_user_work_dir("local-core").join("core.stderr.log"),
         8 * 1024,
     );
+    let mcp_audit_tail = read_tail_redacted(&dir.join("mcp-audit.log"), 8 * 1024);
 
     #[cfg(windows)]
     let (service_error_log, journal_exists, journal_phase) = {
@@ -3358,7 +3423,38 @@ pub async fn export_support_bundle() -> Result<String, String> {
     let (service_error_log, journal_exists, journal_phase): (Option<String>, Option<bool>, Option<String>) =
         (None, None, None);
 
+    let mut included_sections = vec!["environment".to_owned()];
+    if routing_summary.is_some() {
+        included_sections.push("routing_summary".to_owned());
+    }
+    if diag.is_some() {
+        included_sections.push("diagnostics".to_owned());
+    }
+    if !conns.is_empty() {
+        included_sections.push("connections".to_owned());
+    }
+    if !logs.is_empty() {
+        included_sections.push("recent_logs".to_owned());
+    }
+    if crash_log_tail.is_some() {
+        included_sections.push("crash_log".to_owned());
+    }
+    if local_core_stderr_tail.is_some() {
+        included_sections.push("local_core_stderr".to_owned());
+    }
+    if mcp_audit_tail.is_some() {
+        included_sections.push("mcp_audit".to_owned());
+    }
+    if service_error_log.is_some() {
+        included_sections.push("service_error_log".to_owned());
+    }
+    if journal_exists.is_some() {
+        included_sections.push("journal_status".to_owned());
+    }
+
+    let generated_at_secs = now_unix_secs();
     let bundle = serde_json::json!({
+        "generated_at_secs": generated_at_secs,
         "app_version": env!("CARGO_PKG_VERSION"),
         "ui_engine": "tauri",
         "platform": std::env::consts::OS,
@@ -3373,6 +3469,7 @@ pub async fn export_support_bundle() -> Result<String, String> {
         "recent_logs": logs,
         "crash_log_tail": crash_log_tail,
         "local_core_stderr_tail": local_core_stderr_tail,
+        "mcp_audit_tail": mcp_audit_tail,
         "service_error_log": service_error_log,
         "journal_exists": journal_exists,
         "journal_phase": journal_phase,
@@ -3380,8 +3477,53 @@ pub async fn export_support_bundle() -> Result<String, String> {
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let out = dir.join("netd-support-bundle.json");
     let text = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
+    let size_bytes = text.len() as u64;
     fs::write(&out, text).map_err(|e| e.to_string())?;
-    Ok(out.to_string_lossy().into_owned())
+    Ok(SupportBundleResult {
+        path: out.to_string_lossy().into_owned(),
+        size_bytes,
+        generated_at_secs,
+        included_sections,
+        redacted: true,
+    })
+}
+
+pub fn get_mcp_state_sync() -> Result<McpDesktopState, String> {
+    let store = load_profiles()?;
+    let policy = normalize_mcp_policy(&store.routing.mcp_write_policy)
+        .unwrap_or("deny")
+        .to_owned();
+    let dir = default_data_dir().map_err(|e| e.to_string())?;
+    let pending_approvals = list_pending_approvals(&dir, now_unix_secs())?;
+    let recent_audit = read_recent_mcp_audit_in(&dir, 20);
+    Ok(McpDesktopState {
+        policy,
+        pending_approvals,
+        recent_audit,
+    })
+}
+
+pub fn set_mcp_policy_sync(policy: String) -> Result<McpDesktopState, String> {
+    let norm = normalize_mcp_policy(&policy)
+        .ok_or_else(|| "MCP policy must be deny, ask, or allow".to_owned())?;
+    let mut store = load_profiles()?;
+    store.routing.mcp_write_policy = norm.to_owned();
+    let _ = save_routing_prefs(store.routing)?;
+    let dir = default_data_dir().map_err(|e| e.to_string())?;
+    append_mcp_audit_in(&dir, "netd_desktop", "UI_POLICY", &format!("mcp_write_policy={norm}"));
+    get_mcp_state_sync()
+}
+
+pub fn decide_mcp_approval_sync(id: String, approve: bool) -> Result<McpDesktopState, String> {
+    let dir = default_data_dir().map_err(|e| e.to_string())?;
+    let ticket = decide_approval(&dir, &id, approve, now_unix_secs())?;
+    append_mcp_audit_in(
+        &dir,
+        &ticket.tool,
+        if approve { "UI_APPROVED" } else { "UI_DENIED" },
+        &format!("{} {}", ticket.id, ticket.summary),
+    );
+    get_mcp_state_sync()
 }
 
 pub fn proto_label(kind: &NodeKind) -> &'static str {
@@ -4256,4 +4398,23 @@ proxies:
         let surviving_exit = store.nodes.iter().find(|n| n.name == "ManualExit").unwrap();
         assert_eq!(surviving_exit.dialer_proxy_id, None);
     }
+
+    #[test]
+    fn sanitize_dns_for_support_strips_userinfo_query_and_custom_paths() {
+        assert_eq!(sanitize_dns_for_support(None), None);
+        assert_eq!(sanitize_dns_for_support(Some(" 1.1.1.1 ")), Some("1.1.1.1".to_owned()));
+        assert_eq!(
+            sanitize_dns_for_support(Some("https://1.1.1.1/dns-query")),
+            Some("https://1.1.1.1/dns-query".to_owned())
+        );
+        assert_eq!(
+            sanitize_dns_for_support(Some("https://bob:pw@dns.nextdns.io/a1b2c3/laptop?token=secret")),
+            Some("https://[REDACTED]@dns.nextdns.io/[REDACTED]".to_owned())
+        );
+        assert_eq!(
+            sanitize_dns_for_support(Some("quic://dns.example.com/profile-secret-123")),
+            Some("quic://dns.example.com/[REDACTED]".to_owned())
+        );
+    }
 }
+

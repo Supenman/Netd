@@ -4,6 +4,7 @@
 import os
 import pathlib
 import re
+import sys
 import threading
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -11,6 +12,10 @@ from playwright.sync_api import sync_playwright
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 UI_DIR = ROOT / "ui"
+TESTS_DIR = pathlib.Path(__file__).resolve().parent
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
+import check_i18n  # noqa: E402
 
 MOCK_INIT_JS = r"""
 (() => {
@@ -34,7 +39,7 @@ MOCK_INIT_JS = r"""
       auto_bypass_lan: true, fake_ip: true, allow_lan: false, block_ads: true,
       takeover_mode: "tun", theme: "light", dns_server: "https://1.1.1.1/dns-query",
       auto_connect: true, auto_failover: true, failover_interval_secs: 300,
-      sub_auto_update_hours: 12, node_strategy: "failover",
+      sub_auto_update_hours: 12, node_strategy: "failover", mcp_write_policy: "deny",
       direct_domains: ["domain:steamcontent.com"], proxy_domains: ["domain:openai.com"],
       block_domains: ["domain:ads.example.com"], direct_ips: ["10.0.0.0/8"],
       proxy_ips: ["149.154.160.0/20"], block_ips: ["198.51.100.1/32"], bypass_apps: [], bypass_cidrs: [],
@@ -44,6 +49,15 @@ MOCK_INIT_JS = r"""
       ],
       node_latencies: { "node-jp-1": 42, "node-hk-1": 28, "node-sg-1": 65, "node-us-1": 148 }
     }
+  };
+  let mcpState = {
+    policy: "deny",
+    pending_approvals: [
+      { id: "apr-demo0001", tool: "netd_set_mode", summary: "set routing mode to `global`", args_hash: "0".repeat(32), created_at_secs: 1765140000, expires_at_secs: 9999999999, status: "pending" }
+    ],
+    recent_audit: [
+      { timestamp_secs: 1765140010, tool: "netd_switch_node", outcome: "DENIED", detail: "policy=deny" }
+    ]
   };
   let tick = 0;
   window.mockTrayEvent = {};
@@ -81,7 +95,8 @@ MOCK_INIT_JS = r"""
         ];
         if (cmd === "get_connections") return [
           { id: 1, active: true, protocol: "tcp", host: "api.openai.com", destination: "104.18.7.192:443", process_name: "chrome.exe", route: "fakeip", rule: "AI 服务", outbound: "grp-ai", tx_bytes: 184200, rx_bytes: 2941200 },
-          { id: 2, active: true, protocol: "udp", host: "rr2---sn-oguesnzz.googlevideo.com", destination: "142.250.196.78:443", process_name: "msedge.exe", route: "fakeip", rule: "流媒体", outbound: "grp-media", tx_bytes: 512000, rx_bytes: 48200000 }
+          { id: 2, active: true, protocol: "udp", host: "rr2---sn-oguesnzz.googlevideo.com", destination: "142.250.196.78:443", process_name: "msedge.exe", route: "fakeip", rule: "流媒体", outbound: "grp-media", tx_bytes: 512000, rx_bytes: 48200000 },
+          { id: 3, active: false, protocol: "tcp", host: "cn.example.cn", destination: "223.5.5.5:443", process_name: "curl.exe", route: "direct", rule: "geosite:cn", outbound: "direct", tx_bytes: 1200, rx_bytes: 8400 }
         ];
         if (cmd === "get_logs") return [
           { timestamp_secs: 1765140000, level: "INFO", message: "NetdService active" },
@@ -98,6 +113,50 @@ MOCK_INIT_JS = r"""
           return store;
         }
         if (cmd === "get_rule_shadows") return [];
+        if (cmd === "test_route") {
+          const tgt = String(args?.target || "example.com").replace(/^https?:\/\//, "").split("/")[0];
+          const hostOnly = tgt.includes(":") ? tgt.split(":")[0] : tgt;
+          return {
+            target: hostOnly,
+            action: "block",
+            matched_by: "自定义黑洞拦截域名",
+            matched_rule: "domain:" + hostOnly,
+            node_name: null,
+            exit_locked: false,
+            port: tgt.includes(":") ? Number(tgt.split(":")[1]) || 8443 : 443,
+            app: args?.app || null,
+            trace: [
+              { stage: "custom_rules", label: "自定义黑洞拦截域名", outcome: "matched", rule: "domain:" + hostOnly, action: "block", note: null },
+              { stage: "route_group", label: "路由组 · AI 服务", outcome: "shadowed", rule: "domain:" + hostOnly, action: "proxy", note: null },
+              { stage: "mode_fallback", label: "智能分流默认（非 CN 走主节点）", outcome: "shadowed", rule: "MATCH -> proxy", action: "proxy", note: null }
+            ]
+          };
+        }
+        if (cmd === "export_support_bundle") return {
+          path: "C:\\Users\\demo\\AppData\\Local\\Netd\\netd-support-bundle.json",
+          size_bytes: 4820,
+          generated_at_secs: 1765140100,
+          included_sections: ["environment", "routing_summary", "diagnostics", "recent_logs"],
+          redacted: true
+        };
+        if (cmd === "get_mcp_state") return mcpState;
+        if (cmd === "set_mcp_policy") {
+          mcpState = { ...mcpState, policy: args.policy };
+          store.routing.mcp_write_policy = args.policy;
+          return mcpState;
+        }
+        if (cmd === "decide_mcp_approval") {
+          mcpState = {
+            ...mcpState,
+            pending_approvals: mcpState.pending_approvals.filter((t) => t.id !== args.id),
+            recent_audit: [
+              { timestamp_secs: 1765140200, tool: "netd_set_mode", outcome: args.approve ? "UI_APPROVED" : "UI_DENIED", detail: args.id },
+              ...mcpState.recent_audit
+            ]
+          };
+          return mcpState;
+        }
+        if (cmd === "open_data_dir") return "C:\\Users\\demo\\AppData\\Local\\Netd";
         if (cmd === "probe_exit") return { reachable: true, exit_ip: "203.0.113.9", country: "JP", latency_ms: 38, error: null };
         if (cmd === "run_speed_test") return { ok: true, mbps: 42.5, bytes: 10485760, duration_ms: 247, error: null };
         if (cmd === "update_subscription" || cmd === "remove_subscription") return store;
@@ -122,7 +181,37 @@ def assert_no_undefined_css_vars():
     assert not missing, f"Undefined CSS variables: {missing}"
 
 
+def assert_no_visible_en_cjk(page, stage_label):
+    leaks = page.evaluate(
+        """() => {
+          const cjk = /[\\u4e00-\\u9fff]/;
+          const exempt = '.node-name, .node-card-name, #home-route-node, #home-route-node-name, #home-route-relay-name, #hero-node-label, #nodes-primary-label, .rg-title, #sub-pills, #sub-strip-label, #home-node-list, #btn-lang-zh, .log-msg, #route-test-result, .user-data';
+          const out = [];
+          const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+          let node;
+          while ((node = walk.nextNode())) {
+            const txt = (node.nodeValue || '').trim();
+            if (!txt || !cjk.test(txt)) continue;
+            const el = node.parentElement;
+            if (!el || !el.offsetParent) continue;
+            if (el.closest(exempt)) continue;
+            out.push(`${el.tagName}#${el.id}.${el.className}: ${txt.slice(0, 60)}`);
+          }
+          document.querySelectorAll('[title],[placeholder],[aria-label]').forEach((el) => {
+            if (!el.offsetParent || el.closest(exempt)) return;
+            for (const attr of ['title', 'placeholder', 'aria-label']) {
+              const v = el.getAttribute(attr);
+              if (v && cjk.test(v)) out.push(`${el.tagName}#${el.id}[${attr}]: ${v.slice(0, 60)}`);
+            }
+          });
+          return out.slice(0, 8);
+        }"""
+    )
+    assert not leaks, f"Visible CJK leaked in EN mode ({stage_label}): {leaks}"
+
+
 def main():
+    check_i18n.run_checks()
     assert_no_undefined_css_vars()
     handler = partial(SimpleHTTPRequestHandler, directory=UI_DIR)
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
@@ -266,7 +355,46 @@ def run_browser(url):
         assert page.locator("#stat-active").inner_text() == "2"
         assert page.locator("#stat-ratio-card").is_visible()
 
-        # 5. Settings: styled DNS input, Dev command preview, Maintenance live service & version badge, Dark mode & EN/ZH i18n
+        # Batch 3 Activity: route filter, sort selector, batch selection bar, and one-click rule trace
+        page.click('[data-ar="direct"]')
+        page.wait_for_timeout(120)
+        assert "cn.example.cn" in page.locator("#page-activity").inner_text(), "Direct route filter should show cn.example.cn"
+        page.click('[data-ar="all"]')
+        page.wait_for_timeout(120)
+
+        assert page.locator("#act-sort").input_value() == "recent"
+        page.select_option("#act-sort", "traffic")
+        page.wait_for_timeout(120)
+        assert page.locator("#act-sort").input_value() == "traffic"
+        page.select_option("#act-sort", "host")
+        page.wait_for_timeout(120)
+        assert page.locator("#act-sort").input_value() == "host"
+        page.select_option("#act-sort", "recent")
+        page.wait_for_timeout(100)
+
+        page.locator(".conn-select-cb").first.check()
+        page.wait_for_timeout(100)
+        assert page.locator("#conn-batch-bar").is_visible(), "Batch action bar should show when connection is selected"
+        page.click("#btn-batch-proxy")
+        page.wait_for_timeout(150)
+        assert not page.locator("#conn-batch-bar").is_visible(), "Batch action bar should hide after batch rule action"
+
+        page.locator("[data-trace-host]").first.click()
+        page.wait_for_timeout(200)
+        assert page.locator("#page-rules").is_visible(), "Trace action should jump to Rules page"
+        assert len(page.locator("#input-route-test").input_value().strip()) > 0
+        assert len(page.locator("#input-route-test-app").input_value().strip()) > 0
+        assert page.locator("#route-test-result .rt-trace .rt-step.matched").count() >= 1
+        assert page.locator("#route-test-result .rt-trace .rt-step.shadowed").count() >= 1
+
+        # Batch 3 Rules: manual URL + process/app route test
+        page.fill("#input-route-test", "https://api.openai.com:8443/v1")
+        page.fill("#input-route-test-app", "chrome.exe")
+        page.click("#btn-route-test")
+        page.wait_for_timeout(180)
+        assert page.locator("#route-test-result .rt-trace .rt-step.matched").count() >= 1
+
+        # 5. Settings: styled DNS input, Dev command preview, MCP approval, Maintenance support bundle & version badge, search, themes & EN/ZH i18n
         page.click('.nav-tab[data-page="settings"]')
         page.wait_for_timeout(200)
         dns_radius = page.locator("#dns-custom-input").evaluate("el => parseFloat(getComputedStyle(el).borderRadius)")
@@ -281,13 +409,48 @@ def run_browser(url):
         page.wait_for_timeout(150)
         assert "127.0.0.1:10809" in page.locator("#dev-cmd-preview").inner_text(), "Dev command preview missing proxy address"
 
+        # Batch 3 MCP policy switcher, pending approval card & audit log
+        page.click('#card-mcp [data-mcp-pol="ask"]')
+        page.wait_for_timeout(150)
+        assert "apr-demo0001" in page.locator("#card-mcp").inner_text(), "Expected pending MCP ticket apr-demo0001"
+        page.click('[data-mcp-approve="apr-demo0001"]')
+        page.wait_for_timeout(150)
+        assert page.locator("[data-mcp-approve]").count() == 0, "Pending MCP approve buttons should clear after approval"
+        assert "UI_APPROVED" in page.locator("#mcp-audit-list").inner_text(), "Expected UI_APPROVED in MCP audit log"
+
         page.click('#settings-tabs [data-stab="maint"]')
         page.wait_for_timeout(200)
         badges_text = page.locator("#env-badges").inner_text()
         assert "服务：运行中" in badges_text and "配置：缺失" not in badges_text, f"Unexpected env badges: {badges_text}"
         assert "v1.6.1" in page.locator("#maint-version-badge").inner_text(), "Maintenance version badge missing v1.6.1"
 
+        # Batch 3 Support bundle export card
+        page.click("#btn-support")
+        page.wait_for_timeout(150)
+        assert page.locator("#support-bundle-result").is_visible(), "Support bundle result card did not appear"
+        assert "netd-support-bundle.json" in page.locator("#support-bundle-result").inner_text()
+        assert page.locator("#btn-support-copy").is_visible()
+        assert page.locator("#btn-support-open").is_visible()
+
         page.click('#settings-tabs [data-stab="general"]')
+        page.wait_for_timeout(120)
+
+        # Batch 3 Settings live cross-tab search & clear
+        page.fill("#settings-search", "WebDAV")
+        page.wait_for_timeout(150)
+        assert page.locator("#wd-url").is_visible(), "Settings search for WebDAV should reveal #wd-url across tabs"
+        assert not page.locator("#sw-autostart").is_visible(), "Settings search for WebDAV should hide general settings"
+        page.click("#btn-settings-search-clear")
+        page.wait_for_timeout(150)
+        assert page.locator("#sw-autostart").is_visible(), "Clearing settings search should restore general settings"
+
+        # Batch 3 Theme switching (light / system / dark)
+        page.click("#btn-theme-light")
+        page.wait_for_timeout(120)
+        assert page.evaluate("document.documentElement.getAttribute('data-theme')") == "light"
+        page.click("#btn-theme-system")
+        page.wait_for_timeout(120)
+        assert page.evaluate("document.documentElement.getAttribute('data-theme')") in ("light", "dark")
         page.click("#btn-theme-dark")
         page.wait_for_timeout(150)
         assert page.evaluate("document.documentElement.getAttribute('data-theme')") == "dark"
@@ -295,13 +458,27 @@ def run_browser(url):
         page.click("#btn-lang-en")
         page.wait_for_timeout(150)
         assert page.locator('.nav-tab[data-page="home"]').inner_text().strip() == "Overview"
+        assert_no_visible_en_cjk(page, "settings-general")
+        page.click('#settings-tabs [data-stab="devsync"]')
+        page.wait_for_timeout(120)
+        assert_no_visible_en_cjk(page, "settings-devsync")
+        page.click('#settings-tabs [data-stab="maint"]')
+        page.wait_for_timeout(120)
+        assert_no_visible_en_cjk(page, "settings-maint")
+
         page.click('.nav-tab[data-page="rules"]')
         page.wait_for_timeout(150)
         assert "Missing Node" in page.locator("#route-groups-list").inner_text(), "EN translation missing on Rules route groups"
+        assert_no_visible_en_cjk(page, "rules")
+
+        page.click('.nav-tab[data-page="activity"]')
+        page.wait_for_timeout(150)
+        assert_no_visible_en_cjk(page, "activity")
 
         # Batch 1 EN checks on Home (.qnode-row a11y + post-click probe/speed text)
         page.click('.nav-tab[data-page="home"]')
         page.wait_for_timeout(150)
+        assert_no_visible_en_cjk(page, "home")
         qrow = page.locator(".qnode-row").first
         if qrow.count() > 0:
             assert qrow.get_attribute("role") == "button"
@@ -317,6 +494,7 @@ def run_browser(url):
         page.locator("#home-route-node").click()
         page.wait_for_timeout(150)
         assert page.locator("#page-nodes").is_visible()
+        assert_no_visible_en_cjk(page, "nodes")
         assert page.locator("#node-modal").get_attribute("role") == "dialog"
         assert page.locator("#node-modal").get_attribute("aria-modal") == "true"
         assert page.locator("#sub-modal").get_attribute("role") == "dialog"
@@ -346,6 +524,7 @@ def run_browser(url):
         page.wait_for_timeout(150)
 
         page.click('.nav-tab[data-page="settings"]')
+        page.click('#settings-tabs [data-stab="general"]')
         page.click("#btn-lang-zh")
         page.wait_for_timeout(150)
         assert page.locator('.nav-tab[data-page="home"]').inner_text().strip() == "总览"
@@ -362,7 +541,20 @@ def run_browser(url):
         lan_desc = page.locator("#lan-share-desc").inner_text()
         assert ":10818" in lan_desc and ":10819" in lan_desc, f"Expected :10818 and :10819 in {lan_desc!r}"
 
-        # 6. Command Palette keyboard navigation (Ctrl+K + ArrowDown)
+        # 6. Keyboard shortcuts (Ctrl+F, Ctrl+K toggle & ArrowDown, ? shortcuts modal & Escape)
+        page.click('.nav-tab[data-page="activity"]')
+        page.wait_for_timeout(120)
+        page.keyboard.press("Control+f")
+        page.wait_for_timeout(80)
+        assert page.evaluate("document.activeElement?.id") == "act-search", "Ctrl+F should focus #act-search on Activity"
+
+        page.click('.nav-tab[data-page="settings"]')
+        page.wait_for_timeout(120)
+        page.keyboard.press("Control+f")
+        page.wait_for_timeout(80)
+        assert page.evaluate("document.activeElement?.id") == "settings-search", "Ctrl+F should focus #settings-search on Settings"
+        page.evaluate("document.activeElement?.blur?.()")
+
         page.keyboard.press("Control+k")
         page.wait_for_timeout(150)
         assert not page.locator("#cmd-backdrop").evaluate("el => el.classList.contains('hidden')"), "Command palette did not open"
@@ -372,7 +564,18 @@ def run_browser(url):
         page.wait_for_timeout(80)
         second_sel = page.locator("#cmd-list .cmd-item.selected").inner_text()
         assert first_sel != second_sel, "ArrowDown did not advance Command Palette selection"
+        page.keyboard.press("Control+k")
+        page.wait_for_timeout(120)
+        assert page.locator("#cmd-backdrop").evaluate("el => el.classList.contains('hidden')"), "Ctrl+K did not toggle Command palette closed"
+
+        page.click('.nav-tab[data-page="home"]')
+        page.wait_for_timeout(120)
+        page.keyboard.press("Shift+Slash")
+        page.wait_for_timeout(150)
+        assert page.locator("#shortcuts-modal").is_visible(), "? shortcut should open #shortcuts-modal"
         page.keyboard.press("Escape")
+        page.wait_for_timeout(120)
+        assert not page.locator("#shortcuts-modal").is_visible(), "Escape should close #shortcuts-modal"
 
         chained = browser.new_page(viewport={"width": 550, "height": 720})
         chained.add_init_script(MOCK_INIT_JS.replace(

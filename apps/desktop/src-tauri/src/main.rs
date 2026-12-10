@@ -312,8 +312,8 @@ async fn save_routing(routing: RoutingPreferences) -> Result<ProfileStore, Strin
 }
 
 #[tauri::command]
-async fn test_route(target: String) -> Result<RouteTestResult, String> {
-    tokio::task::spawn_blocking(move || backend::test_route_sync(target))
+async fn test_route(target: String, app: Option<String>) -> Result<RouteTestResult, String> {
+    tokio::task::spawn_blocking(move || backend::test_route_sync(target, app))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -592,13 +592,34 @@ async fn read_clipboard() -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn export_support_bundle() -> Result<String, String> {
+async fn export_support_bundle() -> Result<backend::SupportBundleResult, String> {
     backend::export_support_bundle().await
 }
 
 #[tauri::command]
 async fn recover_network() -> Result<Phase, String> {
     backend::netd_recover().await
+}
+
+#[tauri::command]
+async fn get_mcp_state() -> Result<backend::McpDesktopState, String> {
+    tokio::task::spawn_blocking(backend::get_mcp_state_sync)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn set_mcp_policy(policy: String) -> Result<backend::McpDesktopState, String> {
+    tokio::task::spawn_blocking(move || backend::set_mcp_policy_sync(policy))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn decide_mcp_approval(id: String, approve: bool) -> Result<backend::McpDesktopState, String> {
+    tokio::task::spawn_blocking(move || backend::decide_mcp_approval_sync(id, approve))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -892,6 +913,9 @@ fn main() {
             read_clipboard,
             export_support_bundle,
             recover_network,
+            get_mcp_state,
+            set_mcp_policy,
+            decide_mcp_approval,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Netd desktop");

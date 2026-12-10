@@ -1,4 +1,5 @@
 pub mod clash_yaml;
+pub mod mcp;
 pub mod parser;
 mod probe;
 pub mod routing;
@@ -21,6 +22,12 @@ pub use clash_yaml::{
     ClashRuleProvider, expand_clash_rule_providers, expand_clash_rule_providers_with,
     expand_clash_rule_providers_for_refresh, extract_rule_providers,
 };
+pub use mcp::{
+    MCP_APPROVAL_TTL_SECS, McpApprovalDecision, McpApprovalStatus, McpApprovalTicket,
+    McpAuditEntry, append_mcp_audit_in, canonical_args_hash, decide_approval,
+    list_pending_approvals, normalize_mcp_policy, read_recent_mcp_audit_in,
+    request_or_consume_approval, sanitize_audit_field,
+};
 pub use probe::*;
 pub use parser::{
     ClashImportedRules, ClashProxyGroup, ClashRouteImport, NodeKind, NodeProfile, extract_clash_proxy_groups,
@@ -28,9 +35,10 @@ pub use parser::{
     parse_subscription_with_report,
 };
 pub use routing::{
-    DEV_NET_CIDRS, DEV_NET_DOMAINS, GroupAction, RouteGroup, RouteTestResult, RuleShadowWarning,
-    default_route_groups, detect_rule_shadows, group_probe_url, pick_fastest_xray_node, validate_route_groups,
-    test_route_target,
+    DEV_NET_CIDRS, DEV_NET_DOMAINS, GroupAction, RouteGroup, RouteTestResult, RouteTestStep,
+    RuleShadowWarning, apply_custom_rule, default_route_groups, detect_rule_shadows,
+    group_probe_url, pick_fastest_xray_node, test_route_target, test_route_target_with_app,
+    validate_route_groups,
 };
 pub use webdav::{
     WebDavConfig, default_webdav_config_path, webdav_download_json, webdav_upload_json,
@@ -970,7 +978,7 @@ impl ProfileStore {
 
 }
 
-fn robust_rename_file(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn robust_rename_file(from: &Path, to: &Path) -> io::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut backoff = Duration::from_millis(1);
     loop {

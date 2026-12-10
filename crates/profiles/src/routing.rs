@@ -251,6 +251,17 @@ pub fn default_route_groups() -> Vec<RouteGroup> {
     ]
 }
 
+/// Individual evaluation stage recorded while tracing how a target is routed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RouteTestStep {
+    pub stage: String,          // "app_bypass" | "custom_rules" | "route_group" | "adblock" | "private_lan" | "mode_fallback"
+    pub label: String,          // human-readable stage/group name
+    pub outcome: String,        // "matched" | "shadowed" | "skipped" | "unmatched"
+    pub rule: Option<String>,
+    pub action: Option<String>, // "proxy" | "direct" | "block"
+    pub note: Option<String>,
+}
+
 /// Structured result returned by the Route Hit Tester (`test_route_target`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RouteTestResult {
@@ -260,6 +271,12 @@ pub struct RouteTestResult {
     pub matched_rule: String, // e.g. "domain:openai.com"
     pub node_name: Option<String>,
     pub exit_locked: bool,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub app: Option<String>,
+    #[serde(default)]
+    pub trace: Vec<RouteTestStep>,
 }
 
 /// Normalizes a user-entered URL, host:port, or IP into a bare lowercase target.
@@ -297,6 +314,20 @@ fn normalize_target(input: &str) -> String {
         }
     }
     s.trim_end_matches('.').to_ascii_lowercase()
+}
+
+pub(crate) fn app_matches_selector(selector: &str, app_input: &str) -> bool {
+    let sel = selector.trim().replace('/', "\\");
+    let inp = app_input.trim().replace('/', "\\");
+    if sel.is_empty() || inp.is_empty() {
+        return false;
+    }
+    if sel.contains('\\') || sel.contains(':') {
+        sel.eq_ignore_ascii_case(&inp)
+    } else {
+        let inp_base = inp.rsplit('\\').next().unwrap_or(&inp);
+        sel.eq_ignore_ascii_case(inp_base)
+    }
 }
 
 fn domain_matches(rule: &str, host: &str) -> bool {
@@ -352,6 +383,117 @@ fn ip_matches_cidr(rule: &str, ip: IpAddr) -> bool {
     }
 }
 
+fn parse_ip_or_cidr(input: &str) -> Option<(String, Option<String>)> {
+    let unbracketed = input
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(input);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        let prefix = if ip.is_ipv4() { 32 } else { 128 };
+        return Some((format!("{ip}/{prefix}"), Some(ip.to_string())));
+    }
+    let (net_str, prefix_str) = unbracketed.split_once('/')?;
+    let net = net_str.parse::<IpAddr>().ok()?;
+    let prefix = prefix_str.parse::<u8>().ok()?;
+    let valid_prefix = (net.is_ipv4() && prefix <= 32) || (net.is_ipv6() && prefix <= 128);
+    valid_prefix.then(|| (format!("{net}/{prefix}"), None))
+}
+
+/// Inserts or moves a host/domain/IP/CIDR rule into the requested custom rule tier
+/// (`"proxy"`, `"direct"`, or `"block"`), deduplicating across tiers.
+pub fn apply_custom_rule(
+    routing: &mut RoutingPreferences,
+    target: &str,
+    action: &str,
+) -> std::io::Result<String> {
+    let action_norm = action.trim().to_ascii_lowercase();
+    if !matches!(action_norm.as_str(), "proxy" | "direct" | "block") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "action must be one of: proxy, direct, block",
+        ));
+    }
+    let trimmed = target.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "rule target cannot be empty or contain whitespace/control characters",
+        ));
+    }
+
+    if let Some((canonical_cidr, bare_ip)) = parse_ip_or_cidr(trimmed) {
+        for list in [
+            &mut routing.direct_ips,
+            &mut routing.proxy_ips,
+            &mut routing.block_ips,
+        ] {
+            list.retain(|item| {
+                let t = item.trim();
+                !t.eq_ignore_ascii_case(&canonical_cidr)
+                    && bare_ip.as_deref().is_none_or(|bare| !t.eq_ignore_ascii_case(bare))
+            });
+        }
+        match action_norm.as_str() {
+            "direct" => routing.direct_ips.push(canonical_cidr.clone()),
+            "block" => routing.block_ips.push(canonical_cidr.clone()),
+            _ => routing.proxy_ips.push(canonical_cidr.clone()),
+        }
+        return Ok(canonical_cidr);
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let canonical_domain = ["domain:", "full:", "keyword:", "geosite:", "regexp:"]
+        .iter()
+        .find_map(|prefix| {
+            lower.starts_with(prefix).then(|| {
+                let rest = trimmed[prefix.len()..].trim();
+                if rest.is_empty() {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("domain rule missing value after `{prefix}`"),
+                    ))
+                } else if *prefix == "regexp:" {
+                    Ok(format!("regexp:{rest}"))
+                } else {
+                    Ok(format!("{prefix}{}", rest.to_ascii_lowercase()))
+                }
+            })
+        })
+        .transpose()?
+        .unwrap_or_else(|| {
+            let norm = normalize_target(trimmed);
+            if norm.is_empty() || norm.contains(':') || norm.contains('/') || norm.contains('\\') {
+                String::new()
+            } else {
+                format!("domain:{norm}")
+            }
+        });
+    if canonical_domain.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid domain or IP rule target: {trimmed}"),
+        ));
+    }
+    let bare_domain = canonical_domain.strip_prefix("domain:").unwrap_or("");
+    for list in [
+        &mut routing.direct_domains,
+        &mut routing.proxy_domains,
+        &mut routing.block_domains,
+    ] {
+        list.retain(|item| {
+            let t = item.trim();
+            !t.eq_ignore_ascii_case(&canonical_domain)
+                && (bare_domain.is_empty() || !t.eq_ignore_ascii_case(bare_domain))
+        });
+    }
+    match action_norm.as_str() {
+        "direct" => routing.direct_domains.push(canonical_domain.clone()),
+        "block" => routing.block_domains.push(canonical_domain.clone()),
+        _ => routing.proxy_domains.push(canonical_domain.clone()),
+    }
+    Ok(canonical_domain)
+}
+
 fn is_private_or_dev_target(target: &str, parsed_ip: Option<IpAddr>) -> Option<&'static str> {
     if let Some(ip) = parsed_ip {
         let is_priv = match ip {
@@ -390,6 +532,23 @@ pub fn pick_fastest_xray_node<'a>(
         .min_by_key(|n| latencies.get(&n.id).copied().unwrap_or(u64::MAX))
 }
 
+struct GroupEval {
+    action: String,
+    matched_by: String,
+    matched_rule: String,
+    node_name: Option<String>,
+    exit_locked: bool,
+    note: Option<String>,
+}
+
+struct RouteWinner {
+    action: String,
+    matched_by: String,
+    matched_rule: String,
+    node_name: Option<String>,
+    exit_locked: bool,
+}
+
 /// Evaluates which rule, route group, and outbound node handles `target`.
 pub fn test_route_target(
     target_input: &str,
@@ -397,42 +556,57 @@ pub fn test_route_target(
     nodes: &[NodeProfile],
     active_id: Option<&str>,
 ) -> RouteTestResult {
+    test_route_target_with_app(target_input, None, routing, nodes, active_id)
+}
+
+/// Evaluates which rule, route group, and outbound node handles `target` (with optional
+/// initiating process name or path) and returns the ordered evaluation trace.
+pub fn test_route_target_with_app(
+    target_input: &str,
+    app_input: Option<&str>,
+    routing: &RoutingPreferences,
+    nodes: &[NodeProfile],
+    active_id: Option<&str>,
+) -> RouteTestResult {
     let target = normalize_target(target_input);
     let port = destination_port(target_input);
+    let app = app_input
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let parsed_ip = target.parse::<IpAddr>().ok();
     let default_node_name = active_id
         .and_then(|id| nodes.iter().find(|n| n.id == id))
         .map(|n| n.name.clone());
     let is_direct_mode = routing.routing_mode == "direct";
 
-    // Helper for evaluating a single group match.
-    let match_group = |g: &RouteGroup, matched_rule: String| -> RouteTestResult {
+    let eval_group = |g: &RouteGroup, matched_rule: String| -> GroupEval {
         match &g.action {
-            GroupAction::Direct => RouteTestResult {
-                target: target.clone(),
+            GroupAction::Direct => GroupEval {
                 action: "direct".to_owned(),
                 matched_by: format!("路由组 · {}", g.name),
                 matched_rule,
                 node_name: None,
                 exit_locked: g.exit_lock,
+                note: None,
             },
-            GroupAction::Block => RouteTestResult {
-                target: target.clone(),
+            GroupAction::Block => GroupEval {
                 action: "block".to_owned(),
                 matched_by: format!("路由组 · {}", g.name),
                 matched_rule,
                 node_name: None,
                 exit_locked: g.exit_lock,
+                note: None,
             },
             GroupAction::DefaultProxy => {
                 let fail_closed = g.exit_lock && default_node_name.is_none();
-                RouteTestResult {
-                    target: target.clone(),
+                GroupEval {
                     action: if fail_closed { "block" } else { "proxy" }.to_owned(),
                     matched_by: format!("路由组 · {}", g.name),
                     matched_rule,
                     node_name: default_node_name.clone(),
                     exit_locked: g.exit_lock,
+                    note: fail_closed.then(|| "no active node; exit_lock fails closed to block".to_owned()),
                 }
             }
             GroupAction::AutoFastest => {
@@ -440,43 +614,42 @@ pub fn test_route_target(
                     .map(|n| n.name.clone())
                     .or_else(|| default_node_name.clone());
                 let fail_closed = g.exit_lock && fastest.is_none();
-                RouteTestResult {
-                    target: target.clone(),
+                GroupEval {
                     action: if fail_closed { "block" } else { "proxy" }.to_owned(),
                     matched_by: format!("路由组 · {}（自动最快）", g.name),
                     matched_rule,
                     node_name: fastest,
                     exit_locked: g.exit_lock,
+                    note: fail_closed.then(|| "no compatible node; exit_lock fails closed to block".to_owned()),
                 }
             }
             GroupAction::Node(nid) => {
-                let found = nodes.iter().find(|n| n.id == *nid);
-                if let Some(n) = found {
-                    RouteTestResult {
-                        target: target.clone(),
+                if let Some(n) = nodes.iter().find(|n| n.id == *nid) {
+                    GroupEval {
                         action: "proxy".to_owned(),
                         matched_by: format!("路由组 · {}", g.name),
                         matched_rule,
                         node_name: Some(n.name.clone()),
                         exit_locked: g.exit_lock,
+                        note: None,
                     }
                 } else if g.exit_lock {
-                    RouteTestResult {
-                        target: target.clone(),
+                    GroupEval {
                         action: "block".to_owned(),
                         matched_by: format!("路由组 · {}（出口锁生效：指定节点不可用）", g.name),
                         matched_rule,
                         node_name: None,
                         exit_locked: true,
+                        note: Some("assigned node missing; exit_lock fails closed to block".to_owned()),
                     }
                 } else {
-                    RouteTestResult {
-                        target: target.clone(),
+                    GroupEval {
                         action: "proxy".to_owned(),
                         matched_by: format!("路由组 · {}（回退主节点）", g.name),
                         matched_rule,
                         node_name: default_node_name.clone(),
                         exit_locked: false,
+                        note: Some("assigned node missing; falling back to active node".to_owned()),
                     }
                 }
             }
@@ -492,147 +665,344 @@ pub fn test_route_target(
         if let Some(rule) = host_rule {
             return Some(rule.clone());
         }
-        let port = port?;
-        group.ports.iter().find(|rule| {
-            parse_port_rule(rule).is_some_and(|(first, last)| (first..=last).contains(&port))
-        }).map(|rule| format!("port:{}", rule.trim()))
+        if let Some(port_num) = port {
+            if let Some(rule) = group.ports.iter().find(|rule| {
+                parse_port_rule(rule).is_some_and(|(first, last)| (first..=last).contains(&port_num))
+            }) {
+                return Some(format!("port:{}", rule.trim()));
+            }
+        }
+        if let Some(app_val) = app.as_deref() {
+            if let Some(rule) = group.apps.iter().find(|sel| app_matches_selector(sel, app_val)) {
+                return Some(format!("app:{}", rule.trim()));
+            }
+        }
+        None
     };
 
-    // 1. In Direct mode, only exit-locked route groups override direct.
+    let mut winner: Option<RouteWinner> = None;
+    let mut trace = Vec::new();
+
+    let mut claim_or_shadow = |action: String,
+                               matched_by: String,
+                               matched_rule: String,
+                               node_name: Option<String>,
+                               exit_locked: bool|
+     -> String {
+        if winner.is_none() {
+            winner = Some(RouteWinner {
+                action,
+                matched_by,
+                matched_rule,
+                node_name,
+                exit_locked,
+            });
+            "matched".to_owned()
+        } else {
+            "shadowed".to_owned()
+        }
+    };
+
+    if let Some(app_val) = app.as_deref() {
+        if !routing.bypass_apps.is_empty() {
+            if let Some(sel) = routing
+                .bypass_apps
+                .iter()
+                .find(|sel| app_matches_selector(sel, app_val))
+            {
+                let rule = format!("app:{}", sel.trim());
+                let outcome = claim_or_shadow(
+                    "direct".to_owned(),
+                    "应用进程直连绕过 (WFP)".to_owned(),
+                    rule.clone(),
+                    None,
+                    false,
+                );
+                trace.push(RouteTestStep {
+                    stage: "app_bypass".to_owned(),
+                    label: "应用进程直连绕过 (WFP)".to_owned(),
+                    outcome,
+                    rule: Some(rule),
+                    action: Some("direct".to_owned()),
+                    note: None,
+                });
+            } else {
+                trace.push(RouteTestStep {
+                    stage: "app_bypass".to_owned(),
+                    label: "应用进程直连绕过 (WFP)".to_owned(),
+                    outcome: "unmatched".to_owned(),
+                    rule: None,
+                    action: None,
+                    note: None,
+                });
+            }
+        }
+    }
+
     if is_direct_mode {
         for g in &routing.route_groups {
-            if !g.enabled || !g.exit_lock {
+            let label = format!("路由组 · {}", g.name);
+            if !g.enabled {
+                trace.push(RouteTestStep {
+                    stage: "route_group".to_owned(),
+                    label,
+                    outcome: "skipped".to_owned(),
+                    rule: None,
+                    action: None,
+                    note: Some("disabled".to_owned()),
+                });
+                continue;
+            }
+            if !g.exit_lock {
+                trace.push(RouteTestStep {
+                    stage: "route_group".to_owned(),
+                    label,
+                    outcome: "skipped".to_owned(),
+                    rule: None,
+                    action: None,
+                    note: Some("direct mode skips non-exit-locked groups".to_owned()),
+                });
                 continue;
             }
             if let Some(rule) = matched_group_rule(g) {
-                return match_group(g, rule);
+                let eval = eval_group(g, rule.clone());
+                let outcome = claim_or_shadow(
+                    eval.action.clone(),
+                    eval.matched_by,
+                    eval.matched_rule,
+                    eval.node_name,
+                    eval.exit_locked,
+                );
+                trace.push(RouteTestStep {
+                    stage: "route_group".to_owned(),
+                    label,
+                    outcome,
+                    rule: Some(rule),
+                    action: Some(eval.action),
+                    note: eval.note,
+                });
+            } else {
+                trace.push(RouteTestStep {
+                    stage: "route_group".to_owned(),
+                    label,
+                    outcome: "unmatched".to_owned(),
+                    rule: None,
+                    action: None,
+                    note: None,
+                });
             }
         }
-        return RouteTestResult {
-            target,
-            action: "direct".to_owned(),
-            matched_by: "全局直连模式".to_owned(),
-            matched_rule: "Direct".to_owned(),
-            node_name: None,
-            exit_locked: false,
-        };
-    }
-
-    // 2. Custom user rules (highest priority, matching build_xray_config).
-    if let Some(ip) = parsed_ip {
-        if let Some(r) = routing.block_ips.iter().find(|r| ip_matches_cidr(r, ip)) {
-            return RouteTestResult {
-                target,
-                action: "block".to_owned(),
-                matched_by: "自定义黑洞拦截 IP".to_owned(),
-                matched_rule: r.clone(),
-                node_name: None,
-                exit_locked: false,
-            };
-        }
-        if let Some(r) = routing.proxy_ips.iter().find(|r| ip_matches_cidr(r, ip)) {
-            return RouteTestResult {
-                target,
-                action: "proxy".to_owned(),
-                matched_by: "自定义强制代理 IP".to_owned(),
-                matched_rule: r.clone(),
-                node_name: default_node_name,
-                exit_locked: false,
-            };
-        }
-        if let Some(r) = routing.direct_ips.iter().find(|r| ip_matches_cidr(r, ip)) {
-            return RouteTestResult {
-                target,
-                action: "direct".to_owned(),
-                matched_by: "自定义强制直连 IP".to_owned(),
-                matched_rule: r.clone(),
-                node_name: None,
-                exit_locked: false,
-            };
-        }
+        let outcome = claim_or_shadow(
+            "direct".to_owned(),
+            "全局直连模式".to_owned(),
+            "Direct".to_owned(),
+            None,
+            false,
+        );
+        trace.push(RouteTestStep {
+            stage: "mode_fallback".to_owned(),
+            label: "全局直连模式".to_owned(),
+            outcome,
+            rule: Some("Direct".to_owned()),
+            action: Some("direct".to_owned()),
+            note: None,
+        });
     } else {
-        if let Some(r) = routing.block_domains.iter().find(|r| domain_matches(r, &target)) {
-            return RouteTestResult {
-                target,
-                action: "block".to_owned(),
-                matched_by: "自定义黑洞拦截域名".to_owned(),
-                matched_rule: r.clone(),
-                node_name: None,
-                exit_locked: false,
-            };
+        // Custom user rules: block > proxy > direct
+        let mut any_custom = false;
+        if let Some(ip) = parsed_ip {
+            for (label, act, rules) in [
+                ("自定义黑洞拦截 IP", "block", &routing.block_ips),
+                ("自定义强制代理 IP", "proxy", &routing.proxy_ips),
+                ("自定义强制直连 IP", "direct", &routing.direct_ips),
+            ] {
+                if let Some(r) = rules.iter().find(|r| ip_matches_cidr(r, ip)) {
+                    any_custom = true;
+                    let node_name = (act == "proxy").then(|| default_node_name.clone()).flatten();
+                    let outcome = claim_or_shadow(
+                        act.to_owned(),
+                        label.to_owned(),
+                        r.clone(),
+                        node_name,
+                        false,
+                    );
+                    trace.push(RouteTestStep {
+                        stage: "custom_rules".to_owned(),
+                        label: label.to_owned(),
+                        outcome,
+                        rule: Some(r.clone()),
+                        action: Some(act.to_owned()),
+                        note: None,
+                    });
+                }
+            }
+        } else {
+            for (label, act, rules) in [
+                ("自定义黑洞拦截域名", "block", &routing.block_domains),
+                ("自定义强制代理域名", "proxy", &routing.proxy_domains),
+                ("自定义强制直连域名", "direct", &routing.direct_domains),
+            ] {
+                if let Some(r) = rules.iter().find(|r| domain_matches(r, &target)) {
+                    any_custom = true;
+                    let node_name = (act == "proxy").then(|| default_node_name.clone()).flatten();
+                    let outcome = claim_or_shadow(
+                        act.to_owned(),
+                        label.to_owned(),
+                        r.clone(),
+                        node_name,
+                        false,
+                    );
+                    trace.push(RouteTestStep {
+                        stage: "custom_rules".to_owned(),
+                        label: label.to_owned(),
+                        outcome,
+                        rule: Some(r.clone()),
+                        action: Some(act.to_owned()),
+                        note: None,
+                    });
+                }
+            }
         }
-        if let Some(r) = routing.proxy_domains.iter().find(|r| domain_matches(r, &target)) {
-            return RouteTestResult {
-                target,
-                action: "proxy".to_owned(),
-                matched_by: "自定义强制代理域名".to_owned(),
-                matched_rule: r.clone(),
-                node_name: default_node_name,
-                exit_locked: false,
-            };
+        if !any_custom {
+            trace.push(RouteTestStep {
+                stage: "custom_rules".to_owned(),
+                label: "自定义规则".to_owned(),
+                outcome: "unmatched".to_owned(),
+                rule: None,
+                action: None,
+                note: None,
+            });
         }
-        if let Some(r) = routing.direct_domains.iter().find(|r| domain_matches(r, &target)) {
-            return RouteTestResult {
-                target,
-                action: "direct".to_owned(),
-                matched_by: "自定义强制直连域名".to_owned(),
-                matched_rule: r.clone(),
-                node_name: None,
-                exit_locked: false,
-            };
+
+        // Purpose-based Route Groups (evaluated top-to-bottom)
+        for g in &routing.route_groups {
+            let label = format!("路由组 · {}", g.name);
+            if !g.enabled {
+                trace.push(RouteTestStep {
+                    stage: "route_group".to_owned(),
+                    label,
+                    outcome: "skipped".to_owned(),
+                    rule: None,
+                    action: None,
+                    note: Some("disabled".to_owned()),
+                });
+                continue;
+            }
+            if let Some(rule) = matched_group_rule(g) {
+                let eval = eval_group(g, rule.clone());
+                let outcome = claim_or_shadow(
+                    eval.action.clone(),
+                    eval.matched_by,
+                    eval.matched_rule,
+                    eval.node_name,
+                    eval.exit_locked,
+                );
+                trace.push(RouteTestStep {
+                    stage: "route_group".to_owned(),
+                    label,
+                    outcome,
+                    rule: Some(rule),
+                    action: Some(eval.action),
+                    note: eval.note,
+                });
+            } else {
+                trace.push(RouteTestStep {
+                    stage: "route_group".to_owned(),
+                    label,
+                    outcome: "unmatched".to_owned(),
+                    rule: None,
+                    action: None,
+                    note: None,
+                });
+            }
         }
+
+        // AdBlock note (runtime GeoSite database inside core)
+        if routing.block_ads && parsed_ip.is_none() {
+            trace.push(RouteTestStep {
+                stage: "adblock".to_owned(),
+                label: "AdBlock (geosite:category-ads-all)".to_owned(),
+                outcome: "skipped".to_owned(),
+                rule: Some("geosite:category-ads-all".to_owned()),
+                action: Some("block".to_owned()),
+                note: Some("evaluated at runtime by core".to_owned()),
+            });
+        }
+
+        // Private / LAN / Tailscale developer networks (respecting auto_bypass_lan)
+        if let Some(reason) = is_private_or_dev_target(&target, parsed_ip) {
+            if routing.auto_bypass_lan {
+                let outcome = claim_or_shadow(
+                    "direct".to_owned(),
+                    "私有 / 开发者网络".to_owned(),
+                    reason.to_owned(),
+                    None,
+                    false,
+                );
+                trace.push(RouteTestStep {
+                    stage: "private_lan".to_owned(),
+                    label: "私有 / 开发者网络".to_owned(),
+                    outcome,
+                    rule: Some(reason.to_owned()),
+                    action: Some("direct".to_owned()),
+                    note: None,
+                });
+            } else {
+                trace.push(RouteTestStep {
+                    stage: "private_lan".to_owned(),
+                    label: "私有 / 开发者网络".to_owned(),
+                    outcome: "skipped".to_owned(),
+                    rule: Some(reason.to_owned()),
+                    action: Some("direct".to_owned()),
+                    note: Some("auto_bypass_lan is disabled".to_owned()),
+                });
+            }
+        }
+
+        // Fallback by routing mode
+        let (fb_action, fb_label, fb_rule, fb_node) =
+            if routing.routing_mode == "global" || !routing.bypass_cn {
+                ("proxy", "全局代理兜底", "MATCH -> proxy", default_node_name)
+            } else if target.ends_with(".cn") {
+                ("direct", "智能分流（中国大陆后缀）", "geosite:cn", None)
+            } else {
+                ("proxy", "智能分流默认（非 CN 走主节点）", "MATCH -> proxy", default_node_name)
+            };
+        let outcome = claim_or_shadow(
+            fb_action.to_owned(),
+            fb_label.to_owned(),
+            fb_rule.to_owned(),
+            fb_node,
+            false,
+        );
+        trace.push(RouteTestStep {
+            stage: "mode_fallback".to_owned(),
+            label: fb_label.to_owned(),
+            outcome,
+            rule: Some(fb_rule.to_owned()),
+            action: Some(fb_action.to_owned()),
+            note: None,
+        });
     }
 
-    // 3. Purpose-based Route Groups (evaluated top-to-bottom).
-    for g in &routing.route_groups {
-        if !g.enabled {
-            continue;
-        }
-        if let Some(rule) = matched_group_rule(g) {
-            return match_group(g, rule);
-        }
-    }
+    let final_winner = winner.unwrap_or(RouteWinner {
+        action: "proxy".to_owned(),
+        matched_by: "默认路由".to_owned(),
+        matched_rule: "MATCH".to_owned(),
+        node_name: None,
+        exit_locked: false,
+    });
 
-    // 4. Private / LAN / Tailscale developer networks.
-    if let Some(reason) = is_private_or_dev_target(&target, parsed_ip) {
-        return RouteTestResult {
-            target,
-            action: "direct".to_owned(),
-            matched_by: "私有 / 开发者网络".to_owned(),
-            matched_rule: reason.to_owned(),
-            node_name: None,
-            exit_locked: false,
-        };
-    }
-
-    // 5. Fallback by routing mode.
-    if routing.routing_mode == "global" || !routing.bypass_cn {
-        RouteTestResult {
-            target,
-            action: "proxy".to_owned(),
-            matched_by: "全局代理兜底".to_owned(),
-            matched_rule: "MATCH -> proxy".to_owned(),
-            node_name: default_node_name,
-            exit_locked: false,
-        }
-    } else if target.ends_with(".cn") {
-        RouteTestResult {
-            target,
-            action: "direct".to_owned(),
-            matched_by: "智能分流（中国大陆后缀）".to_owned(),
-            matched_rule: "geosite:cn".to_owned(),
-            node_name: None,
-            exit_locked: false,
-        }
-    } else {
-        RouteTestResult {
-            target,
-            action: "proxy".to_owned(),
-            matched_by: "智能分流默认（非 CN 走主节点）".to_owned(),
-            matched_rule: "MATCH -> proxy".to_owned(),
-            node_name: default_node_name,
-            exit_locked: false,
-        }
+    RouteTestResult {
+        target,
+        action: final_winner.action,
+        matched_by: final_winner.matched_by,
+        matched_rule: final_winner.matched_rule,
+        node_name: final_winner.node_name,
+        exit_locked: final_winner.exit_locked,
+        port,
+        app,
+        trace,
     }
 }
 
@@ -829,4 +1199,72 @@ mod tests {
         assert!(warnings.iter().any(|w| w.severity == "error" && w.affected.contains("AI 服务")));
         assert!(warnings.iter().any(|w| w.shadowed_by.contains("domain:openai.com")));
     }
+
+    #[test]
+    fn route_trace_records_shadowed_groups_and_respects_auto_bypass_lan() {
+        let mut routing = RoutingPreferences::default();
+        routing.block_domains.push("domain:openai.com".to_owned());
+        routing.direct_domains.push("domain:openai.com".to_owned());
+
+        let res = test_route_target("https://api.openai.com:8443/v1/chat", &routing, &[], None);
+        assert_eq!(res.action, "block");
+        assert_eq!(res.port, Some(8443));
+        assert!(res.trace.iter().any(|s| s.stage == "custom_rules" && s.outcome == "matched" && s.action.as_deref() == Some("block")));
+        assert!(res.trace.iter().any(|s| s.stage == "custom_rules" && s.outcome == "shadowed" && s.action.as_deref() == Some("direct")));
+        assert!(res.trace.iter().any(|s| s.stage == "route_group" && s.outcome == "shadowed" && s.label.contains("AI 服务")));
+
+        let mut no_lan = RoutingPreferences::default();
+        no_lan.auto_bypass_lan = false;
+        let lan_res = test_route_target("10.0.0.5", &no_lan, &[], None);
+        assert_eq!(lan_res.action, "proxy");
+        assert!(lan_res.trace.iter().any(|s| s.stage == "private_lan" && s.outcome == "skipped" && s.note.as_deref() == Some("auto_bypass_lan is disabled")));
+    }
+
+    #[test]
+    fn route_tester_matches_app_bypass_and_route_group_apps() {
+        let mut routing = RoutingPreferences::default();
+        routing.bypass_apps = vec!["WeChat.exe".to_owned()];
+        routing.route_groups[1].apps = vec![r"C:\Apps\Player\mpv.exe".to_owned()];
+
+        let wx = test_route_target_with_app(
+            "example.org:443",
+            Some(r"C:\Program Files\Tencent\WeChat\WeChat.exe"),
+            &routing,
+            &[],
+            None,
+        );
+        assert_eq!(wx.action, "direct");
+        assert_eq!(wx.app.as_deref(), Some(r"C:\Program Files\Tencent\WeChat\WeChat.exe"));
+        assert!(wx.trace.iter().any(|s| s.stage == "app_bypass" && s.outcome == "matched"));
+
+        let mpv = test_route_target_with_app(
+            "stream.example.org",
+            Some(r"c:/apps/player/mpv.exe"),
+            &routing,
+            &[],
+            None,
+        );
+        assert_eq!(mpv.action, "proxy");
+        assert!(mpv.matched_rule.starts_with("app:"));
+        assert!(mpv.matched_by.contains("流媒体"));
+    }
+
+    #[test]
+    fn apply_custom_rule_handles_domains_ips_cidrs_and_moves_between_lists() {
+        let mut routing = RoutingPreferences::default();
+        assert_eq!(apply_custom_rule(&mut routing, "https://Example.COM/path", "proxy").unwrap(), "domain:example.com");
+        assert_eq!(routing.proxy_domains, vec!["domain:example.com".to_owned()]);
+        assert_eq!(apply_custom_rule(&mut routing, "example.com", "direct").unwrap(), "domain:example.com");
+        assert!(routing.proxy_domains.is_empty());
+        assert_eq!(routing.direct_domains, vec!["domain:example.com".to_owned()]);
+
+        assert_eq!(apply_custom_rule(&mut routing, "1.2.3.4", "block").unwrap(), "1.2.3.4/32");
+        assert_eq!(routing.block_ips, vec!["1.2.3.4/32".to_owned()]);
+        assert_eq!(apply_custom_rule(&mut routing, "[2001:db8::1]", "direct").unwrap(), "2001:db8::1/128");
+        assert_eq!(routing.direct_ips, vec!["2001:db8::1/128".to_owned()]);
+
+        assert!(apply_custom_rule(&mut routing, "domain:", "proxy").is_err());
+        assert!(apply_custom_rule(&mut routing, "example.com", "invalid").is_err());
+    }
 }
+

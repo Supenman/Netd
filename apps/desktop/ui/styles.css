@@ -1,6 +1,7 @@
 /* Netd v1.0 — Swiss Precision Design System (Braun / Teenage Engineering / Leica) */
 :root,
 [data-theme="light"] {
+  color-scheme: light;
   --chrome: linear-gradient(180deg, #dcd9d1 0%, #d2cfc6 100%);
   --bg: #f3f2ee;
   --surface: #fbfaf7;
@@ -35,6 +36,7 @@
 }
 
 [data-theme="dark"] {
+  color-scheme: dark;
   --chrome: linear-gradient(180deg, #1b1d22 0%, #16181c 100%);
   --bg: #111317;
   --surface: #1a1d24;
@@ -853,7 +855,6 @@ html, body {
 .empty-box { padding: 40px 20px; text-align: center; color: var(--text-muted); font-size: 13px; }
 
 /* SETTINGS PAGE */
-.settings-tabs-wrap { display: flex; justify-content: center; }
 .stab-panel { display: none; flex-direction: column; gap: 14px; }
 .stab-panel.active { display: flex; }
 
@@ -1724,7 +1725,256 @@ summary:focus-visible {
 #hero-fault-detail,
 .dev-cmd-preview,
 .toast,
-.empty-box {
+.empty-box,
+.support-result-path,
+.mcp-audit-list,
+.rt-trace {
   user-select: text;
 }
+
+.swiss-select.sm {
+  height: 30px;
+  padding: 0 9px;
+  font-size: 12px;
+}
+
+/* Settings Quick Filter */
+.settings-tabs-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.settings-filter-wrap {
+  position: relative;
+  min-width: 190px;
+}
+.settings-filter-wrap input {
+  width: 165px;
+  padding-right: 18px;
+}
+.settings-search-clear {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+}
+.settings-search-clear:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+/* Route Hit Trace */
+.route-test-app-input {
+  max-width: 230px;
+}
+.route-test-res {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+.rt-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.rt-summary-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  min-width: 0;
+}
+.rt-quick-acts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.rt-trace {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline);
+}
+.rt-step {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.rt-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--r-pill);
+  flex-shrink: 0;
+  background: var(--text-muted);
+}
+.rt-dot.matched { background: var(--jade); }
+.rt-dot.shadowed { background: var(--orange); }
+.rt-dot.skipped { background: var(--text-sec); }
+.rt-dot.unmatched { background: var(--hairline); }
+.rt-outcome {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: var(--r-pill);
+  background: var(--surface-high);
+  color: var(--text-sec);
+  white-space: nowrap;
+}
+.rt-outcome.matched { background: var(--jade-soft); color: var(--jade-ink); }
+.rt-outcome.shadowed { background: var(--orange-soft); color: var(--orange); }
+.rt-outcome.unmatched { opacity: 0.7; }
+.rt-step-label { font-weight: 600; color: var(--text); }
+.rt-step-note { color: var(--text-muted); font-size: 11.5px; }
+
+/* Activity Batch Bar & Selection */
+.conn-batch-bar {
+  padding: 10px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.conn-batch-count {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.conn-select-cb {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--jade);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.conn-row.selected {
+  background: var(--surface-subtle);
+}
+
+/* Support Bundle Result Box */
+.support-result-box {
+  padding: 10px 12px;
+  border-radius: var(--r-ctrl);
+  background: var(--surface-subtle);
+  border: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.support-result-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.support-result-path {
+  font-size: 12px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  background: var(--recessed);
+  padding: 6px 9px;
+  border-radius: 8px;
+}
+
+/* MCP Policy & Audit Panel */
+.mcp-subblock {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.mcp-pending-list,
+.mcp-audit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mcp-pending-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: var(--r-ctrl);
+  background: var(--surface-subtle);
+  border: 1px solid var(--hairline);
+}
+.mcp-pending-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+.mcp-audit-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  font-size: 11.5px;
+}
+.mcp-audit-detail {
+  color: var(--text-sec);
+  overflow-wrap: anywhere;
+  flex: 1 1 180px;
+}
+
+/* Keyboard Shortcuts Modal */
+.shortcuts-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.shortcut-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--hairline);
+  font-size: 12.5px;
+}
+.shortcut-row kbd {
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--recessed);
+  border: 1px solid var(--hairline);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+@media (max-width: 780px) {
+  .route-test-app-input { max-width: none; }
+  .settings-filter-wrap { flex: 1 1 180px; }
+  .settings-filter-wrap input { width: 100%; }
+}
+
 

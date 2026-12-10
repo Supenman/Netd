@@ -3,21 +3,159 @@ mod ops;
 
 use std::process::ExitCode;
 
-use netd_profiles::{detect_rule_shadows, test_route_target};
-use netd_protocol::{Command, PIPE_PATH, Request, Response, request};
+use netd_profiles::{detect_rule_shadows, test_route_target_with_app};
+use netd_protocol::{Command, ConnectionEntry, Diagnostics, LogEntry, Request, Response};
 use serde_json::json;
 
 const USAGE: &str = "\
 Usage:
+  netd-cli [--help | -h | --version | -V]
   netd-cli [--json] <start|stop|status|recover|diagnostics|connections|logs>
+  netd-cli [--json] kill-connections [connection-id]
   netd-cli [--json] nodes
   netd-cli [--json] switch <node-id-or-name>
   netd-cli [--json] chain <node-id-or-name> <relay-id-or-name|none>
   netd-cli [--json] singbox-status
   netd-cli [--json] mode <rule|global|direct>
-  netd-cli [--json] route <test <target> | groups | lock <group> | unlock <group> | shadows>
-  netd-cli [--json] mcp-policy <deny|allow>
+  netd-cli [--json] route <test <target> [--app <app>] | add <proxy|direct|block> <target> | groups | lock <group> | unlock <group> | shadows>
+  netd-cli [--json] mcp-policy [deny|ask|allow]
+  netd-cli [--json] mcp-pending
+  netd-cli [--json] mcp-approve <approval-id>
+  netd-cli [--json] mcp-deny <approval-id>
+  netd-cli [--json] mcp-audit [--limit <n>]
   netd-cli mcp";
+
+fn format_bytes_human(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut val = bytes as f64;
+    let mut idx = 0usize;
+    while val >= 1024.0 && idx + 1 < UNITS.len() {
+        val /= 1024.0;
+        idx += 1;
+    }
+    format!("{val:.1} {}", UNITS[idx])
+}
+
+fn format_diagnostics_human(d: &Diagnostics) -> String {
+    let mut lines = vec![
+        format!("phase:           {}", d.phase),
+        format!("engine:          {}", d.engine.as_deref().unwrap_or("-")),
+        format!("uptime:          {}s", d.uptime_secs),
+        format!("active_sessions: {}", d.active_sessions),
+        format!(
+            "traffic:         tx {} / rx {}",
+            format_bytes_human(d.tx_bytes),
+            format_bytes_human(d.rx_bytes)
+        ),
+        format!(
+            "protection:      strict_dns={} exit_lock={}",
+            d.strict_dns, d.exit_lock
+        ),
+        format!(
+            "state:           bypass_routes={} pending_journal={} sidecar_restarts={}",
+            d.bypass_routes, d.pending_journal_changes, d.sidecar_restarts
+        ),
+        format!(
+            "readiness:       wintun={} xray={} config={}",
+            d.wintun_ready, d.xray_ready, d.config_ready
+        ),
+    ];
+    if let Some(err) = d.last_error.as_deref().filter(|s| !s.trim().is_empty()) {
+        lines.push(format!("last_error:      {err}"));
+    }
+    lines.join("\n")
+}
+
+fn format_connections_human(conns: &[ConnectionEntry]) -> String {
+    if conns.is_empty() {
+        return "(no active or recent connections)".to_owned();
+    }
+    conns
+        .iter()
+        .map(|c| {
+            let state = if c.active { "ACTIVE" } else { "CLOSED" };
+            let proc_s = c.process_name.as_deref().unwrap_or("-");
+            let target = match c.host.as_deref().filter(|h| !h.is_empty()) {
+                Some(host) => format!("{host} ({})", c.destination),
+                None => c.destination.clone(),
+            };
+            let rule_s = c
+                .rule
+                .as_deref()
+                .or(c.route.as_deref())
+                .unwrap_or("-");
+            format!(
+                "#{} [{}] {:<4} {:<16} {} | up {} down {} | {}",
+                c.id,
+                state,
+                c.protocol.to_ascii_uppercase(),
+                proc_s,
+                target,
+                format_bytes_human(c.tx_bytes),
+                format_bytes_human(c.rx_bytes),
+                rule_s
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn format_logs_human(entries: &[LogEntry]) -> String {
+    if entries.is_empty() {
+        return "(no log entries)".to_owned();
+    }
+    entries
+        .iter()
+        .map(|l| format!("[{}] {:<5} {}", l.timestamp_secs, l.level.to_ascii_uppercase(), l.message))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn format_route_test_human(res: &netd_profiles::RouteTestResult) -> String {
+    let mut header = format!(
+        "{} -> {} | {} ({})",
+        res.target, res.action, res.matched_by, res.matched_rule
+    );
+    if let Some(port) = res.port {
+        header.push_str(&format!(" | port={port}"));
+    }
+    if let Some(app) = res.app.as_deref() {
+        header.push_str(&format!(" | app={app}"));
+    }
+    if let Some(node) = res.node_name.as_deref() {
+        header.push_str(&format!(" | node={node}"));
+    }
+    if res.exit_locked {
+        header.push_str(" [EXIT-LOCK]");
+    }
+    if res.trace.is_empty() {
+        return header;
+    }
+    let mut lines = vec![header];
+    for step in &res.trace {
+        let tag = match step.outcome.as_str() {
+            "matched" => "MATCH ",
+            "shadowed" => "SHADOW",
+            "skipped" => "SKIP  ",
+            _ => "MISS  ",
+        };
+        let mut line = format!("  [{tag}] {}", step.label);
+        if let Some(rule) = step.rule.as_deref() {
+            line.push_str(&format!(" · {rule}"));
+        }
+        if let Some(action) = step.action.as_deref() {
+            line.push_str(&format!(" -> {action}"));
+        }
+        if let Some(note) = step.note.as_deref() {
+            line.push_str(&format!(" ({note})"));
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
+}
 
 fn print_out(json_mode: bool, value: &serde_json::Value, human: &str) -> ExitCode {
     if json_mode {
@@ -80,6 +218,14 @@ async fn main() -> ExitCode {
 
     let strs: Vec<&str> = args.iter().map(String::as_str).collect();
     match strs.as_slice() {
+        ["--version"] | ["-V"] => {
+            let ver = env!("CARGO_PKG_VERSION");
+            return print_out(
+                json_mode,
+                &json!({ "name": "netd-cli", "version": ver }),
+                &format!("netd-cli {ver}"),
+            );
+        }
         ["nodes"] => {
             let Ok((_, store)) = ops::load_store() else {
                 return print_err(json_mode, "failed to load profile store");
@@ -135,66 +281,65 @@ async fn main() -> ExitCode {
             );
         }
         ["chain", node_ref, relay_ref] => {
-            let Ok((path, mut store)) = ops::load_store() else {
-                return print_err(json_mode, "failed to load profile store");
-            };
-            let Some(node_idx) = store
-                .nodes
-                .iter()
-                .position(|n| n.id == *node_ref || n.name.eq_ignore_ascii_case(node_ref))
-            else {
-                return print_err(json_mode, &format!("node not found: {node_ref}"));
-            };
-            let new_relay = if relay_ref.eq_ignore_ascii_case("none") || relay_ref.is_empty() {
-                None
-            } else {
-                let Some(relay) = store
-                    .nodes
-                    .iter()
-                    .find(|n| n.id == *relay_ref || n.name.eq_ignore_ascii_case(relay_ref))
-                else {
-                    return print_err(json_mode, &format!("relay node not found: {relay_ref}"));
-                };
-                if relay.id == store.nodes[node_idx].id {
-                    return print_err(json_mode, "a node cannot chain to itself");
+            return match ops::set_chain(node_ref, relay_ref).await {
+                Ok(v) => {
+                    let node_name = v["node_name"].as_str().unwrap_or("");
+                    let human = match v["dialer_proxy_id"].as_str() {
+                        Some(r) => format!("chained `{node_name}` via `{r}` ({})", v["apply"].as_str().unwrap_or("")),
+                        None => format!("cleared relay chain on `{node_name}` ({})", v["apply"].as_str().unwrap_or("")),
+                    };
+                    print_out(json_mode, &v, &human)
                 }
-                Some(relay.id.clone())
+                Err(e) => print_err(json_mode, &e),
             };
-            let previous = store.clone();
-            store.nodes[node_idx].dialer_proxy_id = new_relay.clone();
-            let node_name = store.nodes[node_idx].name.clone();
-            let node_id = store.nodes[node_idx].id.clone();
-            if let Err(e) = store.save_if_unchanged(&path, &previous) {
-                return print_err(json_mode, &format!("failed to save profile store: {e}"));
-            }
-            return print_out(
-                json_mode,
-                &json!({ "node_id": node_id, "node_name": node_name, "dialer_proxy_id": new_relay }),
-                &match new_relay {
-                    Some(ref r) => format!("chained `{node_name}` via `{r}`"),
-                    None => format!("cleared relay chain on `{node_name}`"),
-                },
-            );
         }
         ["singbox-status"] => {
-            let user_exe = std::env::var_os("LOCALAPPDATA")
-                .map(|d| std::path::PathBuf::from(d).join("Netd").join("sidecars").join("sing-box.exe"))
-                .is_some_and(|p| p.is_file());
-            let svc_exe = std::path::Path::new(r"C:\ProgramData\Netd\sidecars\sing-box.exe").is_file();
-            let svc_manifest = std::path::Path::new(r"C:\ProgramData\Netd\sidecars\sing-box.manifest.json").is_file();
-            let tun_ready = svc_exe && svc_manifest;
-            let human = format!(
-                "sing-box extension core: sysproxy={}, tun={} (install via: scripts\\service\\setup-singbox.ps1)",
-                if user_exe || svc_exe { "ready" } else { "not-installed" },
-                if tun_ready { "ready" } else { "not-installed" }
-            );
+            #[cfg(windows)]
+            let (sysproxy_ready, tun_ready, detail) = {
+                let user_exe = std::env::var_os("LOCALAPPDATA")
+                    .map(|d| std::path::PathBuf::from(d).join("Netd").join("sidecars").join("sing-box.exe"))
+                    .is_some_and(|p| p.is_file());
+                let svc_exe = std::path::Path::new(r"C:\ProgramData\Netd\sidecars\sing-box.exe").is_file();
+                let svc_manifest = std::path::Path::new(r"C:\ProgramData\Netd\sidecars\sing-box.manifest.json").is_file();
+                let tun = svc_exe && svc_manifest;
+                (
+                    user_exe || svc_exe,
+                    tun,
+                    format!(
+                        "sing-box extension core: sysproxy={}, tun={} (install via: scripts\\service\\setup-singbox.ps1)",
+                        if user_exe || svc_exe { "ready" } else { "not-installed" },
+                        if tun { "ready" } else { "not-installed" }
+                    ),
+                )
+            };
+            #[cfg(not(windows))]
+            let (sysproxy_ready, tun_ready, detail) = {
+                let local_sidecar = std::env::var_os("XDG_DATA_HOME")
+                    .map(std::path::PathBuf::from)
+                    .or_else(|| {
+                        std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local").join("share"))
+                    })
+                    .map(|d| d.join("netd").join("sidecars").join("sing-box"))
+                    .is_some_and(|p| p.is_file());
+                let sys_bin = std::path::Path::new("/usr/bin/sing-box").is_file()
+                    || std::path::Path::new("/usr/local/bin/sing-box").is_file();
+                let ready = local_sidecar || sys_bin;
+                (
+                    ready,
+                    false,
+                    format!(
+                        "sing-box extension core: local_proxy={}, tun=windows-only",
+                        if ready { "ready" } else { "not-installed" }
+                    ),
+                )
+            };
             return print_out(
                 json_mode,
                 &json!({
-                    "sysproxy_ready": user_exe || svc_exe,
+                    "sysproxy_ready": sysproxy_ready,
                     "tun_ready": tun_ready,
                 }),
-                &human,
+                &detail,
             );
         }
         ["switch", target] => {
@@ -225,30 +370,64 @@ async fn main() -> ExitCode {
                 Err(e) => print_err(json_mode, &e),
             };
         }
-        ["route", "test", target] => {
+        ["route", "test", rest @ ..] => {
+            let mut target: Option<&str> = None;
+            let mut app: Option<&str> = None;
+            let mut idx = 0usize;
+            while idx < rest.len() {
+                match rest[idx] {
+                    "--app" => {
+                        let Some(val) = rest.get(idx + 1).copied() else {
+                            return print_err(json_mode, "missing value after --app");
+                        };
+                        app = Some(val);
+                        idx += 2;
+                    }
+                    other if other.starts_with("--app=") => {
+                        app = Some(&other["--app=".len()..]);
+                        idx += 1;
+                    }
+                    other if target.is_none() => {
+                        target = Some(other);
+                        idx += 1;
+                    }
+                    _ => {
+                        eprintln!("{USAGE}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let Some(target_str) = target.filter(|s| !s.trim().is_empty()) else {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            };
             let Ok((_, store)) = ops::load_store() else {
                 return print_err(json_mode, "failed to load profile store");
             };
-            let res = test_route_target(
-                target,
+            let res = test_route_target_with_app(
+                target_str,
+                app,
                 &store.routing,
                 &store.nodes,
                 store.active_id.as_deref(),
             );
             let val = serde_json::to_value(&res).unwrap_or_else(|_| json!({}));
-            let human = format!(
-                "{} -> {} | {} ({}){}{}",
-                res.target,
-                res.action,
-                res.matched_by,
-                res.matched_rule,
-                res.node_name
-                    .as_deref()
-                    .map(|n| format!(" | node={n}"))
-                    .unwrap_or_default(),
-                if res.exit_locked { " [EXIT-LOCK]" } else { "" }
-            );
-            return print_out(json_mode, &val, &human);
+            return print_out(json_mode, &val, &format_route_test_human(&res));
+        }
+        ["route", "add", action, target] => {
+            return match ops::add_route_rule(target, action).await {
+                Ok(v) => print_out(
+                    json_mode,
+                    &v,
+                    &format!(
+                        "added {} rule `{}` ({})",
+                        v["action"].as_str().unwrap_or(""),
+                        v["rule"].as_str().unwrap_or(""),
+                        v["apply"].as_str().unwrap_or("")
+                    ),
+                ),
+                Err(e) => print_err(json_mode, &e),
+            };
         }
         ["route", "groups"] => {
             let Ok((_, store)) = ops::load_store() else {
@@ -265,7 +444,7 @@ async fn main() -> ExitCode {
                         if g.enabled { "ON " } else { "OFF" },
                         g.id,
                         g.name,
-                        g.domains.len() + g.ips.len(),
+                        g.domains.len() + g.ips.len() + g.apps.len() + g.ports.len(),
                         g.action,
                         if g.exit_lock { " [EXIT-LOCK]" } else { "" }
                     )
@@ -318,6 +497,25 @@ async fn main() -> ExitCode {
             };
             return print_out(json_mode, &val, &human);
         }
+        ["kill-connections"] => {
+            return run_daemon_command(Command::KillConnections { id: None }, json_mode).await;
+        }
+        ["kill-connections", raw_id] => {
+            let Ok(id) = raw_id.parse::<u64>() else {
+                return print_err(json_mode, &format!("invalid connection id: {raw_id}"));
+            };
+            return run_daemon_command(Command::KillConnections { id: Some(id) }, json_mode).await;
+        }
+        ["mcp-policy"] => {
+            return match ops::get_mcp_policy() {
+                Ok(v) => print_out(
+                    json_mode,
+                    &v,
+                    &format!("mcp_write_policy={}", v["mcp_write_policy"].as_str().unwrap_or("")),
+                ),
+                Err(e) => print_err(json_mode, &e),
+            };
+        }
         ["mcp-policy", policy] => {
             return match ops::set_mcp_policy(policy) {
                 Ok(v) => print_out(
@@ -325,6 +523,89 @@ async fn main() -> ExitCode {
                     &v,
                     &format!("mcp_write_policy={}", v["mcp_write_policy"].as_str().unwrap_or("")),
                 ),
+                Err(e) => print_err(json_mode, &e),
+            };
+        }
+        ["mcp-pending"] => {
+            return match ops::list_mcp_pending() {
+                Ok(list) => {
+                    let now = ops::now_unix_secs();
+                    let val = serde_json::to_value(&list).unwrap_or_else(|_| json!([]));
+                    let human = if list.is_empty() {
+                        "(no pending MCP approvals)".to_owned()
+                    } else {
+                        list.iter()
+                            .map(|t| {
+                                let rem = t.expires_at_secs.saturating_sub(now);
+                                format!("{} | {} | {} (expires in {}s)", t.id, t.tool, t.summary, rem)
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    print_out(json_mode, &val, &human)
+                }
+                Err(e) => print_err(json_mode, &e),
+            };
+        }
+        ["mcp-approve", id] => {
+            return match ops::decide_mcp_approval(id, true) {
+                Ok(t) => print_out(
+                    json_mode,
+                    &serde_json::to_value(&t).unwrap_or_else(|_| json!({})),
+                    &format!("approved {} ({}: {})", t.id, t.tool, t.summary),
+                ),
+                Err(e) => print_err(json_mode, &e),
+            };
+        }
+        ["mcp-deny", id] => {
+            return match ops::decide_mcp_approval(id, false) {
+                Ok(t) => print_out(
+                    json_mode,
+                    &serde_json::to_value(&t).unwrap_or_else(|_| json!({})),
+                    &format!("denied {} ({}: {})", t.id, t.tool, t.summary),
+                ),
+                Err(e) => print_err(json_mode, &e),
+            };
+        }
+        ["mcp-audit", rest @ ..] => {
+            let mut limit = 20usize;
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i] {
+                    "--limit" => {
+                        let Some(v) = rest.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                            return print_err(json_mode, "invalid integer after --limit");
+                        };
+                        limit = v.clamp(1, 500);
+                        i += 2;
+                    }
+                    other if other.starts_with("--limit=") => {
+                        let Ok(v) = other["--limit=".len()..].parse::<usize>() else {
+                            return print_err(json_mode, "invalid integer for --limit");
+                        };
+                        limit = v.clamp(1, 500);
+                        i += 1;
+                    }
+                    _ => {
+                        eprintln!("{USAGE}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            return match ops::read_mcp_audit(limit) {
+                Ok(entries) => {
+                    let val = serde_json::to_value(&entries).unwrap_or_else(|_| json!([]));
+                    let human = if entries.is_empty() {
+                        "(no MCP audit entries)".to_owned()
+                    } else {
+                        entries
+                            .iter()
+                            .map(|e| format!("[{}] {} {} {}", e.timestamp_secs, e.tool, e.outcome, e.detail))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    print_out(json_mode, &val, &human)
+                }
                 Err(e) => print_err(json_mode, &e),
             };
         }
@@ -343,7 +624,7 @@ async fn main() -> ExitCode {
 }
 
 async fn run_daemon_command(command: Command, json_mode: bool) -> ExitCode {
-    match request(PIPE_PATH, &Request { command }).await {
+    match ops::daemon_request(&Request { command }).await {
         Ok(response) if json_mode => {
             match serde_json::to_string_pretty(&response) {
                 Ok(text) => println!("{text}"),
@@ -362,44 +643,102 @@ async fn run_daemon_command(command: Command, json_mode: bool) -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Response::Diagnostics { diagnostics }) => {
-            match serde_json::to_string_pretty(&diagnostics) {
-                Ok(json) => {
-                    println!("{json}");
-                    ExitCode::SUCCESS
-                }
-                Err(error) => {
-                    eprintln!("netd-cli: format diagnostics failed: {error}");
-                    ExitCode::FAILURE
-                }
-            }
+            println!("{}", format_diagnostics_human(&diagnostics));
+            ExitCode::SUCCESS
         }
         Ok(Response::Connections { connections }) => {
-            match serde_json::to_string_pretty(&connections) {
-                Ok(json) => {
-                    println!("{json}");
-                    ExitCode::SUCCESS
-                }
-                Err(error) => {
-                    eprintln!("netd-cli: format connections failed: {error}");
-                    ExitCode::FAILURE
-                }
-            }
+            println!("{}", format_connections_human(&connections));
+            ExitCode::SUCCESS
         }
         Ok(Response::ConnectionsKilled { count }) => {
             println!("killed {count} connection(s)");
             ExitCode::SUCCESS
         }
-        Ok(Response::Logs { entries }) => match serde_json::to_string_pretty(&entries) {
-            Ok(json) => {
-                println!("{json}");
-                ExitCode::SUCCESS
-            }
-            Err(error) => {
-                eprintln!("netd-cli: format logs failed: {error}");
-                ExitCode::FAILURE
-            }
-        },
+        Ok(Response::Logs { entries }) => {
+            println!("{}", format_logs_human(&entries));
+            ExitCode::SUCCESS
+        }
         Ok(Response::Error { message }) => print_err(false, &message),
         Err(error) => print_err(json_mode, &format!("IPC request to Netd failed: {error}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use netd_profiles::{RouteTestResult, RouteTestStep};
+    use netd_protocol::Phase;
+
+    use super::*;
+
+    #[test]
+    fn human_formatters_render_readable_summaries_for_cli_outputs() {
+        assert_eq!(format_bytes_human(512), "512 B");
+        assert_eq!(format_bytes_human(1536), "1.5 KiB");
+
+        let diag = Diagnostics {
+            phase: Phase::Active,
+            uptime_secs: 95,
+            bypass_routes: 3,
+            pending_journal_changes: 0,
+            last_error: None,
+            strict_dns: true,
+            exit_lock: false,
+            sidecar_restarts: 1,
+            engine: Some("xray-core".to_owned()),
+            active_sessions: 4,
+            tx_bytes: 2048,
+            rx_bytes: 4096,
+            wintun_ready: true,
+            xray_ready: true,
+            config_ready: true,
+        };
+        let d_txt = format_diagnostics_human(&diag);
+        assert!(d_txt.contains("phase:           active"));
+        assert!(d_txt.contains("tx 2.0 KiB / rx 4.0 KiB"));
+
+        let conns_empty = format_connections_human(&[]);
+        assert!(conns_empty.contains("no active"));
+        let conn_txt = format_connections_human(&[ConnectionEntry {
+            id: 7,
+            protocol: "tcp".to_owned(),
+            destination: "1.2.3.4:443".to_owned(),
+            active: true,
+            tx_bytes: 100,
+            rx_bytes: 2048,
+            process_name: Some("chrome.exe".to_owned()),
+            host: Some("example.com".to_owned()),
+            route: Some("proxy".to_owned()),
+            rule: Some("domain:example.com".to_owned()),
+        }]);
+        assert!(conn_txt.contains("#7 [ACTIVE] TCP"));
+        assert!(conn_txt.contains("example.com (1.2.3.4:443)"));
+
+        let logs_txt = format_logs_human(&[LogEntry {
+            timestamp_secs: 1700000000,
+            level: "warn".to_owned(),
+            message: "test warn".to_owned(),
+        }]);
+        assert!(logs_txt.contains("[1700000000] WARN  test warn"));
+
+        let rt = format_route_test_human(&RouteTestResult {
+            target: "openai.com".to_owned(),
+            action: "proxy".to_owned(),
+            matched_by: "路由组 · AI 服务".to_owned(),
+            matched_rule: "domain:openai.com".to_owned(),
+            node_name: Some("US-1".to_owned()),
+            exit_locked: true,
+            port: Some(443),
+            app: Some("chrome.exe".to_owned()),
+            trace: vec![RouteTestStep {
+                stage: "route_group".to_owned(),
+                label: "路由组 · AI 服务".to_owned(),
+                outcome: "matched".to_owned(),
+                rule: Some("domain:openai.com".to_owned()),
+                action: Some("proxy".to_owned()),
+                note: None,
+            }],
+        });
+        assert!(rt.contains("openai.com -> proxy"));
+        assert!(rt.contains("[MATCH ] 路由组 · AI 服务"));
     }
 }

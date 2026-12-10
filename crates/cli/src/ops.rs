@@ -1,17 +1,52 @@
-use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use netd_profiles::{
-    ProfileStore, RenderOptions, RouteMode, default_store_path, render_node_configs_with_nodes,
+    McpApprovalTicket, McpAuditEntry, ProfileStore, RenderOptions, RouteMode, append_mcp_audit_in,
+    apply_custom_rule, decide_approval, default_store_path, list_pending_approvals,
+    normalize_mcp_policy, read_recent_mcp_audit_in, render_node_configs_with_nodes,
 };
-use netd_protocol::{Command, PIPE_PATH, Request, Response, request};
+#[cfg(test)]
+use netd_profiles::sanitize_audit_field;
+use netd_protocol::{Command, Request, Response};
 use serde_json::{Value, json};
+
+pub async fn daemon_request(req: &Request) -> std::io::Result<Response> {
+    #[cfg(windows)]
+    {
+        netd_protocol::request(netd_protocol::PIPE_PATH, req).await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = req;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "NetdService IPC is only available on Windows",
+        ))
+    }
+}
+
+pub fn data_dir_for(store_path: &Path) -> PathBuf {
+    store_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf()
+}
+
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+pub fn load_store_from(path: &Path) -> Result<ProfileStore, String> {
+    ProfileStore::load(path).map_err(|e| format!("failed to load profiles: {e}"))
+}
 
 pub fn load_store() -> Result<(PathBuf, ProfileStore), String> {
     let path = default_store_path().map_err(|e| format!("failed to resolve store path: {e}"))?;
-    let store = ProfileStore::load(&path).map_err(|e| format!("failed to load profiles: {e}"))?;
+    let store = load_store_from(&path)?;
     Ok((path, store))
 }
 
@@ -69,20 +104,20 @@ async fn apply_store_to_daemon(store: &ProfileStore) -> Result<String, String> {
     let opts = build_daemon_render_options(&store.routing);
     let rendered = render_node_configs_with_nodes(node, &store.nodes, &opts)
         .map_err(|e| format!("failed to render node config: {e}"))?;
-    match request(
-        PIPE_PATH,
-        &Request {
-            command: Command::ApplyConfig {
-                netd_toml: rendered.netd_toml,
-                xray_json: rendered.xray_json,
-                restart_if_active: true,
-            },
+    match daemon_request(&Request {
+        command: Command::ApplyConfig {
+            netd_toml: rendered.netd_toml,
+            xray_json: rendered.xray_json,
+            restart_if_active: true,
         },
-    )
+    })
     .await
     {
         Ok(Response::Ok { phase }) => Ok(format!("applied to NetdService (phase: {phase})")),
         Ok(Response::Error { message }) => Err(format!("NetdService rejected config: {message}")),
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+            Ok("saved locally (NetdService IPC unavailable on this platform)".to_owned())
+        }
         Err(error) if error.raw_os_error() == Some(2) => {
             Ok(format!("saved locally (NetdService pipe unavailable: {error})"))
         }
@@ -120,12 +155,12 @@ fn finish_apply(
     })
 }
 
-pub async fn switch_node(query: &str) -> Result<Value, String> {
+pub async fn switch_node_at(path: &Path, query: &str) -> Result<Value, String> {
     let q = query.trim();
     if q.is_empty() {
         return Err("node id or name cannot be empty".to_owned());
     }
-    let (path, previous) = load_store()?;
+    let previous = load_store_from(path)?;
     let mut store = previous.clone();
     let target = store
         .nodes
@@ -142,7 +177,7 @@ pub async fn switch_node(query: &str) -> Result<Value, String> {
         .ok_or_else(|| format!("node matching `{q}` not found"))?;
 
     store.active_id = Some(target.id.clone());
-    let apply_status = save_and_apply(&path, &previous, &store).await?;
+    let apply_status = save_and_apply(path, &previous, &store).await?;
     Ok(json!({
         "active_id": target.id,
         "name": target.name,
@@ -152,25 +187,38 @@ pub async fn switch_node(query: &str) -> Result<Value, String> {
     }))
 }
 
-pub async fn set_mode(mode: &str) -> Result<Value, String> {
+pub async fn switch_node(query: &str) -> Result<Value, String> {
+    let path = default_store_path().map_err(|e| format!("failed to resolve store path: {e}"))?;
+    switch_node_at(&path, query).await
+}
+
+pub async fn set_mode_at(path: &Path, mode: &str) -> Result<Value, String> {
     let m = mode.trim().to_ascii_lowercase();
     if !matches!(m.as_str(), "rule" | "global" | "direct") {
         return Err("mode must be one of: rule, global, direct".to_owned());
     }
-    let (path, previous) = load_store()?;
+    let previous = load_store_from(path)?;
     let mut store = previous.clone();
     store.routing.routing_mode = m.clone();
     store.routing.bypass_cn = m == "rule";
-    let apply_status = save_and_apply(&path, &previous, &store).await?;
+    let apply_status = save_and_apply(path, &previous, &store).await?;
     Ok(json!({
         "routing_mode": m,
         "apply": apply_status,
     }))
 }
 
-pub async fn set_group_lock(group_id: &str, locked: bool) -> Result<Value, String> {
+pub async fn set_mode(mode: &str) -> Result<Value, String> {
+    let path = default_store_path().map_err(|e| format!("failed to resolve store path: {e}"))?;
+    set_mode_at(&path, mode).await
+}
+
+pub async fn set_group_lock_at(path: &Path, group_id: &str, locked: bool) -> Result<Value, String> {
     let gid = group_id.trim();
-    let (path, previous) = load_store()?;
+    if gid.is_empty() {
+        return Err("route group id cannot be empty".to_owned());
+    }
+    let previous = load_store_from(path)?;
     let mut store = previous.clone();
     let grp = store
         .routing
@@ -181,7 +229,7 @@ pub async fn set_group_lock(group_id: &str, locked: bool) -> Result<Value, Strin
     grp.exit_lock = locked;
     let id = grp.id.clone();
     let name = grp.name.clone();
-    let apply_status = save_and_apply(&path, &previous, &store).await?;
+    let apply_status = save_and_apply(path, &previous, &store).await?;
     Ok(json!({
         "group_id": id,
         "name": name,
@@ -190,68 +238,160 @@ pub async fn set_group_lock(group_id: &str, locked: bool) -> Result<Value, Strin
     }))
 }
 
-pub fn set_mcp_policy(policy: &str) -> Result<Value, String> {
-    let p = policy.trim().to_ascii_lowercase();
-    if !matches!(p.as_str(), "deny" | "allow") {
-        return Err("mcp-policy must be `deny` or `allow`".to_owned());
-    }
-    let (path, previous) = load_store()?;
+pub async fn set_group_lock(group_id: &str, locked: bool) -> Result<Value, String> {
+    let path = default_store_path().map_err(|e| format!("failed to resolve store path: {e}"))?;
+    set_group_lock_at(&path, group_id, locked).await
+}
+
+pub async fn add_route_rule_at(
+    path: &Path,
+    target: &str,
+    action: &str,
+) -> Result<Value, String> {
+    let previous = load_store_from(path)?;
     let mut store = previous.clone();
-    store.routing.mcp_write_policy = p.clone();
+    let action_norm = action.trim().to_ascii_lowercase();
+    let canonical = apply_custom_rule(&mut store.routing, target, &action_norm)
+        .map_err(|e| e.to_string())?;
+    let apply_status = save_and_apply(path, &previous, &store).await?;
+    Ok(json!({
+        "target": target.trim(),
+        "rule": canonical,
+        "action": action_norm,
+        "apply": apply_status,
+    }))
+}
+
+pub async fn add_route_rule(target: &str, action: &str) -> Result<Value, String> {
+    let path = default_store_path().map_err(|e| format!("failed to resolve store path: {e}"))?;
+    add_route_rule_at(&path, target, action).await
+}
+
+pub async fn set_chain_at(
+    path: &Path,
+    node_ref: &str,
+    relay_ref: &str,
+) -> Result<Value, String> {
+    let node_q = node_ref.trim();
+    if node_q.is_empty() {
+        return Err("node id or name cannot be empty".to_owned());
+    }
+    let previous = load_store_from(path)?;
+    let mut store = previous.clone();
+    let Some(node_idx) = store
+        .nodes
+        .iter()
+        .position(|n| n.id == node_q || n.name.eq_ignore_ascii_case(node_q))
+    else {
+        return Err(format!("node not found: {node_q}"));
+    };
+    let node_id = store.nodes[node_idx].id.clone();
+    let node_name = store.nodes[node_idx].name.clone();
+
+    let relay_trimmed = relay_ref.trim();
+    let new_relay = if relay_trimmed.eq_ignore_ascii_case("none") || relay_trimmed.is_empty() {
+        None
+    } else {
+        let Some(relay) = store
+            .nodes
+            .iter()
+            .find(|n| n.id == relay_trimmed || n.name.eq_ignore_ascii_case(relay_trimmed))
+        else {
+            return Err(format!("relay node not found: {relay_trimmed}"));
+        };
+        if relay.id == node_id {
+            return Err("a node cannot chain to itself".to_owned());
+        }
+        // Detect direct 2-node or multi-hop cycles before mutating.
+        let mut cursor = relay.dialer_proxy_id.as_deref();
+        for _ in 0..store.nodes.len() {
+            let Some(next_id) = cursor else { break };
+            if next_id == node_id {
+                return Err(format!(
+                    "relay chain loop detected between `{node_name}` and `{}`",
+                    relay.name
+                ));
+            }
+            cursor = store
+                .nodes
+                .iter()
+                .find(|n| n.id == next_id)
+                .and_then(|n| n.dialer_proxy_id.as_deref());
+        }
+        Some(relay.id.clone())
+    };
+
+    store.nodes[node_idx].dialer_proxy_id = new_relay.clone();
+    let apply_status = save_and_apply(path, &previous, &store).await?;
+    Ok(json!({
+        "node_id": node_id,
+        "node_name": node_name,
+        "dialer_proxy_id": new_relay,
+        "apply": apply_status,
+    }))
+}
+
+pub async fn set_chain(node_ref: &str, relay_ref: &str) -> Result<Value, String> {
+    let path = default_store_path().map_err(|e| format!("failed to resolve store path: {e}"))?;
+    set_chain_at(&path, node_ref, relay_ref).await
+}
+
+pub fn set_mcp_policy_at(path: &Path, policy: &str) -> Result<Value, String> {
+    let Some(p) = normalize_mcp_policy(policy) else {
+        return Err("mcp-policy must be `deny`, `ask`, or `allow`".to_owned());
+    };
+    let previous = load_store_from(path)?;
+    let mut store = previous.clone();
+    store.routing.mcp_write_policy = p.to_owned();
     store
-        .save_if_unchanged(&path, &previous)
+        .save_if_unchanged(path, &previous)
         .map_err(|e| format!("failed to save profiles: {e}"))?;
+    append_mcp_audit_at(path, "netd_cli", "CLI_POLICY", &format!("mcp_write_policy={p}"));
     Ok(json!({ "mcp_write_policy": p }))
 }
 
-const MCP_AUDIT_MAX_BYTES: u64 = 1_048_576;
-
-pub fn sanitize_audit_field(raw: &str, max_len: usize) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| if c.is_control() || c == '\t' { ' ' } else { c })
-        .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.len() <= max_len {
-        return trimmed.to_owned();
-    }
-    let mut end = max_len;
-    while end > 0 && !trimmed.is_char_boundary(end) {
-        end -= 1;
-    }
-    trimmed[..end].to_owned()
+pub fn set_mcp_policy(policy: &str) -> Result<Value, String> {
+    let path = default_store_path().map_err(|e| format!("failed to resolve store path: {e}"))?;
+    set_mcp_policy_at(&path, policy)
 }
 
-pub fn append_mcp_audit(tool: &str, outcome: &str, detail: &str) {
-    let Ok(store_path) = default_store_path() else {
-        return;
-    };
-    let Some(dir) = store_path.parent() else {
-        return;
-    };
-    let _ = fs::create_dir_all(dir);
-    let log_path = dir.join("mcp-audit.log");
-    if let Ok(meta) = fs::metadata(&log_path) {
-        if meta.len() >= MCP_AUDIT_MAX_BYTES {
-            let backup = dir.join("mcp-audit.log.1");
-            let _ = fs::remove_file(&backup);
-            let _ = fs::rename(&log_path, &backup);
-        }
-    }
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let safe_tool = sanitize_audit_field(tool, 64);
-    let safe_outcome = sanitize_audit_field(outcome, 64);
-    let safe_detail = sanitize_audit_field(detail, 512);
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
-        let _ = writeln!(file, "{ts}\t{safe_tool}\t{safe_outcome}\t{safe_detail}");
-    }
+pub fn get_mcp_policy() -> Result<Value, String> {
+    let (_, store) = load_store()?;
+    let policy = normalize_mcp_policy(&store.routing.mcp_write_policy).unwrap_or("deny");
+    Ok(json!({ "mcp_write_policy": policy }))
+}
+
+pub fn list_mcp_pending() -> Result<Vec<McpApprovalTicket>, String> {
+    let path = default_store_path().map_err(|e| format!("failed to resolve store path: {e}"))?;
+    list_pending_approvals(&data_dir_for(&path), now_unix_secs())
+}
+
+pub fn decide_mcp_approval(id: &str, approve: bool) -> Result<McpApprovalTicket, String> {
+    let path = default_store_path().map_err(|e| format!("failed to resolve store path: {e}"))?;
+    let data_dir = data_dir_for(&path);
+    let ticket = decide_approval(&data_dir, id, approve, now_unix_secs())?;
+    append_mcp_audit_in(
+        &data_dir,
+        &ticket.tool,
+        if approve { "CLI_APPROVED" } else { "CLI_DENIED" },
+        &format!("{} {}", ticket.id, ticket.summary),
+    );
+    Ok(ticket)
+}
+
+pub fn read_mcp_audit(limit: usize) -> Result<Vec<McpAuditEntry>, String> {
+    let path = default_store_path().map_err(|e| format!("failed to resolve store path: {e}"))?;
+    Ok(read_recent_mcp_audit_in(&data_dir_for(&path), limit))
+}
+
+pub fn append_mcp_audit_at(store_path: &Path, tool: &str, outcome: &str, detail: &str) {
+    append_mcp_audit_in(&data_dir_for(store_path), tool, outcome, detail);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netd_profiles::parse_node_uri;
 
     #[test]
     fn daemon_render_options_preserve_fake_ip_and_dns_proxy() {
@@ -307,5 +447,43 @@ mod tests {
             ProfileStore::load(&path).unwrap().routing.routing_mode,
             "direct"
         );
+    }
+
+    #[tokio::test]
+    async fn isolated_store_ops_add_rule_chain_and_mcp_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        let n1 = parse_node_uri(
+            "vless://11111111-2222-3333-4444-555555555555@hk.example.com:443?type=tcp&security=tls#HK-1",
+        )
+        .unwrap();
+        let n2 = parse_node_uri(
+            "vless://22222222-2222-3333-4444-555555555555@jp.example.com:443?type=tcp&security=tls#JP-1",
+        )
+        .unwrap();
+        let mut store = ProfileStore::default();
+        store.active_id = Some(n1.id.clone());
+        store.nodes = vec![n1.clone(), n2.clone()];
+        store.save(&path).unwrap();
+
+        let rule_out = add_route_rule_at(&path, "openai.com", "direct").await.unwrap();
+        assert_eq!(rule_out["rule"], "domain:openai.com");
+        assert_eq!(rule_out["action"], "direct");
+        assert!(load_store_from(&path).unwrap().routing.direct_domains.contains(&"domain:openai.com".to_owned()));
+
+        let chain_ok = set_chain_at(&path, "HK-1", "JP-1").await.unwrap();
+        assert_eq!(chain_ok["dialer_proxy_id"], n2.id);
+        let loop_err = set_chain_at(&path, "JP-1", "HK-1").await.unwrap_err();
+        assert!(loop_err.contains("loop"));
+        let cleared = set_chain_at(&path, "HK-1", "none").await.unwrap();
+        assert_eq!(cleared["dialer_proxy_id"], Value::Null);
+
+        for pol in ["ask", "allow", "deny"] {
+            let p = set_mcp_policy_at(&path, pol).unwrap();
+            assert_eq!(p["mcp_write_policy"], pol);
+        }
+        assert!(set_mcp_policy_at(&path, "bogus").is_err());
+        let audits = read_recent_mcp_audit_in(dir.path(), 5);
+        assert_eq!(audits.len(), 3);
     }
 }
