@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## v1.7.0 (2026-12-10)
 
 - **Architecture Modularization & Engineering Governance**:
   - Split `crates/profiles/src/lib.rs` into focused `store`, `share`, `render`, `xray`, and `tests` submodules while keeping public APIs intact.

@@ -70,7 +70,7 @@ MOCK_INIT_JS = r"""
       invoke: async (cmd, args) => {
         if (cmd === "get_bootstrap") return {
           platform: "windows",
-          version: "1.6.1",
+          version: "1.7.0",
           env: { wintun_ready: true, xray_ready: true, singbox_ready: false, config_ready: true },
           store, local_core_running: false, uwp_text: "UWP 已豁免", lan_ip: "192.168.1.42",
           webdav: { url: "", username: "", password: "" },
@@ -422,7 +422,7 @@ def run_browser(url):
         page.wait_for_timeout(200)
         badges_text = page.locator("#env-badges").inner_text()
         assert "服务：运行中" in badges_text and "配置：缺失" not in badges_text, f"Unexpected env badges: {badges_text}"
-        assert "v1.6.1" in page.locator("#maint-version-badge").inner_text(), "Maintenance version badge missing v1.6.1"
+        assert "v1.7.0" in page.locator("#maint-version-badge").inner_text(), "Maintenance version badge missing v1.7.0"
 
         # Batch 3 Support bundle export card
         page.click("#btn-support")

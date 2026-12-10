@@ -10,7 +10,7 @@
   const state = {
     page: "home",
     linux: false,
-    appVersion: "1.6.1",
+    appVersion: "1.7.0",
     actTab: "conns",
     sTab: "general",
     diag: null,

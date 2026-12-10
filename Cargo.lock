@@ -361,7 +361,7 @@ dependencies = [
 
 [[package]]
 name = "netd"
-version = "1.6.1"
+version = "1.7.0"
 dependencies = [
  "futures-util",
  "log",
@@ -380,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "netd-cli"
-version = "1.6.1"
+version = "1.7.0"
 dependencies = [
  "netd-profiles",
  "netd-protocol",
@@ -391,7 +391,7 @@ dependencies = [
 
 [[package]]
 name = "netd-netctl"
-version = "1.6.1"
+version = "1.7.0"
 dependencies = [
  "libloading",
  "log",
@@ -407,7 +407,7 @@ dependencies = [
 
 [[package]]
 name = "netd-profiles"
-version = "1.6.1"
+version = "1.7.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -419,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "netd-protocol"
-version = "1.6.1"
+version = "1.7.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -429,7 +429,7 @@ dependencies = [
 
 [[package]]
 name = "netd-sidecar"
-version = "1.6.1"
+version = "1.7.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -440,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "netd-sysproxy"
-version = "1.6.1"
+version = "1.7.0"
 dependencies = [
  "netd-protocol",
  "serde",
