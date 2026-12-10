@@ -116,6 +116,10 @@ pub struct RoutingPreferences {
     pub fake_ip_excludes: Vec<String>,
     #[serde(default = "default_failover_interval")]
     pub failover_interval_secs: u32,
+    #[serde(default)]
+    pub lan_auth_user: Option<String>,
+    #[serde(default)]
+    pub lan_auth_pass: Option<String>,
 }
 
 const fn default_true() -> bool {
@@ -161,6 +165,20 @@ impl Default for RoutingPreferences {
             fake_ip: false,
             fake_ip_excludes: Vec::new(),
             failover_interval_secs: default_failover_interval(),
+            lan_auth_user: None,
+            lan_auth_pass: None,
+        }
+    }
+}
+
+impl RoutingPreferences {
+    pub fn lan_auth_pair(&self) -> Option<(String, String)> {
+        let user = self.lan_auth_user.as_deref()?.trim();
+        let pass = self.lan_auth_pass.as_deref()?.trim();
+        if user.is_empty() || pass.is_empty() {
+            None
+        } else {
+            Some((user.to_owned(), pass.to_owned()))
         }
     }
 }
@@ -198,6 +216,8 @@ pub struct RenderOptions {
     pub block_domains: Vec<String>,
     pub block_ips: Vec<String>,
     pub allow_lan: bool,
+    /// Optional `(username, password)` credentials for LAN-exposed proxy listeners (`allow_lan = true`).
+    pub lan_auth: Option<(String, String)>,
     /// Build local HTTP/SOCKS listeners even for a plain SOCKS5 upstream.
     pub serve_local_proxy: bool,
     pub sidecar_socks_port: u16,
@@ -248,6 +268,7 @@ impl Default for RenderOptions {
             block_domains: Vec::new(),
             block_ips: Vec::new(),
             allow_lan: false,
+            lan_auth: None,
             serve_local_proxy: false,
             sidecar_socks_port: 10808,
             sidecar_manifest: "sidecars/xray.manifest.json".to_owned(),
@@ -592,7 +613,7 @@ impl NodeProfile {
     }
 }
 
-fn encode_base64_std(input: &[u8]) -> String {
+pub(crate) fn encode_base64_std(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
@@ -799,6 +820,38 @@ impl ProfileStore {
         } else {
             false
         }
+    }
+
+    pub fn remove_subscription_and_nodes(&mut self, id: &str) -> usize {
+        self.subscriptions.retain(|s| s.id != id);
+        let removed_ids: std::collections::HashSet<String> = self
+            .nodes
+            .iter()
+            .filter(|n| n.source_id.as_deref() == Some(id))
+            .map(|n| n.id.clone())
+            .collect();
+        if removed_ids.is_empty() {
+            return 0;
+        }
+        self.nodes.retain(|n| !removed_ids.contains(&n.id));
+        self.pinned_ids.retain(|p| !removed_ids.contains(p));
+        for node in &mut self.nodes {
+            if node
+                .dialer_proxy_id
+                .as_deref()
+                .is_some_and(|dp| removed_ids.contains(dp))
+            {
+                node.dialer_proxy_id = None;
+            }
+        }
+        if self
+            .active_id
+            .as_deref()
+            .is_some_and(|active| removed_ids.contains(active) || !self.nodes.iter().any(|n| n.id == active))
+        {
+            self.active_id = self.nodes.first().map(|n| n.id.clone());
+        }
+        removed_ids.len()
     }
 
     pub fn update_subscription(&mut self, id: &str, name: &str, url: &str) -> io::Result<SubscriptionSource> {
@@ -1405,16 +1458,26 @@ pub fn render_node_configs_with_nodes(
                     tls_obj["pinSHA256"] = json!(pin.trim());
                 }
             }
+            let mut socks5_obj = json!({
+                "listen": format!("{}:{}", if opts.allow_lan { "0.0.0.0" } else { "127.0.0.1" }, opts.sidecar_socks_port),
+            });
+            let mut http_obj = json!({
+                "listen": format!("{}:{}", if opts.allow_lan { "0.0.0.0" } else { "127.0.0.1" }, http_port),
+            });
+            if opts.allow_lan {
+                if let Some((user, pass)) = opts.lan_auth.as_ref() {
+                    socks5_obj["username"] = json!(user);
+                    socks5_obj["password"] = json!(pass);
+                    http_obj["username"] = json!(user);
+                    http_obj["password"] = json!(pass);
+                }
+            }
             let mut hy = json!({
                 "server": format_hy2_server(&node.host, node.port, mport.as_deref()),
                 "auth": password,
                 "tls": tls_obj,
-                "socks5": {
-                    "listen": format!("{}:{}", if opts.allow_lan { "0.0.0.0" } else { "127.0.0.1" }, opts.sidecar_socks_port),
-                },
-                "http": {
-                    "listen": format!("{}:{}", if opts.allow_lan { "0.0.0.0" } else { "127.0.0.1" }, http_port),
-                }
+                "socks5": socks5_obj,
+                "http": http_obj,
             });
             if up_mbps.is_some() || down_mbps.is_some() {
                 let mut bw = serde_json::Map::new();
@@ -1447,6 +1510,15 @@ pub fn render_node_configs_with_nodes(
                 opts.exit_lock,
                 opts.auto_bypass_lan,
             );
+            if opts.allow_lan {
+                if let Some((user, pass)) = opts.lan_auth.as_ref() {
+                    toml.push_str(&format!(
+                        "username = \"{}\"\npassword = \"{}\"\n",
+                        escape_toml(user),
+                        escape_toml(pass)
+                    ));
+                }
+            }
             append_runtime_toml(&mut toml, node, all_nodes, opts, false);
             toml.push_str(&format!(
                 "\n[sidecar]\nmanifest = \"sidecars/hysteria.manifest.json\"\nargs = [\"client\", \"-c\", \"{}\"]\n",
@@ -1468,7 +1540,7 @@ pub fn render_node_configs_with_nodes(
             })
         }
         _ => {
-            let (xray_val, bypass_ips) = build_xray_config_with_nodes(node, all_nodes, opts, &app_ports);
+            let (xray_val, bypass_ips) = build_xray_config_with_nodes(node, all_nodes, opts, &app_ports)?;
             let xray_json = serde_json::to_string_pretty(&xray_val).map_err(io::Error::other)?;
             let mut toml = format!(
                 "upstream = \"127.0.0.1:{}\"\ndns_server = \"{}\"\nstrict_dns = {}\nexit_lock = {}\nauto_bypass_lan = {}\n",
@@ -2020,14 +2092,6 @@ fn build_node_outbound(
                 "settings": settings
             })
         }
-        NodeKind::Masque { .. } => json!({
-            "tag": tag,
-            "protocol": "masque",
-            "settings": {
-                "address": node.host,
-                "port": node.port
-            }
-        }),
         NodeKind::Hysteria2 {
             password,
             sni,
@@ -2115,7 +2179,8 @@ fn build_node_outbound(
         | NodeKind::Tuic { .. }
         | NodeKind::ShadowTls { .. }
         | NodeKind::Hysteria1 { .. }
-        | NodeKind::Ssh { .. } => return None,
+        | NodeKind::Ssh { .. }
+        | NodeKind::Masque { .. } => return None,
     };
     attach_xray_dialer_proxy(&mut ob, dialer_proxy);
     Some(ob)
@@ -2189,7 +2254,7 @@ fn build_xray_config_with_nodes(
     all_nodes: &[NodeProfile],
     opts: &RenderOptions,
     app_ports: &[Option<u16>],
-) -> (serde_json::Value, Vec<IpAddr>) {
+) -> io::Result<(serde_json::Value, Vec<IpAddr>)> {
     let mut outbounds = Vec::new();
     let mut emitted_tags = std::collections::HashSet::new();
     let mut bypass_ips = Vec::new();
@@ -2204,7 +2269,16 @@ fn build_xray_config_with_nodes(
         &mut bypass_ips,
         &mut visiting,
     );
-    assert!(primary_ok, "primary Xray node must be a supported Xray protocol");
+    if !primary_ok {
+        return Err(io::Error::new(
+            ErrorKind::Unsupported,
+            format!(
+                "node `{}` ({}) is not supported by the Xray renderer",
+                node.name,
+                node.protocol_label()
+            ),
+        ));
+    }
     // Ensure "proxy" is outbound[0] (Xray's default outbound) even when a relay was emitted first.
     if let Some(pos) = outbounds.iter().position(|o| o["tag"] == "proxy") {
         if pos != 0 {
@@ -2433,24 +2507,90 @@ fn build_xray_config_with_nodes(
     }
     let dns = json!({ "servers": dns_servers });
 
-    let mut inbounds = vec![
-        json!({
-            "tag": "socks-in",
-            "listen": if opts.allow_lan { "0.0.0.0" } else { "127.0.0.1" },
-            "port": opts.sidecar_socks_port,
-            "protocol": "socks",
-            "settings": { "auth": "noauth", "udp": true, "ip": "127.0.0.1" },
-            "sniffing": sniffing
-        }),
-        json!({
-            "tag": "http-in",
-            "listen": if opts.allow_lan { "0.0.0.0" } else { "127.0.0.1" },
-            "port": opts.sidecar_socks_port.saturating_add(1),
-            "protocol": "http",
-            "settings": { "allowTransparent": false },
-            "sniffing": sniffing
-        }),
-    ];
+    let mut inbounds = if opts.allow_lan {
+        if let Some((user, pass)) = opts.lan_auth.as_ref() {
+            vec![
+                json!({
+                    "tag": "socks-in",
+                    "listen": "127.0.0.1",
+                    "port": opts.sidecar_socks_port,
+                    "protocol": "socks",
+                    "settings": { "auth": "noauth", "udp": true, "ip": "127.0.0.1" },
+                    "sniffing": sniffing
+                }),
+                json!({
+                    "tag": "http-in",
+                    "listen": "127.0.0.1",
+                    "port": opts.sidecar_socks_port.saturating_add(1),
+                    "protocol": "http",
+                    "settings": { "allowTransparent": false },
+                    "sniffing": sniffing
+                }),
+                json!({
+                    "tag": "socks-lan",
+                    "listen": "0.0.0.0",
+                    "port": opts.sidecar_socks_port.saturating_add(10),
+                    "protocol": "socks",
+                    "settings": {
+                        "auth": "password",
+                        "accounts": [{ "user": user, "pass": pass }],
+                        "udp": true,
+                        "ip": "0.0.0.0"
+                    },
+                    "sniffing": sniffing
+                }),
+                json!({
+                    "tag": "http-lan",
+                    "listen": "0.0.0.0",
+                    "port": opts.sidecar_socks_port.saturating_add(11),
+                    "protocol": "http",
+                    "settings": {
+                        "allowTransparent": false,
+                        "accounts": [{ "user": user, "pass": pass }]
+                    },
+                    "sniffing": sniffing
+                }),
+            ]
+        } else {
+            vec![
+                json!({
+                    "tag": "socks-in",
+                    "listen": "0.0.0.0",
+                    "port": opts.sidecar_socks_port,
+                    "protocol": "socks",
+                    "settings": { "auth": "noauth", "udp": true, "ip": "127.0.0.1" },
+                    "sniffing": sniffing
+                }),
+                json!({
+                    "tag": "http-in",
+                    "listen": "0.0.0.0",
+                    "port": opts.sidecar_socks_port.saturating_add(1),
+                    "protocol": "http",
+                    "settings": { "allowTransparent": false },
+                    "sniffing": sniffing
+                }),
+            ]
+        }
+    } else {
+        vec![
+            json!({
+                "tag": "socks-in",
+                "listen": "127.0.0.1",
+                "port": opts.sidecar_socks_port,
+                "protocol": "socks",
+                "settings": { "auth": "noauth", "udp": true, "ip": "127.0.0.1" },
+                "sniffing": sniffing
+            }),
+            json!({
+                "tag": "http-in",
+                "listen": "127.0.0.1",
+                "port": opts.sidecar_socks_port.saturating_add(1),
+                "protocol": "http",
+                "settings": { "allowTransparent": false },
+                "sniffing": sniffing
+            }),
+        ]
+    };
 
     inbounds.extend(app_ports.iter().flatten().map(|port| json!({
         "tag": format!("app-route-{port}"),
@@ -2495,7 +2635,7 @@ fn build_xray_config_with_nodes(
             "rules": rules
         }
     });
-    (cfg, bypass_ips)
+    Ok((cfg, bypass_ips))
 }
 
 fn format_host_port(host: &str, port: u16) -> String {
@@ -3427,6 +3567,92 @@ rules:
             assert_eq!(sb.engine, EngineKind::SingBox);
             let _: serde_json::Value = serde_json::from_str(sb.xray_json.as_deref().unwrap()).unwrap();
         }
+    }
+
+    #[test]
+    fn masque_returns_unsupported_error_without_panicking() {
+        let masque = NodeProfile {
+            id: "masque-1".to_owned(),
+            name: "MasqueTest".to_owned(),
+            host: "203.0.113.50".to_owned(),
+            port: 443,
+            source_id: None,
+            dialer_proxy_id: None,
+            kind: NodeKind::Masque {
+                private_key: "priv".to_owned(),
+                public_key: "pub".to_owned(),
+                local_address: None,
+                mtu: Some(1280),
+                sni: None,
+            },
+        };
+        let err = render_node_configs(&masque, &RenderOptions::default()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn lan_auth_keeps_loopback_open_and_exposes_authenticated_lan_ports() {
+        let vless = parse_node_uri(
+            "vless://11111111-2222-3333-4444-555555555555@203.0.113.10:443?type=tcp&security=tls#V1",
+        )
+        .unwrap();
+        let opts = RenderOptions {
+            allow_lan: true,
+            lan_auth: Some(("lanuser".to_owned(), "lanpass".to_owned())),
+            ..RenderOptions::default()
+        };
+        let xray_cfg = render_node_configs(&vless, &opts).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&xray_cfg.xray_json.unwrap()).unwrap();
+        let inbounds = v["inbounds"].as_array().unwrap();
+        let socks_in = inbounds.iter().find(|i| i["tag"] == "socks-in").unwrap();
+        assert_eq!(socks_in["listen"], "127.0.0.1");
+        assert_eq!(socks_in["port"], 10808);
+        assert_eq!(socks_in["settings"]["auth"], "noauth");
+        let socks_lan = inbounds.iter().find(|i| i["tag"] == "socks-lan").unwrap();
+        assert_eq!(socks_lan["listen"], "0.0.0.0");
+        assert_eq!(socks_lan["port"], 10818);
+        assert_eq!(socks_lan["settings"]["auth"], "password");
+        assert_eq!(socks_lan["settings"]["accounts"][0]["user"], "lanuser");
+        let http_lan = inbounds.iter().find(|i| i["tag"] == "http-lan").unwrap();
+        assert_eq!(http_lan["listen"], "0.0.0.0");
+        assert_eq!(http_lan["port"], 10819);
+        assert_eq!(http_lan["settings"]["accounts"][0]["user"], "lanuser");
+
+        // Hysteria2 unpinned insecure fallback sets socks5/http auth and netd.local.toml credentials
+        let hy2 = parse_node_uri("hy2://pw@203.0.113.80:443?insecure=1&sni=h.example.com#HyInsec").unwrap();
+        let hy_cfg = render_node_configs(&hy2, &opts).unwrap();
+        assert_eq!(hy_cfg.engine, EngineKind::Hysteria2);
+        assert!(hy_cfg.netd_toml.contains("username = \"lanuser\""));
+        assert!(hy_cfg.netd_toml.contains("password = \"lanpass\""));
+        let hy_json: serde_json::Value = serde_json::from_str(&hy_cfg.xray_json.unwrap()).unwrap();
+        assert_eq!(hy_json["socks5"]["username"], "lanuser");
+        assert_eq!(hy_json["http"]["password"], "lanpass");
+    }
+
+    #[test]
+    fn remove_subscription_and_nodes_cleans_orphans_pins_relays_and_active() {
+        let mut store = ProfileStore::default();
+        let s1 = store.upsert_subscription("Sub1", "https://example.com/1").unwrap();
+        let s2 = store.upsert_subscription("Sub2", "https://example.com/2").unwrap();
+        let mut relay = parse_node_uri("trojan://pw1@203.0.113.1:443#Relay").unwrap();
+        relay.source_id = Some(s1.id.clone());
+        let mut exit = parse_node_uri("trojan://pw2@203.0.113.2:443#Exit").unwrap();
+        exit.source_id = Some(s2.id.clone());
+        exit.dialer_proxy_id = Some(relay.id.clone());
+        let relay_id = relay.id.clone();
+        let exit_id = exit.id.clone();
+        store.nodes = vec![relay, exit];
+        store.active_id = Some(relay_id.clone());
+        store.pinned_ids = vec![relay_id.clone(), exit_id.clone()];
+
+        let removed = store.remove_subscription_and_nodes(&s1.id);
+        assert_eq!(removed, 1);
+        assert_eq!(store.subscriptions.len(), 1);
+        assert_eq!(store.nodes.len(), 1);
+        assert_eq!(store.nodes[0].id, exit_id);
+        assert_eq!(store.nodes[0].dialer_proxy_id, None);
+        assert_eq!(store.active_id.as_deref(), Some(exit_id.as_str()));
+        assert_eq!(store.pinned_ids, vec![exit_id]);
     }
 }
 

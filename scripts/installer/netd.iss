@@ -30,6 +30,10 @@ SolidCompression=yes
 WizardStyle=modern
 SetupIconFile=..\..\apps\desktop\src-tauri\icons\icon.ico
 UninstallDisplayIcon={app}\netd-desktop.exe
+#ifdef USE_SIGNTOOL
+SignTool=netdsign
+SignedUninstaller=yes
+#endif
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked

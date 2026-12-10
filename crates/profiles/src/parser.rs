@@ -325,17 +325,15 @@ pub fn parse_subscription_with_report(input: &str) -> io::Result<(Vec<NodeProfil
                 if l.is_empty() || l.starts_with('#') {
                     continue;
                 }
-                if let Some((scheme, _)) = l.split_once("://") {
-                    let s = scheme.to_ascii_lowercase();
-                    if matches!(s.as_str(), "hysteria" | "tuic" | "anytls") {
-                        if !skipped.iter().any(|x| x == &s) {
-                            skipped.push(s);
+                if let Err(err) = parse_node_uri(l).map(|n| nodes.push(n)) {
+                    if err.kind() == ErrorKind::Unsupported {
+                        if let Some((scheme, _)) = l.split_once("://") {
+                            let s = scheme.to_ascii_lowercase();
+                            if !skipped.iter().any(|x| x == &s) {
+                                skipped.push(s);
+                            }
                         }
-                        continue;
                     }
-                }
-                if let Ok(n) = parse_node_uri(l) {
-                    nodes.push(n);
                 }
             }
         }
@@ -2280,6 +2278,25 @@ rules:
         assert!(extracted.proxy_domains.contains(&"keyword:openai".to_owned()));
         assert!(extracted.direct_ips.contains(&"10.20.0.0/16".to_owned()));
         assert!(extracted.proxy_ips.contains(&"198.51.100.0/24".to_owned()));
+    }
+
+    #[test]
+    fn parses_hysteria_tuic_anytls_in_plain_and_base64_subscriptions() {
+        let plain = "\
+hysteria://203.0.113.10:36712?auth=pw1&upmbps=20&downmbps=100#Hy1
+tuic://11111111-2222-3333-4444-555555555555:pw2@203.0.113.11:8443?congestion_control=bbr#Tuic1
+anytls://pw3@203.0.113.12:443?sni=any.example.com#Any1
+hy2://pw4@203.0.113.13:443?sni=hy2.example.com#Hy2
+";
+        let (nodes, skipped) = parse_subscription_with_report(plain).unwrap();
+        assert_eq!(nodes.len(), 4);
+        assert!(skipped.is_empty());
+
+        let with_unknown = format!("{plain}snell://pw5@203.0.113.14:443#Snell\n");
+        let b64 = crate::encode_base64_std(with_unknown.as_bytes());
+        let (b64_nodes, b64_skipped) = parse_subscription_with_report(&b64).unwrap();
+        assert_eq!(b64_nodes.len(), 4);
+        assert_eq!(b64_skipped, vec!["snell".to_owned()]);
     }
 }
 

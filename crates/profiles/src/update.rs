@@ -24,7 +24,8 @@ pub fn check_latest_release_with_proxy(
     current_version: &str,
     proxy: Option<&str>,
 ) -> io::Result<UpdateInfo> {
-    let mut cmd = crate::hidden_command("curl.exe");
+    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let mut cmd = crate::hidden_command(curl);
     cmd.args([
         "-fsSL",
         "--proto",
@@ -118,18 +119,61 @@ pub fn is_trusted_asset_url(url: &str) -> bool {
         && trimmed.starts_with("https://github.com/Supenman/Netd/releases/download/")
 }
 
-pub fn is_newer_semver(candidate: &str, current: &str) -> bool {
-    let parse = |s: &str| -> Option<(u64, u64, u64)> {
-        let core = s.trim_start_matches('v').split('-').next()?;
-        let mut parts = core.split('.');
-        let major = parts.next()?.parse().ok()?;
-        let minor = parts.next()?.parse().ok()?;
-        let patch = parts.next()?.parse().ok()?;
-        Some((major, minor, patch))
+fn parse_semver(raw: &str) -> Option<((u64, u64, u64), Option<Vec<String>>)> {
+    let no_v = raw.trim().trim_start_matches(['v', 'V']);
+    let without_build = no_v.split('+').next()?.trim();
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) if !p.is_empty() => (c, Some(p)),
+        Some((c, _)) => (c, None),
+        None => (without_build, None),
     };
-    match (parse(candidate), parse(current)) {
-        (Some(cand), Some(curr)) => cand > curr,
-        _ => false,
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let pre_parts = pre.map(|p| {
+        p.split('.')
+            .filter(|seg| !seg.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    });
+    Some(((major, minor, patch), pre_parts))
+}
+
+fn cmp_prerelease_ident(a: &str, b: &str) -> std::cmp::Ordering {
+    match (a.parse::<u64>(), b.parse::<u64>()) {
+        (Ok(na), Ok(nb)) => na.cmp(&nb),
+        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+        (Err(_), Err(_)) => a.cmp(b),
+    }
+}
+
+pub fn is_newer_semver(candidate: &str, current: &str) -> bool {
+    let (Some((cand_core, cand_pre)), Some((curr_core, curr_pre))) =
+        (parse_semver(candidate), parse_semver(current))
+    else {
+        return false;
+    };
+    match cand_core.cmp(&curr_core) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => match (cand_pre, curr_pre) {
+            (None, Some(_)) => true,
+            (Some(_), None) | (None, None) => false,
+            (Some(a), Some(b)) => {
+                for (ai, bi) in a.iter().zip(b.iter()) {
+                    let ord = cmp_prerelease_ident(ai, bi);
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord == std::cmp::Ordering::Greater;
+                    }
+                }
+                a.len() > b.len()
+            }
+        },
     }
 }
 
@@ -144,6 +188,11 @@ mod tests {
         assert!(!is_newer_semver("0.3.0", "0.3.0"));
         assert!(!is_newer_semver("0.2.9", "0.3.0"));
         assert!(!is_newer_semver("invalid", "0.3.0"));
+        assert!(is_newer_semver("1.6.1", "1.6.1-rc.5"));
+        assert!(!is_newer_semver("1.6.1-rc.5", "1.6.1"));
+        assert!(is_newer_semver("1.6.1-rc.10", "1.6.1-rc.2"));
+        assert!(!is_newer_semver("1.6.1-rc.5", "1.6.1-rc.5"));
+        assert!(!is_newer_semver("1.6.1+build.2", "1.6.1"));
     }
 
     #[test]

@@ -1,11 +1,16 @@
 #![allow(dead_code)]
 use std::fs;
+use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Duration;
+
+use tauri::Emitter;
 
 use netd_profiles::{
     ClashProxyGroup, EngineKind, ExitProbeResult, GroupAction, NodeKind, NodeProfile, PingResult,
@@ -26,8 +31,6 @@ use netd_sysproxy::{
     DEFAULT_BYPASS, ProxyState, SysProxyBackend, SysProxyJournal, WindowsSysProxy,
     default_journal_path,
 };
-
-pub const SINGLE_INSTANCE_ADDR: &str = "127.0.0.1:47891";
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SysProxyStatus {
@@ -54,52 +57,214 @@ pub enum TrayAction {
     Quit,
 }
 
-pub fn try_acquire_single_instance() -> Option<TcpListener> {
-    match TcpListener::bind(SINGLE_INSTANCE_ADDR) {
-        Ok(listener) => Some(listener),
-        Err(_) => {
-            if let Ok(mut stream) = TcpStream::connect(SINGLE_INSTANCE_ADDR) {
-                let _ = stream.write_all(b"SHOW\n");
+pub fn install_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("unnamed");
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_owned()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "<non-string panic payload>".to_owned()
+        };
+        let loc = info
+            .location()
+            .map_or_else(|| "<unknown>".to_owned(), |l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
+        let bt = std::backtrace::Backtrace::force_capture();
+        let entry = format!("[{ts}] thread={thread_name} panic at {loc}: {payload}\n{bt}\n---\n");
+        eprintln!("[{ts}] PANIC in thread={thread_name} at {loc}: {payload}");
+        if let Ok(dir) = default_data_dir() {
+            let _ = fs::create_dir_all(&dir);
+            let crash_path = dir.join("crash.log");
+            if let Ok(meta) = fs::metadata(&crash_path) {
+                if meta.len() >= 256 * 1024 {
+                    let backup = dir.join("crash.log.1");
+                    let _ = fs::remove_file(&backup);
+                    let _ = fs::rename(&crash_path, &backup);
+                }
             }
-            None
+            if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&crash_path) {
+                let _ = file.write_all(entry.as_bytes());
+            }
+        }
+        prev(info);
+    }));
+}
+
+pub struct SingleInstanceHandle {
+    pub listener: TcpListener,
+    pub token: String,
+    pub lock_path: PathBuf,
+}
+
+impl Drop for SingleInstanceHandle {
+    fn drop(&mut self) {
+        if let Ok(content) = fs::read_to_string(&self.lock_path) {
+            if content.contains(&self.token) {
+                let _ = fs::remove_file(&self.lock_path);
+            }
         }
     }
 }
 
-pub fn spawn_single_instance_listener(listener: TcpListener, tx: mpsc::Sender<TrayAction>) {
+fn generate_instance_token() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos()) as u64;
+    let pid = u64::from(std::process::id());
+    let mut h1 = std::collections::hash_map::RandomState::new().build_hasher();
+    h1.write_u64(nanos);
+    h1.write_u64(pid);
+    let p1 = h1.finish();
+    let mut h2 = std::collections::hash_map::RandomState::new().build_hasher();
+    h2.write_u64(p1);
+    h2.write_u64(nanos.wrapping_mul(6_364_136_223_846_793_005));
+    let p2 = h2.finish();
+    format!("{p1:016x}{p2:016x}")
+}
+
+fn parse_instance_lock(raw: &str) -> Option<(u16, String)> {
+    let mut parts = raw.split_whitespace();
+    let port: u16 = parts.next()?.parse().ok()?;
+    let token = parts.next()?.trim();
+    if port == 0 || token.is_empty() {
+        return None;
+    }
+    Some((port, token.to_owned()))
+}
+
+pub fn try_acquire_single_instance_at(lock_path: PathBuf) -> Option<SingleInstanceHandle> {
+    if let Ok(existing) = fs::read_to_string(&lock_path) {
+        if let Some((port, token)) = parse_instance_lock(&existing) {
+            let addr = SocketAddr::from(([127, 0, 0, 1], port));
+            if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+                if stream.write_all(format!("SHOW {token}\n").as_bytes()).is_ok()
+                    && stream.flush().is_ok()
+                {
+                    let mut reply = [0u8; 16];
+                    if let Ok(n) = stream.read(&mut reply) {
+                        if n > 0 && reply[..n].starts_with(b"OK") {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+    let port = listener.local_addr().ok()?.port();
+    let token = generate_instance_token();
+    if let Some(parent) = lock_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let payload = format!("{port} {token}\n");
+    let tmp_path = lock_path.with_extension(format!("tmp.{}", std::process::id()));
+    if fs::write(&tmp_path, payload.as_bytes()).is_ok() {
+        #[cfg(unix)]
+        let _ = fs::set_permissions(&tmp_path, PermissionsExt::from_mode(0o600));
+        if fs::rename(&tmp_path, &lock_path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            let _ = fs::write(&lock_path, payload.as_bytes());
+        }
+    } else {
+        let _ = fs::write(&lock_path, payload.as_bytes());
+    }
+    #[cfg(unix)]
+    let _ = fs::set_permissions(&lock_path, PermissionsExt::from_mode(0o600));
+
+    Some(SingleInstanceHandle {
+        listener,
+        token,
+        lock_path,
+    })
+}
+
+pub fn try_acquire_single_instance() -> Option<SingleInstanceHandle> {
+    let lock_path = default_data_dir().ok()?.join("instance.lock");
+    try_acquire_single_instance_at(lock_path)
+}
+
+pub fn spawn_single_instance_listener(handle: SingleInstanceHandle, tx: mpsc::Sender<TrayAction>) {
     std::thread::spawn(move || {
-        for mut stream in listener.incoming().flatten() {
-            let mut buf = [0u8; 16];
+        let expected = format!("SHOW {}", handle.token);
+        for mut stream in handle.listener.incoming().flatten() {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+            let mut buf = [0u8; 128];
             if let Ok(n) = stream.read(&mut buf) {
-                if std::str::from_utf8(&buf[..n]).is_ok_and(|t| t.contains("SHOW")) {
+                if std::str::from_utf8(&buf[..n]).is_ok_and(|t| t.trim() == expected) {
+                    let _ = stream.write_all(b"OK\n");
+                    let _ = stream.flush();
                     let _ = tx.send(TrayAction::ShowWindow);
                 }
             }
         }
+        drop(handle);
     });
 }
 
-
-
-pub fn spawn_background_subscription_updater() {
-    std::thread::spawn(|| loop {
-        std::thread::sleep(Duration::from_secs(900));
-        let Ok(path) = default_store_path() else { continue; };
-        let Ok(store) = ProfileStore::load(&path) else { continue; };
-        let hours = store.routing.sub_auto_update_hours;
-        if hours == 0 || store.subscriptions.is_empty() {
-            continue;
-        }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let interval = u64::from(hours) * 3600;
-        let proxy = active_http_proxy();
-        for sub in store.subscriptions.into_iter()
-            .filter(|sub| now.saturating_sub(sub.last_updated_secs) >= interval)
-        {
-            if let Ok(update) = prepare_subscription_refresh(sub, proxy.as_deref()) {
-                let _ = ProfileStore::edit(&path, |store| apply_subscription_refresh(store, update));
+pub fn spawn_background_subscription_updater(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        let mut rt_opt: Option<tokio::runtime::Runtime> = None;
+        loop {
+            std::thread::sleep(Duration::from_secs(900));
+            let Ok(path) = default_store_path() else { continue; };
+            let Ok(store) = ProfileStore::load(&path) else { continue; };
+            let hours = store.routing.sub_auto_update_hours;
+            if hours == 0 || store.subscriptions.is_empty() {
+                continue;
+            }
+            let before_active = store
+                .active_id
+                .as_deref()
+                .and_then(|id| store.nodes.iter().find(|n| n.id == id).cloned());
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let interval = u64::from(hours) * 3600;
+            let proxy = active_http_proxy();
+            let mut any_updated = false;
+            for sub in store.subscriptions.into_iter()
+                .filter(|sub| now.saturating_sub(sub.last_updated_secs) >= interval)
+            {
+                if let Ok(update) = prepare_subscription_refresh(sub, proxy.as_deref()) {
+                    if ProfileStore::edit(&path, |s| apply_subscription_refresh(s, update)).is_ok() {
+                        any_updated = true;
+                    }
+                }
+            }
+            if !any_updated {
+                continue;
+            }
+            let _ = app.emit("netd://sync", ());
+            let Ok(fresh) = ProfileStore::load(&path) else { continue; };
+            let after_active = fresh
+                .active_id
+                .as_deref()
+                .and_then(|id| fresh.nodes.iter().find(|n| n.id == id).cloned());
+            if before_active != after_active {
+                if let Some(node) = after_active {
+                    if rt_opt.is_none() {
+                        rt_opt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok();
+                    }
+                    if let Some(rt) = rt_opt.as_ref() {
+                        let tun_active = rt
+                            .block_on(fetch_diagnostics())
+                            .is_ok_and(|d| d.phase == Phase::Active);
+                        if tun_active || is_local_core_running() {
+                            let _ = rt.block_on(switch_node_now(node.id, fresh.routing));
+                            let _ = app.emit("netd://sync", ());
+                        }
+                    }
+                }
             }
         }
     });
@@ -109,9 +274,9 @@ pub fn spawn_background_subscription_updater() {
 /// When `routing.auto_failover` is enabled and proxy is active, probes the current
 /// active node on `failover_interval_secs` (default 300s). If unreachable, probes
 /// peers and switches automatically to the fastest reachable node; also refreshes
-/// cached latencies when any enabled RouteGroup uses `AutoFastest`.
-pub fn spawn_background_auto_failover() {
-    std::thread::spawn(|| {
+/// cached latencies and hot-reloads when an enabled `AutoFastest` group's fastest node changes.
+pub fn spawn_background_auto_failover(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -167,6 +332,16 @@ pub fn spawn_background_auto_failover() {
                 continue;
             }
 
+            let before_best = if has_auto_group {
+                store
+                    .nodes
+                    .iter()
+                    .filter_map(|n| store.routing.node_latencies.get(&n.id).map(|ms| (n.id.clone(), *ms)))
+                    .min_by_key(|(_, ms)| *ms)
+            } else {
+                None
+            };
+
             let results = rt.block_on(ping_all(store.nodes.clone()));
             let Ok(fresh) = ProfileStore::load(&path) else {
                 continue;
@@ -183,6 +358,31 @@ pub fn spawn_background_auto_failover() {
                 {
                     let routing = fresh.routing.clone();
                     let _ = rt.block_on(switch_node_now(best.id.clone(), routing));
+                    let _ = app.emit("netd://sync", ());
+                }
+            } else if has_auto_group {
+                if let Some(best) = results
+                    .iter()
+                    .filter(|r| r.latency_ms.is_some())
+                    .min_by_key(|r| r.latency_ms.unwrap_or(u64::MAX))
+                {
+                    let after_ms = best.latency_ms.unwrap_or(u64::MAX);
+                    let should_reload = match &before_best {
+                        None => true,
+                        Some((prev_id, _)) if prev_id != &best.id => {
+                            let prev_new_ms = results
+                                .iter()
+                                .find(|r| &r.id == prev_id)
+                                .and_then(|r| r.latency_ms);
+                            prev_new_ms.map_or(true, |pms| pms > after_ms.saturating_add(30))
+                        }
+                        _ => false,
+                    };
+                    if should_reload {
+                        let routing = fresh.routing.clone();
+                        let _ = rt.block_on(switch_node_now(active_id, routing));
+                        let _ = app.emit("netd://sync", ());
+                    }
                 }
             }
         }
@@ -487,6 +687,7 @@ fn tun_render_options(routing: RoutingPreferences) -> RenderOptions {
         exit_lock: routing.exit_lock,
         auto_bypass_lan: routing.auto_bypass_lan,
         allow_lan: routing.allow_lan,
+        lan_auth: routing.lan_auth_pair(),
         route_mode: match routing.routing_mode.as_str() {
             "direct" => RouteMode::Direct,
             "global" => RouteMode::Global,
@@ -715,7 +916,7 @@ pub fn remove_node(id: String) -> Result<ProfileStore, String> {
 pub fn remove_subscription(id: String) -> Result<ProfileStore, String> {
     let path = default_store_path().map_err(|e| format!("解析路径失败: {e}"))?;
     let (store, ()) = ProfileStore::edit(&path, |store| {
-        store.subscriptions.retain(|s| s.id != id);
+        store.remove_subscription_and_nodes(&id);
         Ok(())
     }).map_err(|e| e.to_string())?;
     Ok(store)
@@ -2090,6 +2291,7 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         exit_lock: routing.exit_lock,
         auto_bypass_lan: routing.auto_bypass_lan,
         allow_lan: cfg!(windows) && routing.allow_lan,
+        lan_auth: if cfg!(windows) { routing.lan_auth_pair() } else { None },
         route_mode: match routing.routing_mode.as_str() {
             "direct" => RouteMode::Direct,
             "global" => RouteMode::Global,
@@ -2838,23 +3040,246 @@ pub fn read_clipboard_sync() -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+fn find_closing_quote_support(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            return i;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+pub fn redact_support_text(raw: &str) -> String {
+    const KEYS: &[&str] = &[
+        "obfs_password",
+        "obfs-password",
+        "private_key",
+        "public_key",
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "auth",
+        "pass",
+        "uuid",
+        "pbk",
+        "sid",
+    ];
+    let bytes = raw.as_bytes();
+    let lower = raw.to_ascii_lowercase();
+    let lb = lower.as_bytes();
+    let mut pass1 = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let mut matched = false;
+        if bytes[i] == b'"' {
+            let ke = find_closing_quote_support(bytes, i + 1, b'"');
+            if ke < bytes.len() && KEYS.iter().any(|k| *k == &lower[i + 1..ke]) {
+                let mut j = ke + 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b':' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'"' {
+                        let ve = find_closing_quote_support(bytes, j + 1, b'"');
+                        pass1.push_str(&raw[i..=j]);
+                        pass1.push_str("[REDACTED]");
+                        if ve < bytes.len() {
+                            pass1.push('"');
+                            i = ve + 1;
+                        } else {
+                            i = bytes.len();
+                        }
+                        matched = true;
+                    }
+                }
+            }
+        }
+        if !matched {
+            let prev_ok = i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_' && bytes[i - 1] != b'-');
+            if prev_ok {
+                for key in KEYS {
+                    let klen = key.len();
+                    if i + klen < lb.len() && &lb[i..i + klen] == key.as_bytes() {
+                        let mut j = i + klen;
+                        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                            j += 1;
+                        }
+                        if j < bytes.len() && bytes[j] == b'=' {
+                            j += 1;
+                            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                                j += 1;
+                            }
+                            if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                                let q = bytes[j];
+                                let ve = find_closing_quote_support(bytes, j + 1, q);
+                                pass1.push_str(&raw[i..=j]);
+                                pass1.push_str("[REDACTED]");
+                                if ve < bytes.len() {
+                                    pass1.push(q as char);
+                                    i = ve + 1;
+                                } else {
+                                    i = bytes.len();
+                                }
+                            } else {
+                                let mut ve = j;
+                                while ve < bytes.len()
+                                    && !bytes[ve].is_ascii_whitespace()
+                                    && !matches!(bytes[ve], b'&' | b',' | b';' | b')' | b']' | b'}' | b'#' | b'"' | b'\'')
+                                {
+                                    ve += 1;
+                                }
+                                pass1.push_str(&raw[i..j]);
+                                pass1.push_str("[REDACTED]");
+                                i = ve;
+                            }
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !matched {
+            let ch = raw[i..].chars().next().unwrap_or('\0');
+            pass1.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    let mut out = String::with_capacity(pass1.len());
+    let mut chars = pass1.char_indices().peekable();
+    while let Some((start, ch)) = chars.peek().copied() {
+        if ch.is_whitespace() {
+            out.push(ch);
+            chars.next();
+            continue;
+        }
+        let mut end = pass1.len();
+        while let Some((idx, c)) = chars.peek().copied() {
+            if c.is_whitespace() {
+                end = idx;
+                break;
+            }
+            chars.next();
+        }
+        let tok = &pass1[start..end];
+        if let Some(sp) = tok.find("://") {
+            let rest = &tok[sp + 3..];
+            if let Some(at) = rest.find('@') {
+                out.push_str(&format!("{}://[REDACTED]@{}", &tok[..sp], &rest[at + 1..]));
+                continue;
+            }
+        }
+        let trim_pred = |c: char| !c.is_ascii_alphanumeric() && c != '-';
+        let st = tok.find(|c: char| !trim_pred(c)).unwrap_or(tok.len());
+        let en = tok.rfind(|c: char| !trim_pred(c)).map_or(st, |p| p + 1);
+        let core = &tok[st..en];
+        let is_uuid = core.len() == 36
+            && core.as_bytes().iter().enumerate().all(|(idx, b)| {
+                if matches!(idx, 8 | 13 | 18 | 23) { *b == b'-' } else { b.is_ascii_hexdigit() }
+            });
+        if en > st && is_uuid {
+            out.push_str(&format!("{}[REDACTED-UUID]{}", &tok[..st], &tok[en..]));
+        } else {
+            out.push_str(tok);
+        }
+    }
+    out
+}
+
+fn read_tail_redacted(path: &Path, max_bytes: usize) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let offset = len.saturating_sub(max_bytes as u64);
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(redact_support_text(trimmed))
+    }
+}
+
 pub async fn export_support_bundle() -> Result<String, String> {
     let env_status = environment_status();
     let diag = fetch_diagnostics().await.ok();
     let conns = fetch_connections().await.unwrap_or_default();
     let logs = fetch_logs().await.unwrap_or_default();
+    let store = load_profiles().ok();
+    let routing_summary = store.as_ref().map(|s| {
+        let r = &s.routing;
+        serde_json::json!({
+            "takeover_mode": r.takeover_mode,
+            "routing_mode": r.routing_mode,
+            "fake_ip": r.fake_ip,
+            "allow_lan": r.allow_lan,
+            "lan_auth_enabled": r.lan_auth_pair().is_some(),
+            "strict_dns": r.strict_dns,
+            "exit_lock": r.exit_lock,
+            "auto_failover": r.auto_failover,
+            "block_ads": r.block_ads,
+            "nodes_count": s.nodes.len(),
+            "subscriptions_count": s.subscriptions.len(),
+            "route_groups_count": r.route_groups.len(),
+            "dns_server": r.dns_server,
+        })
+    });
+    let dir = default_data_dir().map_err(|e| e.to_string())?;
+    let crash_log_tail = read_tail_redacted(&dir.join("crash.log"), 16 * 1024);
+    let local_core_stderr_tail = read_tail_redacted(
+        &private_user_work_dir("local-core").join("core.stderr.log"),
+        8 * 1024,
+    );
+
+    #[cfg(windows)]
+    let (service_error_log, journal_exists, journal_phase) = {
+        let pd = Path::new(r"C:\ProgramData\Netd");
+        let svc_err = read_tail_redacted(&pd.join("service-error.log"), 8 * 1024);
+        let j_path = pd.join("journal.json");
+        let j_exists = j_path.is_file();
+        let j_phase = fs::read_to_string(&j_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v.get("phase").and_then(|p| p.as_str()).map(str::to_owned));
+        (svc_err, Some(j_exists), j_phase)
+    };
+    #[cfg(not(windows))]
+    let (service_error_log, journal_exists, journal_phase): (Option<String>, Option<bool>, Option<String>) =
+        (None, None, None);
+
     let bundle = serde_json::json!({
         "app_version": env!("CARGO_PKG_VERSION"),
         "ui_engine": "tauri",
         "platform": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
         "wintun_ready": env_status.wintun_ready,
         "xray_ready": env_status.xray_ready,
+        "singbox_ready": env_status.singbox_ready,
         "config_ready": env_status.config_ready,
+        "routing_summary": routing_summary,
         "diagnostics": diag,
         "connections_count": conns.len(),
         "recent_logs": logs,
+        "crash_log_tail": crash_log_tail,
+        "local_core_stderr_tail": local_core_stderr_tail,
+        "service_error_log": service_error_log,
+        "journal_exists": journal_exists,
+        "journal_phase": journal_phase,
     });
-    let dir = default_data_dir().map_err(|e| e.to_string())?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let out = dir.join("netd-support-bundle.json");
     let text = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
@@ -3581,5 +4006,82 @@ rules:
         let (_, grps_enabled, _) = apply_fixture(&mut store, updated_yaml);
         assert_eq!(grps_enabled, 1);
         assert!(store.routing.route_groups.iter().any(|g| g.name == "Streaming"));
+    }
+
+    #[test]
+    fn remove_subscription_removes_owned_nodes_and_repairs_active() {
+        let mut store = ProfileStore::default();
+        let sub = store
+            .upsert_subscription_meta("Airport", "https://example.com/sub", None)
+            .unwrap();
+        let mut n1 = netd_profiles::parse_node_uri("trojan://p1@203.0.113.10:443#N1").unwrap();
+        n1.source_id = Some(sub.id.clone());
+        let n2 = netd_profiles::parse_node_uri("trojan://p2@203.0.113.11:443#Manual").unwrap();
+        let n1_id = n1.id.clone();
+        let n2_id = n2.id.clone();
+        store.nodes = vec![n1, n2];
+        store.active_id = Some(n1_id.clone());
+
+        let removed = store.remove_subscription_and_nodes(&sub.id);
+        assert_eq!(removed, 1);
+        assert!(store.subscriptions.is_empty());
+        assert_eq!(store.nodes.len(), 1);
+        assert_eq!(store.nodes[0].id, n2_id);
+        assert_eq!(store.active_id.as_deref(), Some(n2_id.as_str()));
+    }
+
+    #[test]
+    fn single_instance_lock_authenticates_wake_rejects_wrong_token_and_recovers_stale() {
+        let dir = std::env::temp_dir().join(format!(
+            "netd-si-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join("instance.lock");
+
+        // 1. Stale lock pointing to an unused port recovers instead of exiting.
+        let dead_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        fs::write(&lock_path, format!("{dead_port} deadtoken\n")).unwrap();
+
+        let handle = try_acquire_single_instance_at(lock_path.clone()).expect("must recover stale lock");
+        let port = handle.listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+        spawn_single_instance_listener(handle, tx);
+
+        // 2. Unauthenticated / wrong-token probe does NOT wake window.
+        {
+            let mut bad = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            bad.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+            bad.write_all(b"SHOW wrongtoken\n").unwrap();
+            bad.flush().unwrap();
+            let mut reply = [0u8; 16];
+            let n = bad.read(&mut reply).unwrap_or(0);
+            assert_eq!(n, 0);
+        }
+        assert!(rx.recv_timeout(Duration::from_millis(80)).is_err());
+
+        // 3. Real second instance authenticates via lock file and wakes the first instance.
+        assert!(try_acquire_single_instance_at(lock_path.clone()).is_none());
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), TrayAction::ShowWindow);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redact_support_text_strips_secrets_and_uuids() {
+        let raw = r#"{"password":"p1","token": "tok1"} socks5://bob:pw2@1.2.3.4:1080 obfs-password=s3cr3t (11111111-2222-3333-4444-555555555555)"#;
+        let out = redact_support_text(raw);
+        assert!(!out.contains("p1"));
+        assert!(!out.contains("tok1"));
+        assert!(!out.contains("pw2"));
+        assert!(!out.contains("s3cr3t"));
+        assert!(!out.contains("11111111-2222-3333-4444-555555555555"));
+        assert!(out.contains("socks5://[REDACTED]@1.2.3.4:1080"));
+        assert!(out.contains("([REDACTED-UUID])"));
     }
 }

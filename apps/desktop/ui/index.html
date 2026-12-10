@@ -30,12 +30,12 @@
     <header class="top-nav">
       <div class="nav-left">
         <div class="brand-wrap" id="brand-drag" data-tauri-drag-region><img src="logo.png" class="brand-logo" alt="Netd" /><span class="brand-wordmark">Netd</span></div>
-        <nav class="nav-tabs" id="nav-tabs">
-          <button class="nav-tab active" data-page="home"><span data-i18n="nav.home">总览</span><i class="tab-dot"></i></button>
-          <button class="nav-tab" data-page="nodes"><span data-i18n="nav.nodes">节点</span><i class="tab-dot"></i></button>
-          <button class="nav-tab" data-page="rules"><span data-i18n="nav.rules">规则</span><i class="tab-dot"></i></button>
-          <button class="nav-tab" data-page="activity"><span data-i18n="nav.activity">连接</span><i class="tab-dot"></i></button>
-          <button class="nav-tab" data-page="settings"><span data-i18n="nav.settings">设置</span><i class="tab-dot"></i></button>
+        <nav class="nav-tabs" id="nav-tabs" role="tablist">
+          <button class="nav-tab active" data-page="home" role="tab" aria-selected="true"><span data-i18n="nav.home">总览</span><i class="tab-dot"></i></button>
+          <button class="nav-tab" data-page="nodes" role="tab" aria-selected="false"><span data-i18n="nav.nodes">节点</span><i class="tab-dot"></i></button>
+          <button class="nav-tab" data-page="rules" role="tab" aria-selected="false"><span data-i18n="nav.rules">规则</span><i class="tab-dot"></i></button>
+          <button class="nav-tab" data-page="activity" role="tab" aria-selected="false"><span data-i18n="nav.activity">连接</span><i class="tab-dot"></i></button>
+          <button class="nav-tab" data-page="settings" role="tab" aria-selected="false"><span data-i18n="nav.settings">设置</span><i class="tab-dot"></i></button>
         </nav>
       </div>
       <div class="nav-drag-spacer" id="nav-drag" data-tauri-drag-region></div>
@@ -581,6 +581,12 @@
                 <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
               </button>
             </div>
+            <div class="hw-row wrap-row hidden" id="lan-auth-row" data-windows>
+              <input type="text" class="mini-input mono" id="lan-auth-user" data-i18n-ph="set.lan_user_ph" placeholder="局域网用户名" />
+              <input type="text" class="mini-input mono" id="lan-auth-pass" data-i18n-ph="set.lan_pass_ph" placeholder="局域网密码" />
+              <button class="btn-soft sm" id="btn-lan-auth-gen" type="button" data-i18n="set.lan_gen">生成密码</button>
+              <button class="btn-jade sm" id="btn-lan-auth-apply" type="button" data-i18n="set.apply">应用</button>
+            </div>
             <div class="hairline"></div>
             <div class="hw-row">
               <div>
@@ -600,7 +606,7 @@
                 <div class="hw-label" data-i18n="set.sysproxy_title">WinINet 系统代理与 UWP 兼容</div>
                 <div class="hw-desc" id="sysproxy-desc">未接管当前用户系统代理</div>
               </div>
-              <input type="text" class="mini-input mono" id="input-sysproxy" value="127.0.0.1:10809" title="本地 HTTP 代理监听地址（同时用于终端环境变量与 Git 代理）" />
+              <input type="text" class="mini-input mono" id="input-sysproxy" value="127.0.0.1:10809" readonly title="本地 HTTP 代理监听地址（用于系统代理、终端环境变量与 Git 代理）" data-i18n-title="set.sysproxy_addr_title" />
               <button class="btn-jade sm" id="btn-sp-on" data-i18n="set.sp_on">接管</button>
               <button class="btn-soft sm" id="btn-sp-off" data-i18n="set.sp_off">还原</button>
               <button class="btn-soft sm" id="btn-uwp" data-i18n="set.uwp">UWP 豁免</button>
@@ -642,7 +648,7 @@
               <input type="password" id="wd-pass" data-i18n-ph="set.wd_pass_ph" placeholder="应用专用密码" />
             </div>
             <div class="hw-row">
-              <span class="hw-desc" data-i18n="set.wd_note">凭据使用 DPAPI 加密保存于本地 webdav.json，不随备份外泄</span>
+              <span class="hw-desc" id="wd-note" data-i18n="set.wd_note">凭据使用 DPAPI 加密保存于本地 webdav.json，不随备份外泄</span>
               <div class="pill-group">
                 <button class="btn-jade sm" id="btn-wd-up" data-i18n="set.wd_up">上传至云端</button>
                 <button class="btn-soft sm" id="btn-wd-down" data-i18n="set.wd_down">从云端恢复</button>
@@ -749,29 +755,29 @@
     <dialog class="cmd-modal" id="import-preview" aria-labelledby="import-preview-title">
       <div class="edit-modal">
         <div class="modal-head">
-          <h3 id="import-preview-title">Clash 导入预览</h3>
+          <h3 id="import-preview-title" data-i18n="imp.title">Clash 导入预览</h3>
         </div>
         <div class="modal-body">
           <p id="import-preview-summary"></p>
-          <p>同时导入规则会按下方方案转换组和规则；原配置的优先级及出口行为可能变化。</p>
+          <p data-i18n="imp.warn">同时导入规则会按下方方案转换组和规则；原配置的优先级及出口行为可能变化。</p>
           <p id="import-preview-protocols"></p>
           <div id="import-preview-groups"></div>
           <details id="import-preview-skipped"><summary></summary><ul></ul></details>
-          <p id="import-preview-providers" hidden>此配置的 rule-providers 不会导入。</p>
+          <p id="import-preview-providers" data-i18n="imp.providers_note" hidden>此配置的 rule-providers 不会导入。</p>
         </div>
         <div class="modal-foot">
-          <button class="btn-soft" type="button" data-import-choice="cancel">取消</button>
-          <button class="btn-soft" type="button" data-import-choice="nodes" autofocus>仅导入节点</button>
-          <button class="btn-jade" id="btn-import-with-routes" type="button" data-import-choice="routes">同时导入可转换规则</button>
+          <button class="btn-soft" type="button" data-import-choice="cancel" data-i18n="imp.cancel">取消</button>
+          <button class="btn-soft" type="button" data-import-choice="nodes" data-i18n="imp.nodes_only" autofocus>仅导入节点</button>
+          <button class="btn-jade" id="btn-import-with-routes" type="button" data-import-choice="routes" data-i18n="imp.with_routes">同时导入可转换规则</button>
         </div>
       </div>
     </dialog>
 
     <!-- Subscription Manager Modal (Rename / Edit URL / Refresh One / Copy / Delete) -->
     <div class="cmd-backdrop hidden" id="sub-modal-backdrop">
-      <div class="cmd-modal edit-modal" id="sub-modal">
+      <div class="cmd-modal edit-modal" id="sub-modal" role="dialog" aria-modal="true" aria-labelledby="sub-modal-title">
         <div class="modal-head">
-          <h3 data-i18n="modal.sub_title">订阅源管理</h3>
+          <h3 id="sub-modal-title" data-i18n="modal.sub_title">订阅源管理</h3>
           <button class="btn-soft sm" id="btn-sub-modal-close" data-i18n="modal.close">关闭</button>
         </div>
         <div class="modal-body" id="sub-modal-list"></div>
@@ -780,7 +786,7 @@
 
     <!-- Node Editor Modal -->
     <div class="cmd-backdrop hidden" id="node-modal-backdrop">
-      <div class="cmd-modal edit-modal" id="node-modal">
+      <div class="cmd-modal edit-modal" id="node-modal" role="dialog" aria-modal="true" aria-labelledby="node-modal-title">
         <div class="modal-head">
           <h3 id="node-modal-title">编辑节点</h3>
           <button class="btn-soft sm" id="btn-node-modal-close" data-i18n="modal.cancel">取消</button>
@@ -788,43 +794,43 @@
         <div class="modal-body">
           <div class="field-2col hidden" id="ed-create-proto-row">
             <div class="field-row">
-              <label>协议类型</label>
+              <label data-i18n="node.proto">协议类型</label>
               <select id="ed-node-proto" class="swiss-select">
                 <option value="vless">VLESS</option>
                 <option value="trojan">Trojan</option>
                 <option value="hysteria2">Hysteria2</option>
-                <option value="any_tls">AnyTLS (扩展核心)</option>
-                <option value="tuic">TUIC v5 (扩展核心)</option>
+                <option value="any_tls">AnyTLS (sing-box)</option>
+                <option value="tuic">TUIC v5 (sing-box)</option>
                 <option value="shadowsocks">Shadowsocks (SS)</option>
-                <option value="hysteria1">Hysteria1 (扩展核心)</option>
-                <option value="ssh">SSH 隧道 (扩展核心)</option>
+                <option value="hysteria1">Hysteria1 (sing-box)</option>
+                <option value="ssh">SSH (sing-box)</option>
                 <option value="socks5">SOCKS5</option>
                 <option value="http">HTTP / HTTPS</option>
               </select>
             </div>
             <div class="field-row" id="ed-secret-wrap">
-              <label id="ed-secret-label">UUID / 密码</label>
-              <input type="text" id="ed-node-secret" class="mono" placeholder="输入 UUID 或密码" />
+              <label id="ed-secret-label" data-i18n="node.secret">UUID / 密码</label>
+              <input type="text" id="ed-node-secret" class="mono" data-i18n-ph="node.secret_ph" placeholder="输入 UUID 或密码" />
             </div>
           </div>
           <div class="field-row hidden" id="ed-method-wrap">
-            <label id="ed-method-label">加密方式（SS）</label>
+            <label id="ed-method-label" data-i18n="node.method">加密方式（SS）</label>
             <input type="text" id="ed-node-method" class="mono" value="aes-256-gcm" placeholder="aes-256-gcm / chacha20-ietf-poly1305" />
           </div>
-          <div class="field-row"><label>节点名称</label><input type="text" id="ed-node-name" /></div>
+          <div class="field-row"><label data-i18n="node.name">节点名称</label><input type="text" id="ed-node-name" /></div>
           <div class="field-2col">
-            <div class="field-row"><label>服务器地址</label><input type="text" id="ed-node-host" class="mono" /></div>
-            <div class="field-row" style="max-width:120px"><label>端口</label><input type="number" id="ed-node-port" class="mono" min="1" max="65535" /></div>
+            <div class="field-row"><label data-i18n="node.host">服务器地址</label><input type="text" id="ed-node-host" class="mono" /></div>
+            <div class="field-row" style="max-width:120px"><label data-i18n="node.port">端口</label><input type="number" id="ed-node-port" class="mono" min="1" max="65535" /></div>
           </div>
-          <div class="field-row" id="ed-sni-wrap"><label>SNI / 伪装域名</label><input type="text" id="ed-node-sni" class="mono" placeholder="留空则默认使用服务器地址" /></div>
+          <div class="field-row" id="ed-sni-wrap"><label data-i18n="node.sni">SNI / 伪装域名</label><input type="text" id="ed-node-sni" class="mono" data-i18n-ph="node.sni_ph" placeholder="留空则默认使用服务器地址" /></div>
           <div class="field-row" id="ed-dialer-wrap">
-            <label>前置中转节点 / 链式代理（dialerProxy / detour）</label>
+            <label data-i18n="node.dialer">前置中转节点 / 链式代理（dialerProxy / detour）</label>
             <select id="ed-node-dialer" class="swiss-select">
-              <option value="">直连落地（不使用中转）</option>
+              <option value="" data-i18n="node.dialer_direct">直连落地（不使用中转）</option>
             </select>
           </div>
           <div class="hw-row" id="ed-insecure-wrap">
-            <span class="hw-label" style="font-size:13px">跳过 TLS 证书校验 (allowInsecure)</span>
+            <span class="hw-label" style="font-size:13px" data-i18n="node.insecure">跳过 TLS 证书校验 (allowInsecure)</span>
             <button class="hw-switch sm" id="ed-node-insecure" role="switch" aria-checked="false">
               <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
             </button>
@@ -835,16 +841,16 @@
               <div class="field-row"><label>Reality Short ID</label><input type="text" id="ed-node-sid" class="mono" placeholder="sid" /></div>
             </div>
             <div class="field-2col hidden" id="ed-alpn-wrap">
-              <div class="field-row"><label>ALPN（逗号分隔）</label><input type="text" id="ed-node-alpn" class="mono" placeholder="h2,http/1.1" /></div>
+              <div class="field-row"><label data-i18n="node.alpn">ALPN（逗号分隔）</label><input type="text" id="ed-node-alpn" class="mono" placeholder="h2,http/1.1" /></div>
               <div class="field-row hidden" id="ed-xhttp-wrap"><label>XHTTP Mode</label><input type="text" id="ed-node-xhttp" class="mono" placeholder="auto / packet-up / stream-up" /></div>
             </div>
             <div class="field-2col hidden" id="ed-hy2-wrap">
-              <div class="field-row"><label>Hy2 端口跳跃 (mport)</label><input type="text" id="ed-node-mport" class="mono" placeholder="20000-30000" /></div>
-              <div class="field-row"><label>Cert Pin SHA-256</label><input type="text" id="ed-node-pin" class="mono" placeholder="留空不固定" /></div>
+              <div class="field-row"><label data-i18n="node.mport">Hy2 端口跳跃 (mport)</label><input type="text" id="ed-node-mport" class="mono" placeholder="20000-30000" /></div>
+              <div class="field-row"><label data-i18n="node.pin">Cert Pin SHA-256</label><input type="text" id="ed-node-pin" class="mono" data-i18n-ph="node.pin_ph" placeholder="留空不固定" /></div>
             </div>
             <div class="field-2col hidden" id="ed-hy2-bw-wrap">
-              <div class="field-row"><label>Hy2 上行 (Mbps)</label><input type="number" id="ed-node-up" class="mono" min="0" placeholder="0=默认" /></div>
-              <div class="field-row"><label>Hy2 下行 (Mbps)</label><input type="number" id="ed-node-down" class="mono" min="0" placeholder="0=默认" /></div>
+              <div class="field-row"><label data-i18n="node.up">Hy2 上行 (Mbps)</label><input type="number" id="ed-node-up" class="mono" min="0" data-i18n-ph="node.default_zero" placeholder="0=默认" /></div>
+              <div class="field-row"><label data-i18n="node.down">Hy2 下行 (Mbps)</label><input type="number" id="ed-node-down" class="mono" min="0" data-i18n-ph="node.default_zero" placeholder="0=默认" /></div>
             </div>
           </div>
         </div>
@@ -857,7 +863,7 @@
 
     <!-- Raycast-Style Ctrl+K Command Palette -->
     <div class="cmd-backdrop hidden" id="cmd-backdrop">
-      <div class="cmd-modal" id="cmd-modal">
+      <div class="cmd-modal" id="cmd-modal" role="dialog" aria-modal="true" aria-label="快捷指令面板" data-i18n-aria="cmd.aria">
         <div class="cmd-input-row">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#10B981" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7.5"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
           <input type="text" id="cmd-input" data-i18n-ph="cmd.ph" placeholder="输入节点名称、地区或指令…（↑↓ 选择，Enter 执行，Esc 关闭）" />

@@ -27,7 +27,10 @@ jobs:
       - name: Test shared crates
         run: cargo test --locked -p netd-profiles -p netd-protocol
       - name: Check frontend JavaScript
-        run: node --check apps/desktop/ui/app.js
+        run: |
+          node --check apps/desktop/ui/app.js
+          node --check apps/desktop/ui/i18n.js
+          node --check apps/desktop/ui/theme-init.js
       - name: Install Playwright and Chromium
         run: |
           python3 -m venv "$RUNNER_TEMP/netd-ui"

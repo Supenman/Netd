@@ -27,12 +27,20 @@ jobs:
       - name: License gate (forbid GPL/AGPL crates)
         shell: pwsh
         run: |
-          $meta = cargo metadata --format-version 1 --locked | ConvertFrom-Json
+          $manifests = @(
+            @{ Path = "Cargo.toml"; Locked = $true },
+            @{ Path = "apps/desktop/src-tauri/Cargo.toml"; Locked = $false }
+          )
           $forbidden = @()
-          foreach ($pkg in $meta.packages) {
-            $lic = [string]$pkg.license
-            if ($lic -match '\bA?GPL\b') {
-              $forbidden += "$($pkg.name) $($pkg.version) ($lic)"
+          foreach ($m in $manifests) {
+            $args = @("metadata", "--manifest-path", $m.Path, "--format-version", "1")
+            if ($m.Locked) { $args += "--locked" }
+            $meta = (& cargo @args | ConvertFrom-Json)
+            foreach ($pkg in $meta.packages) {
+              $lic = [string]$pkg.license
+              if ($lic -match '\bA?GPL\b') {
+                $forbidden += "$($m.Path): $($pkg.name) $($pkg.version) ($lic)"
+              }
             }
           }
           if ($forbidden.Count -gt 0) {
@@ -118,22 +126,19 @@ jobs:
           New-Item -ItemType Directory -Path apps\desktop\target\release -Force | Out-Null
           Copy-Item apps\desktop\src-tauri\target\x86_64-pc-windows-msvc\release\netd-desktop.exe apps\desktop\target\release\netd-desktop.exe -Force
 
-      - name: Build Inno Setup installer
-        shell: pwsh
-        run: |
-          $iscc = (Get-Command iscc.exe -ErrorAction SilentlyContinue).Source
-          if (-not $iscc) { $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
-          & $iscc scripts\installer\netd.iss
-
-      - name: Optional Authenticode code signing
+      - name: Sign binaries & build Inno Setup installer
         shell: pwsh
         env:
           SIGN_PFX_B64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
           SIGN_PFX_PASS: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
         run: |
           $ErrorActionPreference = "Stop"
+          $iscc = (Get-Command iscc.exe -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) { $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
           if ([string]::IsNullOrWhiteSpace($env:SIGN_PFX_B64)) {
             Write-Host "No WINDOWS_SIGN_PFX_BASE64 secret configured; skipping Authenticode signing."
+            & $iscc scripts\installer\netd.iss
+            if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
             exit 0
           }
           $pfx = Join-Path $env:RUNNER_TEMP "netd-sign.pfx"
@@ -146,10 +151,14 @@ jobs:
               "target\x86_64-pc-windows-msvc\release\netd-cli.exe",
               "target\x86_64-pc-windows-msvc\release\netd-sysproxy.exe",
               "apps\desktop\target\release\netd-desktop.exe"
-            ) + (Get-ChildItem "target\installer\Netd-Setup-*.exe").FullName
+            )
             foreach ($f in $targets) {
               & $signtool.FullName sign /fd SHA256 /f $pfx /p $env:SIGN_PFX_PASS /tr http://timestamp.digicert.com /td SHA256 $f
+              if ($LASTEXITCODE -ne 0) { throw "signtool failed for $f" }
             }
+            $signCmd = "`"$($signtool.FullName)`" sign /fd SHA256 /f `$q$pfx`$q /p `$q$($env:SIGN_PFX_PASS)`$q /tr http://timestamp.digicert.com /td SHA256 `$f"
+            & $iscc /DUSE_SIGNTOOL "/Snetdsign=$signCmd" scripts\installer\netd.iss
+            if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
           } finally {
             Remove-Item $pfx -Force -ErrorAction SilentlyContinue
           }

@@ -248,27 +248,9 @@ pub fn build_singbox_config_with_nodes(
             }));
         }
 
-        let listen = if opts.allow_lan {
-            "0.0.0.0"
-        } else {
-            "127.0.0.1"
-        };
         let dns = build_singbox_dns(opts, opts.route_mode == RouteMode::BypassCn);
 
-        let mut inbounds = vec![
-            json!({
-                "type": "socks",
-                "tag": "socks-in",
-                "listen": listen,
-                "listen_port": opts.sidecar_socks_port
-            }),
-            json!({
-                "type": "http",
-                "tag": "http-in",
-                "listen": listen,
-                "listen_port": opts.sidecar_socks_port.saturating_add(1)
-            }),
-        ];
+        let mut inbounds = build_singbox_proxy_inbounds(opts);
         append_app_inbounds(&mut inbounds, app_ports);
         if let Some(dns_port) = opts.dns_proxy_port.filter(|p| *p != 0) {
             inbounds.push(json!({
@@ -330,26 +312,8 @@ pub fn build_singbox_config_with_nodes(
         return (cfg, bypass_ips);
     }
 
-    let listen = if opts.allow_lan {
-        "0.0.0.0"
-    } else {
-        "127.0.0.1"
-    };
     let dns = build_singbox_dns(opts, false);
-    let mut inbounds = vec![
-        json!({
-            "type": "socks",
-            "tag": "socks-in",
-            "listen": listen,
-            "listen_port": opts.sidecar_socks_port
-        }),
-        json!({
-            "type": "http",
-            "tag": "http-in",
-            "listen": listen,
-            "listen_port": opts.sidecar_socks_port.saturating_add(1)
-        }),
-    ];
+    let mut inbounds = build_singbox_proxy_inbounds(opts);
     append_app_inbounds(&mut inbounds, app_ports);
     if let Some(dns_port) = opts.dns_proxy_port.filter(|p| *p != 0) {
         inbounds.push(json!({
@@ -401,6 +365,60 @@ pub fn build_singbox_config_with_nodes(
         cfg["endpoints"] = Value::Array(endpoints);
     }
     (cfg, bypass_ips)
+}
+
+fn build_singbox_proxy_inbounds(opts: &RenderOptions) -> Vec<Value> {
+    if opts.allow_lan {
+        if let Some((user, pass)) = opts.lan_auth.as_ref() {
+            return vec![
+                json!({
+                    "type": "socks",
+                    "tag": "socks-in",
+                    "listen": "127.0.0.1",
+                    "listen_port": opts.sidecar_socks_port
+                }),
+                json!({
+                    "type": "http",
+                    "tag": "http-in",
+                    "listen": "127.0.0.1",
+                    "listen_port": opts.sidecar_socks_port.saturating_add(1)
+                }),
+                json!({
+                    "type": "socks",
+                    "tag": "socks-lan",
+                    "listen": "0.0.0.0",
+                    "listen_port": opts.sidecar_socks_port.saturating_add(10),
+                    "users": [{ "username": user, "password": pass }]
+                }),
+                json!({
+                    "type": "http",
+                    "tag": "http-lan",
+                    "listen": "0.0.0.0",
+                    "listen_port": opts.sidecar_socks_port.saturating_add(11),
+                    "users": [{ "username": user, "password": pass }]
+                }),
+            ];
+        }
+    }
+    let listen = if opts.allow_lan {
+        "0.0.0.0"
+    } else {
+        "127.0.0.1"
+    };
+    vec![
+        json!({
+            "type": "socks",
+            "tag": "socks-in",
+            "listen": listen,
+            "listen_port": opts.sidecar_socks_port
+        }),
+        json!({
+            "type": "http",
+            "tag": "http-in",
+            "listen": listen,
+            "listen_port": opts.sidecar_socks_port.saturating_add(1)
+        }),
+    ]
 }
 
 fn append_app_inbounds(inbounds: &mut Vec<Value>, ports: &[Option<u16>]) {
@@ -1634,5 +1652,32 @@ mod tests {
             assert_eq!(entry["download_detour"], "proxy");
             assert_eq!(entry["update_interval"], "7d");
         }
+    }
+
+    #[test]
+    fn singbox_lan_auth_keeps_loopback_unauthenticated_and_adds_authenticated_lan_inbounds() {
+        let node = parse_node_uri("anytls://pw@edge.example.com:443?sni=edge.example.com#A").unwrap();
+        let opts = RenderOptions {
+            allow_lan: true,
+            lan_auth: Some(("lanuser".to_owned(), "lanpass".to_owned())),
+            ..RenderOptions::default()
+        };
+        let (cfg, _) = build_singbox_config_with_nodes(&node, std::slice::from_ref(&node), &opts, &[]);
+        let inbounds = cfg["inbounds"].as_array().unwrap();
+        let socks_in = inbounds.iter().find(|i| i["tag"] == "socks-in").unwrap();
+        assert_eq!(socks_in["listen"], "127.0.0.1");
+        assert_eq!(socks_in["listen_port"], 10808);
+        assert!(socks_in.get("users").is_none());
+
+        let socks_lan = inbounds.iter().find(|i| i["tag"] == "socks-lan").unwrap();
+        assert_eq!(socks_lan["listen"], "0.0.0.0");
+        assert_eq!(socks_lan["listen_port"], 10818);
+        assert_eq!(socks_lan["users"][0]["username"], "lanuser");
+        assert_eq!(socks_lan["users"][0]["password"], "lanpass");
+
+        let http_lan = inbounds.iter().find(|i| i["tag"] == "http-lan").unwrap();
+        assert_eq!(http_lan["listen"], "0.0.0.0");
+        assert_eq!(http_lan["listen_port"], 10819);
+        assert_eq!(http_lan["users"][0]["username"], "lanuser");
     }
 }

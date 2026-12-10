@@ -26,19 +26,27 @@ jobs:
       - name: License gate (forbid GPL/AGPL crates)
         shell: pwsh
         run: |
-          $meta = cargo metadata --format-version 1 --locked | ConvertFrom-Json
+          $manifests = @(
+            @{ Path = "Cargo.toml"; Locked = $true },
+            @{ Path = "apps/desktop/src-tauri/Cargo.toml"; Locked = $false }
+          )
           $forbidden = @()
-          foreach ($pkg in $meta.packages) {
-            $lic = [string]$pkg.license
-            if ($lic -match '\bA?GPL\b') {
-              $forbidden += "$($pkg.name) $($pkg.version) ($lic)"
+          foreach ($m in $manifests) {
+            $args = @("metadata", "--manifest-path", $m.Path, "--format-version", "1")
+            if ($m.Locked) { $args += "--locked" }
+            $meta = (& cargo @args | ConvertFrom-Json)
+            foreach ($pkg in $meta.packages) {
+              $lic = [string]$pkg.license
+              if ($lic -match '\bA?GPL\b') {
+                $forbidden += "$($m.Path): $($pkg.name) $($pkg.version) ($lic)"
+              }
             }
           }
           if ($forbidden.Count -gt 0) {
             Write-Error ("Forbidden copyleft dependencies detected:`n" + ($forbidden -join "`n"))
             exit 1
           }
-          Write-Host "License gate passed: $($meta.packages.Count) packages verified, 0 GPL/AGPL crates."
+          Write-Host "License gate passed across root workspace and desktop shell (0 GPL/AGPL crates)."
 
       - name: Version sync gate
         shell: pwsh
@@ -81,10 +89,13 @@ jobs:
           }
 
       - name: Verify frontend JS syntax
-        run: node --check apps/desktop/ui/app.js
+        run: |
+          node --check apps/desktop/ui/app.js
+          node --check apps/desktop/ui/i18n.js
+          node --check apps/desktop/ui/theme-init.js
 
-      - name: Verify Tauri v2 desktop shell compiles
-        run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
+      - name: Test Tauri v2 desktop shell
+        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
 
       - name: Upload release binaries
         uses: actions/upload-artifact@v4

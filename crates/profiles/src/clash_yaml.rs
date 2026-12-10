@@ -348,7 +348,7 @@ fn fetch_rule_provider_url(url: &str, proxy: Option<&str>) -> io::Result<String>
         "--max-time",
         "12",
         "--max-filesize",
-        "2097152",
+        "16777216",
         "-A",
         "ClashMeta/1.18",
     ]);

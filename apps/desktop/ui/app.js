@@ -504,7 +504,7 @@
           const lv = state.latencies[n.id];
           const msTxt = typeof lv === "number" ? `${lv}ms` : lv === "timeout" ? (isEn() ? "Timeout" : "超时") : "--";
           const pi = protoInfo(n);
-          return `<div class="qnode-row ${isSel ? "active" : ""}" data-id="${escapeHtml(n.id)}">
+          return `<div class="qnode-row ${isSel ? "active" : ""}" data-id="${escapeHtml(n.id)}" role="button" tabindex="0">
             <span class="qnode-name" title="${escapeHtml(n.name)}">${escapeHtml(n.name)}</span>
             <span class="qnode-proto">${escapeHtml(pi.label)}</span>
             <span class="qnode-ms mono">${msTxt}</span>
@@ -514,6 +514,12 @@
         }).join("");
         list.querySelectorAll(".qnode-row").forEach((el) => {
           el.addEventListener("click", () => doSwitchNode(el.dataset.id));
+          el.addEventListener("keydown", (e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              doSwitchNode(el.dataset.id);
+            }
+          });
         });
       }
     }
@@ -923,9 +929,27 @@
     $("failover-interval-seg")?.querySelectorAll("[data-fint]").forEach((b) => b.classList.toggle("active", Number(b.dataset.fint) === fint));
     $("sub-refresh-seg").querySelectorAll("[data-hours]").forEach((b) => b.classList.toggle("active", Number(b.dataset.hours) === Number(r.sub_auto_update_hours || 0)));
 
+    const lanRow = $("lan-auth-row");
+    if (lanRow) {
+      lanRow.classList.toggle("hidden", !r.allow_lan);
+      const uIn = $("lan-auth-user");
+      const pIn = $("lan-auth-pass");
+      if (uIn && document.activeElement !== uIn) uIn.value = r.lan_auth_user || "";
+      if (pIn && document.activeElement !== pIn) pIn.value = r.lan_auth_pass || "";
+    }
+    const lanIp = state.lanIp || "0.0.0.0";
+    const lanUser = (r.lan_auth_user || "").trim();
+    const lanPass = (r.lan_auth_pass || "").trim();
     $("lan-share-desc").textContent = r.allow_lan
-      ? (isEn() ? `LAN proxy open: ${state.lanIp || "0.0.0.0"}:10808` : `已开放局域网代理：${state.lanIp || "0.0.0.0"}:10808`)
+      ? ((lanUser && lanPass)
+        ? (isEn() ? `Authenticated LAN proxy: ${lanIp}:10818 (SOCKS5) / :10819 (HTTP) · User ${lanUser}` : `已开放认证局域网代理：${lanIp}:10818 (SOCKS5) / :10819 (HTTP) · 用户 ${lanUser}`)
+        : (isEn() ? `Open LAN proxy: ${lanIp}:10808 / :10809 (set password below)` : `已开放局域网代理：${lanIp}:10808 / :10809（建议在下方设置认证密码）`))
       : (isEn() ? "Allow devices on your LAN to connect to local proxy ports" : "允许同局域网设备连接本机代理端口");
+    if ($("wd-note")) {
+      $("wd-note").textContent = state.linux
+        ? tr("set.wd_note_linux", "凭据以仅本用户可读权限 (0600) 保存于本地 webdav.json，不随备份外泄")
+        : tr("set.wd_note", "凭据使用 DPAPI 加密保存于本地 webdav.json，不随备份外泄");
+    }
     const sp = state.sysproxy;
     const spTxt = sp?.journal_active
       ? (isEn() ? `Managed by Netd: ${sp.server || "-"}` : `已由 Netd 接管：${sp.server || "-"}`)
@@ -1008,7 +1032,7 @@
   async function doSetTakeover(mode) {
     if (state.busyPower || state.busySetup) return;
     if (mode !== "off" && (!state.store.nodes.length || !state.store.active_id)) {
-      toast("请先在「节点」页导入并选择一个节点，再开启接管", true);
+      toast(isEn() ? "Import and select a node in Nodes first" : "请先在「节点」页导入并选择一个节点，再开启接管", true);
       switchPage("nodes");
       $("import-drawer").classList.remove("hidden");
       return;
@@ -1052,7 +1076,7 @@
       const pref = state.linux ? "port" : (m === "tun" || m === "port") ? m : "sysproxy";
       const node = state.store.nodes.find((entry) => entry.id === state.store.active_id);
       if (!node) {
-        toast("请先导入并选择一个节点", true);
+        toast(isEn() ? "Please import and select a node first" : "请先导入并选择一个节点", true);
         switchPage("nodes");
         if (!state.store.nodes.length) {
           $("import-drawer").classList.remove("hidden");
@@ -1061,7 +1085,7 @@
         return;
       }
       if (state.diagLoaded && state.linux && !state.env.xray_ready && !state.env.singbox_ready) {
-        toast("未找到代理内核，正在打开 sidecars 目录…", true);
+        toast(isEn() ? "Proxy core not found, opening sidecars folder…" : "未找到代理内核，正在打开 sidecars 目录…", true);
         await invoke("open_data_dir", { sidecars: true }).catch((error) => toast(String(error), true));
         return;
       }
@@ -1078,13 +1102,13 @@
       state.takeoverError = null;
       state.exitProbe = null;
       state.speedTest = null;
-      toast("策略已实时生效（免 UAC）");
+      toast(isEn() ? "Policy applied live (no UAC)" : "策略已实时生效（免 UAC）");
       renderAll();
     } catch (e) {
       const current = await invoke("get_bootstrap").catch(() => null);
       state.store = current?.store || { ...state.store, routing: previous };
       renderAll();
-      toast(`应用失败：${e}`, true);
+      toast(isEn() ? `Apply failed: ${e}` : `应用失败：${e}`, true);
     }
   }
 
@@ -1184,43 +1208,52 @@
   function chooseImportMode(preview) {
     const dialog = $("import-preview");
     const routes = preview.routes;
+    const en = isEn();
     const describeExit = (action, exit) => {
       switch (action.kind) {
-        case "node": return exit || "节点已不可用";
-        case "auto_fastest": return "自动选最快节点";
-        case "direct": return "直连";
-        case "block": return "拦截";
-        default: return "当前主节点";
+        case "node": return exit || (en ? "Node unavailable" : "节点已不可用");
+        case "auto_fastest": return en ? "Auto fastest" : "自动选最快节点";
+        case "direct": return en ? "Direct" : "直连";
+        case "block": return en ? "Block" : "拦截";
+        default: return en ? "Primary node" : "当前主节点";
       }
     };
     const escape = escapeHtml;
-    $("import-preview-summary").textContent = `可导入 ${preview.node_count} 个节点、转换 ${routes.groups.length} 个路由组。`;
+    $("import-preview-summary").textContent = en
+      ? `Found ${preview.node_count} nodes and ${routes.groups.length} convertible route groups.`
+      : `可导入 ${preview.node_count} 个节点、转换 ${routes.groups.length} 个路由组。`;
     $("import-preview-protocols").textContent = preview.skipped_protocols.length
-      ? `跳过的节点协议：${preview.skipped_protocols.join("、")}` : "";
+      ? `${en ? "Skipped unsupported protocols: " : "跳过的节点协议："}${preview.skipped_protocols.join(en ? ", " : "、")}` : "";
     $("import-preview-groups").innerHTML = routes.source_groups.map((source) => {
       const converted = routes.groups.find((item) => item.group.name === source.name);
       const name = escape(source.name);
-      const kind = escape(source.group_type || "未知类型");
-      if (!converted) return `<p><strong>${name}</strong> · ${kind} → 跳过（无可转换的分组规则）</p>`;
+      const kind = escape(source.group_type || (en ? "Unknown" : "未知类型"));
+      if (!converted) {
+        return `<p><strong>${name}</strong> · ${kind} → ${en ? "Skipped (no convertible rules)" : "跳过（无可转换的分组规则）"}</p>`;
+      }
       const { group, existing, exit } = converted;
       const effective = existing || group;
-      const notes = existing ? " · 更新现有组的规则，保留现有出口设置" : "";
-      const stateText = effective.enabled ? (effective.exit_lock ? " · 出口已锁定" : "") : " · 已停用";
-      const rules = [...group.domains, ...group.ips, ...(group.apps || []).map((app) => `应用: ${app}`), ...(group.ports || []).map((port) => `端口: ${port}`)];
+      const notes = existing ? (en ? " · Update rules, keep existing exit" : " · 更新现有组的规则，保留现有出口设置") : "";
+      const stateText = effective.enabled ? (effective.exit_lock ? (en ? " · Exit-locked" : " · 出口已锁定") : "") : (en ? " · Disabled" : " · 已停用");
+      const appLbl = en ? "App" : "应用";
+      const portLbl = en ? "Port" : "端口";
+      const rules = [...group.domains, ...group.ips, ...(group.apps || []).map((app) => `${appLbl}: ${app}`), ...(group.ports || []).map((port) => `${portLbl}: ${port}`)];
       const imported = rules.map((rule) => `<li>${escape(rule)}</li>`).join("");
       const removed = existing ? [
-        ...existing.domains, ...existing.ips, ...(existing.apps || []).map((app) => `应用: ${app}`),
-        ...(existing.ports || []).map((port) => `端口: ${port}`),
+        ...existing.domains, ...existing.ips, ...(existing.apps || []).map((app) => `${appLbl}: ${app}`),
+        ...(existing.ports || []).map((port) => `${portLbl}: ${port}`),
       ].filter((rule) => !rules.includes(rule)) : [];
       const removedHtml = removed.length
-        ? `<p>将从现有组移除：</p><ul>${removed.map((rule) => `<li>${escape(rule)}</li>`).join("")}</ul>` : "";
-      const sourcePolicy = source.proxies.length ? `<p>原组成员：${escape(source.proxies.join("、"))}</p>` : "";
+        ? `<p>${en ? "Will remove from existing group:" : "将从现有组移除："}</p><ul>${removed.map((rule) => `<li>${escape(rule)}</li>`).join("")}</ul>` : "";
+      const sourcePolicy = source.proxies.length ? `<p>${en ? "Original members: " : "原组成员："}${escape(source.proxies.join(en ? ", " : "、"))}</p>` : "";
       return `<details><summary><strong>${name}</strong> · ${kind} → ${escape(describeExit(effective.action, exit))}${stateText}${notes}</summary>${sourcePolicy}<ul>${imported}</ul>${removedHtml}</details>`;
     }).join("");
     const skipped = $("import-preview-skipped");
     skipped.hidden = !routes.skipped_rules.length;
     skipped.open = false;
-    skipped.querySelector("summary").textContent = `跳过的规则或选项（${routes.skipped_rules.length}）`;
+    skipped.querySelector("summary").textContent = en
+      ? `Skipped rules or options (${routes.skipped_rules.length})`
+      : `跳过的规则或选项（${routes.skipped_rules.length}）`;
     skipped.querySelector("ul").innerHTML = routes.skipped_rules.map((rule) => `<li>${escape(rule)}</li>`).join("");
     $("import-preview-providers").hidden = !routes.has_rule_providers;
     $("btn-import-with-routes").disabled = !routes.groups.length;
@@ -1237,7 +1270,7 @@
     importInProgress = true;
     let ticket;
     try {
-      if (isUrl) toast("正在拉取订阅…");
+      if (isUrl) toast(isEn() ? "Fetching subscription…" : "正在拉取订阅…");
       const preview = await invoke("prepare_import", { input, isUrl });
       ticket = preview.ticket;
       const choice = preview.routes ? await chooseImportMode(preview) : "nodes";
@@ -1268,7 +1301,7 @@
       try { raw = await invoke("read_clipboard"); } catch {}
     }
     const text = (raw || "").trim();
-    if (!text) { toast("剪贴板为空", true); return; }
+    if (!text) { toast(isEn() ? "Clipboard is empty" : "剪贴板为空", true); return; }
     await importWithPreview(text, /^https?:\/\//i.test(text) && !text.includes("\n"));
   }
 
@@ -1276,19 +1309,21 @@
     if (state.busyProbe) return;
     state.busyProbe = true;
     $("btn-probe-exit").disabled = true;
-    $("btn-probe-exit").textContent = "探测中…";
+    $("btn-probe-exit").textContent = tr("home.probing", "探测中…");
     const context = connectionContext();
     try {
       const r = await invoke("probe_exit");
       if (context !== connectionContext() || state.busyPower) return;
       state.exitProbe = r;
-      toast(r.reachable ? `真实出口：${r.exit_ip} (${r.country} · ${r.latency_ms}ms)` : (r.error || "出口探测失败"), !r.reachable);
+      toast(r.reachable
+        ? (isEn() ? `Exit IP: ${r.exit_ip} (${r.country} · ${r.latency_ms}ms)` : `真实出口：${r.exit_ip} (${r.country} · ${r.latency_ms}ms)`)
+        : (r.error || (isEn() ? "Exit probe failed" : "出口探测失败")), !r.reachable);
       renderHome();
     } catch (e) { toast(String(e), true); }
     finally {
       state.busyProbe = false;
       $("btn-probe-exit").disabled = false;
-      $("btn-probe-exit").textContent = "检测出口";
+      $("btn-probe-exit").textContent = tr("home.probe_exit", "检测出口");
     }
   }
 
@@ -1301,18 +1336,20 @@
     if (state.busySpeed) return;
     state.busySpeed = true;
     $("btn-speed-test").disabled = true;
-    $("btn-speed-test").textContent = "测速中…";
-    toast("正在执行 10MB 真实下行测速…");
+    $("btn-speed-test").textContent = tr("home.speeding", "测速中…");
+    toast(isEn() ? "Running 10MB download speed test…" : "正在执行 10MB 真实下行测速…");
     try {
       const r = await invoke("run_speed_test");
       state.speedTest = r;
-      toast(r.ok ? `10MB 实测下行：${r.mbps.toFixed(1)} MB/s` : (r.error || "测速失败"), !r.ok);
+      toast(r.ok
+        ? (isEn() ? `10MB Download: ${r.mbps.toFixed(1)} MB/s` : `10MB 实测下行：${r.mbps.toFixed(1)} MB/s`)
+        : (r.error || (isEn() ? "Speed test failed" : "测速失败")), !r.ok);
       renderHome();
     } catch (e) { toast(String(e), true); }
     finally {
       state.busySpeed = false;
       $("btn-speed-test").disabled = false;
-      $("btn-speed-test").textContent = "10MB 测速";
+      $("btn-speed-test").textContent = tr("home.speed_test", "10MB 测速");
     }
   }
 
@@ -1341,7 +1378,9 @@
     if (state.busySetup) return false;
     state.busySetup = true;
     renderHome();
-    toast(autoConnect ? "正在初始化 TUN 服务…" : "正在部署运行组件并启动 NetdService…");
+    toast(autoConnect
+      ? (isEn() ? "Initializing TUN service…" : "正在初始化 TUN 服务…")
+      : (isEn() ? "Deploying components and starting NetdService…" : "正在部署运行组件并启动 NetdService…"));
     let ok = false;
     try {
       const msg = await invoke("setup_all");
@@ -1349,7 +1388,7 @@
       await bootstrap();
       await pollDiag();
       ok = !!state.diag;
-      if (!ok) toast("NetdService 启动后未能建立连接，请重试或重新运行安装包", true);
+      if (!ok) toast(isEn() ? "NetdService started but IPC connection failed; please retry or re-run installer" : "NetdService 启动后未能建立连接，请重试或重新运行安装包", true);
     } catch (e) {
       state.takeoverError = { mode: "tun", nodeId: state.store.active_id, message: String(e) };
       if (!autoConnect) toast(isEn() ? "Service setup failed · see Overview" : "服务部署失败 · 详见总览", true);
@@ -1365,8 +1404,10 @@
     state.busySingbox = true;
     const btn = $("btn-install-singbox");
     const origText = btn ? btn.textContent : "";
-    if (btn) { btn.disabled = true; btn.textContent = "安装中…"; }
-    toast(localPath ? "正在校验并导入本地 sing-box.exe…" : "正在从 GitHub 下载 sing-box v1.14.7 扩展核心…");
+    if (btn) { btn.disabled = true; btn.textContent = isEn() ? "Installing…" : "安装中…"; }
+    toast(localPath
+      ? (isEn() ? "Verifying and importing local sing-box.exe…" : "正在校验并导入本地 sing-box.exe…")
+      : (isEn() ? "Downloading sing-box v1.14.7 core from GitHub…" : "正在从 GitHub 下载 sing-box v1.14.7 扩展核心…"));
     try {
       const msg = await invoke("install_singbox", { localPath: localPath || null });
       toast(msg);
@@ -1384,9 +1425,14 @@
 
   function switchPage(page) {
     state.page = page;
-    document.querySelectorAll(".nav-tab").forEach((t) => t.classList.toggle("active", t.dataset.page === page));
+    document.querySelectorAll(".nav-tab").forEach((t) => {
+      const active = t.dataset.page === page;
+      t.classList.toggle("active", active);
+      t.setAttribute("aria-selected", String(active));
+    });
     document.querySelectorAll(".page").forEach((p) => p.classList.toggle("active", p.id === `page-${page}`));
     if (page === "activity") pollActivity();
+    if (page === "rules") refreshRuleShadows();
     renderAll();
   }
 
@@ -1608,7 +1654,7 @@
       document.documentElement.dataset.platform = state.linux ? "linux" : "windows";
       if (state.linux) {
         state.closeToTray = false;
-        $("btn-close").title = "退出 Netd";
+        $("btn-close").title = isEn() ? "Quit Netd" : "退出 Netd";
       }
       state.env = b.env;
       state.store = b.store;
@@ -1876,7 +1922,40 @@
   $("sw-set-lock").addEventListener("click", () => doApplyRouting({ exit_lock: !state.store.routing.exit_lock }));
   $("sw-set-lan").addEventListener("click", () => doApplyRouting({ auto_bypass_lan: !state.store.routing.auto_bypass_lan }));
   $("sw-fake-ip")?.addEventListener("click", () => doApplyRouting({ fake_ip: !state.store.routing.fake_ip }));
-  $("sw-allow-lan").addEventListener("click", () => doApplyRouting({ allow_lan: !state.store.routing.allow_lan }));
+  function generateLanPassword() {
+    const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+    const bytes = new Uint8Array(12);
+    if (window.crypto?.getRandomValues) {
+      window.crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    }
+    return Array.from(bytes, (b) => alphabet[b % alphabet.length]).join("");
+  }
+
+  $("sw-allow-lan").addEventListener("click", () => {
+    const r = state.store.routing || {};
+    const nextAllow = !r.allow_lan;
+    const patch = { allow_lan: nextAllow };
+    if (nextAllow && !String(r.lan_auth_pass || "").trim()) {
+      patch.lan_auth_user = String(r.lan_auth_user || "").trim() || "netd";
+      patch.lan_auth_pass = generateLanPassword();
+    }
+    doApplyRouting(patch);
+  });
+  $("btn-lan-auth-gen")?.addEventListener("click", () => {
+    if ($("lan-auth-user") && !$("lan-auth-user").value.trim()) $("lan-auth-user").value = "netd";
+    if ($("lan-auth-pass")) $("lan-auth-pass").value = generateLanPassword();
+  });
+  $("btn-lan-auth-apply")?.addEventListener("click", () => {
+    const user = ($("lan-auth-user")?.value || "").trim();
+    const pass = ($("lan-auth-pass")?.value || "").trim();
+    if (!user || !pass) {
+      toast(isEn() ? "Enter both LAN username and password" : "请填写完整的局域网用户名与密码", true);
+      return;
+    }
+    doApplyRouting({ lan_auth_user: user, lan_auth_pass: pass });
+  });
   $("dns-seg").querySelectorAll("[data-dns]").forEach((b) => b.addEventListener("click", () => doApplyRouting({ dns_server: b.dataset.dns })));
   const applyCustomDns = () => {
     const val = ($("dns-custom-input")?.value || "").trim();
@@ -2062,10 +2141,15 @@
 
 
   function formatImportToast(out) {
-    const grp = out.imported_groups ? `、${out.imported_groups} 个策略组` : "";
-    const base = `导入 ${out.imported_count} 个节点${grp}（共 ${out.store.nodes.length} 个）`;
+    const en = isEn();
+    const grp = out.imported_groups
+      ? (en ? `, ${out.imported_groups} route groups` : `、${out.imported_groups} 个策略组`)
+      : "";
+    const base = en
+      ? `Imported ${out.imported_count} nodes${grp} (${out.store.nodes.length} total)`
+      : `导入 ${out.imported_count} 个节点${grp}（共 ${out.store.nodes.length} 个）`;
     if (out.skipped_protocols && out.skipped_protocols.length) {
-      return `${base} · 跳过暂不支持协议：${out.skipped_protocols.join(", ")}`;
+      return `${base} · ${en ? "Skipped unsupported: " : "跳过暂不支持协议："}${out.skipped_protocols.join(", ")}`;
     }
     return base;
   }
@@ -2079,28 +2163,34 @@
   function renderSubModalList() {
     const subs = state.store.subscriptions || [];
     const box = $("sub-modal-list");
+    const en = isEn();
     if (!subs.length) {
-      box.innerHTML = '<div class="empty-box">暂无已保存的订阅源 · 请先点击「导入订阅」添加订阅链接</div>';
+      box.innerHTML = `<div class="empty-box">${en ? 'No saved subscriptions yet · click "Import" to add a subscription URL' : "暂无已保存的订阅源 · 请先点击「导入订阅」添加订阅链接"}</div>`;
       return;
     }
     box.innerHTML = subs.map((s) => {
       const cnt = (state.store.nodes || []).filter((n) => n.source_id === s.id).length;
       const used = s.traffic ? (s.traffic.upload + s.traffic.download) : 0;
       const total = s.traffic ? s.traffic.total : 0;
-      const exp = s.traffic?.expire ? ` · 到期 ${new Date(s.traffic.expire * 1000).toLocaleDateString()}` : "";
-      const meta = total > 0 ? `${cnt} 节点 · 已用 ${fmtBytes(used)} / ${fmtBytes(total)}${exp}` : `${cnt} 节点${exp}`;
+      const exp = s.traffic?.expire
+        ? ` · ${en ? "Expires" : "到期"} ${new Date(s.traffic.expire * 1000).toLocaleDateString()}`
+        : "";
+      const nodeUnit = en ? "nodes" : "节点";
+      const meta = total > 0
+        ? `${cnt} ${nodeUnit} · ${en ? "Used" : "已用"} ${fmtBytes(used)} / ${fmtBytes(total)}${exp}`
+        : `${cnt} ${nodeUnit}${exp}`;
       return `<div class="sub-edit-card" data-sub-card="${escapeHtml(s.id)}">
         <div class="field-2col">
-          <div class="field-row" style="max-width:180px"><label>订阅名称</label><input type="text" class="sub-ed-name" value="${escapeHtml(s.name)}" /></div>
-          <div class="field-row"><label>订阅链接 (URL)</label><input type="text" class="sub-ed-url mono" value="${escapeHtml(s.url)}" /></div>
+          <div class="field-row" style="max-width:180px"><label>${en ? "Subscription Name" : "订阅名称"}</label><input type="text" class="sub-ed-name" value="${escapeHtml(s.name)}" /></div>
+          <div class="field-row"><label>${en ? "Subscription URL" : "订阅链接 (URL)"}</label><input type="text" class="sub-ed-url mono" value="${escapeHtml(s.url)}" /></div>
         </div>
         <div class="sub-edit-actions">
           <span class="hw-desc">${escapeHtml(meta)}</span>
           <div class="pill-group">
-            <button class="btn-jade sm sub-act-save">保存</button>
-            <button class="btn-soft sm sub-act-refresh">单独刷新</button>
-            <button class="btn-soft sm sub-act-copy">复制链接</button>
-            <button class="btn-danger sm sub-act-del">删除</button>
+            <button class="btn-jade sm sub-act-save">${en ? "Save" : "保存"}</button>
+            <button class="btn-soft sm sub-act-refresh">${en ? "Refresh" : "单独刷新"}</button>
+            <button class="btn-soft sm sub-act-copy">${en ? "Copy URL" : "复制链接"}</button>
+            <button class="btn-danger sm sub-act-del">${en ? "Delete" : "删除"}</button>
           </div>
         </div>
       </div>`;
@@ -2113,31 +2203,31 @@
         const url = card.querySelector(".sub-ed-url").value.trim();
         try {
           state.store = await invoke("update_subscription", { id, name, url });
-          toast("订阅信息已保存");
+          toast(isEn() ? "Subscription updated" : "订阅信息已保存");
           renderAll();
           renderSubModalList();
         } catch (err) { toast(String(err), true); }
       });
       card.querySelector(".sub-act-refresh").addEventListener("click", async (e) => {
         const btn = e.currentTarget;
-        btn.disabled = true; btn.textContent = "刷新中…";
+        btn.disabled = true; btn.textContent = isEn() ? "Refreshing…" : "刷新中…";
         try {
           const out = await invoke("refresh_one_subscription", { id });
           state.store = out.store;
           toast(formatImportToast(out));
           renderAll();
           renderSubModalList();
-        } catch (err) { toast(String(err), true); btn.disabled = false; btn.textContent = "单独刷新"; }
+        } catch (err) { toast(String(err), true); btn.disabled = false; btn.textContent = isEn() ? "Refresh" : "单独刷新"; }
       });
       card.querySelector(".sub-act-copy").addEventListener("click", async () => {
         const url = card.querySelector(".sub-ed-url").value.trim();
-        try { await navigator.clipboard.writeText(url); toast("已复制订阅链接"); } catch (err) { toast(String(err), true); }
+        try { await navigator.clipboard.writeText(url); toast(isEn() ? "Subscription URL copied" : "已复制订阅链接"); } catch (err) { toast(String(err), true); }
       });
       card.querySelector(".sub-act-del").addEventListener("click", async () => {
         try {
           state.store = await invoke("remove_subscription", { id });
           if (state.subFilter === id) state.subFilter = "all";
-          toast("已删除该订阅源");
+          toast(isEn() ? "Subscription removed" : "已删除该订阅源");
           renderAll();
           renderSubModalList();
         } catch (err) { toast(String(err), true); }
@@ -2231,34 +2321,37 @@
       const secret = $("ed-node-secret").value.trim();
       const sni = $("ed-node-sni").value.trim() || null;
       const allowInsecure = $("ed-node-insecure").getAttribute("aria-checked") === "true";
-      if (!name || !host || !(port >= 1 && port <= 65535)) { toast("请填写有效的节点名称、地址和端口", true); return; }
+      if (!name || !host || !(port >= 1 && port <= 65535)) {
+        toast(isEn() ? "Enter a valid node name, host, and port" : "请填写有效的节点名称、地址和端口", true);
+        return;
+      }
       let kind;
       if (proto === "vless") {
-        if (!secret) { toast("请填写 VLESS UUID", true); return; }
+        if (!secret) { toast(isEn() ? "Enter VLESS UUID" : "请填写 VLESS UUID", true); return; }
         kind = { protocol: "vless", uuid: secret, security: "tls", sni, network: "tcp", allow_insecure: allowInsecure };
       } else if (proto === "trojan") {
-        if (!secret) { toast("请填写 Trojan 密码", true); return; }
+        if (!secret) { toast(isEn() ? "Enter Trojan password" : "请填写 Trojan 密码", true); return; }
         kind = { protocol: "trojan", password: secret, sni, allow_insecure: allowInsecure };
       } else if (proto === "hysteria2") {
-        if (!secret) { toast("请填写 Hysteria2 密码", true); return; }
+        if (!secret) { toast(isEn() ? "Enter Hysteria2 password" : "请填写 Hysteria2 密码", true); return; }
         kind = { protocol: "hysteria2", password: secret, sni, allow_insecure: allowInsecure };
       } else if (proto === "any_tls") {
-        if (!secret) { toast("请填写 AnyTLS 密码", true); return; }
+        if (!secret) { toast(isEn() ? "Enter AnyTLS password" : "请填写 AnyTLS 密码", true); return; }
         kind = { protocol: "any_tls", password: secret, sni, allow_insecure: allowInsecure };
       } else if (proto === "tuic") {
-        if (!secret) { toast("请填写 TUIC UUID（可附 :密码）", true); return; }
+        if (!secret) { toast(isEn() ? "Enter TUIC UUID (optional :password)" : "请填写 TUIC UUID（可附 :密码）", true); return; }
         const colonIdx = secret.indexOf(":");
         const uuid = colonIdx >= 0 ? secret.slice(0, colonIdx) : secret;
         const pw = colonIdx >= 0 ? secret.slice(colonIdx + 1) : "";
         kind = { protocol: "tuic", uuid, password: pw, sni, congestion_control: "bbr", udp_relay_mode: "native", allow_insecure: allowInsecure };
       } else if (proto === "hysteria1") {
-        if (!secret) { toast("请填写 Hysteria1 认证密码", true); return; }
+        if (!secret) { toast(isEn() ? "Enter Hysteria1 auth password" : "请填写 Hysteria1 认证密码", true); return; }
         kind = { protocol: "hysteria1", auth: secret, sni, up_mbps: 50, down_mbps: 200, allow_insecure: allowInsecure };
       } else if (proto === "ssh") {
         const user = $("ed-node-method").value.trim() || "root";
         kind = { protocol: "ssh", username: user, password: secret || null };
       } else if (proto === "shadowsocks") {
-        if (!secret) { toast("请填写 Shadowsocks 密码", true); return; }
+        if (!secret) { toast(isEn() ? "Enter Shadowsocks password" : "请填写 Shadowsocks 密码", true); return; }
         kind = { protocol: "shadowsocks", method: $("ed-node-method").value.trim() || "aes-256-gcm", password: secret };
       } else if (proto === "http") {
         kind = { protocol: "http", tls: !!sni, sni, allow_insecure: allowInsecure };
@@ -2267,7 +2360,7 @@
       }
       try {
         state.store = await invoke("add_node", { node: { id: "", name, host, port, dialer_proxy_id: dialerProxyId, ...kind } });
-        toast(`已新建节点：${name}`);
+        toast(isEn() ? `Node created: ${name}` : `已新建节点：${name}`);
         closeNodeEditor();
         renderAll();
       } catch (err) { toast(String(err), true); }
@@ -2277,7 +2370,10 @@
     const name = $("ed-node-name").value.trim();
     const host = $("ed-node-host").value.trim();
     const port = Number($("ed-node-port").value);
-    if (!name || !host || !(port >= 1 && port <= 65535)) { toast("请填写有效的节点名称、地址和端口", true); return; }
+    if (!name || !host || !(port >= 1 && port <= 65535)) {
+      toast(isEn() ? "Enter a valid node name, host, and port" : "请填写有效的节点名称、地址和端口", true);
+      return;
+    }
     editingNode.name = name;
     editingNode.host = host;
     editingNode.port = port;
@@ -2310,7 +2406,7 @@
     }
     try {
       state.store = await invoke("update_node", { node: editingNode, routing: state.store.routing });
-      toast("节点已保存（若为当前节点已免 UAC 热生效）");
+      toast(isEn() ? "Node saved (applied live if active)" : "节点已保存（若为当前节点已免 UAC 热生效）");
       closeNodeEditor();
       renderAll();
     } catch (err) { toast(String(err), true); }
@@ -2336,7 +2432,7 @@
       bypass_cidrs: r.bypass_cidrs || [],
       route_groups: r.route_groups || [],
     }, null, 2);
-    try { await navigator.clipboard.writeText(payload); toast("已导出完整规则集 JSON 到剪贴板"); } catch (e) { toast(String(e), true); }
+    try { await navigator.clipboard.writeText(payload); toast(isEn() ? "Exported full ruleset JSON to clipboard" : "已导出完整规则集 JSON 到剪贴板"); } catch (e) { toast(String(e), true); }
   });
   $("btn-import-rules").addEventListener("click", async () => {
     try {
@@ -2355,13 +2451,13 @@
         patch.route_groups = obj.route_groups.filter((g) => g && typeof g === "object" && typeof g.id === "string" && typeof g.name === "string");
       }
       await doApplyRouting(patch);
-      toast("已从剪贴板导入完整规则集并实时生效");
-    } catch (e) { toast("剪贴板中不是有效的规则 JSON", true); }
+      toast(isEn() ? "Imported ruleset from clipboard and applied" : "已从剪贴板导入完整规则集并实时生效");
+    } catch (e) { toast(isEn() ? "Clipboard does not contain valid rule JSON" : "剪贴板中不是有效的规则 JSON", true); }
   });
   $("btn-copy-logs").addEventListener("click", async () => {
     const lines = (state.logs || []).map((l) => `[${l.level.toUpperCase()}] ${l.message}`).join("\n");
-    if (!lines) { toast("当前暂无日志可复制"); return; }
-    try { await navigator.clipboard.writeText(lines); toast(`已复制 ${state.logs.length} 条运行日志`); } catch (e) { toast(String(e), true); }
+    if (!lines) { toast(isEn() ? "No logs available to copy" : "当前暂无日志可复制"); return; }
+    try { await navigator.clipboard.writeText(lines); toast(isEn() ? `Copied ${state.logs.length} log entries` : `已复制 ${state.logs.length} 条运行日志`); } catch (e) { toast(String(e), true); }
   });
 
   // v1.2.0 Manual Node Create mode on Node Modal
@@ -2371,7 +2467,9 @@
     const isMethodRow = proto === "shadowsocks" || proto === "ssh";
     $("ed-method-wrap").classList.toggle("hidden", !isMethodRow);
     if ($("ed-method-label")) {
-      $("ed-method-label").textContent = proto === "ssh" ? "SSH 用户名" : "加密方式（SS）";
+      $("ed-method-label").textContent = proto === "ssh"
+        ? (isEn() ? "SSH Username" : "SSH 用户名")
+        : (isEn() ? "Cipher (SS)" : "加密方式（SS）");
     }
     if (proto === "ssh" && $("ed-node-method").value === "aes-256-gcm") {
       $("ed-node-method").value = "root";
@@ -2382,7 +2480,9 @@
     $("ed-sni-wrap").classList.toggle("hidden", !tlsProto);
     $("ed-insecure-wrap").classList.toggle("hidden", !tlsProto);
     $("ed-secret-wrap").classList.toggle("hidden", proto === "socks5" || proto === "http");
-    $("ed-secret-label").textContent = proto === "vless" ? "UUID" : (proto === "tuic" ? "UUID[:密码]" : "密码");
+    $("ed-secret-label").textContent = proto === "vless"
+      ? "UUID"
+      : (proto === "tuic" ? (isEn() ? "UUID[:Password]" : "UUID[:密码]") : (isEn() ? "Password" : "密码"));
   }
   $("ed-node-proto").addEventListener("change", updateCreateProtoFields);
   $("btn-add-node").addEventListener("click", () => {
@@ -2574,7 +2674,7 @@
   function renderRouteGroups() {
     const box = $("route-groups-list");
     if (!box) return;
-    refreshRuleShadows();
+    if (state.page === "rules") refreshRuleShadows();
     const groups = state.store.routing?.route_groups || [];
     const nodes = state.store.nodes || [];
     const en = isEn();

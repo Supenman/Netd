@@ -63,8 +63,8 @@ MOCK_INIT_JS = r"""
           settings: { autostart: true, git_proxy: null, sysproxy: { enabled: false, journal_active: false, server: null } }
         };
         if (cmd === "get_quick_state") return {
-          active: true, mode: "tun", node_name: "日本 东京 IEPL 01",
-          routing_mode: "rule", http_addr: "127.0.0.1:10809", engine: "xray-core"
+          sysproxy: { enabled: false, journal_active: false, server: null },
+          local_core_running: false
         };
         if (cmd === "get_diagnostics") {
           tick += 1;
@@ -98,6 +98,9 @@ MOCK_INIT_JS = r"""
           return store;
         }
         if (cmd === "get_rule_shadows") return [];
+        if (cmd === "probe_exit") return { reachable: true, exit_ip: "203.0.113.9", country: "JP", latency_ms: 38, error: null };
+        if (cmd === "run_speed_test") return { ok: true, mbps: 42.5, bytes: 10485760, duration_ms: 247, error: null };
+        if (cmd === "update_subscription" || cmd === "remove_subscription") return store;
         if (cmd === "save_routing" || cmd === "apply_routing") {
           store.routing = { ...store.routing, ...(args?.routing || {}) };
           return store;
@@ -295,10 +298,69 @@ def run_browser(url):
         page.click('.nav-tab[data-page="rules"]')
         page.wait_for_timeout(150)
         assert "Missing Node" in page.locator("#route-groups-list").inner_text(), "EN translation missing on Rules route groups"
+
+        # Batch 1 EN checks on Home (.qnode-row a11y + post-click probe/speed text)
+        page.click('.nav-tab[data-page="home"]')
+        page.wait_for_timeout(150)
+        qrow = page.locator(".qnode-row").first
+        if qrow.count() > 0:
+            assert qrow.get_attribute("role") == "button"
+            assert qrow.get_attribute("tabindex") == "0"
+        page.click("#btn-probe-exit")
+        page.wait_for_timeout(150)
+        assert page.locator("#btn-probe-exit").inner_text().strip() == "Check Exit"
+        page.click("#btn-speed-test")
+        page.wait_for_timeout(150)
+        assert page.locator("#btn-speed-test").inner_text().strip() == "10MB Speed"
+
+        # Batch 1 EN & ARIA checks on Nodes modals and Command Palette
+        page.locator("#home-route-node").click()
+        page.wait_for_timeout(150)
+        assert page.locator("#page-nodes").is_visible()
+        assert page.locator("#node-modal").get_attribute("role") == "dialog"
+        assert page.locator("#node-modal").get_attribute("aria-modal") == "true"
+        assert page.locator("#sub-modal").get_attribute("role") == "dialog"
+        assert page.locator("#sub-modal").get_attribute("aria-modal") == "true"
+        assert page.locator("#cmd-modal").get_attribute("role") == "dialog"
+        assert page.locator("#cmd-modal").get_attribute("aria-modal") == "true"
+
+        page.click("details.nodes-manage summary")
+        page.wait_for_timeout(100)
+        page.click("#btn-add-node")
+        page.wait_for_timeout(150)
+        assert page.locator("#node-modal").is_visible()
+        node_modal_text = page.locator("#node-modal").inner_text()
+        assert "节点名称" not in node_modal_text and "协议类型" not in node_modal_text, f"Unlocalized #node-modal: {node_modal_text}"
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(150)
+
+        if not page.locator("#btn-manage-subs").is_visible():
+            page.click("details.nodes-manage summary")
+            page.wait_for_timeout(100)
+        page.click("#btn-manage-subs")
+        page.wait_for_timeout(150)
+        assert page.locator("#sub-modal").is_visible()
+        sub_modal_text = page.locator("#sub-modal").inner_text()
+        assert "暂无已保存" not in sub_modal_text, f"Unlocalized #sub-modal: {sub_modal_text}"
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(150)
+
         page.click('.nav-tab[data-page="settings"]')
         page.click("#btn-lang-zh")
         page.wait_for_timeout(150)
         assert page.locator('.nav-tab[data-page="home"]').inner_text().strip() == "总览"
+
+        # Batch 1 LAN auth auto-password & port labels on Settings -> General -> Advanced
+        page.click('#settings-tabs [data-stab="general"]')
+        page.locator("details.advanced-settings summary").click()
+        page.wait_for_timeout(150)
+        page.click("#sw-allow-lan")
+        page.wait_for_timeout(150)
+        assert page.locator("#lan-auth-row").is_visible()
+        lan_pass = page.locator("#lan-auth-pass").input_value().strip()
+        assert len(lan_pass) >= 8, f"Expected auto-generated LAN auth password, got: {lan_pass!r}"
+        lan_desc = page.locator("#lan-share-desc").inner_text()
+        assert ":10818" in lan_desc and ":10819" in lan_desc, f"Expected :10818 and :10819 in {lan_desc!r}"
 
         # 6. Command Palette keyboard navigation (Ctrl+K + ArrowDown)
         page.keyboard.press("Control+k")
@@ -327,6 +389,15 @@ def run_browser(url):
         chained.locator('.nav-tab[data-page="home"]').click()
         chained.locator("#home-route-groups").click()
         assert chained.locator("#page-rules").is_visible()
+
+        linux_page = browser.new_page(viewport={"width": 1280, "height": 820})
+        linux_page.on("pageerror", lambda e: errors.append(f"linux pageerror: {e}"))
+        linux_page.add_init_script(MOCK_INIT_JS.replace('platform: "windows"', 'platform: "linux"'))
+        linux_page.goto(url)
+        linux_page.locator('.nav-tab[data-page="home"]').wait_for()
+        wd_text = (linux_page.locator("#wd-note").text_content() or "").strip()
+        assert wd_text and "DPAPI" not in wd_text, f"Unexpected Linux #wd-note: {wd_text}"
+        assert linux_page.locator("[data-windows]:visible").count() == 0, "[data-windows] should be hidden on Linux"
 
         browser.close()
         assert not errors, f"Runtime JS/console errors: {errors}"

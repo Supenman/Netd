@@ -750,6 +750,21 @@ where
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct UdpNatKey {
+    local: SocketAddr,
+    fake_dst: Option<SocketAddr>,
+}
+
+impl UdpNatKey {
+    fn for_flow(local: SocketAddr, remote: SocketAddr) -> Self {
+        Self {
+            local,
+            fake_dst: fakeip::is_fake_ip(remote.ip()).then_some(remote),
+        }
+    }
+}
+
 async fn run_udp_loop(
     udp_socket: UdpSocket,
     config: Arc<ForwarderConfig>,
@@ -759,7 +774,7 @@ async fn run_udp_loop(
 ) {
     let (mut udp_rx, udp_tx) = udp_socket.split();
     let udp_tx = Arc::new(Mutex::new(udp_tx));
-    let mut nat: HashMap<SocketAddr, mpsc::Sender<(SocketAddr, Vec<u8>)>> = HashMap::new();
+    let mut nat: HashMap<UdpNatKey, mpsc::Sender<(SocketAddr, Vec<u8>)>> = HashMap::new();
     let mut tasks = JoinSet::new();
 
     loop {
@@ -805,7 +820,8 @@ async fn run_udp_loop(
                 }
 
                 nat.retain(|_, sender| !sender.is_closed());
-                let payload = if let Some(sender) = nat.get(&local_addr) {
+                let nat_key = UdpNatKey::for_flow(local_addr, remote_addr);
+                let payload = if let Some(sender) = nat.get(&nat_key) {
                     match sender.try_send((remote_addr, payload)) {
                         Ok(()) => continue,
                         Err(mpsc::error::TrySendError::Full(_)) => {
@@ -813,7 +829,7 @@ async fn run_udp_loop(
                             continue;
                         }
                         Err(mpsc::error::TrySendError::Closed((_, p))) => {
-                            nat.remove(&local_addr);
+                            nat.remove(&nat_key);
                             p
                         }
                     }
@@ -826,7 +842,7 @@ async fn run_udp_loop(
 
                 let (pkt_tx, pkt_rx) = mpsc::channel(256);
                 let _ = pkt_tx.try_send((remote_addr, payload));
-                nat.insert(local_addr, pkt_tx);
+                nat.insert(nat_key, pkt_tx);
 
                 let cfg = config.clone();
                 let st = stats.clone();
@@ -882,6 +898,7 @@ async fn handle_udp_nat(
     } else {
         Some("proxy".to_owned())
     };
+    let pinned_fake_dst = first_fake_host.is_some();
     let (conn_id, kill_notify) = stats.open_connection(
         "udp",
         first_remote,
@@ -969,7 +986,6 @@ async fn handle_udp_nat(
 
     let mut remote_buf = vec![0u8; 65535];
     let mut control_buf = [0u8; 16];
-    let mut last_fake_for_port: HashMap<u16, SocketAddr> = HashMap::new();
 
     loop {
         tokio::select! {
@@ -995,7 +1011,6 @@ async fn handle_udp_nat(
                 };
                 let framed = match config.fake_host(dst.ip()) {
                     Some(Some(host)) => {
-                        last_fake_for_port.insert(dst.port(), dst);
                         match socks5::encode_udp_datagram_domain(&host, dst.port(), &payload) {
                             Ok(f) => f,
                             Err(_) => continue,
@@ -1017,12 +1032,8 @@ async fn handle_udp_nat(
                 if let Ok((src, payload)) = socks5::decode_udp_datagram_any(&remote_buf[..n]) {
                     let src_addr = match src {
                         socks5::UdpSource::Ip(addr) => {
-                            if let Some(fake) = last_fake_for_port.get(&addr.port()) {
-                                if !fakeip::is_fake_ip(addr.ip()) {
-                                    *fake
-                                } else {
-                                    addr
-                                }
+                            if pinned_fake_dst && !fakeip::is_fake_ip(addr.ip()) {
+                                first_remote
                             } else {
                                 addr
                             }
@@ -1030,8 +1041,8 @@ async fn handle_udp_nat(
                         socks5::UdpSource::Domain(host, port) => {
                             if let Some(ip) = config.fake_ip.as_ref().and_then(|p| p.existing(&host)) {
                                 SocketAddr::new(IpAddr::V4(ip), port)
-                            } else if let Some(fake) = last_fake_for_port.get(&port) {
-                                *fake
+                            } else if pinned_fake_dst {
+                                first_remote
                             } else {
                                 continue;
                             }
@@ -1254,5 +1265,25 @@ mod tests {
         rec.extend_from_slice(&hs);
 
         assert_eq!(sniff_client_host(&rec).as_deref(), Some("claude.ai"));
+    }
+
+    #[test]
+    fn udp_nat_key_separates_fakeip_targets_and_coalesces_real_targets() {
+        let local: SocketAddr = "10.0.0.2:55000".parse().unwrap();
+        let fake1: SocketAddr = "198.18.0.2:443".parse().unwrap();
+        let fake2: SocketAddr = "198.18.0.3:443".parse().unwrap();
+        let real1: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let real2: SocketAddr = "8.8.8.8:443".parse().unwrap();
+
+        let k_f1 = UdpNatKey::for_flow(local, fake1);
+        let k_f2 = UdpNatKey::for_flow(local, fake2);
+        assert_ne!(k_f1, k_f2);
+        assert_eq!(k_f1.fake_dst, Some(fake1));
+        assert_eq!(k_f2.fake_dst, Some(fake2));
+
+        let k_r1 = UdpNatKey::for_flow(local, real1);
+        let k_r2 = UdpNatKey::for_flow(local, real2);
+        assert_eq!(k_r1, k_r2);
+        assert_eq!(k_r1.fake_dst, None);
     }
 }

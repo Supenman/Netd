@@ -292,8 +292,14 @@ async fn get_logs() -> Result<Vec<LogEntry>, String> {
 }
 
 #[tauri::command]
-async fn apply_routing(routing: RoutingPreferences) -> Result<ProfileStore, String> {
-    backend::apply_routing_now(routing).await
+async fn apply_routing(_app: AppHandle, routing: RoutingPreferences) -> Result<ProfileStore, String> {
+    let res = backend::apply_routing_now(routing).await?;
+    #[cfg(windows)]
+    {
+        let diag = backend::fetch_diagnostics().await.ok();
+        sync_tray_state(&_app, diag.as_ref());
+    }
+    Ok(res)
 }
 
 #[tauri::command]
@@ -325,8 +331,14 @@ async fn probe_group_latency(group_id: String) -> Result<Option<u64>, String> {
 }
 
 #[tauri::command]
-async fn switch_node(id: String, routing: RoutingPreferences) -> Result<ProfileStore, String> {
-    backend::switch_node_now(id, routing).await
+async fn switch_node(_app: AppHandle, id: String, routing: RoutingPreferences) -> Result<ProfileStore, String> {
+    let res = backend::switch_node_now(id, routing).await?;
+    #[cfg(windows)]
+    {
+        let diag = backend::fetch_diagnostics().await.ok();
+        sync_tray_state(&_app, diag.as_ref());
+    }
+    Ok(res)
 }
 
 #[tauri::command]
@@ -596,6 +608,8 @@ fn show_main_window(app: &AppHandle) {
 }
 
 fn main() {
+    backend::install_panic_hook();
+
     #[cfg(target_os = "linux")]
     if let Err(error) = backend::initialize_linux() {
         eprintln!("无法创建 Netd 配置目录：{error}");
@@ -607,15 +621,15 @@ fn main() {
     };
 
     backend::stop_local_core();
-                        backend::restore_sysproxy_if_active();
-    backend::spawn_background_subscription_updater();
-    backend::spawn_background_auto_failover();
+    backend::restore_sysproxy_if_active();
 
     let minimized = cfg!(windows) && std::env::args().any(|a| a == "--minimized");
 
     tauri::Builder::default()
         .setup(move |app| {
             let handle = app.handle().clone();
+            backend::spawn_background_subscription_updater(handle.clone());
+            backend::spawn_background_auto_failover(handle.clone());
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.set_icon(make_window_icon());
                 if minimized {

@@ -281,8 +281,10 @@ impl Control {
                 }
                 if has_sidecar {
                     if let Some(dir) = self.config.parent() {
-                        let tail = crate::sidecar_manager::read_stderr_tail(
-                            &dir.join("sidecars").join("sidecar.stderr.log"),
+                        let tail = crate::events::sanitize_log_message(
+                            &crate::sidecar_manager::read_stderr_tail(
+                                &dir.join("sidecars").join("sidecar.stderr.log"),
+                            ),
                         );
                         if !tail.is_empty() {
                             return Err(io::Error::other(format!("{error} (sidecar: {tail})")));

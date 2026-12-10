@@ -121,7 +121,7 @@ pub fn fetch_subscription_with_meta_proxy(
         "--max-time",
         "15",
         "--max-filesize",
-        "2097152",
+        "16777216",
         "-A",
         "ClashMeta/1.18",
     ]);

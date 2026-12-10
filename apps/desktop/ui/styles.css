@@ -1706,3 +1706,25 @@ html, body {
     background: repeating-linear-gradient(to top, var(--hairline) 0 1px, transparent 1px 25%);
   }
 }
+
+button:focus-visible,
+[role="button"]:focus-visible,
+[role="tab"]:focus-visible,
+[role="switch"]:focus-visible,
+a:focus-visible,
+summary:focus-visible {
+  outline: 2px solid var(--jade);
+  outline-offset: 2px;
+}
+
+.mono,
+.log-row,
+.health-item,
+#hero-fault-msg,
+#hero-fault-detail,
+.dev-cmd-preview,
+.toast,
+.empty-box {
+  user-select: text;
+}
+

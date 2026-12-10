@@ -26,6 +26,7 @@ fn build_daemon_render_options(r: &netd_profiles::RoutingPreferences) -> RenderO
         exit_lock: r.exit_lock,
         auto_bypass_lan: r.auto_bypass_lan,
         allow_lan: r.allow_lan,
+        lan_auth: r.lan_auth_pair(),
         route_mode: match r.routing_mode.as_str() {
             "direct" => RouteMode::Direct,
             "global" => RouteMode::Global,
@@ -203,6 +204,24 @@ pub fn set_mcp_policy(policy: &str) -> Result<Value, String> {
     Ok(json!({ "mcp_write_policy": p }))
 }
 
+const MCP_AUDIT_MAX_BYTES: u64 = 1_048_576;
+
+pub fn sanitize_audit_field(raw: &str, max_len: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() || c == '\t' { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.len() <= max_len {
+        return trimmed.to_owned();
+    }
+    let mut end = max_len;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].to_owned()
+}
+
 pub fn append_mcp_audit(tool: &str, outcome: &str, detail: &str) {
     let Ok(store_path) = default_store_path() else {
         return;
@@ -212,11 +231,21 @@ pub fn append_mcp_audit(tool: &str, outcome: &str, detail: &str) {
     };
     let _ = fs::create_dir_all(dir);
     let log_path = dir.join("mcp-audit.log");
+    if let Ok(meta) = fs::metadata(&log_path) {
+        if meta.len() >= MCP_AUDIT_MAX_BYTES {
+            let backup = dir.join("mcp-audit.log.1");
+            let _ = fs::remove_file(&backup);
+            let _ = fs::rename(&log_path, &backup);
+        }
+    }
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
+    let safe_tool = sanitize_audit_field(tool, 64);
+    let safe_outcome = sanitize_audit_field(outcome, 64);
+    let safe_detail = sanitize_audit_field(detail, 512);
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
-        let _ = writeln!(file, "{ts}\t{tool}\t{outcome}\t{detail}");
+        let _ = writeln!(file, "{ts}\t{safe_tool}\t{safe_outcome}\t{safe_detail}");
     }
 }
 
@@ -230,11 +259,26 @@ mod tests {
         prefs.dns_server = Some("https://1.1.1.1/dns-query".to_owned());
         prefs.fake_ip = true;
         prefs.fake_ip_excludes = vec!["corp.internal".to_owned()];
+        prefs.lan_auth_user = Some("alice".to_owned());
+        prefs.lan_auth_pass = Some("secret".to_owned());
         let opts = build_daemon_render_options(&prefs);
         assert_eq!(opts.dns_server, "https://1.1.1.1/dns-query");
         assert!(opts.fake_ip);
         assert_eq!(opts.fake_ip_excludes, vec!["corp.internal".to_owned()]);
         assert_eq!(opts.dns_proxy_port, Some(10553));
+        assert_eq!(opts.lan_auth, Some(("alice".to_owned(), "secret".to_owned())));
+    }
+
+    #[test]
+    fn sanitize_audit_field_strips_control_chars_and_truncates_on_utf8_boundary() {
+        assert_eq!(
+            sanitize_audit_field("tool\twith\nnewlines\rand\x07bell", 64),
+            "tool with newlines and bell"
+        );
+        let chinese = "节点测试".repeat(5); // 20 chars = 60 bytes
+        let truncated = sanitize_audit_field(&chinese, 7);
+        assert!(truncated.len() <= 7);
+        assert_eq!(truncated, "节点");
     }
 
     #[test]

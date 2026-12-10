@@ -44,35 +44,201 @@ fn push_recent(level: log::Level, message: String) {
     }
 }
 
-/// Redacts inline credentials, bearer tokens, passwords, and UUIDs from log lines
-/// before exposing them via IPC (`logs`) or MCP (`netd_logs`).
+/// Redacts inline credentials, bearer tokens, JSON/TOML secrets, query secrets,
+/// and UUIDs from log lines before exposing them via IPC (`logs`) or MCP (`netd_logs`).
 pub fn sanitize_log_message(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for (idx, token) in raw.split(' ').enumerate() {
-        if idx > 0 {
-            out.push(' ');
+    let step1 = redact_json_secrets(raw);
+    let step2 = redact_kv_secrets(&step1);
+    let mut out = String::with_capacity(step2.len());
+    let mut chars = step2.char_indices().peekable();
+    while let Some((start, ch)) = chars.peek().copied() {
+        if ch.is_whitespace() {
+            out.push(ch);
+            chars.next();
+            continue;
         }
-        out.push_str(&redact_token(token));
+        let mut end = step2.len();
+        while let Some((idx, c)) = chars.peek().copied() {
+            if c.is_whitespace() {
+                end = idx;
+                break;
+            }
+            chars.next();
+        }
+        let tok = &step2[start..end];
+        out.push_str(&redact_token(tok));
+    }
+    out
+}
+
+const JSON_SECRET_KEYS: &[&str] = &[
+    "password",
+    "passwd",
+    "pass",
+    "secret",
+    "token",
+    "auth",
+    "private_key",
+    "public_key",
+    "obfs_password",
+    "obfs-password",
+    "uuid",
+    "pbk",
+    "sid",
+];
+
+const KV_SECRET_KEYS: &[&str] = &[
+    "obfs_password",
+    "obfs-password",
+    "private_key",
+    "public_key",
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "auth",
+    "pass",
+    "pbk",
+    "sid",
+    "key",
+];
+
+fn find_closing_quote(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            return i;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn redact_json_secrets(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let key_end = find_closing_quote(bytes, i + 1, b'"');
+            if key_end < bytes.len() {
+                let key = &raw[i + 1..key_end];
+                let lower = key.to_ascii_lowercase();
+                if JSON_SECRET_KEYS.iter().any(|k| *k == lower) {
+                    let mut j = key_end + 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b':' {
+                        j += 1;
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if j < bytes.len() && bytes[j] == b'"' {
+                            let val_end = find_closing_quote(bytes, j + 1, b'"');
+                            out.push_str(&raw[i..=j]);
+                            out.push_str("[REDACTED]");
+                            if val_end < bytes.len() {
+                                out.push('"');
+                                i = val_end + 1;
+                            } else {
+                                i = bytes.len();
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_kv_secrets(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let lower = raw.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_ok = i == 0
+            || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_' && bytes[i - 1] != b'-');
+        let mut matched = false;
+        if prev_ok {
+            for key in KV_SECRET_KEYS {
+                let klen = key.len();
+                if i + klen < lower_bytes.len() && &lower_bytes[i..i + klen] == key.as_bytes() {
+                    let mut j = i + klen;
+                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'=' {
+                        j += 1;
+                        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                            j += 1;
+                        }
+                        if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                            let quote = bytes[j];
+                            let val_end = find_closing_quote(bytes, j + 1, quote);
+                            out.push_str(&raw[i..=j]);
+                            out.push_str("[REDACTED]");
+                            if val_end < bytes.len() {
+                                out.push(quote as char);
+                                i = val_end + 1;
+                            } else {
+                                i = bytes.len();
+                            }
+                        } else {
+                            let mut val_end = j;
+                            while val_end < bytes.len()
+                                && !bytes[val_end].is_ascii_whitespace()
+                                && !matches!(
+                                    bytes[val_end],
+                                    b'&' | b',' | b';' | b')' | b']' | b'}' | b'#' | b'"' | b'\''
+                                )
+                            {
+                                val_end += 1;
+                            }
+                            out.push_str(&raw[i..j]);
+                            out.push_str("[REDACTED]");
+                            i = val_end;
+                        }
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !matched {
+            let ch = raw[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
     }
     out
 }
 
 fn redact_token(tok: &str) -> String {
-    let lower = tok.to_ascii_lowercase();
-    for key in ["password=", "passwd=", "secret=", "token=", "auth=", "key="] {
-        if let Some(pos) = lower.find(key) {
-            let prefix = &tok[..pos + key.len()];
-            return format!("{prefix}[REDACTED]");
-        }
-    }
     if let Some(scheme_pos) = tok.find("://") {
         let rest = &tok[scheme_pos + 3..];
         if let Some(at_pos) = rest.find('@') {
             return format!("{}://[REDACTED]@{}", &tok[..scheme_pos], &rest[at_pos + 1..]);
         }
     }
-    if looks_like_uuid(tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-')) {
-        return "[REDACTED-UUID]".to_owned();
+    let trim_pred = |c: char| !c.is_ascii_alphanumeric() && c != '-';
+    let start_trim = tok.find(|c: char| !trim_pred(c)).unwrap_or(tok.len());
+    let end_trim = tok
+        .rfind(|c: char| !trim_pred(c))
+        .map_or(start_trim, |pos| pos + 1);
+    if end_trim > start_trim && looks_like_uuid(&tok[start_trim..end_trim]) {
+        return format!("{}[REDACTED-UUID]{}", &tok[..start_trim], &tok[end_trim..]);
     }
     tok.to_owned()
 }
@@ -156,11 +322,24 @@ mod tests {
 
     #[test]
     fn redacts_credentials_and_uuids_in_logs() {
-        let msg = "dial socks5://alice:s3cr3t@1.2.3.4:1080 password=topsecret uuid 11111111-2222-3333-4444-555555555555";
+        let msg = "dial socks5://alice:s3cr3t@1.2.3.4:1080 password=topsecret uuid (11111111-2222-3333-4444-555555555555)";
         let out = sanitize_log_message(msg);
         assert!(!out.contains("s3cr3t"));
         assert!(!out.contains("topsecret"));
         assert!(!out.contains("11111111-2222-3333-4444-555555555555"));
         assert!(out.contains("[REDACTED]@1.2.3.4:1080"));
+        assert!(out.contains("([REDACTED-UUID])"));
+
+        let json_toml = r#"{"password": "p1", "uuid":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "pbk":"pub1"} password = "p2" obfs-password=obfssecret ?pbk=k1&sid=s1 bypass=true"#;
+        let sanitized = sanitize_log_message(json_toml);
+        assert!(!sanitized.contains("p1"));
+        assert!(!sanitized.contains("p2"));
+        assert!(!sanitized.contains("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+        assert!(!sanitized.contains("pub1"));
+        assert!(!sanitized.contains("obfssecret"));
+        assert!(!sanitized.contains("k1"));
+        assert!(!sanitized.contains("s1"));
+        assert!(sanitized.contains("bypass=true"));
+        assert!(sanitized.contains("?pbk=[REDACTED]&sid=[REDACTED]"));
     }
 }
