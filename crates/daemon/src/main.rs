@@ -102,7 +102,9 @@ async fn run(
             )
         },
     )?;
-    let mut control = Control::open(journal).await?;
+    let mut control = Control::open(journal).await.map_err(|error| {
+        io::Error::new(error.kind(), format!("open network recovery journal: {error}"))
+    })?;
     let result = ipc::serve(PIPE_PATH, &mut control, login, power_resume, ready, shutdown).await;
     let recovery = control.recover().await;
     result.and(recovery)

@@ -1,5 +1,7 @@
 use std::ffi::OsString;
 use std::io;
+use std::io::Write;
+use std::path::Path;
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -31,7 +33,6 @@ fn service_error_log_path() -> std::path::PathBuf {
 fn service_main(_: Vec<OsString>) {
     if let Err(error) = run_service() {
         log::error!("{SERVICE_NAME}: {error}");
-        let _ = std::fs::write(service_error_log_path(), format!("{error}\n"));
     }
 }
 
@@ -78,9 +79,24 @@ fn run_service() -> io::Result<()> {
                 },
             ))
     })();
+    if let Err(error) = &result {
+        let journal = Path::new(netd_netctl::JOURNAL_PATH);
+        if crate::security::ensure_journal_directory(journal, true).is_ok() {
+            // The installer reads this file as soon as SCM reports Stopped.
+            // Leave existing files untouched, including any reparse points.
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(service_error_log_path())
+            {
+                let detail = crate::events::sanitize_log_message(&error.to_string());
+                let _ = writeln!(file, "{detail}");
+            }
+        }
+    }
     let exit_code = u32::from(result.is_err());
-    set_status(&status, ServiceState::Stopped, exit_code)?;
-    result
+    let status_result = set_status(&status, ServiceState::Stopped, exit_code);
+    result.and(status_result)
 }
 
 fn set_status(handle: &ServiceStatusHandle, state: ServiceState, exit_code: u32) -> io::Result<()> {

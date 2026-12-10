@@ -214,13 +214,12 @@ pub fn build_singbox_config_with_nodes(
         }
 
         let mut rule_sets: Vec<Value> = Vec::new();
-        let ruleset_dir = opts.singbox_ruleset_dir.as_deref();
 
         if opts.block_ads {
             rule_sets.push(build_singbox_ruleset(
                 "geosite-category-ads-all",
                 "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs",
-                ruleset_dir,
+                opts,
             ));
             rules.push(json!({
                 "rule_set": ["geosite-category-ads-all"],
@@ -232,12 +231,12 @@ pub fn build_singbox_config_with_nodes(
             rule_sets.push(build_singbox_ruleset(
                 "geosite-cn",
                 "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
-                ruleset_dir,
+                opts,
             ));
             rule_sets.push(build_singbox_ruleset(
                 "geoip-cn",
                 "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
-                ruleset_dir,
+                opts,
             ));
             rules.push(json!({
                 "domain_suffix": [".cn"],
@@ -413,10 +412,12 @@ fn append_app_inbounds(inbounds: &mut Vec<Value>, ports: &[Option<u16>]) {
     })));
 }
 
-fn build_singbox_ruleset(tag: &str, url: &str, ruleset_dir: Option<&str>) -> Value {
-    if let Some(dir) = ruleset_dir.map(str::trim).filter(|s| !s.is_empty()) {
+fn build_singbox_ruleset(tag: &str, url: &str, opts: &RenderOptions) -> Value {
+    if let Some(dir) = opts.singbox_ruleset_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let path = std::path::Path::new(dir).join(format!("{tag}.srs"));
-        if std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() >= 16) {
+        if opts.singbox_managed_rulesets
+            || std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() >= 16)
+        {
             return json!({
                 "type": "local",
                 "tag": tag,
@@ -1610,7 +1611,20 @@ mod tests {
             assert!(entry.get("download_detour").is_none());
         }
 
-        opts.singbox_ruleset_dir = None;
+        let empty = tempfile::tempdir().unwrap();
+        opts.singbox_ruleset_dir = Some(empty.path().to_string_lossy().into_owned());
+        opts.singbox_managed_rulesets = true;
+        let (cfg_managed, _) = build_singbox_config_with_nodes(&node, std::slice::from_ref(&node), &opts, &[]);
+        let rs_managed = cfg_managed["route"]["rule_set"].as_array().unwrap();
+        assert_eq!(rs_managed.len(), 3);
+        for entry in rs_managed {
+            let name = format!("{}.srs", entry["tag"].as_str().unwrap());
+            assert_eq!(entry["type"], "local");
+            assert_eq!(entry["path"].as_str().unwrap(), empty.path().join(name).to_str().unwrap());
+            assert!(entry.get("url").is_none());
+        }
+
+        opts.singbox_managed_rulesets = false;
         let (cfg_remote, _) = build_singbox_config_with_nodes(&node, std::slice::from_ref(&node), &opts, &[]);
         let rs_remote = cfg_remote["route"]["rule_set"].as_array().unwrap();
         assert_eq!(rs_remote.len(), 3);

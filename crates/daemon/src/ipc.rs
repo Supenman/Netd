@@ -42,7 +42,9 @@ pub async fn serve(
         }
         Err(err) => return Err(err),
     };
-    let mut pipe = create_pipe(path, sid.as_deref())?;
+    let mut pipe = create_pipe(path, sid.as_deref()).map_err(|error| {
+        io::Error::new(error.kind(), format!("create Netd control pipe: {error}"))
+    })?;
     ready()?;
     tokio::pin!(shutdown);
 

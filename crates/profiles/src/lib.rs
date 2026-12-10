@@ -230,6 +230,9 @@ pub struct RenderOptions {
     /// (`geosite-cn.srs`, `geoip-cn.srs`, `geosite-category-ads-all.srs`). When a
     /// `.srs` file exists here, sing-box uses `"type": "local"` for instant offline startup.
     pub singbox_ruleset_dir: Option<String>,
+    /// The caller provisions the rule files before launch. The runtime may
+    /// read this directory even when the process rendering the config cannot.
+    pub singbox_managed_rulesets: bool,
 }
 
 impl Default for RenderOptions {
@@ -264,6 +267,7 @@ impl Default for RenderOptions {
             singbox_clash_api: None,
             singbox_cache_file: None,
             singbox_ruleset_dir: None,
+            singbox_managed_rulesets: false,
         }
     }
 }

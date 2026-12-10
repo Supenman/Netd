@@ -59,6 +59,20 @@ jobs:
       - name: Build release binaries
         run: cargo build --workspace --release --target x86_64-pc-windows-msvc --locked
 
+      - name: Verify NetdService starts and answers status
+        shell: pwsh
+        run: |
+          $buildDir = 'target/x86_64-pc-windows-msvc/release'
+          try {
+            .\scripts\service\install-service.ps1 -SourceDir $buildDir -StartNow
+            $phase = & "$buildDir/netd-cli.exe" status
+            if ($LASTEXITCODE -ne 0 -or $phase -ne 'idle') {
+              throw "NetdService failed to answer status in the idle phase (received: $phase)."
+            }
+          } finally {
+            Stop-Service -Name NetdService -ErrorAction SilentlyContinue
+          }
+
       - name: Verify frontend JS syntax
         run: node --check apps/desktop/ui/app.js
 

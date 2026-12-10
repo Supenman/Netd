@@ -151,6 +151,14 @@ impl Control {
             .to_path_buf();
         if let Some(sidecar) = parsed.sidecar.as_ref() {
             sidecar.validate_for_ipc(&protected_dir)?;
+            if sidecar.manifest.replace('\\', "/") == "sidecars/sing-box.manifest.json"
+                && !protected_dir.join(&sidecar.manifest).is_file()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "sing-box is not installed for NetdService. Install the extension core before using TUN with this node.",
+                ));
+            }
         }
         if let Some(xray) = xray_json {
             if xray.len() > 256 * 1024 {
@@ -163,6 +171,7 @@ impl Control {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid Xray JSON configuration")
             })?;
             validate_sidecar_json_for_ipc(&val, &protected_dir)?;
+            check_local_rule_files(&val)?;
         }
 
         let xray_path = protected_dir.join("sidecars").join("xray.local.json");
@@ -508,6 +517,30 @@ fn restore_config(path: &Path, previous: Option<&[u8]>) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
     }
+}
+
+fn check_local_rule_files(config: &serde_json::Value) -> io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    let Some(rules) = config.pointer("/route/rule_set").and_then(serde_json::Value::as_array) else {
+        return Ok(());
+    };
+    for rule in rules.iter().filter(|rule| {
+        rule["type"].as_str().is_some_and(|kind| kind.eq_ignore_ascii_case("local"))
+    }) {
+        // The IPC validator has already restricted the path to protected sidecars.
+        let path = rule["path"].as_str().unwrap_or_default();
+        if !std::fs::symlink_metadata(path).is_ok_and(|metadata| {
+            metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("sing-box rule set unavailable: {path}. Install or update the rule sets before starting TUN."),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Rejects dangerous sidecar JSON fields (file read/write primitives, RPC API)

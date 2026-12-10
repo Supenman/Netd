@@ -508,6 +508,7 @@ fn tun_render_options(routing: RoutingPreferences) -> RenderOptions {
         fake_ip_excludes: routing.fake_ip_excludes,
         dns_proxy_port: Some(10553),
         singbox_ruleset_dir: Some(r"C:\ProgramData\Netd\sidecars".to_owned()),
+        singbox_managed_rulesets: true,
         ..RenderOptions::default()
     }
 }
@@ -534,16 +535,6 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
     let tun_active = fetch_diagnostics()
         .await
         .is_ok_and(|d| d.phase == Phase::Active);
-    if tun_active && rendered.engine == EngineKind::SingBox {
-        let sb_manifest = PathBuf::from(r"C:\ProgramData\Netd\sidecars\sing-box.manifest.json");
-        if !sb_manifest.is_file() {
-            return Err(
-                "当前节点（或路由组/链式代理）需要 sing-box 扩展核心；请前往「设置 → 维护与诊断」点击「安装扩展核心 (sing-box)」"
-                    .to_owned(),
-            );
-        }
-    }
-
     let local_was_running = is_local_core_running();
     if local_was_running {
         let next_for_core = store.clone();
@@ -1050,15 +1041,15 @@ fn download_url_short_timeout(
         "=https",
         "--proto-redir",
         "=https",
-        "--retry",
-        "1",
         "--connect-timeout",
         "6",
         "--max-time",
-        "20",
+        "10",
     ]);
     if let Some(p) = proxy {
-        cmd.args(["-x", p]);
+        cmd.args(["--noproxy", "", "-x", p]);
+    } else {
+        cmd.args(["--noproxy", "*"]);
     }
     cmd.args(["-o", &dest.to_string_lossy(), "--", url]);
     let out = cmd.output().map_err(|e| format!("调用 {curl} 失败: {e}"))?;
@@ -1077,6 +1068,10 @@ fn ensure_singbox_rulesets(
     tags: &[&str],
     force_refresh: bool,
 ) -> usize {
+    static RULESET_DOWNLOAD: Mutex<()> = Mutex::new(());
+    let Ok(_guard) = RULESET_DOWNLOAD.lock() else {
+        return 0;
+    };
     if fs::create_dir_all(target_dir).is_err() {
         return 0;
     }
@@ -1089,26 +1084,28 @@ fn ensure_singbox_rulesets(
             _ => continue,
         };
         let dst = target_dir.join(filename);
-        if !force_refresh && fs::metadata(&dst).is_ok_and(|m| m.is_file() && m.len() >= 1024) {
+        if !force_refresh && is_srs_file(&dst) {
             ready += 1;
             continue;
         }
         let gh_url = format!("https://raw.githubusercontent.com/SagerNet/{repo}/rule-set/{filename}");
         let cdn_url = format!("https://cdn.jsdelivr.net/gh/SagerNet/{repo}@rule-set/{filename}");
-        let candidates = if proxy.is_some() {
-            [gh_url, cdn_url]
-        } else {
-            [cdn_url, gh_url]
-        };
         let tmp = dst.with_extension("srs.tmp");
         let mut ok = false;
-        for url in &candidates {
-            let _ = fs::remove_file(&tmp);
-            if download_url_short_timeout(url, &tmp, proxy).is_ok()
-                && fs::metadata(&tmp).is_ok_and(|m| m.is_file() && m.len() >= 1024)
-                && fs::rename(&tmp, &dst).is_ok()
-            {
-                ok = true;
+        // An old WinINet entry can point at a stopped proxy. Use the host
+        // connection first and retry through a working proxy when available.
+        for connection in std::iter::once(None).chain(proxy.map(Some)) {
+            for url in [&cdn_url, &gh_url] {
+                let _ = fs::remove_file(&tmp);
+                if download_url_short_timeout(url, &tmp, connection).is_ok()
+                    && is_srs_file(&tmp)
+                    && fs::rename(&tmp, &dst).is_ok()
+                {
+                    ok = true;
+                    break;
+                }
+            }
+            if ok {
                 break;
             }
         }
@@ -1118,6 +1115,16 @@ fn ensure_singbox_rulesets(
         }
     }
     ready
+}
+
+fn is_srs_file(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let mut header = [0; 4];
+    fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .is_ok()
+        && header.starts_with(b"SRS")
+        && header[3] != 0
 }
 
 fn sha256_file_certutil(path: &std::path::Path) -> Result<String, String> {
@@ -1468,14 +1475,18 @@ pub fn install_singbox_sync(local_path: Option<String>) -> Result<String, String
     stop_local_core();
     fs::copy(&staged_exe, &user_exe).map_err(|e| format!("写入 sing-box.exe 失败: {e}"))?;
 
-    // Best-effort pre-cache sing-box rule-sets so offline / first startup works immediately without GitHub timeouts
     let active_proxy = active_http_proxy();
-    let _ = ensure_singbox_rulesets(
+    let rules_ready = ensure_singbox_rulesets(
         &user_sidecars,
         active_proxy.as_deref(),
         &["geosite-cn", "geoip-cn", "geosite-category-ads-all"],
         false,
-    );
+    ) == 3;
+    let rules_status = if rules_ready {
+        ""
+    } else {
+        "。部分规则集尚未下载，使用对应规则前请更新规则库或手动补齐 .srs 文件"
+    };
 
     let sha256 = sha256_file_certutil(&user_exe)?;
     let manifest = serde_json::json!({
@@ -1511,7 +1522,7 @@ pub fn install_singbox_sync(local_path: Option<String>) -> Result<String, String
     ];
     for srs in ["geosite-cn.srs", "geoip-cn.srs", "geosite-category-ads-all.srs"] {
         let src = user_sidecars.join(srs);
-        if src.is_file() {
+        if is_srs_file(&src) {
             let src_esc = src.display().to_string().replace('\'', "''");
             ps_lines.push(format!(
                 "if (Test-Path -LiteralPath '{src_esc}') {{ Copy-Item -LiteralPath '{src_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\{srs}' -Force }}"
@@ -1534,12 +1545,12 @@ pub fn install_singbox_sync(local_path: Option<String>) -> Result<String, String
 
     if elevated_ok {
         Ok(format!(
-            "sing-box v{SINGBOX_VERSION} 扩展核心已安装并完成 TUN 权限校验（SHA-256: {}...）",
+            "sing-box v{SINGBOX_VERSION} 扩展核心已部署到 TUN 服务目录（SHA-256: {}...）{rules_status}",
             &sha256[..12]
         ))
     } else {
         Ok(format!(
-            "sing-box v{SINGBOX_VERSION} 已安装到用户目录（系统代理模式立即可用；如需 TUN 模式请授权 UAC 重新安装）"
+            "sing-box v{SINGBOX_VERSION} 已安装到用户目录（如需 TUN 模式请授权 UAC 安装）{rules_status}"
         ))
     }
 }
@@ -1954,7 +1965,7 @@ pub fn update_geodata_sync() -> Result<String, String> {
         ];
         for srs in ["geosite-cn.srs", "geoip-cn.srs", "geosite-category-ads-all.srs"] {
             let src = user_sidecars.join(srs);
-            if src.is_file() {
+            if is_srs_file(&src) {
                 let src_esc = src.display().to_string().replace('\'', "''");
                 ps_lines.push(format!(
                     "if (Test-Path -LiteralPath '{src_esc}') {{ Copy-Item -LiteralPath '{src_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\{srs}' -Force }}"
@@ -2097,30 +2108,11 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         singbox_clash_api: Some(clash_api_addr.clone()),
         singbox_cache_file: Some(singbox_cache_path),
         singbox_ruleset_dir: Some(user_sidecars.to_string_lossy().into_owned()),
+        singbox_managed_rulesets: true,
         ..RenderOptions::default()
     };
-    let mut generated = render_node_configs_with_nodes(node, &store.nodes, &opts)
+    let generated = render_node_configs_with_nodes(node, &store.nodes, &opts)
         .map_err(|e| format!("生成代理配置失败: {e}"))?;
-    if generated.engine == EngineKind::SingBox {
-        let mut needed: Vec<&'static str> = Vec::new();
-        if opts.route_mode == RouteMode::BypassCn {
-            needed.push("geosite-cn");
-            needed.push("geoip-cn");
-        }
-        if opts.block_ads {
-            needed.push("geosite-category-ads-all");
-        }
-        if needed.iter().any(|tag| {
-            !fs::metadata(user_sidecars.join(format!("{tag}.srs")))
-                .is_ok_and(|m| m.is_file() && m.len() >= 1024)
-        }) {
-            let proxy = active_http_proxy();
-            if ensure_singbox_rulesets(&user_sidecars, proxy.as_deref(), &needed, false) > 0 {
-                generated = render_node_configs_with_nodes(node, &store.nodes, &opts)
-                    .map_err(|e| format!("生成代理配置失败: {e}"))?;
-            }
-        }
-    }
     let cfg_json = generated
         .xray_json
         .ok_or_else(|| "当前节点协议暂不支持系统代理直出，请改用 TUN 模式".to_owned())?;
@@ -2149,6 +2141,31 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
             return Err("当前节点协议暂不支持系统代理直出，请改用 TUN 模式".to_owned());
         }
     };
+
+    if generated.engine == EngineKind::SingBox {
+        let mut needed = Vec::new();
+        if opts.route_mode == RouteMode::BypassCn {
+            needed.extend(["geosite-cn", "geoip-cn"]);
+        }
+        if opts.block_ads && opts.route_mode != RouteMode::Direct {
+            needed.push("geosite-category-ads-all");
+        }
+        if needed.iter().any(|tag| !is_srs_file(&user_sidecars.join(format!("{tag}.srs")))) {
+            let proxy = active_http_proxy();
+            ensure_singbox_rulesets(&user_sidecars, proxy.as_deref(), &needed, false);
+            let missing: Vec<_> = needed.into_iter()
+                .filter(|tag| !is_srs_file(&user_sidecars.join(format!("{tag}.srs"))))
+                .map(|tag| format!("{tag}.srs"))
+                .collect();
+            if !missing.is_empty() {
+                return Err(format!(
+                    "sing-box 缺少规则集：{}。联网下载后放入 {}，再重试连接。",
+                    missing.join("、"),
+                    user_sidecars.display()
+                ));
+            }
+        }
+    }
 
     // 2. Serialize stop -> write -> spawn -> JobObject bind -> port probe under the lock.
     let mut guard = local_core_slot()
@@ -2329,11 +2346,6 @@ pub async fn apply_takeover_mode(mode: &str) -> Result<String, String> {
                 &tun_render_options(store.routing.clone()),
             )
             .map_err(|error| error.to_string())?;
-            if rendered.engine == EngineKind::SingBox
-                && !PathBuf::from(r"C:\ProgramData\Netd\sidecars\sing-box.manifest.json").is_file()
-            {
-                return Err("当前节点需要 sing-box，请先在「维护与诊断」安装扩展核心".to_owned());
-            }
             Some(rendered)
         } else {
             None
@@ -2446,10 +2458,6 @@ async fn change_takeover_mode(
             Ok("已开启仅本地端口模式（SOCKS5 :10808 / HTTP :10809，不改系统代理）".to_owned())
         }
         "tun" => {
-            stop_local_core();
-            tokio::task::spawn_blocking(sysproxy_disable)
-                .await
-                .map_err(|error| error.to_string())??;
             if let Some(config) = tun_config {
                 match send_command(Command::ApplyConfig {
                     netd_toml: config.netd_toml,
@@ -2461,6 +2469,10 @@ async fn change_takeover_mode(
                     _ => return Err("应用 TUN 配置响应异常".to_owned()),
                 }
             }
+            stop_local_core();
+            tokio::task::spawn_blocking(sysproxy_disable)
+                .await
+                .map_err(|error| error.to_string())??;
             if netd_start().await? != Phase::Active {
                 return Err("TUN 未进入运行状态".to_owned());
             }

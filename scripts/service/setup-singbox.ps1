@@ -9,13 +9,25 @@ param(
     [string]$Version = "1.14.7",
     [string]$DataDir = "C:\ProgramData\Netd",
     [string]$LocalExePath = "",
-    [string]$ProxyUrl = ""
+    [string]$ProxyUrl = "",
+    [string]$RuleSetDir = ""
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+function Test-SrsFile([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        return ($stream.ReadByte() -eq 83 -and $stream.ReadByte() -eq 82 -and
+                $stream.ReadByte() -eq 83 -and $stream.ReadByte() -gt 0)
+    } finally {
+        $stream.Dispose()
+    }
+}
 
 $sidecarDir = Join-Path $DataDir "sidecars"
 $wasRunning = $false
@@ -90,6 +102,38 @@ try {
 
     $manifestPath = Join-Path $sidecarDir "sing-box.manifest.json"
     [IO.File]::WriteAllText($manifestPath, $manifest, [Text.UTF8Encoding]::new($false))
+    $ruleSets = [ordered]@{
+        "geosite-cn.srs" = "sing-geosite"
+        "geoip-cn.srs" = "sing-geoip"
+        "geosite-category-ads-all.srs" = "sing-geosite"
+    }
+    foreach ($name in $ruleSets.Keys) {
+        $ruleFile = Join-Path $sidecarDir $name
+        $candidate = Join-Path $tmp $name
+        if ($RuleSetDir) {
+            $source = Join-Path $RuleSetDir $name
+            if (Test-SrsFile $source) { Copy-Item -LiteralPath $source -Destination $candidate -Force }
+        } elseif (Test-SrsFile $ruleFile) {
+            continue
+        } else {
+            $repo = $ruleSets[$name]
+            $urls = @(
+                "https://cdn.jsdelivr.net/gh/SagerNet/${repo}@rule-set/$name",
+                "https://raw.githubusercontent.com/SagerNet/$repo/rule-set/$name"
+            )
+            foreach ($ruleUrl in $urls) {
+                $route = if ($ProxyUrl) { @("--noproxy", "", "--proxy", $ProxyUrl) } else { @("--noproxy", "*") }
+                & curl.exe -fsSL --proto "=https" --proto-redir "=https" --connect-timeout 6 --max-time 10 @route -o $candidate -- $ruleUrl
+                if ($LASTEXITCODE -eq 0 -and (Test-SrsFile $candidate)) { break }
+                Remove-Item -LiteralPath $candidate -Force -ErrorAction SilentlyContinue
+            }
+        }
+        if (Test-SrsFile $candidate) {
+            Move-Item -LiteralPath $candidate -Destination $ruleFile -Force
+            continue
+        }
+        Write-Warning "Could not install $name. Put a valid rule file in $sidecarDir before using the corresponding routing mode."
+    }
     Write-Host "Installed sing-box v$Version (SHA-256: $sha256) and wrote $manifestPath"
 } finally {
     Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
