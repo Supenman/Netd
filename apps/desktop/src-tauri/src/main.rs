@@ -47,7 +47,8 @@ fn make_window_icon() -> Image<'static> {
 #[cfg(windows)]
 struct TrayMenuHandles {
     status_hdr: MenuItem<tauri::Wry>,
-    take_off: CheckMenuItem<tauri::Wry>,
+    take_toggle: MenuItem<tauri::Wry>,
+    routing_submenu: Submenu<tauri::Wry>,
     take_sysproxy: CheckMenuItem<tauri::Wry>,
     take_port: CheckMenuItem<tauri::Wry>,
     take_tun: CheckMenuItem<tauri::Wry>,
@@ -79,10 +80,13 @@ fn rebuild_tray_nodes_submenu(app: &AppHandle, sub: &Submenu<tauri::Wry>, store:
     }
     let mut ordered = store.nodes.clone();
     ordered.sort_by(|a, b| {
-        let pa = store.pinned_ids.contains(&a.id);
-        let pb = store.pinned_ids.contains(&b.id);
-        pb.cmp(&pa)
+        let rank = |node: &NodeProfile| (
+            store.active_id.as_deref() == Some(node.id.as_str()),
+            store.pinned_ids.contains(&node.id),
+        );
+        rank(b).cmp(&rank(a))
     });
+    let has_nodes = !ordered.is_empty();
     for n in ordered.into_iter().take(8) {
         let is_active = store.active_id.as_deref() == Some(n.id.as_str());
         let label = if is_active {
@@ -94,6 +98,16 @@ fn rebuild_tray_nodes_submenu(app: &AppHandle, sub: &Submenu<tauri::Wry>, store:
             let _ = sub.append(&item);
         }
     }
+    if has_nodes {
+        if let Ok(separator) = PredefinedMenuItem::separator(app) {
+            let _ = sub.append(&separator);
+        }
+    }
+    let (label, enabled) = if has_nodes { ("测速并选最快", true) } else { ("暂无可用节点", false) };
+    if let Ok(item) = MenuItem::with_id(app, "fastest", label, enabled, None::<&str>) {
+        let _ = sub.append(&item);
+    }
+
 }
 
 #[cfg(windows)]
@@ -109,9 +123,20 @@ fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
         _ => if store.routing.bypass_cn { "rule" } else { "global" },
     };
     let engaged = tun_on || sp_on || port_on;
+    let restoring = diag_opt.is_some_and(|d| d.phase == Phase::Restoring);
+    let preferred = match store.routing.takeover_mode.as_str() {
+        "tun" => "tun",
+        "port" => "port",
+        _ => "sysproxy",
+    };
+    let preferred_label = match preferred {
+        "tun" => "TUN",
+        "port" => "本地端口",
+        _ => "系统代理",
+    };
     let visual = if engaged {
         "active"
-    } else if diag_opt.is_none() && store.routing.takeover_mode == "tun" {
+    } else if restoring || diag_opt.is_none() && preferred == "tun" {
         "offline"
     } else {
         "idle"
@@ -122,7 +147,9 @@ fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
         "系统代理"
     } else if port_on {
         "仅本地端口"
-    } else if diag_opt.is_none() && store.routing.takeover_mode == "tun" {
+    } else if restoring {
+        "TUN 待恢复"
+    } else if diag_opt.is_none() && preferred == "tun" {
         "服务离线"
     } else {
         "未接管"
@@ -138,8 +165,13 @@ fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
         let _ = tray.set_tooltip(Some(format!("Netd · {take_lbl} · {mode_lbl}")));
     }
     if let Some(h) = app.try_state::<TrayMenuHandles>() {
-        let _ = h.status_hdr.set_text(format!("状态：{take_lbl} · {mode_lbl}"));
-        let _ = h.take_off.set_checked(!engaged);
+        let _ = h.status_hdr.set_text(take_lbl);
+        let toggle_label = if engaged { "断开接管".to_owned() }
+            else if restoring && preferred == "tun" { "前往网络恢复".to_owned() }
+            else { format!("连接（{preferred_label}）") };
+        let _ = h.take_toggle.set_text(toggle_label);
+        let _ = h.routing_submenu.set_text(format!("分流：{mode_lbl}"));
+        let _ = h.take_tun.set_enabled(!restoring);
         let _ = h.take_sysproxy.set_checked(!tun_on && sp_on);
         let _ = h.take_port.set_checked(port_on);
         let _ = h.take_tun.set_checked(tun_on);
@@ -617,39 +649,35 @@ fn main() {
 
             #[cfg(windows)]
             {
-            // Tray controls: Status + Checked Takeover Modes + Checked 3-Mode Routing
-            let status_hdr = MenuItem::with_id(app, "status_hdr", "状态：待机 · 规则模式", false, None::<&str>)?;
-            let sep0 = PredefinedMenuItem::separator(app)?;
-            let take_off = CheckMenuItem::with_id(app, "take_off", "未接管（待机）", true, true, None::<&str>)?;
-            let take_sysproxy = CheckMenuItem::with_id(app, "take_sysproxy", "系统代理（WinINet）", true, false, None::<&str>)?;
-            let take_port = CheckMenuItem::with_id(app, "take_port", "仅本地端口 (:10808 / :10809)", true, false, None::<&str>)?;
-            let take_tun = CheckMenuItem::with_id(app, "take_tun", "TUN 虚拟网卡", true, false, None::<&str>)?;
-            let sep1 = PredefinedMenuItem::separator(app)?;
+            let status_hdr = MenuItem::with_id(app, "status_hdr", "待机", false, None::<&str>)?;
+            let take_toggle = MenuItem::with_id(app, "take_toggle", "连接", true, None::<&str>)?;
+            let take_sysproxy = CheckMenuItem::with_id(app, "take_sysproxy", "系统代理", true, false, None::<&str>)?;
+            let take_port = CheckMenuItem::with_id(app, "take_port", "仅本地端口", true, false, None::<&str>)?;
+            let take_tun = CheckMenuItem::with_id(app, "take_tun", "TUN 网卡", true, false, None::<&str>)?;
+            let takeover_submenu = Submenu::with_items(
+                app, "接管方式", true, &[&take_sysproxy, &take_port, &take_tun],
+            )?;
             let mode_rule = CheckMenuItem::with_id(app, "mode_rule", "规则模式", true, true, None::<&str>)?;
             let mode_global = CheckMenuItem::with_id(app, "mode_global", "全局模式", true, false, None::<&str>)?;
             let mode_direct = CheckMenuItem::with_id(app, "mode_direct", "直连模式", true, false, None::<&str>)?;
-            let sep2 = PredefinedMenuItem::separator(app)?;
-            let fastest = MenuItem::with_id(app, "fastest", "自动测速并切最快节点", true, None::<&str>)?;
-            let nodes_submenu = Submenu::with_id(app, "nodes_submenu", "切换节点", true)?;
-            if let Ok(store) = backend::load_profiles() {
-                rebuild_tray_nodes_submenu(app.handle(), &nodes_submenu, &store);
-            }
-            let show = MenuItem::with_id(app, "show", "打开 Netd 主界面", true, None::<&str>)?;
-            let open_settings = MenuItem::with_id(app, "open_settings", "打开设置", true, None::<&str>)?;
-            let sep3 = PredefinedMenuItem::separator(app)?;
+            let routing_submenu = Submenu::with_items(app, "分流：规则模式", true, &[&mode_rule, &mode_global, &mode_direct])?;
+            let nodes_submenu = Submenu::with_id(app, "nodes_submenu", "节点", true)?;
+            rebuild_tray_nodes_submenu(app.handle(), &nodes_submenu, &backend::load_profiles().unwrap_or_default());
+            let show = MenuItem::with_id(app, "show", "打开 Netd", true, None::<&str>)?;
+            let open_settings = MenuItem::with_id(app, "open_settings", "设置", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出 Netd", true, None::<&str>)?;
             let menu = Menu::with_items(
                 app,
                 &[
-                    &status_hdr, &sep0,
-                    &take_off, &take_sysproxy, &take_port, &take_tun, &sep1,
-                    &mode_rule, &mode_global, &mode_direct, &sep2,
-                    &nodes_submenu, &fastest, &show, &open_settings, &sep3, &quit,
+                    &status_hdr, &take_toggle, &PredefinedMenuItem::separator(app)?,
+                    &nodes_submenu, &takeover_submenu, &routing_submenu, &PredefinedMenuItem::separator(app)?,
+                    &show, &open_settings, &PredefinedMenuItem::separator(app)?, &quit,
                 ],
             )?;
             app.manage(TrayMenuHandles {
                 status_hdr,
-                take_off,
+                take_toggle,
+                routing_submenu,
                 take_sysproxy,
                 take_port,
                 take_tun,
@@ -663,17 +691,44 @@ fn main() {
                 .icon(make_tray_rgba("idle"))
                 .tooltip("Netd — 瑞士精密系统级代理")
                 .menu(&menu)
+                .show_menu_on_left_click(false)
                 .on_menu_event(|app, ev| match ev.id().as_ref() {
                     "show" => show_main_window(app),
                     "open_settings" => {
                         show_main_window(app);
                         let _ = app.emit("netd://open-settings", ());
                     }
-                    "take_off" | "take_sysproxy" | "take_port" | "take_tun" => {
-                        let target = ev.id().as_ref().strip_prefix("take_").unwrap_or("off").to_owned();
+                    "take_toggle" | "take_sysproxy" | "take_port" | "take_tun" => {
+                        let action = ev.id().as_ref().to_owned();
                         let h = app.clone();
                         tauri::async_runtime::spawn(async move {
-                            let _ = backend::apply_takeover_mode(&target).await;
+                            let target = if action == "take_toggle" {
+                                let diag = backend::fetch_diagnostics().await.ok();
+                                let mode = backend::load_profiles().unwrap_or_default().routing.takeover_mode;
+                                let quick = backend::quick_takeover_state();
+                                if diag.as_ref().is_some_and(|d| d.phase == Phase::Active)
+                                    || quick.sysproxy.journal_active || quick.local_core_running
+                                {
+                                    "off"
+                                } else if mode == "tun" && diag.as_ref().is_some_and(|d| d.phase == Phase::Restoring) {
+                                    show_main_window(&h);
+                                    let _ = h.emit("netd://open-recovery", ());
+                                    return;
+                                } else {
+                                    match mode.as_str() {
+                                        "tun" => "tun",
+                                        "port" => "port",
+                                        _ => "sysproxy",
+                                    }
+                                }
+                            } else {
+                                action.strip_prefix("take_").unwrap_or("off")
+                            };
+                            let error = backend::apply_takeover_mode(target).await.err();
+                            if error.is_some() {
+                                show_main_window(&h);
+                            }
+                            let _ = h.emit("netd://takeover-result", (target, error));
                             let diag = backend::fetch_diagnostics().await.ok();
                             sync_tray_state(&h, diag.as_ref());
                             let _ = h.emit("netd://sync", ());

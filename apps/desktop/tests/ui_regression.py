@@ -46,8 +46,12 @@ MOCK_INIT_JS = r"""
     }
   };
   let tick = 0;
+  window.mockTrayEvent = {};
   window.__TAURI__ = {
-    event: { listen: () => Promise.resolve(() => {}) },
+    event: { listen: (event, handler) => {
+      window.mockTrayEvent[event] = handler;
+      return Promise.resolve(() => {});
+    } },
     core: {
       invoke: async (cmd, args) => {
         if (cmd === "get_bootstrap") return {
@@ -159,6 +163,13 @@ def run_browser(url):
         page.locator('.nav-tab[data-page="home"]').click()
         page.wait_for_function("document.getElementById('hero-fault').hidden")
         page.set_viewport_size({"width": 1080, "height": 720})
+
+        page.evaluate("window.mockTrayEvent['netd://takeover-result']({payload:['tun','TUN failed']})")
+        assert page.locator("#hero-fault-title").is_visible()
+        page.evaluate("window.mockTrayEvent['netd://takeover-result']({payload:['tun',null]})")
+        assert not page.locator("#hero-fault").is_visible()
+        page.evaluate("window.mockTrayEvent['netd://open-recovery']({})")
+        assert page.locator("#btn-recover").is_visible(), "Tray recovery shortcut did not open Maintenance"
 
         # 2. Nodes: single-row primary toolbar, host:port, sing-box requirement badge
         page.click('.nav-tab[data-page="nodes"]')

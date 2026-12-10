@@ -1654,11 +1654,20 @@
 
   $("hero-power-switch").addEventListener("click", doTogglePower);
   $("hero-node-pill")?.addEventListener("click", () => switchPage("nodes"));
-  $("hero-fault-maint").addEventListener("click", () => {
+  function openNetworkRecovery() {
     switchPage("settings");
     switchSettingsTab("maint");
-    const control = String(state.diag?.phase).toLowerCase() === "restoring" ? $("btn-recover") : $("btn-support");
-    control.focus();
+    $("btn-recover").focus();
+  }
+
+  $("hero-fault-maint").addEventListener("click", () => {
+    if (String(state.diag?.phase).toLowerCase() === "restoring") {
+      openNetworkRecovery();
+    } else {
+      switchPage("settings");
+      switchSettingsTab("maint");
+      $("btn-support").focus();
+    }
   });
   $("home-exit-text")?.addEventListener("click", async () => {
     const ip = state.exitProbe?.reachable ? state.exitProbe.exit_ip : null;
@@ -1724,6 +1733,12 @@
   });
   window.__TAURI__?.event?.listen?.("netd://sync", () => { bootstrap().then(pollDiag); });
   window.__TAURI__?.event?.listen?.("netd://open-settings", () => { switchPage("settings"); });
+  window.__TAURI__?.event?.listen?.("netd://open-recovery", openNetworkRecovery);
+  window.__TAURI__?.event?.listen?.("netd://takeover-result", ({ payload: [mode, message] }) => {
+    state.takeoverError = message ? { mode, nodeId: state.store.active_id, message } : null;
+    if (message) switchPage("home");
+    renderHome();
+  });
 
   const bindEnter = (inputId, handler) => {
     $(inputId)?.addEventListener("keydown", (e) => {
