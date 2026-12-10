@@ -189,6 +189,7 @@ fn spawn_local_socks5_upstream(hits: Arc<AtomicUsize>, stop: Arc<AtomicBool>) ->
                 Ok((mut client, _)) => {
                     let hits = hits.clone();
                     thread::spawn(move || {
+                        let _ = client.set_nonblocking(false);
                         let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
                         let _ = client.set_write_timeout(Some(Duration::from_secs(5)));
                         // Greeting: VER NMETHODS [METHODS...]
@@ -287,6 +288,8 @@ fn real_xray_binary_routes_traffic_and_blocks_blackhole_domains() {
         while !echo_stop_srv.load(Ordering::Relaxed) {
             match echo_listener.accept() {
                 Ok((mut conn, _)) => {
+                    let _ = conn.set_nonblocking(false);
+                    let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
                     let _ = read_until_http_header_end(&mut conn);
                     let resp = "HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\nNETD_ECHO_PASS";
                     let _ = conn.write_all(resp.as_bytes());
