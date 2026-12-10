@@ -227,31 +227,6 @@
     state.latHistory[id] = arr;
   }
 
-  // Generate crisp Swiss dot-matrix Asia-Pacific map silhouette once
-  function renderStaticMapDots() {
-    const g = $("map-dots");
-    if (!g) return;
-    const bands = [
-      [14, 18, 60, 290], [22, 26, 48, 315], [30, 34, 42, 330], [38, 42, 40, 325],
-      [48, 52, 55, 310], [56, 60, 70, 295], [64, 68, 95, 285], [74, 78, 118, 275],
-      [82, 86, 138, 265], [90, 94, 165, 255], [98, 102, 185, 245], [108, 112, 200, 238],
-      // Japan arc
-      [42, 46, 335, 355], [52, 56, 328, 350], [60, 64, 320, 344], [70, 74, 314, 334],
-      // SE Asia islands
-      [118, 122, 210, 275], [126, 130, 230, 290],
-    ];
-    let circles = "";
-    for (let y = 10; y <= 134; y += 7) {
-      for (let x = 22; x <= 438; x += 7) {
-        const hit = bands.some(([y0, y1, x0, x1]) => y >= y0 - 4 && y <= y1 + 4 && x >= x0 && x <= x1);
-        if (hit) {
-          circles += `<circle cx="${x}" cy="${y}" r="1.25" fill="var(--text)" opacity="0.16"/>`;
-        }
-      }
-    }
-    g.innerHTML = circles;
-  }
-
   function buildCurvePath(data, maxV, w, h) {
     const step = w / (data.length - 1);
     const pts = data.map((v, i) => [i * step, h - 4 - (v / maxV) * (h - 12)]);
@@ -399,87 +374,28 @@
     }
     $("page-home").classList.toggle("is-connected", engaged);
 
-    // Live Route Topology Instrument Card
-    const mapCard = document.querySelector(".hero-map-card");
-    if (mapCard) {
-      mapCard.classList.toggle("connected", engaged);
-      $("map-pulse")?.classList.toggle("hidden", !engaged || !activeNode);
-      const mapCoords = new Map([
-        ["香港", { lbl: isEn() ? "HK" : "香港", x: 224, y: 112, cx: 230, cy: 94 }],
-        ["台湾", { lbl: isEn() ? "Taipei" : "台北", x: 258, y: 100, cx: 264, cy: 86 }],
-        ["日本", { lbl: isEn() ? "Tokyo" : "东京", x: 338, y: 62, cx: 294, cy: 38 }],
-        ["新加坡", { lbl: isEn() ? "SG" : "新加坡", x: 236, y: 128, cx: 262, cy: 104 }],
-        ["韩国", { lbl: isEn() ? "Seoul" : "首尔", x: 292, y: 56, cx: 270, cy: 48 }],
-        ["美国", { lbl: isEn() ? "US" : "美国", x: 420, y: 48, cx: 340, cy: 18 }],
-        ["欧洲", { lbl: isEn() ? "EU" : "欧洲", x: 108, y: 38, cx: 178, cy: 20 }],
-        ["其他", { lbl: isEn() ? "Exit" : "出口节点", x: 348, y: 92, cx: 298, cy: 76 }],
-      ]);
-      const reg = activeNode ? detectRegion(activeNode.name) : "日本";
-      const tgt = mapCoords.get(reg) || mapCoords.get("其他");
-      let arcPath = `M 248 76 Q ${tgt.cx} ${tgt.cy} ${tgt.x} ${tgt.y}`;
-
-      const relayArcEl = $("map-arc-relay");
-      const relayGrpEl = $("map-relay-group");
-      if (relayNode && relayArcEl && relayGrpEl) {
-        const rReg = detectRegion(relayNode.name);
-        const rCoord = mapCoords.get(rReg) || mapCoords.get("香港");
-        const rx = (rCoord.x === tgt.x && rCoord.y === tgt.y) ? Math.max(80, rCoord.x - 36) : rCoord.x;
-        const ry = (rCoord.x === tgt.x && rCoord.y === tgt.y) ? Math.min(126, rCoord.y + 22) : rCoord.y;
-        const rCx = Math.round((248 + rx) / 2);
-        const rCy = Math.max(16, Math.min(248, Math.round((76 + ry) / 2) - 14));
-        relayArcEl.setAttribute("d", `M 248 76 Q ${rCx} ${rCy} ${rx} ${ry}`);
-        relayArcEl.classList.remove("hidden");
-        const mCx = Math.round((rx + tgt.x) / 2);
-        const mCy = Math.max(14, Math.round((ry + tgt.y) / 2) - 20);
-        arcPath = `M ${rx} ${ry} Q ${mCx} ${mCy} ${tgt.x} ${tgt.y}`;
-        $("map-relay-dot")?.setAttribute("cx", rx);
-        $("map-relay-dot")?.setAttribute("cy", ry);
-        $("map-relay-lbl")?.setAttribute("x", rx);
-        $("map-relay-lbl")?.setAttribute("y", ry > 112 ? ry - 8 : ry + 14);
-        if ($("map-relay-lbl")) $("map-relay-lbl").textContent = `${isEn() ? "Relay" : "中转"} · ${rCoord.lbl}`;
-        relayGrpEl.classList.remove("hidden");
-      } else {
-        relayArcEl?.classList.add("hidden");
-        relayGrpEl?.classList.add("hidden");
-      }
-
-      $("map-arc-main")?.setAttribute("d", arcPath);
-      $("map-arc-main")?.classList.toggle("hidden", !activeNode);
-      $("map-dst-dot")?.classList.toggle("hidden", !activeNode);
-      const animEl = $("map-pulse")?.querySelector("animateMotion");
-      if (animEl && animEl.getAttribute("path") !== arcPath) animEl.setAttribute("path", arcPath);
-      $("map-dst-dot")?.setAttribute("cx", tgt.x);
-      $("map-dst-dot")?.setAttribute("cy", tgt.y);
-      $("map-dst-lbl")?.setAttribute("x", tgt.x > 370 ? tgt.x - 10 : tgt.x + 9);
-      $("map-dst-lbl")?.setAttribute("y", tgt.y + 4);
-      $("map-dst-lbl")?.setAttribute("text-anchor", tgt.x > 370 ? "end" : "start");
-      if ($("map-dst-lbl")) {
-        const latSuffix = typeof activeLat === "number" ? ` · ${activeLat}ms` : "";
-        $("map-dst-lbl").textContent = activeNode ? `${tgt.lbl}${latSuffix}` : (isEn() ? "No Node" : "待选节点");
-      }
-
-      // Live bottom telemetry bar (replaces fake decorative circles)
-      if ($("map-tele-engine")) {
-        $("map-tele-engine").textContent = engaged
-          ? (state.diag?.engine || (activeNode ? protoInfo(activeNode).label : "ACTIVE"))
-          : (isEn() ? "IDLE" : "待机");
-      }
-      if ($("map-tele-route")) {
-        if (state.exitProbe?.reachable) {
-          $("map-tele-route").textContent = `${state.exitProbe.exit_ip} (${state.exitProbe.country})`;
-        } else if (activeNode) {
-          $("map-tele-route").textContent = `${protoInfo(activeNode).label} · ${activeNode.host}:${activeNode.port}`;
-        } else {
-          $("map-tele-route").textContent = tr("home.no_node", "未选节点");
-        }
-      }
-      if ($("map-tele-groups")) {
-        const enabledGrps = (state.store.routing?.route_groups || []).filter((g) => g.enabled).length;
-        $("map-tele-groups").textContent = enabledGrps > 0
-          ? (isEn() ? `${enabledGrps} groups` : `${enabledGrps} 路由组`)
-          : (isEn() ? `${nodes.length} nodes` : `${nodes.length} 节点`);
-      }
-    }
+    const routeStrip = $("home-route-strip");
+    const routeEngaged = engaged && !!activeNode && !restoring && state.store.routing?.routing_mode !== "direct";
+    routeStrip.classList.toggle("route-engaged", routeEngaged);
+    routeStrip.classList.toggle("route-chained", !!relayNode);
+    $("home-route-engine").textContent = restoring ? (isEn() ? "Recovery pending" : "待恢复")
+      : engaged ? state.diag?.engine || (isEn() ? "Proxy active" : "代理运行中")
+        : (isEn() ? "Standby" : "待机");
+    $("home-route-relay").hidden = !relayNode;
+    $("home-route-relay-wire").hidden = !relayNode;
+    $("home-route-relay-name").textContent = relayNode?.name || "";
+    $("home-route-relay-name").title = relayNode?.name || "";
+    $("home-route-node-name").textContent = activeNode?.name || tr("home.no_node", "未选节点");
+    const endpoint = activeNode
+      ? `${protoInfo(activeNode).label} · ${activeNode.host}:${activeNode.port}`
+      : "";
+    $("home-route-address").textContent = endpoint;
+    $("home-route-node").title = activeNode ? `${activeNode.name} · ${endpoint}` : "";
+    $("home-route-latency").textContent = typeof activeLat === "number" ? `${activeLat} ms`
+      : activeLat === "timeout" ? (isEn() ? "Timeout" : "超时") : "—";
+    const enabledGroups = (state.store.routing?.route_groups || []).filter((group) => group.enabled).length;
+    $("home-route-groups").textContent = isEn()
+      ? `${enabledGroups} active groups →` : `${enabledGroups} 个启用路由组 →`;
 
     const rxP = fmtBytesParts(state.rxSpeed);
     const txP = fmtBytesParts(state.txSpeed);
@@ -1779,13 +1695,11 @@
       }
     });
   });
-  const jumpMapRegion = () => {
-    const activeNode = (state.store.nodes || []).find((n) => n.id === state.store.active_id);
-    state.regionFilter = activeNode ? detectRegion(activeNode.name) : "all";
+  $("home-route-node").addEventListener("click", () => {
+    state.regionFilter = "all";
     switchPage("nodes");
-  };
-  $("map-dst-dot")?.addEventListener("click", jumpMapRegion);
-  $("map-dst-lbl")?.addEventListener("click", jumpMapRegion);
+  });
+  $("home-route-groups").addEventListener("click", () => switchPage("rules"));
   $("route-mode")?.querySelectorAll("[data-rmode]").forEach((button) => {
     button.addEventListener("click", () => {
       const mode = button.dataset.rmode;
@@ -2849,7 +2763,6 @@
   });
 
   window.NetdI18n?.applyI18n(window.NetdI18n?.getLang());
-  renderStaticMapDots();
   renderTrafficHistory();
   bootstrap().then(() => pollDiag().then(renderTrafficHistory));
   setInterval(() => pollDiag().then(() => { if (state.page === "activity") renderTrafficHistory(); }), 2000);

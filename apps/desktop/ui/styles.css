@@ -437,22 +437,77 @@ html, body {
 .hero-status-sub { flex: 1; min-width: 0; font-size: 12.5px; color: var(--text-sec); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hero-timer { font-size: 21px; font-weight: 600; color: var(--text); letter-spacing: 0.02em; flex-shrink: 0; }
 
-.hero-map-card {
-  padding: 6px 10px;
-  min-height: 164px;
-  min-width: 0;
+/* Primary node path */
+.route-strip { display: grid; gap: 10px; padding: 13px 17px 15px; }
+.route-strip-head, .route-strip-track { display: flex; align-items: center; }
+.route-strip-head { justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; }
+.route-strip-head h2 { margin: 0; font-size: 13px; font-weight: 750; }
+.route-strip-track { min-width: 0; }
+.route-terminal:not([hidden]) {
   display: flex;
   align-items: center;
-  justify-content: center;
-  overflow: hidden;
+  gap: 9px;
+  min-width: 0;
+  min-height: 50px;
+  padding: 7px 11px;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: var(--surface-high);
+  box-shadow: inset 0 1px 2px var(--hairline);
 }
-
-#swiss-map { width: 100%; height: 152px; }
-.map-lbl { font-size: 11px; font-weight: 600; fill: var(--text); }
-.map-arc-main { stroke: url(#arcGrad); stroke-width: 2.5; stroke-linecap: round; opacity: 0.42; transition: opacity 0.3s ease; }
-.map-arc-secondary { stroke: #ff4f17; stroke-width: 1.5; stroke-dasharray: 2.5 3.5; opacity: 0.45; }
-.hero-map-card.connected .map-arc-main { opacity: 1; }
-.hero-map-card.connected .map-arc-secondary { opacity: 0.85; }
+.route-source { flex: 0 1 135px; }
+.route-relay { flex: 1 1 155px; }
+.route-terminal-info { display: grid; min-width: 0; gap: 1px; }
+.route-terminal-info strong, .route-terminal-info > span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.route-terminal-info strong { font-size: 12px; }
+.route-terminal-info > span, .route-latency > span { color: var(--text-sec); font-size: 11px; }
+.route-terminal-light {
+  width: 9px;
+  height: 9px;
+  flex: 0 0 9px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  box-shadow: 0 0 0 3px var(--surface-subtle);
+}
+.route-wire:not([hidden]) {
+  height: 1px;
+  min-width: 12px;
+  flex: 0 1 40px;
+  background: var(--text-muted);
+}
+.route-engaged .route-terminal-light { background: var(--jade); box-shadow: 0 0 0 3px var(--jade-soft); }
+.route-engaged .route-wire { background: var(--jade); }
+.route-destination {
+  flex: 1 1 220px;
+  color: var(--text);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.route-destination:hover { border-color: var(--jade); }
+.route-latency {
+  display: grid;
+  flex: 0 0 auto;
+  min-width: 88px;
+  margin-left: 14px;
+  padding-left: 14px;
+  border-left: 1px solid var(--hairline);
+}
+.route-latency strong { font-size: 17px; font-variant-numeric: tabular-nums; }
+@media (max-width: 580px) {
+  .route-strip-track { flex-wrap: wrap; row-gap: 8px; }
+  .route-chained .route-terminal { flex: 1 1 100%; }
+  .route-chained .route-wire:not([hidden]) { display: none; }
+  .route-latency { min-width: 0; margin-left: 9px; padding-left: 9px; }
+}
+@media (max-width: 440px) {
+  .route-source { flex: 0 1 85px; }
+  .route-latency { flex: 1 1 100%; margin: 0; padding: 6px 0 0; border: 0; display: flex; align-items: baseline; gap: 8px; }
+}
 
 /* HOME BOTTOM ROW */
 .home-bottom-grid {
@@ -953,7 +1008,6 @@ html, body {
 }
 .conn-act-btn:hover { background: var(--ink-pill); color: var(--ink-pill-text); border-color: transparent; }
 .conn-act-btn.blk:hover { background: var(--orange); color: #fff; }
-#map-dst-dot, #map-dst-lbl { cursor: pointer; }
 
 .hero-takeover-row {
   display: flex;
@@ -1410,53 +1464,6 @@ html, body {
   font-size: 13px;
   font-weight: 600;
   color: var(--text-muted);
-}
-
-.hero-map-card {
-  flex-direction: column;
-  justify-content: space-between;
-  padding: 6px 12px 9px;
-}
-#swiss-map {
-  width: 100%;
-  height: 126px;
-}
-.map-telemetry-bar {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding-top: 6px;
-  border-top: 1px solid var(--hairline);
-  font-size: 11px;
-  color: var(--text-sec);
-  min-width: 0;
-}
-.map-tele-chip {
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: var(--surface-high);
-  color: var(--text);
-  font-weight: 600;
-  font-size: 10.5px;
-  flex-shrink: 0;
-}
-.hero-map-card.connected .map-tele-chip {
-  background: var(--jade-soft);
-  color: var(--jade-ink);
-}
-.map-tele-sep { color: var(--text-muted); flex-shrink: 0; }
-.map-tele-text {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
-}
-.map-tele-spacer { flex: 1; }
-.map-tele-groups {
-  font-size: 10.5px;
-  color: var(--text-muted);
-  flex-shrink: 0;
 }
 
 .spark-meta-row {

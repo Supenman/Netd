@@ -127,18 +127,21 @@ def run_browser(url):
         page.goto(url)
         page.wait_for_timeout(450)
 
-        # 1. Home: Braun hero switch, hero node pill, map telemetry bar, dual-trace sparkline, hydrated latencies, no overflow
+        # 1. Home: Braun hero switch, hero node pill, primary node path, dual-trace sparkline, hydrated latencies, no overflow
         sw_box = page.locator("#hero-power-switch").bounding_box()
         assert sw_box and sw_box["width"] >= 100, f"Hero switch too small: {sw_box}"
-        assert page.locator("#map-dots circle").count() > 100, "Swiss map dots missing"
+        assert page.locator("#home-route-strip").is_visible()
+        assert not page.locator("#home-route-relay").is_visible(), "Direct node should have no relay"
+        assert page.locator("#home-route-node-name").inner_text() == "日本 东京 IEPL 01"
+        assert page.locator("#home-route-address").inner_text() == "VLESS · jp1.example.net:443"
+        assert page.locator("#home-route-latency").inner_text() == "42 ms"
         assert "日本 东京 IEPL 01" in page.locator("#hero-node-pill").inner_text(), "Hero node pill missing active node"
-        assert page.locator("#map-telemetry-bar").is_visible(), "Map telemetry bar missing"
         assert page.locator("#spark-tx-line").count() == 1, "Dual-trace TX sparkline missing"
         assert "42ms" in page.locator("#home-node-list").inner_text(), "Saved latencies not hydrated on Home"
         page.evaluate("document.getElementById('hero-sub').textContent = '连接失败 · ' + 'X'.repeat(240)")
         page.wait_for_timeout(50)
-        map_box = page.locator(".hero-map-card").bounding_box()
-        assert map_box and map_box["x"] + map_box["width"] <= 1080, f"Map card pushed off-screen: {map_box}"
+        route_box = page.locator("#home-route-strip").bounding_box()
+        assert route_box and route_box["x"] + route_box["width"] <= 1080, f"Route strip pushed off-screen: {route_box}"
         assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), "Horizontal overflow detected on Home"
 
         # Recovery stays visible beside the connection controls at narrow widths.
@@ -254,6 +257,22 @@ def run_browser(url):
         second_sel = page.locator("#cmd-list .cmd-item.selected").inner_text()
         assert first_sel != second_sel, "ArrowDown did not advance Command Palette selection"
         page.keyboard.press("Escape")
+
+        chained = browser.new_page(viewport={"width": 550, "height": 720})
+        chained.add_init_script(MOCK_INIT_JS.replace(
+            'id: "node-jp-1", name:',
+            'id: "node-jp-1", dialer_proxy_id: "node-hk-1", name:',
+        ))
+        chained.goto(url)
+        relay = chained.locator("#home-route-relay")
+        relay.wait_for()
+        assert "香港 专线 BGP 02" in relay.inner_text()
+        assert chained.evaluate("document.getElementById('home-route-strip').scrollWidth <= document.getElementById('home-route-strip').clientWidth")
+        chained.locator("#home-route-node").click()
+        assert chained.locator("#page-nodes").is_visible()
+        chained.locator('.nav-tab[data-page="home"]').click()
+        chained.locator("#home-route-groups").click()
+        assert chained.locator("#page-rules").is_visible()
 
         browser.close()
         assert not errors, f"Runtime JS/console errors: {errors}"

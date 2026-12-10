@@ -180,39 +180,41 @@
             </div>
           </div>
         </div>
-        <div class="card hero-map-card">
-          <svg id="swiss-map" aria-labelledby="map-diagram-title" viewBox="0 0 460 144" preserveAspectRatio="xMidYMid meet">
-            <title id="map-diagram-title" data-i18n="home.map_diagram">节点位置示意</title>
-            <defs>
-              <linearGradient id="arcGrad" x1="0%" y1="100%" x2="100%" y2="0%">
-                <stop offset="0%" stop-color="#FF4F17" />
-                <stop offset="55%" stop-color="#D97706" />
-                <stop offset="100%" stop-color="#10B981" />
-              </linearGradient>
-            </defs>
-            <g id="map-dots"></g>
-            <path id="map-arc-relay" class="map-arc-secondary hidden" d="" fill="none" />
-            <path id="map-arc-main" class="map-arc-main" d="M 248 76 Q 294 42 338 64" fill="none" />
-            <circle id="map-pulse" class="map-pulse hidden" r="3.4" fill="#10B981">
-              <animateMotion dur="2.2s" repeatCount="indefinite" path="M 248 76 Q 294 42 338 64" />
-            </circle>
-            <circle cx="248" cy="76" r="4" fill="#FF4F17" />
-            <text x="238" y="80" text-anchor="end" class="map-lbl" id="map-origin-lbl" data-i18n="home.map_origin">本机</text>
-            <g id="map-relay-group" class="hidden">
-              <circle id="map-relay-dot" cx="224" cy="116" r="3.6" fill="#FF4F17" />
-              <text id="map-relay-lbl" x="224" y="130" text-anchor="middle" class="map-lbl"></text>
-            </g>
-            <circle id="map-dst-dot" cx="338" cy="64" r="4.2" fill="#10B981" />
-            <text id="map-dst-lbl" x="348" y="68" class="map-lbl">--</text>
-          </svg>
-          <div class="map-telemetry-bar" id="map-telemetry-bar">
-            <span class="map-tele-chip mono" id="map-tele-engine">待机</span>
-            <span class="map-tele-sep">·</span>
-            <span class="map-tele-text mono" id="map-tele-route">未选择节点</span>
-            <span class="map-tele-spacer"></span>
-            <span class="map-tele-groups mono" id="map-tele-groups"></span>
+        <section class="card route-strip" id="home-route-strip" aria-labelledby="home-route-title">
+          <header class="route-strip-head">
+            <h2 id="home-route-title" data-i18n="home.primary_route">主节点链路</h2>
+            <button class="link-btn" id="home-route-groups"></button>
+          </header>
+          <div class="route-strip-track">
+            <div class="route-terminal route-source">
+              <span class="route-terminal-light" aria-hidden="true"></span>
+              <div class="route-terminal-info">
+                <strong data-i18n="home.route_local">本机</strong>
+                <span class="mono" id="home-route-engine"></span>
+              </div>
+            </div>
+            <span class="route-wire" aria-hidden="true"></span>
+            <div class="route-terminal route-relay" id="home-route-relay" hidden>
+              <span class="route-terminal-light" aria-hidden="true"></span>
+              <div class="route-terminal-info">
+                <span data-i18n="home.route_relay">中继</span>
+                <strong id="home-route-relay-name"></strong>
+              </div>
+            </div>
+            <span class="route-wire" id="home-route-relay-wire" aria-hidden="true" hidden></span>
+            <button class="route-terminal route-destination" id="home-route-node" type="button">
+              <span class="route-terminal-light" aria-hidden="true"></span>
+              <span class="route-terminal-info">
+                <strong id="home-route-node-name"></strong>
+                <span class="mono" id="home-route-address"></span>
+              </span>
+            </button>
+            <div class="route-latency">
+              <span data-i18n="home.node_latency">节点延迟</span>
+              <strong class="mono" id="home-route-latency">—</strong>
+            </div>
           </div>
-        </div>
+        </section>
       </section>
 
       <!-- PAGE 2: 节点 -->
