@@ -332,7 +332,7 @@
       ? nodes.find((x) => x.id === activeNode.dialer_proxy_id || x.name.toLowerCase() === String(activeNode.dialer_proxy_id).toLowerCase())
       : null;
     const chainTag = relayNode ? (isEn() ? ` · Chain ${relayNode.name}` : ` · 链式 ${relayNode.name} → 落地`) : "";
-    const takeErr = state.takeoverError && state.takeoverError.mode === prefTake && state.takeoverError.nodeId === state.store.active_id
+    const takeErr = state.takeoverError && state.takeoverError.nodeId === state.store.active_id
       ? state.takeoverError.message
       : null;
 
@@ -345,34 +345,45 @@
         : "";
     }
 
+    const restoring = String(phase).toLowerCase() === "restoring";
+    const busy = state.busySetup || state.busyPower;
+    const fault = restoring || !!takeErr || !!state.diag?.last_error;
+    const faultPanel = $("hero-fault");
+    faultPanel.hidden = !fault || busy;
+    if (!fault || busy) faultPanel.querySelector("details").open = false;
+    const pending = state.diag?.pending_journal_changes ?? 0;
+    $("hero-fault-title").textContent = restoring
+      ? (isEn() ? `Recovery required · ${pending} pending` : `需要恢复网络 · 待恢复 ${pending} 项`)
+      : takeErr ? (isEn() ? "Connection operation failed" : "连接操作失败")
+        : (isEn() ? "Service details" : "服务提示");
+    $("hero-fault-detail").textContent = restoring
+      ? state.diag?.last_error || takeErr || (isEn() ? "Open Maintenance to retry recovery." : "前往维护与诊断重试恢复。")
+      : takeErr || state.diag?.last_error || "";
+    $("hero-fault-maint").textContent = restoring
+      ? (isEn() ? "Open recovery" : "前往网络恢复")
+      : (isEn() ? "Diagnostics" : "查看诊断");
     $("hero-title").textContent = state.busySetup
       ? tr("home.status_setup", "正在初始化服务")
       : state.busyPower
         ? tr("home.status_switching", "正在切换接管")
-        : active
-          ? tr("home.status_tun", "TUN 已连接")
-          : spActive
-            ? tr("home.status_sysproxy", "系统代理已开启")
-            : portActive
-              ? tr("home.status_port", "本地代理已开启")
-              : tr("home.status_idle", "未接管 · 待机");
+        : restoring && !engaged
+          ? (isEn() ? "TUN recovery pending" : "TUN 待恢复")
+          : active
+            ? tr("home.status_tun", "TUN 已连接")
+            : spActive
+              ? tr("home.status_sysproxy", "系统代理已开启")
+              : portActive
+                ? tr("home.status_port", "本地代理已开启")
+                : tr("home.status_idle", "未接管 · 待机");
     $("hero-sub").textContent = active
-      ? (state.diag?.last_error
-        ? (isEn() ? `Protected · Note: ${state.diag.last_error}` : `已保护 · 提示：${state.diag.last_error}`)
-        : `${isEn() ? "Wintun TUN · Full System" : "Wintun TUN · 全系统接管"}${engineTag}${chainTag}`)
+      ? `${isEn() ? "Wintun · Full system" : "Wintun · 全系统接管"}${engineTag}${chainTag}`
       : spActive
-        ? `${isEn() ? "WinINet Proxy" : "WinINet 系统代理"} · ${state.sysproxy?.server || "127.0.0.1:10809"}${engineTag}${chainTag}`
+        ? `WinINet · ${state.sysproxy?.server || "127.0.0.1:10809"}${engineTag}${chainTag}`
         : portActive
-          ? `${isEn() ? "Local Port" : "本地端口"} · SOCKS5 :10808 / HTTP :10809${engineTag}${chainTag}`
-          : takeErr
-            ? `${isEn() ? "Connect failed" : "连接失败"} · ${takeErr}`
-            : state.diag?.last_error
-              ? `${isEn() ? "Standby" : "待机"} · ${state.diag.last_error}`
-              : !activeNode
-                ? (isEn() ? "Import or pick a node, then flip the switch" : "导入或选择节点后拨动开关即可连接")
-                : prefTake === "port"
-                  ? (isEn() ? "Configure apps to use local proxy · Flip switch to start" : "应用需配置本地代理 · 点击左侧开关开启")
-                  : (isEn() ? "Flip the switch on the left to connect" : "点击左侧开关开启保护");
+          ? `SOCKS5 :10808 / HTTP :10809${engineTag}${chainTag}`
+          : !activeNode
+            ? (isEn() ? "Import or select a node" : "导入或选择节点")
+            : "";
 
     $("home-takeover-seg")?.querySelectorAll("[data-take]").forEach((b) => {
       b.classList.toggle("active", b.dataset.take === prefTake);
@@ -383,7 +394,7 @@
       timerEl.textContent = fmtUptime(state.diag.uptime_secs);
       timerEl.classList.remove("standby");
     } else {
-      timerEl.textContent = prefTake === "tun" ? "TUN · IDLE" : ":10808 / :10809";
+      timerEl.textContent = restoring ? "" : prefTake === "tun" ? "TUN · IDLE" : ":10808 / :10809";
       timerEl.classList.add("standby");
     }
     $("page-home").classList.toggle("is-connected", engaged);
@@ -496,6 +507,7 @@
       exitEl.classList.remove("clickable");
     }
     const exitError = state.exitProbe && !state.exitProbe.reachable;
+    exitEl.dataset.result = exitError ? "error" : state.exitProbe?.reachable ? "ok" : "pending";
     $("home-exit-error").textContent = exitError
       ? (engaged ? (isEn() ? "Proxy is still running. Check the node or retry exit probe." : "代理仍在运行。请检查节点或重试出口检测。") : (isEn() ? "Check local network and retry." : "请检查本机网络后重试。"))
       : "";
@@ -1087,7 +1099,6 @@
       await pollDiag();
     } catch (e) {
       state.takeoverError = { mode, nodeId, message: String(e) };
-      toast(String(e), true);
     }
     state.busyPower = false;
     renderAll();
@@ -1377,7 +1388,7 @@
       if (!ok) toast("NetdService 启动后未能建立连接，请重试或重新运行安装包", true);
     } catch (e) {
       state.takeoverError = { mode: "tun", nodeId: state.store.active_id, message: String(e) };
-      toast(String(e), true);
+      if (!autoConnect) toast(isEn() ? "Service setup failed · see Overview" : "服务部署失败 · 详见总览", true);
     } finally {
       state.busySetup = false;
       renderHome();
@@ -1727,6 +1738,12 @@
 
   $("hero-power-switch").addEventListener("click", doTogglePower);
   $("hero-node-pill")?.addEventListener("click", () => switchPage("nodes"));
+  $("hero-fault-maint").addEventListener("click", () => {
+    switchPage("settings");
+    switchSettingsTab("maint");
+    const control = String(state.diag?.phase).toLowerCase() === "restoring" ? $("btn-recover") : $("btn-support");
+    control.focus();
+  });
   $("home-exit-text")?.addEventListener("click", async () => {
     const ip = state.exitProbe?.reachable ? state.exitProbe.exit_ip : null;
     if (!ip) return;

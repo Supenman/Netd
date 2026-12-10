@@ -65,10 +65,11 @@ MOCK_INIT_JS = r"""
         if (cmd === "get_diagnostics") {
           tick += 1;
           return {
-            phase: "Active", uptime_secs: 3842 + tick * 2, engine: "xray-core",
+            phase: window.mockPhase || "Active", pending_journal_changes: window.mockPhase === "restoring" ? 1 : 0,
+            uptime_secs: 3842 + tick * 2, engine: "xray-core",
             wintun_ready: true, xray_ready: true, config_ready: true,
             rx_bytes: 120000000 + tick * 6400000, tx_bytes: 14000000 + tick * 920000,
-            sidecar_restarts: 0, last_error: null
+            sidecar_restarts: 0, last_error: window.mockPhase === "restoring" ? "Adapter: " + "X".repeat(240) : null
           };
         }
         if (cmd === "get_connections" && window.mockAccessLog) return [
@@ -139,6 +140,22 @@ def run_browser(url):
         map_box = page.locator(".hero-map-card").bounding_box()
         assert map_box and map_box["x"] + map_box["width"] <= 1080, f"Map card pushed off-screen: {map_box}"
         assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), "Horizontal overflow detected on Home"
+
+        # Recovery stays visible beside the connection controls at narrow widths.
+        page.set_viewport_size({"width": 680, "height": 700})
+        page.evaluate("window.mockPhase = 'restoring'")
+        page.wait_for_function("document.getElementById('hero-title').textContent === 'TUN 待恢复'")
+        page.locator("#hero-fault-title").click()
+        assert "待恢复 1 项" in page.locator("#hero-fault-title").inner_text()
+        assert "Adapter:" in page.locator("#hero-fault-detail").inner_text()
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), "Recovery details overflowed Home"
+        page.locator("#hero-fault-maint").click()
+        assert page.locator("#btn-recover").is_visible(), "Recovery shortcut did not open Maintenance"
+        assert page.locator("#btn-recover").evaluate("(button) => button === document.activeElement")
+        page.evaluate("delete window.mockPhase")
+        page.locator('.nav-tab[data-page="home"]').click()
+        page.wait_for_function("document.getElementById('hero-fault').hidden")
+        page.set_viewport_size({"width": 1080, "height": 720})
 
         # 2. Nodes: single-row primary toolbar, host:port, sing-box requirement badge
         page.click('.nav-tab[data-page="nodes"]')

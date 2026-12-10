@@ -50,71 +50,49 @@
     <main class="viewport">
       <!-- PAGE 1: 总览 -->
       <section class="page active" id="page-home">
-        <!-- Top 2-Column Hero Row -->
-        <div class="home-top-grid">
-          <div class="card hero-switch-card">
-            <button class="hw-switch hero" id="hero-power-switch" role="switch" aria-checked="false" title="开启或断开代理接管">
-              <span class="hw-track">
-                <span class="hw-led"></span>
-                <span class="hw-knob"><span class="hw-knob-dish"></span></span>
-              </span>
-            </button>
-            <div class="hero-status-meta">
-              <div class="hero-title-line">
-                <div class="hero-status-title" id="hero-title" aria-live="polite">未接管 · 待机</div>
-                <button class="hero-node-pill" id="hero-node-pill" title="点击前往节点列表">
-                  <span class="hero-node-dot"></span>
-                  <span id="hero-node-label" class="hero-node-name">未选节点</span>
-                  <span id="hero-node-meta" class="mono hero-node-meta"></span>
-                </button>
-              </div>
-              <div class="hero-status-row">
-                <span class="hero-status-sub" id="hero-sub">点击左侧开关开启保护</span>
-                <span class="hero-timer mono" id="hero-timer">:10808 / :10809</span>
-              </div>
-              <div class="hero-takeover-row">
-                <span class="takeover-lbl" data-i18n="home.takeover">流量接管</span>
-                <div class="seg-group raised-active sm-seg" id="home-takeover-seg">
-                  <button class="seg-btn active" data-take="sysproxy" data-windows data-i18n="home.take.sysproxy" title="浏览器与日常应用即开即用，免 UAC">系统代理</button>
-                  <button class="seg-btn" data-take="port" data-i18n="home.take.port" title="仅启动本地 SOCKS5 :10808 / HTTP :10809 端口，不改动系统代理（适合 SwitchyOmega / 终端）">仅本地端口</button>
-                  <button class="seg-btn" data-take="tun" data-windows data-i18n="home.take.tun" title="全局虚拟网卡，接管终端、游戏与 Docker 等全部应用">TUN 网卡</button>
-                </div>
+        <div class="card hero-switch-card">
+          <button class="hw-switch hero" id="hero-power-switch" role="switch" aria-checked="false" title="开启或断开代理接管">
+            <span class="hw-track">
+              <span class="hw-led"></span>
+              <span class="hw-knob"><span class="hw-knob-dish"></span></span>
+            </span>
+          </button>
+          <div class="hero-status-meta">
+            <div class="hero-title-line">
+              <div class="hero-status-title" id="hero-title" aria-live="polite">未接管 · 待机</div>
+              <button class="hero-node-pill" id="hero-node-pill" title="点击前往节点列表">
+                <span class="hero-node-dot"></span>
+                <span id="hero-node-label" class="hero-node-name">未选节点</span>
+                <span id="hero-node-meta" class="mono hero-node-meta"></span>
+              </button>
+            </div>
+            <div class="hero-status-row">
+              <span class="hero-status-sub" id="hero-sub">点击左侧开关开启保护</span>
+              <span class="hero-timer mono" id="hero-timer">:10808 / :10809</span>
+            </div>
+            <div class="hero-takeover-row">
+              <span class="takeover-lbl" data-i18n="home.takeover">流量接管</span>
+              <div class="seg-group raised-active sm-seg" id="home-takeover-seg">
+                <button class="seg-btn active" data-take="sysproxy" data-windows data-i18n="home.take.sysproxy" title="浏览器与日常应用即开即用，免 UAC">系统代理</button>
+                <button class="seg-btn" data-take="port" data-i18n="home.take.port" title="仅启动本地 SOCKS5 :10808 / HTTP :10809 端口，不改动系统代理（适合 SwitchyOmega / 终端）">仅本地端口</button>
+                <button class="seg-btn" data-take="tun" data-windows data-i18n="home.take.tun" title="全局虚拟网卡，接管终端、游戏与 Docker 等全部应用">TUN 网卡</button>
               </div>
             </div>
           </div>
-
-          <div class="card hero-map-card">
-            <svg id="swiss-map" aria-labelledby="map-diagram-title" viewBox="0 0 460 144" preserveAspectRatio="xMidYMid meet">
-              <title id="map-diagram-title" data-i18n="home.map_diagram">节点位置示意</title>
-              <defs>
-                <linearGradient id="arcGrad" x1="0%" y1="100%" x2="100%" y2="0%">
-                  <stop offset="0%" stop-color="#FF4F17" />
-                  <stop offset="55%" stop-color="#D97706" />
-                  <stop offset="100%" stop-color="#10B981" />
-                </linearGradient>
-              </defs>
-              <g id="map-dots"></g>
-              <path id="map-arc-relay" class="map-arc-secondary hidden" d="" fill="none" />
-              <path id="map-arc-main" class="map-arc-main" d="M 248 76 Q 294 42 338 64" fill="none" />
-              <circle id="map-pulse" class="map-pulse hidden" r="3.4" fill="#10B981">
-                <animateMotion dur="2.2s" repeatCount="indefinite" path="M 248 76 Q 294 42 338 64" />
-              </circle>
-              <circle cx="248" cy="76" r="4" fill="#FF4F17" />
-              <text x="238" y="80" text-anchor="end" class="map-lbl" id="map-origin-lbl" data-i18n="home.map_origin">本机</text>
-              <g id="map-relay-group" class="hidden">
-                <circle id="map-relay-dot" cx="224" cy="116" r="3.6" fill="#FF4F17" />
-                <text id="map-relay-lbl" x="224" y="130" text-anchor="middle" class="map-lbl"></text>
-              </g>
-              <circle id="map-dst-dot" cx="338" cy="64" r="4.2" fill="#10B981" />
-              <text id="map-dst-lbl" x="348" y="68" class="map-lbl">--</text>
-            </svg>
-            <div class="map-telemetry-bar" id="map-telemetry-bar">
-              <span class="map-tele-chip mono" id="map-tele-engine">待机</span>
-              <span class="map-tele-sep">·</span>
-              <span class="map-tele-text mono" id="map-tele-route">未选择节点</span>
-              <span class="map-tele-spacer"></span>
-              <span class="map-tele-groups mono" id="map-tele-groups"></span>
+          <div class="hero-exit-meter">
+            <div class="hero-exit-readout">
+              <span class="sub-label" data-i18n="home.exit_check">出口检测</span>
+              <span class="exit-inline mono" id="home-exit-text" title="点击复制出口 IP" aria-live="polite">未验证出口</span>
             </div>
+            <p id="home-exit-error" class="connection-help" aria-live="polite"></p>
+            <button class="btn-soft sm" id="btn-probe-exit" data-i18n="home.btn_probe">检测出口</button>
+          </div>
+          <div class="hero-fault" id="hero-fault" hidden>
+            <details>
+              <summary id="hero-fault-title"></summary>
+              <p id="hero-fault-detail"></p>
+            </details>
+            <button class="btn-soft sm" id="hero-fault-maint"></button>
           </div>
         </div>
 
@@ -132,11 +110,6 @@
                 <div class="metric-value"><span class="arrow">↑</span> <span id="tx-val" class="mono">0</span> <small id="tx-unit">B/s</small></div>
               </div>
             </div>
-            <div class="speed-subrow">
-              <span class="sub-label" data-i18n="home.exit_check">出口检测</span>
-              <span class="exit-inline mono" id="home-exit-text" title="点击复制出口 IP">未验证出口</span>
-            </div>
-            <p id="home-exit-error" class="connection-help" aria-live="polite"></p>
             <div class="spark-meta-row" data-windows>
               <span class="spark-meta-item mono" id="spark-peak">PEAK 0 B/s</span>
               <span class="spark-meta-item mono" id="home-session-total">↓ 0 B · ↑ 0 B</span>
@@ -155,7 +128,6 @@
               </svg>
             </div>
             <div class="card-foot-actions">
-              <button class="btn-soft sm" id="btn-probe-exit" data-i18n="home.btn_probe">检测出口</button>
               <button class="btn-soft sm" id="btn-speed-test" data-i18n="home.btn_speed">10MB 测速</button>
             </div>
           </div>
@@ -206,6 +178,39 @@
               <span id="home-mode-hint">绕过大陆 · 自动内网</span>
               <span class="jade-tag" id="home-mode-tag" data-windows data-i18n="home.no_uac">免 UAC</span>
             </div>
+          </div>
+        </div>
+        <div class="card hero-map-card">
+          <svg id="swiss-map" aria-labelledby="map-diagram-title" viewBox="0 0 460 144" preserveAspectRatio="xMidYMid meet">
+            <title id="map-diagram-title" data-i18n="home.map_diagram">节点位置示意</title>
+            <defs>
+              <linearGradient id="arcGrad" x1="0%" y1="100%" x2="100%" y2="0%">
+                <stop offset="0%" stop-color="#FF4F17" />
+                <stop offset="55%" stop-color="#D97706" />
+                <stop offset="100%" stop-color="#10B981" />
+              </linearGradient>
+            </defs>
+            <g id="map-dots"></g>
+            <path id="map-arc-relay" class="map-arc-secondary hidden" d="" fill="none" />
+            <path id="map-arc-main" class="map-arc-main" d="M 248 76 Q 294 42 338 64" fill="none" />
+            <circle id="map-pulse" class="map-pulse hidden" r="3.4" fill="#10B981">
+              <animateMotion dur="2.2s" repeatCount="indefinite" path="M 248 76 Q 294 42 338 64" />
+            </circle>
+            <circle cx="248" cy="76" r="4" fill="#FF4F17" />
+            <text x="238" y="80" text-anchor="end" class="map-lbl" id="map-origin-lbl" data-i18n="home.map_origin">本机</text>
+            <g id="map-relay-group" class="hidden">
+              <circle id="map-relay-dot" cx="224" cy="116" r="3.6" fill="#FF4F17" />
+              <text id="map-relay-lbl" x="224" y="130" text-anchor="middle" class="map-lbl"></text>
+            </g>
+            <circle id="map-dst-dot" cx="338" cy="64" r="4.2" fill="#10B981" />
+            <text id="map-dst-lbl" x="348" y="68" class="map-lbl">--</text>
+          </svg>
+          <div class="map-telemetry-bar" id="map-telemetry-bar">
+            <span class="map-tele-chip mono" id="map-tele-engine">待机</span>
+            <span class="map-tele-sep">·</span>
+            <span class="map-tele-text mono" id="map-tele-route">未选择节点</span>
+            <span class="map-tele-spacer"></span>
+            <span class="map-tele-groups mono" id="map-tele-groups"></span>
           </div>
         </div>
       </section>
