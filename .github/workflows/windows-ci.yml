@@ -84,9 +84,12 @@ jobs:
 
           $installDir = "C:\Program Files\Netd"
           $runKeyPs = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+          $instLog = Join-Path $env:RUNNER_TEMP "inno-install.log"
+          $upgLog = Join-Path $env:RUNNER_TEMP "inno-upgrade.log"
+          $uninstLog = Join-Path $env:RUNNER_TEMP "inno-uninst.log"
           try {
             # 1. Silent fresh install
-            $p1 = Start-Process $installer.FullName -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$installDir`"" -Wait -PassThru
+            $p1 = Start-Process $installer.FullName -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$installDir`" /LOG=`"$instLog`"" -Wait -PassThru
             if ($p1.ExitCode -ne 0) { throw "Fresh silent install exited with $($p1.ExitCode)" }
 
             $expectedVer = ([regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
@@ -104,7 +107,7 @@ jobs:
             Set-ItemProperty -Path $runKeyPs -Name "NetdDesktop" -Value "`"$installDir\netd-desktop.exe`" --minimized"
 
             # 3. Silent in-place upgrade over running service
-            $p2 = Start-Process $installer.FullName -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$installDir`"" -Wait -PassThru
+            $p2 = Start-Process $installer.FullName -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$installDir`" /LOG=`"$upgLog`"" -Wait -PassThru
             if ($p2.ExitCode -ne 0) { throw "In-place silent upgrade exited with $($p2.ExitCode)" }
 
             $phase2 = (& "$installDir\netd-cli.exe" status | Out-String).Trim()
@@ -115,7 +118,7 @@ jobs:
             # 4. Silent uninstall & cleanup verification
             $unins = Join-Path $installDir "unins000.exe"
             if (-not (Test-Path $unins)) { throw "Uninstaller not found at $unins" }
-            $p3 = Start-Process $unins -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -Wait -PassThru
+            $p3 = Start-Process $unins -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$uninstLog`"" -Wait -PassThru
             if ($p3.ExitCode -ne 0) { throw "Silent uninstall exited with $($p3.ExitCode)" }
 
             $removed = $false
@@ -136,6 +139,12 @@ jobs:
             }
             Write-Host "Windows Inno Setup install -> in-place upgrade -> uninstall rehearsal passed."
           } catch {
+            foreach ($logFile in @($instLog, $upgLog, $uninstLog)) {
+              if (Test-Path $logFile) {
+                Write-Host "=== $logFile ==="
+                Get-Content $logFile -Tail 80
+              }
+            }
             & icacls.exe "$env:ProgramData\Netd" 2>$null
             $buildDir = 'target/x86_64-pc-windows-msvc/release'
             $diagnostic = Join-Path $env:RUNNER_TEMP 'netd-console.stderr'

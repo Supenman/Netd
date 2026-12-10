@@ -116,9 +116,9 @@ begin
     SysProxyPath := ExpandConstant('{app}\netd-sysproxy.exe');
     if FileExists(SysProxyPath) then
     begin
-      RunForUserOrFallback(SysProxyPath, 'disable');
-      RunForUserOrFallback(SysProxyPath, 'uwp restore');
+      Exec(SysProxyPath, 'disable', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      Exec(SysProxyPath, 'uwp restore', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     end;
-    RunForUserOrFallback('reg.exe', 'delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v NetdDesktop /f');
+    Exec('reg.exe', 'delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v NetdDesktop /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end;
 end;
