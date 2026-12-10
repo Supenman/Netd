@@ -60,6 +60,32 @@
     $("stat-total").textContent = App.fmtBytes(total);
     $("dot-only-active").classList.toggle("on", state.onlyActiveConns);
 
+    const rbEl = $("act-route-breakdown");
+    if (rbEl) {
+      if (state.actTab !== "conns" || !state.conns.length) {
+        rbEl.classList.add("hidden");
+        rbEl.innerHTML = "";
+      } else {
+        const counts = { proxy: 0, direct: 0, block: 0 };
+        const byGroup = new Map();
+        state.conns.forEach((c) => {
+          const outcome = classifyConnOutcome(c);
+          counts[outcome] += 1;
+          const label = String(c.outbound || c.route || outcome);
+          byGroup.set(label, (byGroup.get(label) || 0) + 1);
+        });
+        const topGroups = Array.from(byGroup.entries()).sort((a, b) => b[1] - a[1]).slice(0, 3);
+        const chips = [
+          `<span class="rb-chip proxy mono">${en ? "Proxy" : "代理"} ${counts.proxy}</span>`,
+          `<span class="rb-chip mono">${en ? "Direct" : "直连"} ${counts.direct}</span>`,
+          ...(counts.block ? [`<span class="rb-chip block mono">${en ? "Block" : "拦截"} ${counts.block}</span>`] : []),
+          ...topGroups.map(([name, cnt]) => `<span class="rb-chip mono"><span class="user-data">${App.escapeHtml(name)}</span> · ${cnt}</span>`),
+        ];
+        rbEl.innerHTML = chips.join("");
+        rbEl.classList.remove("hidden");
+      }
+    }
+
     $("btn-copy-logs").classList.toggle("hidden", state.actTab !== "logs");
     $("btn-kill-all-conns")?.classList.toggle("hidden", state.actTab !== "conns" || (historyOnly && !state.localCoreRunning));
     const sf = $("act-subfilters");

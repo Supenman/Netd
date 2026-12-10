@@ -481,7 +481,7 @@
     try {
       const b = await invoke("get_bootstrap");
       state.linux = b.platform === "linux";
-      state.appVersion = b.version || "1.6.1";
+      state.appVersion = b.version || "1.7.0";
       document.documentElement.dataset.platform = state.linux ? "linux" : "windows";
       if (state.linux) {
         state.closeToTray = false;
@@ -489,13 +489,22 @@
       }
       state.env = b.env;
       state.store = b.store;
+      state.crashNotice = b.crash_notice || null;
       if (b.store?.routing?.mcp_write_policy) {
         state.mcpState = { ...(state.mcpState || {}), policy: b.store.routing.mcp_write_policy };
       }
+      const validIds = (b.store?.nodes || []).map((n) => n.id);
+      state.latHistory = App.loadNodeMetrics(validIds);
       if (b.store?.routing?.node_latencies) {
         Object.entries(b.store.routing.node_latencies).forEach(([id, ms]) => {
-          if (typeof ms === "number" && state.latencies[id] == null) App.recordLatency(id, ms);
+          if (typeof ms === "number" && validIds.includes(id)) {
+            if (state.latencies[id] == null) state.latencies[id] = ms;
+            if (!Array.isArray(state.latHistory[id]) || !state.latHistory[id].length) {
+              state.latHistory[id] = [ms];
+            }
+          }
         });
+        App.saveNodeMetrics();
       }
       state.autostart = b.settings.autostart;
       state.sysproxy = b.settings.sysproxy;
@@ -505,10 +514,14 @@
       state.webdav = b.webdav;
       state.lanIp = b.lan_ip;
       invoke("set_close_to_tray", { enabled: state.closeToTray }).catch(() => {});
+      invoke("set_language", { lang: window.NetdI18n?.getLang?.() || "zh-CN" }).catch(() => {});
       $("wd-url").value = state.webdav.url || "";
       $("wd-user").value = state.webdav.username || "";
       $("wd-pass").value = state.webdav.password || "";
       renderAll();
+      if (!state.linux && validIds.length === 0 && !localStorage.getItem(App.OOBE_DONE_KEY)) {
+        App.openOobeModal?.(1);
+      }
     } catch (e) { App.toast(String(e), true); }
   }
   async function applyBatchConnRule(action) {
@@ -521,7 +534,12 @@
   function applyLanguageChange(lang) {
     clearTimeout(state.toastTimer);
     $("toast")?.classList.add("hidden");
+    ["rescue-results", "health-results", "oobe-health-list"].forEach((id) => {
+      const el = $(id);
+      if (el) el.innerHTML = "";
+    });
     window.NetdI18n?.applyI18n(lang);
+    invoke?.("set_language", { lang }).catch(() => {});
     if (state.linux && $("btn-close")) {
       $("btn-close").title = isEn() ? "Quit Netd" : "退出 Netd";
     }

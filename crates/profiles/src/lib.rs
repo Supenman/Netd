@@ -1,9 +1,11 @@
 pub mod clash_yaml;
+pub mod http;
 pub mod mcp;
 pub mod parser;
 mod probe;
 pub mod render;
 pub mod routing;
+mod secrets;
 pub mod share;
 pub mod singbox;
 pub mod store;
@@ -51,7 +53,7 @@ pub(crate) use share::encode_base64_std;
 pub use store::{
     FetchedSubscription, PingResult, ProfileStore, RoutingPreferences, SubscriptionSource,
     SubscriptionTraffic, default_data_dir, default_store_path, hidden_command,
-    parse_subscription_userinfo, ping_all_nodes, tcp_ping_ms,
+    normalize_update_channel, parse_subscription_userinfo, ping_all_nodes, tcp_ping_ms,
 };
 #[allow(unused_imports)]
 pub(crate) use store::{robust_rename_file, split_http_headers_and_body};

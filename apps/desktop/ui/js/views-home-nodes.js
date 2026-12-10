@@ -34,6 +34,50 @@
     $("spark-tx-line")?.setAttribute("d", txPath);
   }
   function renderHome() {
+    const crashBanner = $("crash-notice-banner");
+    if (crashBanner) {
+      const notice = state.crashNotice;
+      crashBanner.classList.toggle("hidden", !notice);
+      if (notice && $("crash-notice-text")) {
+        const ts = notice.timestamp ? new Date(notice.timestamp * 1000).toLocaleString() : "";
+        const summary = notice.summary || tr("home.crash_desc", "Netd 上次退出时捕获到异常日志，建议导出脱敏诊断包以便排查");
+        $("crash-notice-text").textContent = ts ? `${ts} · ${summary}` : summary;
+      }
+    }
+    const subBanner = $("sub-alert-banner");
+    if (subBanner) {
+      const subWarnings = [];
+      if (!state.subAlertDismissed) {
+        (state.store?.subscriptions || []).forEach((s) => {
+          const t = s.traffic;
+          if (!t) return;
+          const used = (t.upload || 0) + (t.download || 0);
+          const total = t.total || 0;
+          const issues = [];
+          if (total > 0 && used / total >= 0.85) {
+            const pct = Math.min(100, Math.round((used / total) * 100));
+            issues.push(isEn() ? `quota ${pct}% used` : `流量已用 ${pct}%`);
+          }
+          if (t.expire) {
+            const daysLeft = Math.ceil((t.expire * 1000 - Date.now()) / 86400000);
+            if (daysLeft <= 0) issues.push(isEn() ? "expired" : "已过期");
+            else if (daysLeft <= 7) issues.push(isEn() ? `expires in ${daysLeft}d` : `${daysLeft} 天后到期`);
+          }
+          if (issues.length) subWarnings.push(`${s.name} (${issues.join(", ")})`);
+        });
+      }
+      subBanner.classList.toggle("hidden", !subWarnings.length);
+      if (subWarnings.length && $("sub-alert-text")) {
+        $("sub-alert-text").textContent = subWarnings.join(" · ");
+      }
+    }
+    const { socks: socksPort, http: httpPort } = App.localPorts();
+    const portBtn = $("home-takeover-seg")?.querySelector('[data-take="port"]');
+    if (portBtn) {
+      portBtn.title = isEn()
+        ? `Start local SOCKS5 :${socksPort} / HTTP :${httpPort} only without touching OS proxy`
+        : `仅启动本地 SOCKS5 :${socksPort} / HTTP :${httpPort} 端口，不改动系统代理（适合 SwitchyOmega / 终端）`;
+    }
     const phase = state.diag?.phase || null;
     const active = App.isPhaseActive(phase);
     const spActive = !!state.sysproxy?.journal_active;
@@ -102,9 +146,9 @@
     $("hero-sub").textContent = active
       ? `${isEn() ? "Wintun · Full system" : "Wintun · 全系统接管"}${engineTag}${chainTag}`
       : spActive
-        ? `WinINet · ${state.sysproxy?.server || "127.0.0.1:10809"}${engineTag}${chainTag}`
+        ? `WinINet · ${state.sysproxy?.server || `127.0.0.1:${httpPort}`}${engineTag}${chainTag}`
         : portActive
-          ? `SOCKS5 :10808 / HTTP :10809${engineTag}${chainTag}`
+          ? `SOCKS5 :${socksPort} / HTTP :${httpPort}${engineTag}${chainTag}`
           : !activeNode
             ? (isEn() ? "Import or select a node" : "导入或选择节点")
             : "";
@@ -118,7 +162,7 @@
       timerEl.textContent = App.fmtUptime(state.diag.uptime_secs);
       timerEl.classList.remove("standby");
     } else {
-      timerEl.textContent = restoring ? "" : prefTake === "tun" ? "TUN · IDLE" : ":10808 / :10809";
+      timerEl.textContent = restoring ? "" : prefTake === "tun" ? "TUN · IDLE" : `:${socksPort} / :${httpPort}`;
       timerEl.classList.add("standby");
     }
     $("page-home").classList.toggle("is-connected", engaged);
@@ -238,6 +282,7 @@
           <div class="onboard-actions">
             <button class="btn-jade sm" id="btn-empty-paste">${isEn() ? "Import Clipboard" : "剪贴板一键导入"}</button>
             <button class="btn-soft sm" id="btn-empty-import">${isEn() ? "Add Subscription" : "输入订阅链接"}</button>
+            ${!state.linux ? `<button class="btn-soft sm" id="btn-empty-oobe">${isEn() ? "Setup Wizard" : "3 步上手向导"}</button>` : ""}
           </div>
         </div>`;
         $("btn-empty-paste")?.addEventListener("click", App.doPasteImport);
@@ -246,6 +291,7 @@
           $("import-drawer").classList.remove("hidden");
           $("input-sub-url")?.focus();
         });
+        $("btn-empty-oobe")?.addEventListener("click", () => App.openOobeModal?.(1));
       } else {
         list.innerHTML = top3.map((n) => {
           const isSel = n.id === state.store.active_id;
@@ -416,6 +462,10 @@
         ? tr("home.testing", "测速中…")
         : typeof lv === "number" ? `${lv}ms` : lv === "timeout" ? (isEn() ? "Timeout" : "超时") : (isEn() ? "Test" : "测速");
       const safeId = App.escapeHtml(n.id);
+      const avail = App.nodeAvailability(n.id);
+      const availHtml = avail.count >= 3
+        ? `<span class="node-avail-pill mono" title="${App.escapeHtml(isEn() ? `Availability ${avail.pct}% (${avail.okCount}/${avail.count})` : `历史可用率 ${avail.pct}% (${avail.okCount}/${avail.count})`)}">${avail.pct}%</span>`
+        : "";
       return `<div class="card node-card ${isSel ? "active" : ""}" data-id="${safeId}">
         <div class="node-card-top">
           <span class="node-card-name" title="${App.escapeHtml(n.name)}">${App.escapeHtml(n.name)}</span>
@@ -438,7 +488,7 @@
         </div>
         <div class="node-card-bot">
           <button class="node-lat-btn mono" data-ping="${safeId}" data-host="${App.escapeHtml(n.host)}" data-port="${n.port}" ${pinging ? "disabled" : ""} title="${App.escapeHtml(App.latencyTooltip(n.id))}">${msTxt}</button>
-          ${App.buildSigBarsHTML(n.id)}
+          ${App.buildSigBarsHTML(n.id)}${availHtml}
           ${isSel
             ? `<span class="node-selected">${isEn() ? "Primary" : "主节点"}</span>`
             : `<button class="btn-soft sm" data-select-node="${safeId}">${isEn() ? "Select" : "选用"}</button>`}

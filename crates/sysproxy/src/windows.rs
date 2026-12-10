@@ -17,9 +17,10 @@ use windows_sys::Win32::{
         REG_VALUE_TYPE, RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
         RegSetValueExW,
     },
+    UI::WindowsAndMessaging::{HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE},
 };
 
-use crate::{ProxyState, SysProxyBackend};
+use crate::{ProxyState, SysProxyBackend, robust_remove};
 
 const INTERNET_SETTINGS_SUBKEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
@@ -157,7 +158,11 @@ struct RegKey(HKEY);
 
 impl RegKey {
     fn open(access: u32) -> io::Result<Self> {
-        let subkey = wide(INTERNET_SETTINGS_SUBKEY);
+        Self::open_subkey(INTERNET_SETTINGS_SUBKEY, access)
+    }
+
+    fn open_subkey(subkey_str: &str, access: u32) -> io::Result<Self> {
+        let subkey = wide(subkey_str);
         let mut handle: HKEY = null_mut();
         // SAFETY: subkey is NUL-terminated and handle points to writable HKEY storage.
         let status = unsafe {
@@ -283,14 +288,78 @@ impl RegKey {
     }
 
     fn delete_value(&self, name: &str) -> io::Result<()> {
+        let _ = self.delete_value_present(name)?;
+        Ok(())
+    }
+
+    fn delete_value_present(&self, name: &str) -> io::Result<bool> {
         let name = wide(name);
         // SAFETY: name is NUL-terminated.
         let status = unsafe { RegDeleteValueW(self.0, name.as_ptr()) };
         if status == ERROR_FILE_NOT_FOUND {
-            return Ok(());
+            return Ok(false);
         }
-        check_reg(status)
+        check_reg(status)?;
+        Ok(true)
     }
+}
+
+pub fn force_disable_wininet_proxy() -> io::Result<bool> {
+    let mut backend = WindowsSysProxy::new();
+    let state = backend.read()?;
+    let cleared = if state.enabled || state.server.is_some() {
+        backend.write(&ProxyState {
+            enabled: false,
+            server: None,
+            bypass: None,
+        })?;
+        true
+    } else {
+        false
+    };
+    if let Ok(jpath) = default_journal_path() {
+        let _ = robust_remove(&jpath);
+    }
+    Ok(cleared)
+}
+
+pub fn clear_user_proxy_env_vars() -> io::Result<Vec<String>> {
+    const KEYS: &[&str] = &[
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ];
+    let key = match RegKey::open_subkey("Environment", KEY_QUERY_VALUE | KEY_SET_VALUE) {
+        Ok(k) => k,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut removed = Vec::new();
+    for &name in KEYS {
+        if key.delete_value_present(name)? {
+            removed.push(name.to_owned());
+        }
+    }
+    if !removed.is_empty() {
+        let env_wide = wide("Environment");
+        let mut result: usize = 0;
+        // SAFETY: env_wide is NUL-terminated UTF-16 and result points to writable storage.
+        unsafe {
+            let _ = SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                0,
+                env_wide.as_ptr() as isize,
+                SMTO_ABORTIFHUNG,
+                1500,
+                &mut result,
+            );
+        }
+    }
+    Ok(removed)
 }
 
 impl Drop for RegKey {

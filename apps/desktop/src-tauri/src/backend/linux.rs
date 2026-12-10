@@ -73,6 +73,8 @@ pub async fn fetch_diagnostics() -> Result<Diagnostics, String> {
         exit_lock: false,
         sidecar_restarts: 0,
         active_sessions,
+        max_sessions: 0,
+        dropped_sessions: 0,
         tx_bytes: local.as_ref().map_or(0, |(_, _, tx, _)| *tx),
         rx_bytes: local.as_ref().map_or(0, |(_, _, _, rx)| *rx),
         engine: local.map(|(engine, _, _, _)| engine),
@@ -88,7 +90,11 @@ pub async fn send_command(command: Command) -> Result<Response, String> {
             apply_takeover_mode("off").await?;
             Ok(Response::Ok { phase: Phase::Idle })
         }
-        _ => Err("Linux 桌面版通过本地端口提供代理".to_owned()),
+        _ => Err(bi(
+            "Linux 桌面版通过本地端口提供代理",
+            "Linux desktop provides proxy via local ports",
+        )
+        .to_owned()),
     }
 }
 
@@ -99,27 +105,32 @@ pub async fn apply_takeover_mode(mode: &str) -> Result<String, String> {
         match mode.as_str() {
             "off" => {
                 stop_local_core();
-                Ok("本地代理已停止".to_owned())
+                Ok(bi("本地代理已停止", "Local proxy stopped").to_owned())
             }
             "port" => {
                 if !is_local_core_running() {
                     start_local_core_for_store(&load_profiles()?)?;
                 }
-                Ok("本地代理已开启".to_owned())
+                Ok(bi("本地代理已开启", "Local proxy enabled").to_owned())
             }
-            _ => Err("Linux 版当前支持本地端口模式".to_owned()),
+            _ => Err(bi(
+                "Linux 版当前支持本地端口模式",
+                "Linux desktop currently supports local port mode",
+            )
+            .to_owned()),
         }
     }).await.map_err(|e| e.to_string())?
 }
 
 pub async fn switch_node_now(id: String, mut routing: RoutingPreferences) -> Result<ProfileStore, String> {
     tokio::task::spawn_blocking(move || {
+        routing.validate_local_ports().map_err(|e| e.to_string())?;
         validate_route_groups(&routing.route_groups).map_err(|e| e.to_string())?;
         let _operation = LOCAL_PROXY_OPERATION.lock().map_err(|e| e.to_string())?;
         let path = default_store_path().map_err(|e| e.to_string())?;
         let previous = ProfileStore::load(&path).map_err(|e| e.to_string())?;
         if !previous.nodes.iter().any(|node| node.id == id) {
-            return Err("未找到目标节点".to_owned());
+            return Err(bi("未找到目标节点", "Target node not found").to_owned());
         }
 
         routing.takeover_mode = "port".to_owned();
@@ -131,7 +142,11 @@ pub async fn switch_node_now(id: String, mut routing: RoutingPreferences) -> Res
             if let Err(error) = start_local_core_for_store(&next) {
                 if !is_local_core_running() {
                     if let Err(restore) = start_local_core_for_store(&previous) {
-                        return Err(format!("{error}；恢复原代理失败：{restore}"));
+                        return Err(if ui_is_en() {
+                            format!("{error}; failed to restore prior proxy: {restore}")
+                        } else {
+                            format!("{error}；恢复原代理失败：{restore}")
+                        });
                     }
                 }
                 return Err(error);
@@ -140,7 +155,11 @@ pub async fn switch_node_now(id: String, mut routing: RoutingPreferences) -> Res
         if let Err(error) = next.save_if_unchanged(&path, &previous) {
             if running {
                 if let Err(restore) = start_local_core_for_store(&previous) {
-                    return Err(format!("{error}；恢复原代理失败：{restore}"));
+                    return Err(if ui_is_en() {
+                        format!("{error}; failed to restore prior proxy: {restore}")
+                    } else {
+                        format!("{error}；恢复原代理失败：{restore}")
+                    });
                 }
             }
             return Err(error.to_string());
@@ -166,35 +185,49 @@ pub async fn run_network_health_check() -> Vec<(String, bool, String)> {
     };
     let local_metrics = local_core_metrics();
     let local_running = local_metrics.is_some();
+    let (socks_port, http_port) = local_core_ports();
     let local_detail = match &local_metrics {
-        Some((engine, _, _, _)) => format!("运行中（{engine}）· HTTP :10809 · SOCKS5 :10808"),
-        None => "未启动 · HTTP :10809 · SOCKS5 :10808".to_owned(),
+        Some((engine, _, _, _)) => {
+            if ui_is_en() {
+                format!("Running ({engine}) · HTTP :{http_port} · SOCKS5 :{socks_port}")
+            } else {
+                format!("运行中（{engine}）· HTTP :{http_port} · SOCKS5 :{socks_port}")
+            }
+        }
+        None => {
+            if ui_is_en() {
+                format!("Stopped · HTTP :{http_port} · SOCKS5 :{socks_port}")
+            } else {
+                format!("未启动 · HTTP :{http_port} · SOCKS5 :{socks_port}")
+            }
+        }
     };
     let mut items = vec![
         (
-            "代理内核".to_owned(),
+            bi("代理内核", "Proxy Cores").to_owned(),
             engine_ok,
             format!(
                 "Xray: {} · sing-box: {}",
-                if env.xray_ready { "就绪" } else { "缺失" },
-                if env.singbox_ready { "就绪" } else { "缺失" },
+                if env.xray_ready { bi("就绪", "Ready") } else { bi("缺失", "Missing") },
+                if env.singbox_ready { bi("就绪", "Ready") } else { bi("缺失", "Missing") },
             ),
         ),
-        ("本地代理".to_owned(), local_running, local_detail),
+        (bi("本地代理", "Local Proxy").to_owned(), local_running, local_detail),
     ];
     if local_running {
         if let Ok(result) = tokio::task::spawn_blocking(probe_exit_sync).await {
             let detail = if result.reachable {
                 format!(
-                    "连通 · {} ({}) · {} ms",
+                    "{} · {} ({}) · {} ms",
+                    bi("连通", "Reachable"),
                     result.exit_ip.as_deref().unwrap_or("-"),
                     result.country.as_deref().unwrap_or("-"),
                     result.latency_ms.unwrap_or(0)
                 )
             } else {
-                result.error.unwrap_or_else(|| "不可达".to_owned())
+                result.error.unwrap_or_else(|| bi("不可达", "Unreachable").to_owned())
             };
-            items.push(("HTTPS 出口".to_owned(), result.reachable, detail));
+            items.push((bi("HTTPS 出口", "HTTPS Egress").to_owned(), result.reachable, detail));
         }
     }
     items
@@ -235,7 +268,12 @@ fn autostart_set_at(path: &Path, exe: &Path, enabled: bool) -> Result<bool, Stri
         match fs::remove_file(path) {
             Ok(()) => return Ok(false),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(format!("移除开机自启项失败: {e}")),
+            Err(e) => {
+                return Err(format!(
+                    "{}: {e}",
+                    bi("移除开机自启项失败", "Failed to remove autostart entry")
+                ));
+            }
         }
     }
     if let Some(parent) = path.parent() {
@@ -243,7 +281,12 @@ fn autostart_set_at(path: &Path, exe: &Path, enabled: bool) -> Result<bool, Stri
             .recursive(true)
             .mode(0o700)
             .create(parent)
-            .map_err(|e| format!("创建 autostart 目录失败: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "{}: {e}",
+                    bi("创建 autostart 目录失败", "Failed to create autostart directory")
+                )
+            })?;
     }
     let escaped_exec = exe
         .to_string_lossy()
@@ -260,7 +303,12 @@ fn autostart_set_at(path: &Path, exe: &Path, enabled: bool) -> Result<bool, Stri
          Categories=Network;\n\
          X-GNOME-Autostart-enabled=true\n"
     );
-    fs::write(path, desktop).map_err(|e| format!("写入开机自启配置失败: {e}"))?;
+    fs::write(path, desktop).map_err(|e| {
+        format!(
+            "{}: {e}",
+            bi("写入开机自启配置失败", "Failed to write autostart entry")
+        )
+    })?;
     Ok(true)
 }
 
@@ -269,41 +317,45 @@ pub fn autostart_status() -> bool {
 }
 
 pub fn autostart_set(enabled: bool) -> Result<bool, String> {
-    let path = autostart_desktop_path()
-        .ok_or_else(|| "无法定位用户 XDG autostart 目录".to_owned())?;
-    let exe = std::env::current_exe().map_err(|e| format!("解析程序路径失败: {e}"))?;
+    let path = autostart_desktop_path().ok_or_else(|| {
+        bi("无法定位用户 XDG autostart 目录", "Unable to locate XDG autostart directory").to_owned()
+    })?;
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("{}: {e}", bi("解析程序路径失败", "Failed to resolve executable path")))?;
     autostart_set_at(&path, &exe, enabled)
 }
 
 pub fn sysproxy_enable(_: String) -> Result<SysProxyStatus, String> {
-    Err("请在使用代理的应用中设置本地 HTTP 或 SOCKS5 地址".to_owned())
+    Err(bi(
+        "请在使用代理的应用中设置本地 HTTP 或 SOCKS5 地址",
+        "Configure the local HTTP or SOCKS5 proxy address in your application",
+    )
+    .to_owned())
 }
 pub fn sysproxy_disable() -> Result<SysProxyStatus, String> { sysproxy_status() }
 pub fn setup_all_elevated() -> Result<String, String> {
-    Err("请将 Linux 内核放入 Netd 配置目录的 sidecars 文件夹，或安装到 PATH".to_owned())
+    Err(bi(
+        "请将 Linux 内核放入 Netd 配置目录的 sidecars 文件夹，或安装到 PATH",
+        "Place the Linux core binaries into Netd's sidecars directory or install them on PATH",
+    )
+    .to_owned())
 }
 pub fn install_singbox_sync(_: Option<String>) -> Result<String, String> { setup_all_elevated() }
 pub fn update_geodata_sync() -> Result<String, String> {
     let active_proxy = active_http_proxy();
     let user_sidecars = private_user_work_dir("sidecars");
-    fs::create_dir_all(&user_sidecars).map_err(|e| format!("创建规则库目录失败: {e}"))?;
+    fs::create_dir_all(&user_sidecars)
+        .map_err(|e| format!("{}: {e}", bi("创建规则库目录失败", "Failed to create rule data directory")))?;
     let stage = private_user_work_dir("geo-stage");
     let _ = fs::remove_dir_all(&stage);
-    fs::create_dir_all(&stage).map_err(|e| format!("创建临时目录失败: {e}"))?;
+    fs::create_dir_all(&stage)
+        .map_err(|e| format!("{}: {e}", bi("创建临时目录失败", "Failed to create staging directory")))?;
 
     let download_res = (|| -> Result<(), String> {
         for name in ["geoip.dat", "geosite.dat"] {
-            let url = format!(
-                "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/{name}"
-            );
-            let dst = stage.join(name);
-            super::curl_download_file(&url, &dst, active_proxy.as_deref())?;
-            let meta = fs::metadata(&dst).map_err(|e| format!("读取 {name} 大小失败: {e}"))?;
-            if meta.len() < 64 * 1024 {
-                return Err(format!("下载的 {name} 文件过小（{} 字节），已中止更新", meta.len()));
-            }
-            fs::copy(&dst, user_sidecars.join(name))
-                .map_err(|e| format!("写入用户目录 {name} 失败: {e}"))?;
+            let verified_dst = super::verify_downloaded_geodata(name, &stage, active_proxy.as_deref())?;
+            fs::copy(&verified_dst, user_sidecars.join(name))
+                .map_err(|e| format!("{} {name}: {e}", bi("写入用户目录失败", "Failed to write user data file")))?;
         }
         Ok(())
     })();
@@ -313,13 +365,25 @@ pub fn update_geodata_sync() -> Result<String, String> {
     let srs_tags = ["geosite-cn", "geoip-cn", "geosite-category-ads-all"];
     let srs_ready =
         super::ensure_singbox_rulesets(&user_sidecars, active_proxy.as_deref(), &srs_tags, true);
-    Ok(format!(
-        "已更新最新 GeoIP / GeoSite 规则库及 {srs_ready}/{} 项 sing-box .srs 规则集",
-        srs_tags.len()
-    ))
+    Ok(if ui_is_en() {
+        format!(
+            "Verified & updated GeoIP/GeoSite and {srs_ready}/{} sing-box .srs rule-sets",
+            srs_tags.len()
+        )
+    } else {
+        format!(
+            "已校验并更新最新 GeoIP / GeoSite 规则库及 {srs_ready}/{} 项 sing-box .srs 规则集",
+            srs_tags.len()
+        )
+    })
 }
-pub fn download_and_install_update_sync(_: String, _: Option<String>, _: String) -> Result<String, String> {
-    Err("此构建尚未提供应用内更新".to_owned())
+pub fn download_and_install_update_sync(
+    _: Option<&tauri::AppHandle>,
+    _: String,
+    _: Option<String>,
+    _: String,
+) -> Result<String, String> {
+    Err(bi("此构建尚未提供应用内更新", "In-app installer updates are unavailable on this platform").to_owned())
 }
 pub fn read_clipboard_sync() -> Result<String, String> {
     for (program, args) in [("wl-paste", &["--no-newline"][..]), ("xclip", &["-selection", "clipboard", "-o"][..])] {
@@ -329,7 +393,11 @@ pub fn read_clipboard_sync() -> Result<String, String> {
             }
         }
     }
-    Err("无法读取剪贴板，可粘贴到导入框".to_owned())
+    Err(bi(
+        "无法读取剪贴板，可粘贴到导入框",
+        "Failed to read clipboard; paste directly into the import box",
+    )
+    .to_owned())
 }
 
 #[cfg(test)]

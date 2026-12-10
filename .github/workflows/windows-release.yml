@@ -29,7 +29,7 @@ jobs:
         run: |
           $manifests = @(
             @{ Path = "Cargo.toml"; Locked = $true },
-            @{ Path = "apps/desktop/src-tauri/Cargo.toml"; Locked = $false }
+            @{ Path = "apps/desktop/src-tauri/Cargo.toml"; Locked = $true }
           )
           $forbidden = @()
           foreach ($m in $manifests) {
@@ -67,7 +67,7 @@ jobs:
         run: cargo build --workspace --release --target x86_64-pc-windows-msvc --locked
 
       - name: Build Tauri v2 Swiss Precision desktop UI
-        run: cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml --release --target x86_64-pc-windows-msvc
+        run: cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml --release --target x86_64-pc-windows-msvc --locked
 
       - name: Bundle official Wintun 0.14.1, Xray-core v26.11.9 & Hysteria2 v2.14.0 (SHA-256 verified)
         shell: pwsh
@@ -131,6 +131,7 @@ jobs:
         env:
           SIGN_PFX_B64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
           SIGN_PFX_PASS: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
+          SIGN_TS_URL: ${{ secrets.WINDOWS_SIGN_TIMESTAMP_URL }}
         run: |
           $ErrorActionPreference = "Stop"
           $iscc = (Get-Command iscc.exe -ErrorAction SilentlyContinue).Source
@@ -141,6 +142,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
             exit 0
           }
+          $tsUrl = if ([string]::IsNullOrWhiteSpace($env:SIGN_TS_URL)) { "http://timestamp.digicert.com" } else { $env:SIGN_TS_URL.Trim() }
           $pfx = Join-Path $env:RUNNER_TEMP "netd-sign.pfx"
           [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGN_PFX_B64))
           try {
@@ -153,12 +155,18 @@ jobs:
               "apps\desktop\target\release\netd-desktop.exe"
             )
             foreach ($f in $targets) {
-              & $signtool.FullName sign /fd SHA256 /f $pfx /p $env:SIGN_PFX_PASS /tr http://timestamp.digicert.com /td SHA256 $f
+              & $signtool.FullName sign /fd SHA256 /f $pfx /p $env:SIGN_PFX_PASS /tr $tsUrl /td SHA256 $f
               if ($LASTEXITCODE -ne 0) { throw "signtool failed for $f" }
+              $sig = Get-AuthenticodeSignature -FilePath $f
+              if ($sig.Status -ne "Valid") { throw "Authenticode signature invalid for ${f}: $($sig.Status)" }
             }
-            $signCmd = "`"$($signtool.FullName)`" sign /fd SHA256 /f `$q$pfx`$q /p `$q$($env:SIGN_PFX_PASS)`$q /tr http://timestamp.digicert.com /td SHA256 `$f"
+            $signCmd = "`"$($signtool.FullName)`" sign /fd SHA256 /f `$q$pfx`$q /p `$q$($env:SIGN_PFX_PASS)`$q /tr $tsUrl /td SHA256 `$f"
             & $iscc /DUSE_SIGNTOOL "/Snetdsign=$signCmd" scripts\installer\netd.iss
             if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+            $setupExe = Get-ChildItem "target\installer\Netd-Setup-*.exe" | Select-Object -First 1
+            if (-not $setupExe) { throw "Missing signed Netd-Setup-*.exe" }
+            $setupSig = Get-AuthenticodeSignature -FilePath $setupExe.FullName
+            if ($setupSig.Status -ne "Valid") { throw "Authenticode signature invalid for $($setupExe.Name): $($setupSig.Status)" }
           } finally {
             Remove-Item $pfx -Force -ErrorAction SilentlyContinue
           }
@@ -203,6 +211,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: netd-release-x64
@@ -211,16 +220,32 @@ jobs:
         with:
           name: netd-linux-x86_64
           path: dist
-      - name: Verify release assets and generate checksums
-        working-directory: dist
+      - name: Verify release assets, checksums & packaging manifests
         shell: bash
         run: |
           version="${GITHUB_REF_NAME#v}"
           deb_version="${version/-/~}-1"
-          deb="netd-desktop_${deb_version}_amd64.deb"
+          deb="dist/netd-desktop_${deb_version}_amd64.deb"
           test "$(dpkg-deb -f "$deb" Version)" = "$deb_version"
           test "$(dpkg-deb -f "$deb" Architecture)" = amd64
-          sha256sum "Netd-Setup-${version}-x64.exe" Netd-Portable-x64.zip "$deb" > SHA256SUMS.txt
+          (cd dist && sha256sum "Netd-Setup-${version}-x64.exe" Netd-Portable-x64.zip "$(basename "$deb")" > SHA256SUMS.txt)
+          setup_sha="$(awk -v f="Netd-Setup-${version}-x64.exe" '$2 == f { print $1 }' dist/SHA256SUMS.txt)"
+          portable_sha="$(awk '$2 == "Netd-Portable-x64.zip" { print $1 }' dist/SHA256SUMS.txt)"
+          cp packaging/winget/Supenman.Netd.yaml dist/Supenman.Netd.yaml
+          cp packaging/scoop/netd.json dist/netd.json
+          python3 scripts/release/update-manifests.py \
+            --version "$version" \
+            --setup-sha256 "$setup_sha" \
+            --portable-sha256 "$portable_sha" \
+            --winget dist/Supenman.Netd.yaml \
+            --scoop dist/netd.json
+          python3 scripts/release/update-manifests.py \
+            --version "$version" \
+            --setup-sha256 "$setup_sha" \
+            --portable-sha256 "$portable_sha" \
+            --winget dist/Supenman.Netd.yaml \
+            --scoop dist/netd.json \
+            --check
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -232,3 +257,5 @@ jobs:
             dist/Netd-Portable-x64.zip
             dist/*.deb
             dist/SHA256SUMS.txt
+            dist/Supenman.Netd.yaml
+            dist/netd.json

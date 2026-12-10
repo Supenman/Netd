@@ -23,36 +23,53 @@ pub fn environment_status() -> EnvironmentStatus {
     }
 }
 
-pub(crate) fn curl_download_file(url: &str, dest: &std::path::Path, proxy: Option<&str>) -> Result<(), String> {
-    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let mut cmd = hidden_command(curl);
-    cmd.args([
-        "-fsSL",
-        "--proto",
-        "=https",
-        "--proto-redir",
-        "=https",
-        "--retry",
-        "2",
-        "--connect-timeout",
-        "15",
-        "--max-time",
-        "120",
-    ]);
-    if let Some(p) = proxy {
-        cmd.args(["--noproxy", "", "-x", p]);
+fn download_file_with_progress<F>(
+    url: &str,
+    dest: &std::path::Path,
+    proxy: Option<&str>,
+    mut on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    let opts = netd_profiles::http::HttpRequestOptions {
+        proxy,
+        direct: false,
+        https_only: true,
+        connect_timeout_ms: 15_000,
+        timeout_ms: 120_000,
+        max_bytes: Some(256 * 1024 * 1024),
+        user_agent: "Netd-Desktop",
+        headers: &[],
+    };
+    let mut last_err = None;
+    for attempt in 0..2 {
+        match netd_profiles::http::http_download_to_file(url, dest, &opts, &mut on_progress) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e.to_string());
+                if attempt == 0 {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            }
+        }
     }
-    cmd.args(["-o", &dest.to_string_lossy(), "--", url]);
-    let out = cmd.output().map_err(|e| format!("调用 {curl} 失败: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        return Err(if err.is_empty() {
-            format!("下载失败 ({url})")
+    let detail = last_err.unwrap_or_default();
+    Err(if detail.is_empty() {
+        if ui_is_en() {
+            format!("Download failed ({url})")
         } else {
-            format!("下载失败: {err}")
-        });
-    }
-    Ok(())
+            format!("下载失败 ({url})")
+        }
+    } else if ui_is_en() {
+        format!("Download failed: {detail}")
+    } else {
+        format!("下载失败: {detail}")
+    })
+}
+
+pub(crate) fn curl_download_file(url: &str, dest: &std::path::Path, proxy: Option<&str>) -> Result<(), String> {
+    download_file_with_progress(url, dest, proxy, |_, _| {})
 }
 
 fn download_url_short_timeout(
@@ -61,30 +78,19 @@ fn download_url_short_timeout(
     direct: bool,
     proxy: Option<&str>,
 ) -> Result<(), String> {
-    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let mut cmd = hidden_command(curl);
-    cmd.args([
-        "-fsSL",
-        "--proto",
-        "=https",
-        "--proto-redir",
-        "=https",
-        "--connect-timeout",
-        "6",
-        "--max-time",
-        "10",
-    ]);
-    if direct {
-        cmd.args(["--noproxy", "*"]);
-    } else if let Some(p) = proxy {
-        cmd.args(["--noproxy", "", "-x", p]);
-    }
-    cmd.args(["-o", &dest.to_string_lossy(), "--", url]);
-    let out = cmd.output().map_err(|e| format!("调用 {curl} 失败: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
-    }
-    Ok(())
+    let opts = netd_profiles::http::HttpRequestOptions {
+        proxy: if direct { None } else { proxy },
+        direct,
+        https_only: true,
+        connect_timeout_ms: 6_000,
+        timeout_ms: 10_000,
+        max_bytes: Some(64 * 1024 * 1024),
+        user_agent: "Netd-Desktop",
+        headers: &[],
+    };
+    netd_profiles::http::http_download_to_file(url, dest, &opts, |_, _| {})
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 /// Best-effort download/refresh of sing-box binary `.srs` rule-set files
@@ -159,20 +165,136 @@ pub(crate) fn is_srs_file(path: &std::path::Path) -> bool {
         && header[3] != 0
 }
 
-fn sha256_file_certutil(path: &std::path::Path) -> Result<String, String> {
-    let out = hidden_command("certutil.exe")
-        .args(["-hashfile", &path.to_string_lossy(), "SHA256"])
-        .output()
-        .map_err(|e| format!("计算 SHA-256 失败: {e}"))?;
-    if !out.status.success() {
-        return Err("certutil 校验返回失败".to_owned());
+pub(crate) fn sha256_file(path: &std::path::Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let file = fs::File::open(path).map_err(|e| {
+        format!(
+            "{}: {e}",
+            bi("读取校验文件失败", "Failed to open file for SHA-256")
+        )
+    })?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| {
+            format!(
+                "{}: {e}",
+                bi("计算 SHA-256 失败", "Failed to compute SHA-256")
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.lines()
-        .map(str::trim)
-        .find(|l| l.len() == 64 && l.chars().all(|c| c.is_ascii_hexdigit()))
-        .map(|s| s.to_ascii_lowercase())
-        .ok_or_else(|| "无法解析 SHA-256 输出".to_owned())
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+pub(crate) fn parse_sha256sum_for(text: &str, expected_filename: &str) -> Option<String> {
+    let mut single_hex: Option<String> = None;
+    let mut line_count = 0usize;
+    for raw_line in text.lines() {
+        let line = raw_line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() {
+            continue;
+        }
+        line_count += 1;
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        let hex = hash.to_ascii_lowercase();
+        match parts.next() {
+            Some(raw_name) => {
+                let name = raw_name.trim_start_matches('*');
+                let base = std::path::Path::new(name)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(name);
+                if name == expected_filename || base == expected_filename {
+                    return Some(hex);
+                }
+            }
+            None => {
+                single_hex = Some(hex);
+            }
+        }
+    }
+    if line_count == 1 {
+        single_hex
+    } else {
+        None
+    }
+}
+
+pub(crate) fn verify_downloaded_geodata(
+    name: &str,
+    stage_dir: &std::path::Path,
+    proxy: Option<&str>,
+) -> Result<PathBuf, String> {
+    let url = format!(
+        "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/{name}"
+    );
+    let sum_url = format!("{url}.sha256sum");
+    let dst = stage_dir.join(name);
+    let sum_dst = stage_dir.join(format!("{name}.sha256sum"));
+    curl_download_file(&url, &dst, proxy)?;
+    curl_download_file(&sum_url, &sum_dst, proxy).map_err(|e| {
+        if ui_is_en() {
+            format!("Failed to download {name}.sha256sum: {e}")
+        } else {
+            format!("下载 {name}.sha256sum 校验文件失败: {e}")
+        }
+    })?;
+    let meta = fs::metadata(&dst).map_err(|e| {
+        if ui_is_en() {
+            format!("Failed to read {name} size: {e}")
+        } else {
+            format!("读取 {name} 大小失败: {e}")
+        }
+    })?;
+    if meta.len() < 64 * 1024 {
+        return Err(if ui_is_en() {
+            format!("Downloaded {name} is too small ({} bytes); aborted", meta.len())
+        } else {
+            format!("下载的 {name} 文件过小（{} 字节），已中止更新", meta.len())
+        });
+    }
+    let sum_text = fs::read_to_string(&sum_dst).map_err(|e| {
+        if ui_is_en() {
+            format!("Failed to read {name}.sha256sum: {e}")
+        } else {
+            format!("读取 {name}.sha256sum 失败: {e}")
+        }
+    })?;
+    let expected = parse_sha256sum_for(&sum_text, name).ok_or_else(|| {
+        if ui_is_en() {
+            format!("Invalid or missing checksum entry in {name}.sha256sum")
+        } else {
+            format!("{name}.sha256sum 中缺少有效校验值，已中止更新")
+        }
+    })?;
+    let actual = sha256_file(&dst)?;
+    if actual != expected {
+        return Err(if ui_is_en() {
+            format!("{name} SHA-256 verification mismatch; aborted")
+        } else {
+            format!("{name} SHA-256 校验不匹配，已中止更新")
+        });
+    }
+    Ok(dst)
 }
 
 pub(crate) fn private_user_work_dir(subdir: &str) -> PathBuf {
@@ -195,7 +317,10 @@ pub fn setup_all_elevated() -> Result<String, String> {
         } else if installed.is_file() {
             installed
         } else {
-            return Err("未找到 netd.exe 服务程序，请重新运行 Netd 安装包".to_owned());
+            return Err(bi(
+                "未找到 netd.exe 服务程序，请重新运行 Netd 安装包",
+                "netd.exe service binary not found; please re-run the Netd installer",
+            ).to_owned());
         }
     };
 
@@ -203,7 +328,7 @@ pub fn setup_all_elevated() -> Result<String, String> {
     let stage = private_user_work_dir("stage");
     let _ = fs::remove_dir_all(&stage);
     let stage_sidecars = stage.join("sidecars");
-    fs::create_dir_all(&stage_sidecars).map_err(|e| format!("创建临时目录失败: {e}"))?;
+    fs::create_dir_all(&stage_sidecars).map_err(|e| format!("{}: {e}", bi("创建临时目录失败", "Failed to create staging directory")))?;
 
     let active_proxy = active_http_proxy();
 
@@ -211,12 +336,12 @@ pub fn setup_all_elevated() -> Result<String, String> {
     {
         let bundled_dll = exe_dir.join("wintun.dll");
         if bundled_dll.is_file() {
-            let hash = sha256_file_certutil(&bundled_dll)?;
+            let hash = sha256_file(&bundled_dll)?;
             if hash != WINTUN_SHA256 {
-                return Err(format!("内置 Wintun SHA-256 校验失败: {hash}"));
+                return Err(format!("{}: {hash}", bi("内置 Wintun SHA-256 校验失败", "Bundled Wintun SHA-256 mismatch")));
             }
             fs::copy(&bundled_dll, stage.join("wintun.dll"))
-                .map_err(|e| format!("复制内置 wintun.dll 失败: {e}"))?;
+                .map_err(|e| format!("{}: {e}", bi("复制内置 wintun.dll 失败", "Failed to copy bundled wintun.dll")))?;
         } else {
             let zip = stage.join("wintun.zip");
             let extract_dir = stage.join("wintun_ext");
@@ -229,19 +354,20 @@ pub fn setup_all_elevated() -> Result<String, String> {
             let st = hidden_command("tar.exe")
                 .args(["-xf", &zip.to_string_lossy(), "-C", &extract_dir.to_string_lossy()])
                 .status()
-                .map_err(|e| format!("解压 Wintun 失败: {e}"))?;
+                .map_err(|e| format!("{}: {e}", bi("解压 Wintun 失败", "Failed to extract Wintun")))?;
             if !st.success() {
-                return Err("解压 wintun-0.14.1.zip 失败".to_owned());
+                return Err(bi("解压 wintun-0.14.1.zip 失败", "Failed to extract wintun-0.14.1.zip").to_owned());
             }
             let dll = extract_dir.join("wintun").join("bin").join("amd64").join("wintun.dll");
             if !dll.is_file() {
-                return Err("压缩包中缺少 amd64/wintun.dll".to_owned());
+                return Err(bi("压缩包中缺少 amd64/wintun.dll", "Archive missing amd64/wintun.dll").to_owned());
             }
-            let hash = sha256_file_certutil(&dll)?;
+            let hash = sha256_file(&dll)?;
             if hash != WINTUN_SHA256 {
-                return Err(format!("Wintun SHA-256 校验失败: {hash}"));
+                return Err(format!("{}: {hash}", bi("Wintun SHA-256 校验失败", "Wintun SHA-256 mismatch")));
             }
-            fs::copy(&dll, stage.join("wintun.dll")).map_err(|e| format!("暂存 wintun.dll 失败: {e}"))?;
+            fs::copy(&dll, stage.join("wintun.dll"))
+                .map_err(|e| format!("{}: {e}", bi("暂存 wintun.dll 失败", "Failed to stage wintun.dll")))?;
         }
     }
 
@@ -253,7 +379,7 @@ pub fn setup_all_elevated() -> Result<String, String> {
                 let src = bundled_sidecars.join(name);
                 if src.is_file() {
                     fs::copy(&src, stage_sidecars.join(name))
-                        .map_err(|e| format!("复制内置 {name} 失败: {e}"))?;
+                        .map_err(|e| format!("{} {name}: {e}", bi("复制内置组件失败", "Failed to copy bundled")))?;
                 }
             }
         } else {
@@ -268,24 +394,24 @@ pub fn setup_all_elevated() -> Result<String, String> {
             let st = hidden_command("tar.exe")
                 .args(["-xf", &zip.to_string_lossy(), "-C", &extract_dir.to_string_lossy()])
                 .status()
-                .map_err(|e| format!("解压 Xray 失败: {e}"))?;
+                .map_err(|e| format!("{}: {e}", bi("解压 Xray 失败", "Failed to extract Xray")))?;
             if !st.success() {
-                return Err("解压 Xray-windows-64.zip 失败".to_owned());
+                return Err(bi("解压 Xray-windows-64.zip 失败", "Failed to extract Xray-windows-64.zip").to_owned());
             }
             for name in ["xray.exe", "geoip.dat", "geosite.dat"] {
                 let src = extract_dir.join(name);
                 if src.is_file() {
                     fs::copy(&src, stage_sidecars.join(name))
-                        .map_err(|e| format!("暂存 {name} 失败: {e}"))?;
+                        .map_err(|e| format!("{} {name}: {e}", bi("暂存组件失败", "Failed to stage")))?;
                 }
             }
         }
         let xray_exe = stage_sidecars.join("xray.exe");
         if !xray_exe.is_file() {
-            return Err("缺少 xray.exe".to_owned());
+            return Err(bi("缺少 xray.exe", "Missing xray.exe").to_owned());
         }
         if !stage_sidecars.join("xray.manifest.json").is_file() {
-            let sha256 = sha256_file_certutil(&xray_exe)?;
+            let sha256 = sha256_file(&xray_exe)?;
             let manifest = serde_json::json!({
                 "name": "xray-core",
                 "version": "26.11.9",
@@ -297,7 +423,7 @@ pub fn setup_all_elevated() -> Result<String, String> {
                 stage_sidecars.join("xray.manifest.json"),
                 serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?,
             )
-            .map_err(|e| format!("写入 xray.manifest.json 失败: {e}"))?;
+            .map_err(|e| format!("{}: {e}", bi("写入 xray.manifest.json 失败", "Failed to write xray.manifest.json")))?;
         }
     }
 
@@ -377,7 +503,7 @@ pub fn setup_all_elevated() -> Result<String, String> {
     ps_lines.push("  exit 1".to_owned());
     ps_lines.push("}".to_owned());
     let ps_script = format!("\u{feff}{}", ps_lines.join("\r\n"));
-    fs::write(&ps1, ps_script).map_err(|e| format!("生成安装脚本失败: {e}"))?;
+    fs::write(&ps1, ps_script).map_err(|e| format!("{}: {e}", bi("生成安装脚本失败", "Failed to write install script")))?;
 
     let ps1_esc = ps1.display().to_string().replace('\'', "''");
     let run_cmd = format!(
@@ -386,7 +512,7 @@ pub fn setup_all_elevated() -> Result<String, String> {
     let st = hidden_command("powershell.exe")
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &run_cmd])
         .status()
-        .map_err(|e| format!("请求管理员权限失败: {e}"))?;
+        .map_err(|e| format!("{}: {e}", bi("请求管理员权限失败", "Failed to request elevation")))?;
     let captured_err = fs::read_to_string(&err_log)
         .ok()
         .map(|s| s.trim().trim_start_matches('\u{feff}').to_owned())
@@ -394,22 +520,25 @@ pub fn setup_all_elevated() -> Result<String, String> {
     let _ = fs::remove_dir_all(&stage);
     if !st.success() {
         if let Some(detail) = captured_err {
-            return Err(format!("部署 NetdService 失败：{detail}"));
+            return Err(format!("{}: {detail}", bi("部署 NetdService 失败", "Failed to deploy NetdService")));
         }
-        return Err("未完成管理员授权（请点击 UAC 弹窗中的“是”）".to_owned());
+        return Err(bi(
+            "未完成管理员授权（请点击 UAC 弹窗中的“是”）",
+            "Administrator authorization was canceled (click Yes on the UAC prompt)",
+        ).to_owned());
     }
 
     // Verify NetdService is actually online and reports wintun + xray ready over IPC
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|e| format!("初始化校验运行时失败: {e}"))?;
+        .map_err(|e| format!("{}: {e}", bi("初始化校验运行时失败", "Failed to initialize verification runtime")))?;
     let mut last_err = String::new();
     for _ in 0..20 {
         match rt.block_on(send_command(Command::Diagnostics)) {
             Ok(Response::Diagnostics { diagnostics }) => {
                 if diagnostics.wintun_ready && diagnostics.xray_ready {
-                    return Ok("TUN 服务已就绪！".to_owned());
+                    return Ok(bi("TUN 服务已就绪！", "TUN service is ready!").to_owned());
                 }
                 let mut missing = Vec::new();
                 if !diagnostics.wintun_ready {
@@ -418,16 +547,23 @@ pub fn setup_all_elevated() -> Result<String, String> {
                 if !diagnostics.xray_ready {
                     missing.push("Xray");
                 }
-                return Err(format!("NetdService 已启动，但仍缺少组件：{}", missing.join("、")));
+                let sep = if ui_is_en() { ", " } else { "、" };
+                return Err(format!(
+                    "{}{}",
+                    bi("NetdService 已启动，但仍缺少组件：", "NetdService started, but components are missing: "),
+                    missing.join(sep)
+                ));
             }
             Ok(_) => {}
             Err(e) => last_err = e,
         }
         std::thread::sleep(Duration::from_millis(300));
     }
-    Err(format!(
-        "NetdService 未能建立 IPC 连接（{last_err}）。请查看 Windows 事件查看器或重新运行安装包。"
-    ))
+    Err(if ui_is_en() {
+        format!("NetdService failed to accept IPC ({last_err}). Check Windows Event Viewer or re-run the installer.")
+    } else {
+        format!("NetdService 未能建立 IPC 连接（{last_err}）。请查看 Windows 事件查看器或重新运行安装包。")
+    })
 }
 
 fn find_file_recursive(dir: &std::path::Path, target_name: &str) -> Option<PathBuf> {
@@ -459,18 +595,20 @@ fn find_file_recursive(dir: &std::path::Path, target_name: &str) -> Option<PathB
 pub fn install_singbox_sync(local_path: Option<String>) -> Result<String, String> {
     const SINGBOX_VERSION: &str = "1.14.7";
     let user_sidecars = private_user_work_dir("sidecars");
-    fs::create_dir_all(&user_sidecars).map_err(|e| format!("创建扩展核心目录失败: {e}"))?;
+    fs::create_dir_all(&user_sidecars)
+        .map_err(|e| format!("{}: {e}", bi("创建扩展核心目录失败", "Failed to create sidecars directory")))?;
     let user_exe = user_sidecars.join("sing-box.exe");
 
     let stage = private_user_work_dir("singbox-stage");
     let _ = fs::remove_dir_all(&stage);
-    fs::create_dir_all(&stage).map_err(|e| format!("创建临时目录失败: {e}"))?;
+    fs::create_dir_all(&stage)
+        .map_err(|e| format!("{}: {e}", bi("创建临时目录失败", "Failed to create staging directory")))?;
 
     let staged_exe = if let Some(raw_local) = local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let src = PathBuf::from(raw_local.trim_matches('"'));
         if !src.is_file() {
             let _ = fs::remove_dir_all(&stage);
-            return Err(format!("未找到本地文件: {}", src.display()));
+            return Err(format!("{}: {}", bi("未找到本地文件", "Local file not found"), src.display()));
         }
         src
     } else {
@@ -484,28 +622,31 @@ pub fn install_singbox_sync(local_path: Option<String>) -> Result<String, String
             "https://github.com/SagerNet/sing-box/releases/download/v{SINGBOX_VERSION}/sing-box-{SINGBOX_VERSION}-windows-amd64.zip"
         );
         curl_download_file(&url, &zip, active_proxy.as_deref())?;
-        let zip_hash = sha256_file_certutil(&zip)?;
+        let zip_hash = sha256_file(&zip)?;
         if zip_hash != SINGBOX_ZIP_SHA256 {
             let _ = fs::remove_dir_all(&stage);
-            return Err(format!(
-                "sing-box v{SINGBOX_VERSION} 压缩包 SHA-256 校验失败: 预期 {SINGBOX_ZIP_SHA256}, 实际 {zip_hash}"
-            ));
+            return Err(if ui_is_en() {
+                format!("sing-box v{SINGBOX_VERSION} archive SHA-256 mismatch: expected {SINGBOX_ZIP_SHA256}, got {zip_hash}")
+            } else {
+                format!("sing-box v{SINGBOX_VERSION} 压缩包 SHA-256 校验失败: 预期 {SINGBOX_ZIP_SHA256}, 实际 {zip_hash}")
+            });
         }
         let st = hidden_command("tar.exe")
             .args(["-xf", &zip.to_string_lossy(), "-C", &extract_dir.to_string_lossy()])
             .status()
-            .map_err(|e| format!("解压 sing-box 失败: {e}"))?;
+            .map_err(|e| format!("{}: {e}", bi("解压 sing-box 失败", "Failed to extract sing-box")))?;
         if !st.success() {
             let _ = fs::remove_dir_all(&stage);
-            return Err("解压 sing-box 压缩包失败".to_owned());
+            return Err(bi("解压 sing-box 压缩包失败", "Failed to extract sing-box archive").to_owned());
         }
         find_file_recursive(&extract_dir, "sing-box.exe")
-            .ok_or_else(|| "压缩包中未找到 sing-box.exe".to_owned())?
+            .ok_or_else(|| bi("压缩包中未找到 sing-box.exe", "sing-box.exe not found in archive").to_owned())?
     };
 
     // Stop any running local core before replacing user_exe so Windows doesn't throw sharing violation (OS Error 32)
     stop_local_core();
-    fs::copy(&staged_exe, &user_exe).map_err(|e| format!("写入 sing-box.exe 失败: {e}"))?;
+    fs::copy(&staged_exe, &user_exe)
+        .map_err(|e| format!("{}: {e}", bi("写入 sing-box.exe 失败", "Failed to install sing-box.exe")))?;
 
     let active_proxy = active_http_proxy();
     let rules_ready = ensure_singbox_rulesets(
@@ -517,10 +658,13 @@ pub fn install_singbox_sync(local_path: Option<String>) -> Result<String, String
     let rules_status = if rules_ready {
         ""
     } else {
-        "。部分规则集尚未下载，使用对应规则前请更新规则库或手动补齐 .srs 文件"
+        bi(
+            "。部分规则集尚未下载，使用对应规则前请更新规则库或手动补齐 .srs 文件",
+            ". Some .srs rule-sets could not be downloaded; update rule databases before using rule mode.",
+        )
     };
 
-    let sha256 = sha256_file_certutil(&user_exe)?;
+    let sha256 = sha256_file(&user_exe)?;
     let manifest = serde_json::json!({
         "name": "sing-box",
         "version": SINGBOX_VERSION,
@@ -533,7 +677,7 @@ pub fn install_singbox_sync(local_path: Option<String>) -> Result<String, String
         &manifest_stage,
         serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?,
     )
-    .map_err(|e| format!("生成 sing-box.manifest.json 失败: {e}"))?;
+    .map_err(|e| format!("{}: {e}", bi("生成 sing-box.manifest.json 失败", "Failed to write sing-box.manifest.json")))?;
 
     // Also deploy to C:\ProgramData\Netd\sidecars for TUN mode NetdService verification
     let ps1 = stage.join("deploy-singbox.ps1");
@@ -563,7 +707,7 @@ pub fn install_singbox_sync(local_path: Option<String>) -> Result<String, String
     }
     ps_lines.push("if ($wasRunning) { Start-Service -Name 'NetdService' -ErrorAction SilentlyContinue }".to_owned());
     fs::write(&ps1, format!("\u{feff}{}", ps_lines.join("\r\n")))
-        .map_err(|e| format!("生成部署脚本失败: {e}"))?;
+        .map_err(|e| format!("{}: {e}", bi("生成部署脚本失败", "Failed to generate deployment script")))?;
 
     let ps1_esc = ps1.display().to_string().replace('\'', "''");
     let run_cmd = format!(
@@ -576,47 +720,57 @@ pub fn install_singbox_sync(local_path: Option<String>) -> Result<String, String
     let _ = fs::remove_dir_all(&stage);
 
     if elevated_ok {
-        Ok(format!(
-            "sing-box v{SINGBOX_VERSION} 扩展核心已部署到 TUN 服务目录（SHA-256: {}...）{rules_status}",
-            &sha256[..12]
-        ))
+        Ok(if ui_is_en() {
+            format!(
+                "sing-box v{SINGBOX_VERSION} deployed to TUN service directory (SHA-256: {}...){rules_status}",
+                &sha256[..12]
+            )
+        } else {
+            format!(
+                "sing-box v{SINGBOX_VERSION} 扩展核心已部署到 TUN 服务目录（SHA-256: {}...）{rules_status}",
+                &sha256[..12]
+            )
+        })
     } else {
-        Ok(format!(
-            "sing-box v{SINGBOX_VERSION} 已安装到用户目录（如需 TUN 模式请授权 UAC 安装）{rules_status}"
-        ))
+        Ok(if ui_is_en() {
+            format!("sing-box v{SINGBOX_VERSION} installed to user directory (authorize UAC to deploy for TUN mode){rules_status}")
+        } else {
+            format!("sing-box v{SINGBOX_VERSION} 已安装到用户目录（如需 TUN 模式请授权 UAC 安装）{rules_status}")
+        })
     }
 }
 
 
 /// Downloads the latest `geoip.dat` and `geosite.dat` from `Loyalsoldier/v2ray-rules-dat`
-/// into `%LOCALAPPDATA%\Netd\sidecars\` (and elevates once to sync `C:\ProgramData\Netd\sidecars\`
-/// if the TUN service directory exists).
+/// (verified against `.sha256sum`) into `%LOCALAPPDATA%\Netd\sidecars\` and syncs to
+/// `C:\ProgramData\Netd\sidecars\` when present.
 #[cfg(windows)]
 pub fn update_geodata_sync() -> Result<String, String> {
     let active_proxy = active_http_proxy();
     let user_sidecars = private_user_work_dir("sidecars");
-    fs::create_dir_all(&user_sidecars).map_err(|e| format!("创建规则库目录失败: {e}"))?;
+    fs::create_dir_all(&user_sidecars)
+        .map_err(|e| format!("{}: {e}", bi("创建规则库目录失败", "Failed to create rule data directory")))?;
     let stage = private_user_work_dir("geo-stage");
     let _ = fs::remove_dir_all(&stage);
-    fs::create_dir_all(&stage).map_err(|e| format!("创建临时目录失败: {e}"))?;
+    fs::create_dir_all(&stage)
+        .map_err(|e| format!("{}: {e}", bi("创建临时目录失败", "Failed to create staging directory")))?;
 
-    for name in ["geoip.dat", "geosite.dat"] {
-        let url = format!(
-            "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/{name}"
-        );
-        let dst = stage.join(name);
-        curl_download_file(&url, &dst, active_proxy.as_deref())?;
-        let meta = fs::metadata(&dst).map_err(|e| format!("读取 {name} 大小失败: {e}"))?;
-        if meta.len() < 64 * 1024 {
-            let _ = fs::remove_dir_all(&stage);
-            return Err(format!("下载的 {name} 文件过小（{} 字节），已中止更新", meta.len()));
+    let download_res = (|| -> Result<(), String> {
+        for name in ["geoip.dat", "geosite.dat"] {
+            let verified_dst = verify_downloaded_geodata(name, &stage, active_proxy.as_deref())?;
+            fs::copy(&verified_dst, user_sidecars.join(name))
+                .map_err(|e| format!("{} {name}: {e}", bi("写入用户目录失败", "Failed to write user data file")))?;
         }
-        fs::copy(&dst, user_sidecars.join(name))
-            .map_err(|e| format!("写入用户目录 {name} 失败: {e}"))?;
+        Ok(())
+    })();
+    if let Err(err) = download_res {
+        let _ = fs::remove_dir_all(&stage);
+        return Err(err);
     }
 
     let srs_tags = ["geosite-cn", "geoip-cn", "geosite-category-ads-all"];
-    let _ = ensure_singbox_rulesets(&user_sidecars, active_proxy.as_deref(), &srs_tags, true);
+    let srs_ready =
+        ensure_singbox_rulesets(&user_sidecars, active_proxy.as_deref(), &srs_tags, true);
 
     let mut pd_synced = false;
     let pd_sidecars = PathBuf::from(r"C:\ProgramData\Netd\sidecars");
@@ -653,75 +807,144 @@ pub fn update_geodata_sync() -> Result<String, String> {
 
     let _ = fs::remove_dir_all(&stage);
     if pd_sidecars.is_dir() && !pd_synced {
-        Ok("已更新用户目录 GeoIP / GeoSite 规则库（系统代理立即生效；TUN 服务目录未授权同步）".to_owned())
+        Ok(if ui_is_en() {
+            format!("Verified & updated user GeoIP/GeoSite and {srs_ready}/{} .srs sets (TUN service directory sync not authorized)", srs_tags.len())
+        } else {
+            format!("已校验并更新用户目录 GeoIP / GeoSite 及 {srs_ready}/{} 项 .srs 规则集（TUN 服务目录未授权同步）", srs_tags.len())
+        })
     } else {
-        Ok("已更新最新 GeoIP / GeoSite 规则库，下次切换节点或重启代理生效".to_owned())
+        Ok(if ui_is_en() {
+            format!("Verified & updated GeoIP/GeoSite and {srs_ready}/{} .srs rule-sets; applies on next reconnect", srs_tags.len())
+        } else {
+            format!("已校验并更新最新 GeoIP / GeoSite 及 {srs_ready}/{} 项 .srs 规则集，下次切换节点或重启代理生效", srs_tags.len())
+        })
     }
 }
 
 pub fn check_updates_sync() -> Result<netd_profiles::update::UpdateInfo, String> {
     let proxy = active_http_proxy();
-    netd_profiles::update::check_latest_release_with_proxy(env!("CARGO_PKG_VERSION"), proxy.as_deref())
-        .map_err(|e| format!("检查更新失败: {e}"))
+    let channel = load_profiles()
+        .map(|s| s.routing.update_channel)
+        .unwrap_or_else(|_| "stable".to_owned());
+    netd_profiles::update::check_release_for_channel(
+        env!("CARGO_PKG_VERSION"),
+        &channel,
+        proxy.as_deref(),
+    )
+    .map_err(|e| format!("{}: {e}", bi("检查更新失败", "Failed to check updates")))
 }
 
 #[cfg(windows)]
 pub fn download_and_install_update_sync(
+    app: Option<&tauri::AppHandle>,
     installer_url: String,
     sha256sums_url: Option<String>,
     filename: String,
 ) -> Result<String, String> {
     if !netd_profiles::update::is_trusted_asset_url(&installer_url) {
-        return Err("拒绝下载非官方发布源的安装包".to_owned());
+        return Err(bi(
+            "拒绝下载非官方发布源的安装包",
+            "Refused installer download from untrusted source",
+        ).to_owned());
     }
     let sums_url = sha256sums_url
         .filter(|u| netd_profiles::update::is_trusted_asset_url(u))
-        .ok_or_else(|| "缺少官方 SHA256SUMS.txt 校验清单，已拒绝安装未校验更新".to_owned())?;
+        .ok_or_else(|| {
+            bi(
+                "缺少官方 SHA256SUMS.txt 校验清单，已拒绝安装未校验更新",
+                "Missing official SHA256SUMS.txt manifest; refused unverified update",
+            ).to_owned()
+        })?;
 
     let safe_name = filename
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
         .collect::<String>();
     if !safe_name.starts_with("Netd-Setup-") || !safe_name.ends_with(".exe") {
-        return Err("无效的安装包文件名".to_owned());
+        return Err(bi("无效的安装包文件名", "Invalid installer filename").to_owned());
     }
     let dir = private_user_work_dir("updates");
-    fs::create_dir_all(&dir).map_err(|e| format!("创建更新目录失败: {e}"))?;
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("{}: {e}", bi("创建更新目录失败", "Failed to create updates directory")))?;
     let exe_path = dir.join(&safe_name);
     let sums_path = dir.join("SHA256SUMS.txt");
     let proxy = active_http_proxy();
-    curl_download_file(&installer_url, &exe_path, proxy.as_deref())?;
+
+    if let Some(handle) = app {
+        let _ = handle.emit(
+            "netd://update-progress",
+            serde_json::json!({
+                "stage": "downloading",
+                "downloaded_bytes": 0u64,
+                "total_bytes": serde_json::Value::Null,
+                "percent": serde_json::Value::Null,
+            }),
+        );
+    }
+    download_file_with_progress(&installer_url, &exe_path, proxy.as_deref(), |downloaded, total| {
+        if let Some(handle) = app {
+            let percent = total
+                .filter(|&t| t > 0)
+                .map(|t| downloaded.saturating_mul(100).div_ceil(t).min(100));
+            let _ = handle.emit(
+                "netd://update-progress",
+                serde_json::json!({
+                    "stage": "downloading",
+                    "downloaded_bytes": downloaded,
+                    "total_bytes": total,
+                    "percent": percent,
+                }),
+            );
+        }
+    })?;
     curl_download_file(&sums_url, &sums_path, proxy.as_deref()).map_err(|e| {
         let _ = fs::remove_file(&exe_path);
-        format!("下载 SHA256SUMS.txt 失败，已中止更新: {e}")
+        format!("{}: {e}", bi("下载 SHA256SUMS.txt 失败，已中止更新", "Failed to download SHA256SUMS.txt; aborted"))
     })?;
 
+    if let Some(handle) = app {
+        let _ = handle.emit("netd://update-progress", serde_json::json!({ "stage": "verifying" }));
+    }
     let text = fs::read_to_string(&sums_path).map_err(|e| {
         let _ = fs::remove_file(&exe_path);
-        format!("读取 SHA256SUMS.txt 失败: {e}")
+        format!("{}: {e}", bi("读取 SHA256SUMS.txt 失败", "Failed to read SHA256SUMS.txt"))
     })?;
-    let expected = text
-        .lines()
-        .find_map(|line| {
-            let mut parts = line.split_whitespace();
-            let hash = parts.next()?;
-            let name = parts.next()?.trim_start_matches('*');
-            (name == safe_name && hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()))
-                .then(|| hash.to_ascii_lowercase())
-        })
-        .ok_or_else(|| {
-            let _ = fs::remove_file(&exe_path);
+    let expected = parse_sha256sum_for(&text, &safe_name).ok_or_else(|| {
+        let _ = fs::remove_file(&exe_path);
+        if ui_is_en() {
+            format!("Checksum for {safe_name} missing in SHA256SUMS.txt; aborted")
+        } else {
             format!("SHA256SUMS.txt 中未找到 {safe_name} 的校验值，已中止更新")
-        })?;
-    let actual = sha256_file_certutil(&exe_path).map_err(|e| {
+        }
+    })?;
+    let actual = sha256_file(&exe_path).map_err(|e| {
         let _ = fs::remove_file(&exe_path);
         e
     })?;
     if actual != expected {
         let _ = fs::remove_file(&exe_path);
-        return Err("安装包 SHA-256 校验不匹配，已中止更新".to_owned());
+        return Err(bi(
+            "安装包 SHA-256 校验不匹配，已中止更新",
+            "Installer SHA-256 verification failed; update aborted",
+        ).to_owned());
     }
 
+    if let (Ok(store_path), Ok(data_dir)) = (default_store_path(), default_data_dir())
+        && store_path.is_file()
+    {
+        let backup_dir = data_dir.join("backups");
+        if fs::create_dir_all(&backup_dir).is_ok() {
+            let backup_file = backup_dir.join(format!(
+                "profiles-pre-update-v{}.json",
+                env!("CARGO_PKG_VERSION")
+            ));
+            let _ = fs::copy(&store_path, backup_file);
+        }
+    }
+
+    if let Some(handle) = app {
+        let _ = handle.emit("netd://update-progress", serde_json::json!({ "stage": "launching" }));
+    }
     // Cleanly stop local core and restore WinINet system proxy before installer kills desktop
     stop_local_core();
     restore_sysproxy_if_active();
@@ -733,9 +956,15 @@ pub fn download_and_install_update_sync(
     let st = hidden_command("powershell.exe")
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &launch_cmd])
         .status()
-        .map_err(|e| format!("启动安装程序失败: {e}"))?;
+        .map_err(|e| format!("{}: {e}", bi("启动安装程序失败", "Failed to launch installer")))?;
     if !st.success() {
-        return Err("未完成更新授权（请在 UAC 弹窗点击“是”）".to_owned());
+        return Err(bi(
+            "未完成更新授权（请在 UAC 弹窗点击“是”）",
+            "Update authorization was canceled (click Yes on the UAC prompt)",
+        ).to_owned());
     }
-    Ok("安装包已校验并启动覆盖升级，稍后将自动重启 Netd".to_owned())
+    Ok(bi(
+        "安装包已校验并启动覆盖升级，稍后将自动重启 Netd",
+        "Installer verified and launched; Netd will restart shortly",
+    ).to_owned())
 }

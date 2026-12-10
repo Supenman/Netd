@@ -26,4 +26,3 @@ rustc-ice-*.txt
 *.local.toml
 wintun.dll
 apps/desktop/src-tauri/gen/
-apps/desktop/src-tauri/Cargo.lock

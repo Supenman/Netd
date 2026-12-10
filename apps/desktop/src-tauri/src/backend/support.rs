@@ -190,6 +190,86 @@ pub struct McpDesktopState {
     pub recent_audit: Vec<McpAuditEntry>,
 }
 
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct CrashNotice {
+    pub timestamp: Option<u64>,
+    pub summary: String,
+    pub log_path: String,
+}
+
+fn crash_log_stamp(crash_path: &Path) -> Option<String> {
+    let meta = fs::metadata(crash_path).ok()?;
+    if meta.len() == 0 {
+        return None;
+    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+    Some(format!("{}:{}:{}", meta.len(), mtime.0, mtime.1))
+}
+
+pub(crate) fn pending_crash_notice_in(dir: &Path) -> Option<CrashNotice> {
+    let crash_path = dir.join("crash.log");
+    let stamp = crash_log_stamp(&crash_path)?;
+    let ack_path = dir.join("crash.ack");
+    if let Ok(ack) = fs::read_to_string(&ack_path)
+        && ack.trim() == stamp
+    {
+        return None;
+    }
+    let tail = read_tail_redacted(&crash_path, 8 * 1024)?;
+    let mut header_line = None;
+    let mut fallback_line = None;
+    for line in tail.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed == "---" {
+            continue;
+        }
+        if fallback_line.is_none() {
+            fallback_line = Some(trimmed);
+        }
+        if trimmed.starts_with('[') && trimmed.contains("panic at ") {
+            header_line = Some(trimmed);
+            break;
+        }
+    }
+    let raw_summary = header_line.or(fallback_line)?;
+    let timestamp = raw_summary
+        .strip_prefix('[')
+        .and_then(|s| s.split_once(']'))
+        .and_then(|(ts, _)| ts.trim().parse::<u64>().ok());
+    let mut summary: String = raw_summary.chars().take(240).collect();
+    if raw_summary.chars().count() > 240 {
+        summary.push_str("...");
+    }
+    Some(CrashNotice {
+        timestamp,
+        summary,
+        log_path: crash_path.to_string_lossy().into_owned(),
+    })
+}
+
+pub fn pending_crash_notice() -> Option<CrashNotice> {
+    let dir = default_data_dir().ok()?;
+    pending_crash_notice_in(&dir)
+}
+
+pub(crate) fn dismiss_crash_notice_in(dir: &Path) -> Result<(), String> {
+    let crash_path = dir.join("crash.log");
+    if let Some(stamp) = crash_log_stamp(&crash_path) {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        fs::write(dir.join("crash.ack"), stamp).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+pub fn dismiss_crash_notice() -> Result<(), String> {
+    let dir = default_data_dir().map_err(|e| e.to_string())?;
+    dismiss_crash_notice_in(&dir)
+}
+
 fn now_unix_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -391,7 +471,7 @@ pub async fn run_network_health_check() -> Vec<(String, bool, String)> {
     let diag_res = match send_command(Command::Diagnostics).await {
         Ok(Response::Diagnostics { diagnostics }) => Ok(diagnostics),
         Ok(Response::Error { message }) | Err(message) => Err(message),
-        Ok(_) => Err("意外的诊断响应".to_owned()),
+        Ok(_) => Err(bi("意外的诊断响应", "Unexpected diagnostics response").to_owned()),
     };
     let (wintun_ok, xray_ok) = match &diag_res {
         Ok(d) => (d.wintun_ready, d.xray_ready),
@@ -401,12 +481,12 @@ pub async fn run_network_health_check() -> Vec<(String, bool, String)> {
         }
     };
     items.push((
-        "底层驱动与内核".to_owned(),
+        bi("底层驱动与内核", "Drivers & Core Binaries").to_owned(),
         wintun_ok && xray_ok,
         format!(
             "Wintun: {} · Xray: {}",
-            if wintun_ok { "就绪" } else { "缺失" },
-            if xray_ok { "就绪" } else { "缺失" }
+            if wintun_ok { bi("就绪", "Ready") } else { bi("缺失", "Missing") },
+            if xray_ok { bi("就绪", "Ready") } else { bi("缺失", "Missing") }
         ),
     ));
 
@@ -415,10 +495,25 @@ pub async fn run_network_health_check() -> Vec<(String, bool, String)> {
         Ok(d) => {
             let restoring = d.phase == Phase::Restoring;
             let detail = if restoring {
+                if ui_is_en() {
+                    format!(
+                        "Online, restore pending ({} journal item(s)){}",
+                        d.pending_journal_changes,
+                        d.last_error.as_deref().map_or(String::new(), |error| format!(" · {error}"))
+                    )
+                } else {
+                    format!(
+                        "在线，恢复阻塞 · 待恢复 {} 项{}",
+                        d.pending_journal_changes,
+                        d.last_error.as_deref().map_or(String::new(), |error| format!(" · {error}"))
+                    )
+                }
+            } else if ui_is_en() {
                 format!(
-                    "在线，恢复阻塞 · 待恢复 {} 项{}",
-                    d.pending_journal_changes,
-                    d.last_error.as_deref().map_or(String::new(), |error| format!(" · {error}"))
+                    "Online (phase: {} · strict DNS: {} · active sessions: {})",
+                    d.phase,
+                    if d.strict_dns { "on" } else { "off" },
+                    d.active_sessions
                 )
             } else {
                 format!(
@@ -428,20 +523,83 @@ pub async fn run_network_health_check() -> Vec<(String, bool, String)> {
                     d.active_sessions
                 )
             };
-            items.push(("NetdService 守护进程".to_owned(), !restoring, detail));
+            items.push((
+                bi("NetdService 守护进程", "NetdService Daemon").to_owned(),
+                !restoring,
+                detail,
+            ));
         }
-        Err(e) => items.push(("NetdService 守护进程".to_owned(), false, format!("诊断不可用：{e}"))),
+        Err(e) => items.push((
+            bi("NetdService 守护进程", "NetdService Daemon").to_owned(),
+            false,
+            format!(
+                "{}: {e}",
+                bi("诊断不可用", "Diagnostics unavailable")
+            ),
+        )),
     }
 
+    let (socks_port, http_port) = local_core_ports();
     let local_running = is_local_core_running();
-    let (path, proxy) = if tun_active {
-        ("TUN（无显式代理）", None)
-    } else if local_running {
-        ("Netd 本地代理", Some("http://127.0.0.1:10809".to_owned()))
-    } else if let Some(proxy) = active_http_proxy() {
-        ("WinINet 配置的代理", Some(proxy))
+    if local_running {
+        items.push((
+            bi("本地代理端口", "Local Proxy Ports").to_owned(),
+            true,
+            if ui_is_en() {
+                format!("Listening on SOCKS5 :{socks_port} · HTTP :{http_port}")
+            } else {
+                format!("正在监听 SOCKS5 :{socks_port} · HTTP :{http_port}")
+            },
+        ));
     } else {
-        ("系统路由（无显式代理）", None)
+        let mut conflicts = Vec::new();
+        for port in [socks_port, http_port] {
+            if let Err(err) = TcpListener::bind(("127.0.0.1", port)) {
+                if err.kind() == std::io::ErrorKind::AddrInUse {
+                    if let Some((pid, name)) = find_port_owner(port) {
+                        conflicts.push(format!(":{port} ({name} PID {pid})"));
+                    } else {
+                        conflicts.push(format!(":{port} ({})", bi("已占用", "in use")));
+                    }
+                } else {
+                    conflicts.push(format!(":{port} ({err})"));
+                }
+            }
+        }
+        if conflicts.is_empty() {
+            items.push((
+                bi("本地代理端口", "Local Proxy Ports").to_owned(),
+                true,
+                if ui_is_en() {
+                    format!("Available (SOCKS5 :{socks_port} · HTTP :{http_port})")
+                } else {
+                    format!("空闲可用（SOCKS5 :{socks_port} · HTTP :{http_port}）")
+                },
+            ));
+        } else {
+            items.push((
+                bi("本地代理端口", "Local Proxy Ports").to_owned(),
+                false,
+                if ui_is_en() {
+                    format!("Port conflict: {}", conflicts.join(", "))
+                } else {
+                    format!("端口被占用：{}", conflicts.join("、"))
+                },
+            ));
+        }
+    }
+
+    let (path, proxy) = if tun_active {
+        (bi("TUN（无显式代理）", "TUN (transparent)"), None)
+    } else if local_running {
+        (
+            bi("Netd 本地代理", "Netd Local Proxy"),
+            Some(format!("http://127.0.0.1:{http_port}")),
+        )
+    } else if let Some(proxy) = active_http_proxy() {
+        (bi("WinINet 配置的代理", "WinINet Proxy"), Some(proxy))
+    } else {
+        (bi("系统路由（无显式代理）", "System Route (direct)"), None)
     };
     let probe = tokio::task::spawn_blocking(move || {
         match proxy.as_deref() {
@@ -449,20 +607,22 @@ pub async fn run_network_health_check() -> Vec<(String, bool, String)> {
             None => netd_profiles::probe_exit_connectivity(),
         }
     })
-        .await
-        .unwrap_or(ExitProbeResult {
-            reachable: false,
-            latency_ms: None,
-            exit_ip: None,
-            country: None,
-            error: Some("检测任务异常".to_owned()),
-        });
+    .await
+    .unwrap_or(ExitProbeResult {
+        reachable: false,
+        latency_ms: None,
+        exit_ip: None,
+        country: None,
+        clock_skew_secs: None,
+        error: Some(bi("检测任务异常", "Probe task panicked").to_owned()),
+    });
     if probe.reachable {
         items.push((
-            format!("HTTPS 出口 · {path}"),
+            format!("{} · {path}", bi("HTTPS 出口", "HTTPS Egress")),
             true,
             format!(
-                "连通 · {} ({}) · {} ms",
+                "{} · {} ({}) · {} ms",
+                bi("连通", "Reachable"),
                 probe.exit_ip.as_deref().unwrap_or("-"),
                 probe.country.as_deref().unwrap_or("-"),
                 probe.latency_ms.unwrap_or(0)
@@ -470,26 +630,389 @@ pub async fn run_network_health_check() -> Vec<(String, bool, String)> {
         ));
     } else {
         items.push((
-            format!("HTTPS 出口 · {path}"),
+            format!("{} · {path}", bi("HTTPS 出口", "HTTPS Egress")),
             false,
-            probe.error.unwrap_or_else(|| "不可达".to_owned()),
+            probe
+                .error
+                .unwrap_or_else(|| bi("不可达", "Unreachable").to_owned()),
+        ));
+    }
+
+    match probe.clock_skew_secs {
+        Some(skew) if skew.abs() > 90 => items.push((
+            bi("系统时钟偏差", "System Clock Skew").to_owned(),
+            false,
+            if ui_is_en() {
+                format!("Offset {skew:+}s (>90s threshold; Reality/VMess/TLS handshakes may fail)")
+            } else {
+                format!("偏差 {skew:+} 秒（超过 90 秒，可能导致 Reality/VMess/TLS 握手失败）")
+            },
+        )),
+        Some(skew) => items.push((
+            bi("系统时钟偏差", "System Clock Skew").to_owned(),
+            true,
+            if ui_is_en() {
+                format!("Within 90s ({skew:+}s)")
+            } else {
+                format!("正常（偏差 {skew:+} 秒）")
+            },
+        )),
+        None => items.push((
+            bi("系统时钟偏差", "System Clock Skew").to_owned(),
+            true,
+            bi(
+                "未测得（出口探针未返回时间戳）",
+                "Not measured (exit probe returned no timestamp)",
+            )
+            .to_owned(),
+        )),
+    }
+
+    let socks_tag = format!(":{socks_port}");
+    let http_tag = format!(":{http_port}");
+    let mut env_conflicts = Vec::new();
+    let mut env_netd = 0usize;
+    for key in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if (trimmed.contains("127.0.0.1") || trimmed.contains("localhost"))
+                && (trimmed.contains(&socks_tag) || trimmed.contains(&http_tag))
+            {
+                env_netd += 1;
+            } else {
+                env_conflicts.push(format!("{key}={}", redact_support_text(trimmed)));
+            }
+        }
+    }
+    if env_conflicts.is_empty() {
+        items.push((
+            bi("代理环境变量", "Proxy Environment Variables").to_owned(),
+            true,
+            if env_netd > 0 {
+                bi("已指向 Netd 本地端口", "Points to Netd local ports").to_owned()
+            } else {
+                bi("无残留外部代理变量", "Clean (no external proxy env vars)").to_owned()
+            },
+        ));
+    } else {
+        items.push((
+            bi("代理环境变量", "Proxy Environment Variables").to_owned(),
+            false,
+            if ui_is_en() {
+                format!("External proxy env var(s) set: {}", env_conflicts.join(", "))
+            } else {
+                format!("检测到外部代理环境变量：{}", env_conflicts.join("，"))
+            },
         ));
     }
 
     match sysproxy_status() {
         Ok(sp) => items.push((
-            "WinINet 系统代理".to_owned(),
+            bi("WinINet 系统代理", "WinINet System Proxy").to_owned(),
             true,
             if sp.journal_active {
-                format!("由 Netd 接管：{}", sp.server.as_deref().unwrap_or("-"))
+                if ui_is_en() {
+                    format!("Managed by Netd: {}", sp.server.as_deref().unwrap_or("-"))
+                } else {
+                    format!("由 Netd 接管：{}", sp.server.as_deref().unwrap_or("-"))
+                }
             } else if sp.enabled {
-                format!("外部代理：{}", sp.server.as_deref().unwrap_or("-"))
+                if ui_is_en() {
+                    format!("External proxy: {}", sp.server.as_deref().unwrap_or("-"))
+                } else {
+                    format!("外部代理：{}", sp.server.as_deref().unwrap_or("-"))
+                }
             } else {
-                "直连（纯 TUN 模式正常）".to_owned()
+                bi("直连（纯 TUN 模式正常）", "Direct (normal in TUN mode)").to_owned()
             },
         )),
-        Err(e) => items.push(("WinINet 系统代理".to_owned(), false, e)),
+        Err(e) => items.push((bi("WinINet 系统代理", "WinINet System Proxy").to_owned(), false, e)),
     }
 
     items
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
+pub struct NetworkRescueOptions {
+    pub reset_wininet: bool,
+    pub clear_env_proxies: bool,
+    pub flush_dns: bool,
+    pub recover_tun: bool,
+}
+
+impl Default for NetworkRescueOptions {
+    fn default() -> Self {
+        Self {
+            reset_wininet: true,
+            clear_env_proxies: true,
+            flush_dns: true,
+            recover_tun: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RescueActionItem {
+    pub id: String,
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct NetworkRescueReport {
+    pub items: Vec<RescueActionItem>,
+    pub summary: String,
+    pub all_ok: bool,
+}
+
+fn check_geodata_presence() -> (bool, bool) {
+    let user_sc = private_user_work_dir("sidecars");
+    let has_geoip = user_sc.join("geoip.dat").is_file()
+        || Path::new(r"C:\ProgramData\Netd\sidecars\geoip.dat").is_file();
+    let has_geosite = user_sc.join("geosite.dat").is_file()
+        || Path::new(r"C:\ProgramData\Netd\sidecars\geosite.dat").is_file();
+    (has_geoip, has_geosite)
+}
+
+pub async fn run_network_rescue(options: NetworkRescueOptions) -> NetworkRescueReport {
+    let mut items = Vec::new();
+    stop_local_core();
+
+    #[cfg(windows)]
+    {
+        let _guard = WINDOWS_PROXY_OPERATION.lock().await;
+        if options.reset_wininet {
+            let wininet_res = tokio::task::spawn_blocking(|| {
+                let journal_res = sysproxy_disable();
+                let force_res = netd_sysproxy::force_disable_wininet_proxy()
+                    .map_err(|e| e.to_string());
+                match (journal_res, force_res) {
+                    (Ok(_), Ok(true)) => Ok(bi(
+                        "已停用并清除残留的 WinINet 系统代理设置",
+                        "Cleared residual WinINet system proxy settings",
+                    )
+                    .to_owned()),
+                    (Ok(_), Ok(false)) => Ok(bi(
+                        "WinINet 系统代理已处于干净直连状态",
+                        "WinINet system proxy is already clean",
+                    )
+                    .to_owned()),
+                    (Err(e1), Ok(_)) => Err(e1),
+                    (Ok(_), Err(e2)) => Err(e2),
+                    (Err(e1), Err(e2)) => Err(format!("{e1}; {e2}")),
+                }
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            match wininet_res {
+                Ok(detail) => items.push(RescueActionItem {
+                    id: "wininet".to_owned(),
+                    name: bi("WinINet 系统代理清理", "WinINet System Proxy Reset").to_owned(),
+                    ok: true,
+                    detail,
+                }),
+                Err(err) => items.push(RescueActionItem {
+                    id: "wininet".to_owned(),
+                    name: bi("WinINet 系统代理清理", "WinINet System Proxy Reset").to_owned(),
+                    ok: false,
+                    detail: err,
+                }),
+            }
+        }
+
+        if options.recover_tun {
+            let (ok, detail) = match send_command(Command::Diagnostics).await {
+                Ok(Response::Diagnostics { diagnostics }) => {
+                    if diagnostics.phase == Phase::Active
+                        || diagnostics.phase == Phase::Restoring
+                        || diagnostics.pending_journal_changes > 0
+                    {
+                        match netd_recover().await {
+                            Ok(phase) => (
+                                true,
+                                if ui_is_en() {
+                                    format!("TUN routes & WFP firewall restored (phase: {phase})")
+                                } else {
+                                    format!("已恢复 TUN 路由与 WFP 防火墙策略（状态: {phase}）")
+                                },
+                            ),
+                            Err(err) => (false, err),
+                        }
+                    } else {
+                        (
+                            true,
+                            bi("TUN 状态正常，无需恢复变更", "TUN state is clean; no pending changes")
+                                .to_owned(),
+                        )
+                    }
+                }
+                Ok(_) => (
+                    false,
+                    bi("意外的诊断响应", "Unexpected diagnostics response").to_owned(),
+                ),
+                Err(_) => (
+                    true,
+                    bi(
+                        "NetdService 未运行（无活跃 TUN 规则变更）",
+                        "NetdService offline (no active TUN rules)",
+                    )
+                    .to_owned(),
+                ),
+            };
+            items.push(RescueActionItem {
+                id: "tun".to_owned(),
+                name: bi("TUN 网卡与防火墙状态恢复", "TUN Adapter & WFP Recovery").to_owned(),
+                ok,
+                detail,
+            });
+        }
+
+        if options.clear_env_proxies {
+            let env_res = tokio::task::spawn_blocking(|| {
+                netd_sysproxy::clear_user_proxy_env_vars().map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            match env_res {
+                Ok(removed) if removed.is_empty() => items.push(RescueActionItem {
+                    id: "env_proxies".to_owned(),
+                    name: bi("用户代理环境变量清理", "User Proxy Env Vars").to_owned(),
+                    ok: true,
+                    detail: bi(
+                        "HKCU 环境变量中无残留 HTTP_PROXY / ALL_PROXY",
+                        "No stale proxy env vars in HKCU\\Environment",
+                    )
+                    .to_owned(),
+                }),
+                Ok(removed) => items.push(RescueActionItem {
+                    id: "env_proxies".to_owned(),
+                    name: bi("用户代理环境变量清理", "User Proxy Env Vars").to_owned(),
+                    ok: true,
+                    detail: if ui_is_en() {
+                        format!("Removed and notified shell: {}", removed.join(", "))
+                    } else {
+                        format!("已清除并广播刷新：{}", removed.join(", "))
+                    },
+                }),
+                Err(err) => items.push(RescueActionItem {
+                    id: "env_proxies".to_owned(),
+                    name: bi("用户代理环境变量清理", "User Proxy Env Vars").to_owned(),
+                    ok: false,
+                    detail: err,
+                }),
+            }
+        }
+
+        if options.flush_dns {
+            let dns_res = tokio::task::spawn_blocking(|| {
+                hidden_command("ipconfig")
+                    .arg("/flushdns")
+                    .output()
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            let (ok, detail) = match dns_res {
+                Ok(out) if out.status.success() => (
+                    true,
+                    bi("已执行 ipconfig /flushdns 刷新 DNS 缓存", "DNS resolver cache flushed")
+                        .to_owned(),
+                ),
+                Ok(out) => {
+                    let msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                    let fallback = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                    (
+                        false,
+                        if msg.is_empty() { fallback } else { msg },
+                    )
+                }
+                Err(err) => (false, err),
+            };
+            items.push(RescueActionItem {
+                id: "dns_cache".to_owned(),
+                name: bi("系统 DNS 缓存刷新", "System DNS Cache Flush").to_owned(),
+                ok,
+                detail,
+            });
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = &options;
+        items.push(RescueActionItem {
+            id: "local_core".to_owned(),
+            name: bi("本地代理进程清理", "Local Proxy Core").to_owned(),
+            ok: true,
+            detail: bi(
+                "已确保本地代理核心处于停止状态",
+                "Verified local proxy core is stopped",
+            )
+            .to_owned(),
+        });
+        let env_set: Vec<&str> = [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ]
+        .into_iter()
+        .filter(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+        .collect();
+        items.push(RescueActionItem {
+            id: "env_proxies".to_owned(),
+            name: bi("代理环境变量检查", "Proxy Env Var Check").to_owned(),
+            ok: env_set.is_empty(),
+            detail: if env_set.is_empty() {
+                bi("未检测到残留代理环境变量", "No proxy env vars set").to_owned()
+            } else if ui_is_en() {
+                format!("Active shell env vars: {}", env_set.join(", "))
+            } else {
+                format!("当前环境存在代理变量：{}", env_set.join(", "))
+            },
+        });
+    }
+
+    let env = environment_status();
+    let (has_geoip, has_geosite) = check_geodata_presence();
+    let core_ok = env.xray_ready || env.singbox_ready;
+    items.push(RescueActionItem {
+        id: "rules_and_cores".to_owned(),
+        name: bi("内核与规则库状态", "Core & Rule Databases").to_owned(),
+        ok: core_ok && has_geoip && has_geosite,
+        detail: format!(
+            "Xray: {} · GeoIP: {} · GeoSite: {}",
+            if env.xray_ready { bi("就绪", "Ready") } else { bi("缺失", "Missing") },
+            if has_geoip { bi("就绪", "Ready") } else { bi("缺失", "Missing") },
+            if has_geosite { bi("就绪", "Ready") } else { bi("缺失", "Missing") },
+        ),
+    });
+
+    let all_ok = items.iter().all(|it| it.ok);
+    let ok_count = items.iter().filter(|it| it.ok).count();
+    let total = items.len();
+    let summary = if ui_is_en() {
+        format!("Network rescue complete: {ok_count}/{total} checks passed")
+    } else {
+        format!("网络急救完成：{ok_count}/{total} 项正常")
+    };
+    NetworkRescueReport {
+        items,
+        summary,
+        all_ok,
+    }
 }

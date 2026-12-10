@@ -28,7 +28,7 @@ jobs:
         run: |
           $manifests = @(
             @{ Path = "Cargo.toml"; Locked = $true },
-            @{ Path = "apps/desktop/src-tauri/Cargo.toml"; Locked = $false }
+            @{ Path = "apps/desktop/src-tauri/Cargo.toml"; Locked = $true }
           )
           $forbidden = @()
           foreach ($m in $manifests) {
@@ -63,6 +63,35 @@ jobs:
 
       - name: Run workspace unit & integration tests
         run: cargo test --workspace --target x86_64-pc-windows-msvc --locked
+
+      - name: Run real Xray-core E2E integration test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dir = Join-Path $env:RUNNER_TEMP "xray-e2e"
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          $zip = Join-Path $dir "Xray-windows-64.zip"
+          $dgst = Join-Path $dir "Xray-windows-64.zip.dgst"
+          $url = "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-windows-64.zip"
+          for ($i = 0; $i -lt 2; $i++) {
+            try {
+              Invoke-WebRequest -Uri $url -OutFile $zip
+              Invoke-WebRequest -Uri "$url.dgst" -OutFile $dgst
+              break
+            } catch {
+              if ($i -eq 1) { throw }
+              Start-Sleep -Seconds 2
+            }
+          }
+          $dgstText = Get-Content $dgst -Raw
+          $m = [regex]::Match($dgstText, '(?im)SHA2?-256\s*=\s*([0-9a-f]{64})')
+          if (-not $m.Success) { throw "Failed to parse SHA256 from Xray-windows-64.zip.dgst" }
+          $expectedSha = $m.Groups[1].Value.ToLowerInvariant()
+          $actualSha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha -ne $expectedSha) { throw "Xray E2E zip SHA-256 mismatch: expected $expectedSha, got $actualSha" }
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          $env:NETD_E2E_XRAY = Join-Path $dir "xray.exe"
+          cargo test -p netd-profiles --test real_core_e2e --target x86_64-pc-windows-msvc --locked -- --nocapture
 
       - name: Build release binaries
         run: cargo build --workspace --release --target x86_64-pc-windows-msvc --locked
@@ -176,7 +205,7 @@ jobs:
         run: python apps/desktop/tests/check_i18n.py
 
       - name: Test Tauri v2 desktop shell
-        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
+        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --locked
 
       - name: Upload release binaries
         uses: actions/upload-artifact@v4

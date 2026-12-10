@@ -7,8 +7,25 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Duration;
+
+static UI_LANG_EN: AtomicBool = AtomicBool::new(false);
+
+pub fn set_ui_language(lang: &str) {
+    let trimmed = lang.trim();
+    let en = trimmed.eq_ignore_ascii_case("en-US") || trimmed.eq_ignore_ascii_case("en");
+    UI_LANG_EN.store(en, Ordering::Relaxed);
+}
+
+pub(crate) fn ui_is_en() -> bool {
+    UI_LANG_EN.load(Ordering::Relaxed)
+}
+
+pub(crate) fn bi<'a>(zh: &'a str, en: &'a str) -> &'a str {
+    if ui_is_en() { en } else { zh }
+}
 
 use tauri::Emitter;
 
@@ -61,11 +78,18 @@ pub(crate) use imports::{
 };
 #[cfg(test)]
 pub(crate) use lifecycle::{FAILOVER_COOLDOWN, select_failover_peer, should_reload_auto_fastest};
-pub(crate) use local_core::find_sidecar_exe;
+pub(crate) use local_core::{find_port_owner, find_sidecar_exe, local_core_ports};
+#[cfg(test)]
+pub(crate) use local_core::{parse_tasklist_csv_name, parse_windows_netstat_pid};
 #[cfg(windows)]
 pub(crate) use local_core::sysproxy_op_lock;
 pub(crate) use probes::active_http_proxy;
-pub(crate) use setup::{curl_download_file, ensure_singbox_rulesets, is_srs_file, private_user_work_dir};
+pub(crate) use setup::{
+    curl_download_file, ensure_singbox_rulesets, is_srs_file, parse_sha256sum_for,
+    private_user_work_dir, sha256_file, verify_downloaded_geodata,
+};
+#[cfg(test)]
+pub(crate) use support::{dismiss_crash_notice_in, pending_crash_notice_in};
 
 #[cfg(target_os = "linux")]
 mod linux;

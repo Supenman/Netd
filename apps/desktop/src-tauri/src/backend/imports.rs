@@ -1,7 +1,7 @@
 use super::*;
 
 pub fn import_text(text: String) -> Result<ProfileStore, String> {
-    let path = default_store_path().map_err(|e| format!("解析路径失败: {e}"))?;
+    let path = default_store_path().map_err(|e| format!("{}: {e}", bi("解析路径失败", "Failed to resolve profile path")))?;
     let (store, ()) = ProfileStore::edit(&path, |store| {
         store.import_text(&text)?;
         Ok(())
@@ -12,8 +12,8 @@ pub fn import_text(text: String) -> Result<ProfileStore, String> {
 pub fn import_url(url: String) -> Result<ProfileStore, String> {
     let proxy = active_http_proxy();
     let fetched = fetch_subscription_with_meta_proxy(&url, proxy.as_deref())
-        .map_err(|e| format!("拉取订阅失败: {e}"))?;
-    let path = default_store_path().map_err(|e| format!("解析路径失败: {e}"))?;
+        .map_err(|e| format!("{}: {e}", bi("拉取订阅失败", "Failed to fetch subscription")))?;
+    let path = default_store_path().map_err(|e| format!("{}: {e}", bi("解析路径失败", "Failed to resolve profile path")))?;
     let (store, ()) = ProfileStore::edit(&path, |store| {
         let sub = store
             .upsert_subscription_meta("", &url, fetched.traffic)
@@ -27,10 +27,10 @@ pub fn import_url(url: String) -> Result<ProfileStore, String> {
 }
 
 pub fn refresh_all_subscriptions() -> Result<ProfileStore, String> {
-    let path = default_store_path().map_err(|e| format!("解析路径失败: {e}"))?;
+    let path = default_store_path().map_err(|e| format!("{}: {e}", bi("解析路径失败", "Failed to resolve profile path")))?;
     let store = ProfileStore::load(&path).map_err(|e| e.to_string())?;
     if store.subscriptions.is_empty() {
-        return Err("尚未保存任何订阅链接".to_owned());
+        return Err(bi("尚未保存任何订阅链接", "No saved subscription URLs yet").to_owned());
     }
     let proxy = active_http_proxy();
     let mut succeeded = Vec::new();
@@ -42,7 +42,7 @@ pub fn refresh_all_subscriptions() -> Result<ProfileStore, String> {
         }
     }
     if succeeded.is_empty() {
-        return Err(failed.join("；"));
+        return Err(failed.join(bi("；", "; ")));
     }
     if !failed.is_empty() {
         eprintln!("partial subscription refresh failures: {}", failed.join("; "));
@@ -215,7 +215,7 @@ pub fn prepare_import(input: String, is_url: bool) -> Result<serde_json::Value, 
 pub fn finish_import(ticket: u32, include_routes: Option<bool>) -> Result<Option<ImportOutcome>, String> {
     let mut pending = PENDING_IMPORT.lock().map_err(|e| e.to_string())?;
     let (preview, prepared) = pending.as_ref().filter(|(preview, _)| preview.ticket == ticket)
-        .ok_or_else(|| "导入预览已失效，请重新导入".to_owned())?;
+        .ok_or_else(|| bi("导入预览已失效，请重新导入", "Import preview expired; please re-import").to_owned())?;
     let Some(include_routes) = include_routes else {
         *pending = None;
         return Ok(None);
@@ -226,7 +226,10 @@ pub fn finish_import(ticket: u32, include_routes: Option<bool>) -> Result<Option
         let imported_groups = if include_routes {
             let routes = prepared.routes(store);
             if routes != preview.routes {
-                return Err(std::io::Error::other("预览后相关配置已更改，请重新预览"));
+                return Err(std::io::Error::other(bi(
+                    "预览后相关配置已更改，请重新预览",
+                    "Configuration changed after preview; please re-preview",
+                )));
             }
             let groups = routes.map(|r| r.groups.into_iter().map(|r| r.group).collect()).unwrap_or_default();
             merge_clash_route_groups(store, groups)
@@ -266,8 +269,13 @@ pub(crate) fn prepare_subscription_refresh(
     source: netd_profiles::SubscriptionSource,
     proxy: Option<&str>,
 ) -> std::io::Result<SubscriptionRefresh> {
-    let fetched = fetch_subscription_with_meta_proxy(&source.url, proxy)
-        .map_err(|error| std::io::Error::other(format!("刷新 {} 失败: {error}", source.name)))?;
+    let fetched = fetch_subscription_with_meta_proxy(&source.url, proxy).map_err(|error| {
+        std::io::Error::other(if ui_is_en() {
+            format!("Failed to refresh {}: {error}", source.name)
+        } else {
+            format!("刷新 {} 失败: {error}", source.name)
+        })
+    })?;
     let (nodes, skipped) = parse_subscription_with_report(&fetched.body)?;
     let rules = if source.import_route_groups {
         netd_profiles::expand_clash_rule_providers_for_refresh(&fetched.body, proxy)
@@ -285,7 +293,12 @@ pub(crate) fn apply_subscription_refresh(
         .filter(|sub| sub.url == update.source.url
             && sub.last_updated_secs == update.source.last_updated_secs
             && sub.traffic == update.source.traffic)
-        .ok_or_else(|| std::io::Error::other("订阅已被删除或更新，请重新刷新"))?;
+        .ok_or_else(|| {
+            std::io::Error::other(bi(
+                "订阅已被删除或更新，请重新刷新",
+                "Subscription was removed or updated; please refresh again",
+            ))
+        })?;
     let import_routes = source.import_route_groups;
     source.last_updated_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -333,7 +346,7 @@ pub fn refresh_one_subscription(id: String) -> Result<ImportOutcome, String> {
     let path = default_store_path().map_err(|e| e.to_string())?;
     let source = ProfileStore::load(&path).map_err(|e| e.to_string())?
         .subscriptions.into_iter().find(|sub| sub.id == id)
-        .ok_or_else(|| "未找到该订阅源".to_owned())?;
+        .ok_or_else(|| bi("未找到该订阅源", "Subscription not found").to_owned())?;
     let proxy = active_http_proxy();
     let update = prepare_subscription_refresh(source, proxy.as_deref()).map_err(|e| e.to_string())?;
     let (store, (imported_count, imported_groups, skipped_protocols)) =

@@ -63,6 +63,12 @@ fn format_diagnostics_human(d: &Diagnostics) -> String {
             d.wintun_ready, d.xray_ready, d.config_ready
         ),
     ];
+    if d.max_sessions > 0 || d.dropped_sessions > 0 {
+        lines.push(format!(
+            "session_limits:  max={} dropped={}",
+            d.max_sessions, d.dropped_sessions
+        ));
+    }
     if let Some(err) = d.last_error.as_deref().filter(|s| !s.trim().is_empty()) {
         lines.push(format!("last_error:      {err}"));
     }
@@ -691,6 +697,8 @@ mod tests {
             wintun_ready: true,
             xray_ready: true,
             config_ready: true,
+            max_sessions: 2048,
+            dropped_sessions: 0,
         };
         let d_txt = format_diagnostics_human(&diag);
         assert!(d_txt.contains("phase:           active"));

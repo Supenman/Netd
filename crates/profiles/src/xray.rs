@@ -773,6 +773,8 @@ pub(crate) fn build_xray_config_with_nodes(
     }
     let dns = json!({ "servers": dns_servers });
 
+    let http_port = opts.effective_http_port();
+    let (lan_socks_port, lan_http_port) = opts.lan_auth_ports();
     let mut inbounds = if opts.allow_lan {
         if let Some((user, pass)) = opts.lan_auth.as_ref() {
             vec![
@@ -787,7 +789,7 @@ pub(crate) fn build_xray_config_with_nodes(
                 json!({
                     "tag": "http-in",
                     "listen": "127.0.0.1",
-                    "port": opts.sidecar_socks_port.saturating_add(1),
+                    "port": http_port,
                     "protocol": "http",
                     "settings": { "allowTransparent": false },
                     "sniffing": sniffing
@@ -795,7 +797,7 @@ pub(crate) fn build_xray_config_with_nodes(
                 json!({
                     "tag": "socks-lan",
                     "listen": "0.0.0.0",
-                    "port": opts.sidecar_socks_port.saturating_add(10),
+                    "port": lan_socks_port,
                     "protocol": "socks",
                     "settings": {
                         "auth": "password",
@@ -808,7 +810,7 @@ pub(crate) fn build_xray_config_with_nodes(
                 json!({
                     "tag": "http-lan",
                     "listen": "0.0.0.0",
-                    "port": opts.sidecar_socks_port.saturating_add(11),
+                    "port": lan_http_port,
                     "protocol": "http",
                     "settings": {
                         "allowTransparent": false,
@@ -830,7 +832,7 @@ pub(crate) fn build_xray_config_with_nodes(
                 json!({
                     "tag": "http-in",
                     "listen": "0.0.0.0",
-                    "port": opts.sidecar_socks_port.saturating_add(1),
+                    "port": http_port,
                     "protocol": "http",
                     "settings": { "allowTransparent": false },
                     "sniffing": sniffing
@@ -850,7 +852,7 @@ pub(crate) fn build_xray_config_with_nodes(
             json!({
                 "tag": "http-in",
                 "listen": "127.0.0.1",
-                "port": opts.sidecar_socks_port.saturating_add(1),
+                "port": http_port,
                 "protocol": "http",
                 "settings": { "allowTransparent": false },
                 "sniffing": sniffing

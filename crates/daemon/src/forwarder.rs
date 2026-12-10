@@ -3,7 +3,7 @@ use std::sync::Mutex as StdMutex;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -22,7 +22,7 @@ const UDP_TIMEOUT: Duration = Duration::from_secs(30);
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const DNS_PROXY_TIMEOUT: Duration = Duration::from_secs(4);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_SESSIONS: usize = 1024;
+pub const DEFAULT_MAX_SESSIONS: usize = 2048;
 const DNS_PORT: u16 = 53;
 
 #[derive(Clone, serde::Deserialize)]
@@ -61,9 +61,18 @@ pub struct ForwarderConfig {
     pub dns_proxy: Option<SocketAddr>,
     /// FakeIP pool (TUN-only). `None` disables FakeIP.
     pub fake_ip: Option<Arc<FakeIpPool>>,
+    pub max_sessions: usize,
 }
 
 impl ForwarderConfig {
+    pub fn effective_max_sessions(&self) -> usize {
+        if self.max_sessions == 0 {
+            DEFAULT_MAX_SESSIONS
+        } else {
+            self.max_sessions
+        }
+    }
+
     fn auth(&self) -> Option<(&str, &str)> {
         self.credentials
             .as_ref()
@@ -97,11 +106,14 @@ impl ForwarderConfig {
     }
 }
 
-const MAX_TRACKED_CONNECTIONS: usize = 64;
+const MAX_TRACKED_CONNECTIONS: usize = 128;
 
 #[derive(Default)]
 pub struct ForwarderStats {
     active_sessions: AtomicUsize,
+    max_sessions: AtomicUsize,
+    dropped_sessions: AtomicU64,
+    warned_saturation: AtomicBool,
     tx_bytes: AtomicU64,
     rx_bytes: AtomicU64,
     next_conn_id: AtomicU64,
@@ -114,15 +126,30 @@ pub struct TrafficSnapshot {
     pub active_sessions: usize,
     pub tx_bytes: u64,
     pub rx_bytes: u64,
+    pub max_sessions: usize,
+    pub dropped_sessions: u64,
 }
 
 impl ForwarderStats {
+    pub fn with_max_sessions(max_sessions: usize) -> Self {
+        Self {
+            max_sessions: AtomicUsize::new(max_sessions),
+            ..Self::default()
+        }
+    }
+
     pub fn snapshot(&self) -> TrafficSnapshot {
         TrafficSnapshot {
             active_sessions: self.active_sessions.load(Ordering::Relaxed),
             tx_bytes: self.tx_bytes.load(Ordering::Relaxed),
             rx_bytes: self.rx_bytes.load(Ordering::Relaxed),
+            max_sessions: self.max_sessions.load(Ordering::Relaxed),
+            dropped_sessions: self.dropped_sessions.load(Ordering::Relaxed),
         }
+    }
+
+    fn record_dropped(&self) {
+        self.dropped_sessions.fetch_add(1, Ordering::Relaxed);
     }
 
     fn record_tx(&self, bytes: u64) {
@@ -238,14 +265,25 @@ struct SessionGuard(Arc<ForwarderStats>);
 
 impl SessionGuard {
     fn enter(stats: Arc<ForwarderStats>) -> Self {
-        stats.active_sessions.fetch_add(1, Ordering::Relaxed);
+        let active = stats.active_sessions.fetch_add(1, Ordering::Relaxed) + 1;
+        let max = stats.max_sessions.load(Ordering::Relaxed);
+        if max > 0
+            && active >= (max * 85) / 100
+            && !stats.warned_saturation.swap(true, Ordering::Relaxed)
+        {
+            log::warn!("TUN active sessions nearing limit ({active}/{max})");
+        }
         Self(stats)
     }
 }
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        self.0.active_sessions.fetch_sub(1, Ordering::Relaxed);
+        let prev = self.0.active_sessions.fetch_sub(1, Ordering::Relaxed);
+        let max = self.0.max_sessions.load(Ordering::Relaxed);
+        if max > 0 && prev.saturating_sub(1) < (max * 70) / 100 {
+            self.0.warned_saturation.store(false, Ordering::Relaxed);
+        }
     }
 }
 
@@ -321,8 +359,9 @@ pub fn start_forwarder(
         tcp_listener.ok_or_else(|| io::Error::other("smoltcp TCP listener unavailable"))?;
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let max_sessions = config.effective_max_sessions();
     let config = Arc::new(config.clone());
-    let stats = Arc::new(ForwarderStats::default());
+    let stats = Arc::new(ForwarderStats::with_max_sessions(max_sessions));
     let underlay_if_index = Arc::new(AtomicU32::new(config.underlay_if_index.unwrap_or(0)));
     let task = tokio::spawn(run_loop(
         device,
@@ -391,6 +430,7 @@ async fn run_loop(
         udp_stop,
     ));
 
+    let max_sessions = config.effective_max_sessions();
     let mut sessions = JoinSet::new();
     let result = loop {
         tokio::select! {
@@ -432,8 +472,9 @@ async fn run_loop(
                 let Some((stream, local_addr, remote_addr)) = accepted else {
                     break Ok(());
                 };
-                if sessions.len() >= MAX_SESSIONS {
-                    log::warn!("dropping TCP session: active session limit ({MAX_SESSIONS}) reached");
+                if sessions.len() >= max_sessions {
+                    stats.record_dropped();
+                    log::warn!("dropping TCP session: active session limit ({max_sessions}) reached");
                     continue;
                 }
                 let cfg = config.clone();
@@ -774,6 +815,8 @@ async fn run_udp_loop(
 ) {
     let (mut udp_rx, udp_tx) = udp_socket.split();
     let udp_tx = Arc::new(Mutex::new(udp_tx));
+    let max_sessions = config.effective_max_sessions();
+    let max_udp_nat = max_sessions / 2;
     let mut nat: HashMap<UdpNatKey, mpsc::Sender<(SocketAddr, Vec<u8>)>> = HashMap::new();
     let mut tasks = JoinSet::new();
 
@@ -804,7 +847,8 @@ async fn run_udp_loop(
                         });
                         continue;
                     }
-                    if tasks.len() >= MAX_SESSIONS {
+                    if tasks.len() >= max_sessions {
+                        stats.record_dropped();
                         continue;
                     }
                     let cfg = config.clone();
@@ -836,7 +880,8 @@ async fn run_udp_loop(
                 } else {
                     payload
                 };
-                if nat.len() >= MAX_SESSIONS / 2 || tasks.len() >= MAX_SESSIONS {
+                if nat.len() >= max_udp_nat || tasks.len() >= max_sessions {
+                    stats.record_dropped();
                     continue;
                 }
 
@@ -1178,6 +1223,7 @@ mod tests {
             underlay_if_index: None,
             dns_proxy: None,
             fake_ip: None,
+            max_sessions: DEFAULT_MAX_SESSIONS,
         };
         let mut process = netd_netctl::ProcessInfo {
             pid: 1,

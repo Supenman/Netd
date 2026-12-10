@@ -5,7 +5,8 @@
   function updateDevCmdPreview() {
     const el = $("dev-cmd-preview");
     if (!el) return;
-    const a = $("input-sysproxy")?.value.trim() || "127.0.0.1:10809";
+    const { http } = App.localPorts();
+    const a = $("input-sysproxy")?.value.trim() || `127.0.0.1:${http}`;
     const s = App.deriveSocksAddr(a);
     el.textContent = state.linux
       ? `export HTTP_PROXY="http://${a}" HTTPS_PROXY="http://${a}" ALL_PROXY="socks5h://${s}"`
@@ -26,6 +27,7 @@
   }
   function renderSettings() {
     const r = state.store.routing || {};
+    const { socks, http, lanAuthSocks, lanAuthHttp } = App.localPorts();
     App.setSwitch($("sw-autostart"), !!state.autostart);
     App.setSwitch($("sw-autoconnect"), !!r.auto_connect);
     App.setSwitch($("sw-failover"), !!r.auto_failover);
@@ -39,6 +41,15 @@
     App.setSwitch($("sw-block-ads"), !!r.block_ads);
 
     applyThemeUi(r.theme || "light");
+
+    const socksIn = $("input-socks-port");
+    const httpIn = $("input-http-port");
+    if (socksIn && document.activeElement !== socksIn) socksIn.value = String(socks);
+    if (httpIn && document.activeElement !== httpIn) httpIn.value = String(http);
+    const spIn = $("input-sysproxy");
+    if (spIn && document.activeElement !== spIn) {
+      spIn.value = `127.0.0.1:${http}`;
+    }
 
     const dns = r.dns_server || "1.1.1.1";
     $("dns-seg").querySelectorAll("[data-dns]").forEach((b) => b.classList.toggle("active", b.dataset.dns === dns));
@@ -61,8 +72,8 @@
     const lanPass = (r.lan_auth_pass || "").trim();
     $("lan-share-desc").textContent = r.allow_lan
       ? ((lanUser && lanPass)
-        ? (isEn() ? `Authenticated LAN proxy: ${lanIp}:10818 (SOCKS5) / :10819 (HTTP) · User ${lanUser}` : `已开放认证局域网代理：${lanIp}:10818 (SOCKS5) / :10819 (HTTP) · 用户 ${lanUser}`)
-        : (isEn() ? `Open LAN proxy: ${lanIp}:10808 / :10809 (set password below)` : `已开放局域网代理：${lanIp}:10808 / :10809（建议在下方设置认证密码）`))
+        ? (isEn() ? `Authenticated LAN proxy: ${lanIp}:${lanAuthSocks} (SOCKS5) / :${lanAuthHttp} (HTTP) · User ${lanUser}` : `已开放认证局域网代理：${lanIp}:${lanAuthSocks} (SOCKS5) / :${lanAuthHttp} (HTTP) · 用户 ${lanUser}`)
+        : (isEn() ? `Open LAN proxy: ${lanIp}:${socks} / :${http} (set password below)` : `已开放局域网代理：${lanIp}:${socks} / :${http}（建议在下方设置认证密码）`))
       : (isEn() ? "Allow devices on your LAN to connect to local proxy ports" : "允许同局域网设备连接本机代理端口");
     if ($("wd-note")) {
       $("wd-note").textContent = state.linux
@@ -81,7 +92,7 @@
       : (isEn() ? "Git global proxy not configured" : "未配置 Git 全局代理");
     updateDevCmdPreview();
     if ($("maint-version-badge")) {
-      $("maint-version-badge").textContent = `v${state.appVersion || "1.6.1"}`;
+      $("maint-version-badge").textContent = `v${state.appVersion || "1.7.0"}`;
     }
 
     const proxyDom = r.proxy_domains || [];
@@ -99,6 +110,12 @@
       ["Xray", state.env.xray_ready, isEn() ? "Ready" : "就绪", isEn() ? "Missing" : "未找到", true],
       ["sing-box", !!state.env.singbox_ready, isEn() ? "Installed" : "已安装", isEn() ? "On-demand" : "按需安装", false],
     ].map(([k, ok, okTxt, missTxt, warn]) => `<span class="${ok ? "tag-proxy" : (warn ? "chip-warn" : "tag-direct")}">${k}${sep}${ok ? okTxt : missTxt}</span>`).join("");
+
+    const uchan = (r.update_channel || "stable").toLowerCase() === "prerelease" ? "prerelease" : "stable";
+    $("upd-channel-seg")?.querySelectorAll("[data-uchan]").forEach((b) => b.classList.toggle("active", b.dataset.uchan === uchan));
+    if (typeof renderOobeModal === "function" && !$("oobe-modal-backdrop")?.classList.contains("hidden")) {
+      renderOobeModal();
+    }
 
     renderMcpPanel();
     renderSupportBundleResult();
@@ -127,7 +144,7 @@
   }
 
   function anyModalOpen() {
-    return ["cmd-backdrop", "sub-modal-backdrop", "node-modal-backdrop", "shortcuts-modal-backdrop"]
+    return ["cmd-backdrop", "sub-modal-backdrop", "node-modal-backdrop", "shortcuts-modal-backdrop", "oobe-modal-backdrop"]
       .some((id) => {
         const el = $(id);
         return !!el && !el.classList.contains("hidden");
@@ -179,7 +196,7 @@
         { title: isEn() ? "Mode: TUN Virtual NIC" : "切换接管：TUN 虚拟网卡", tag: isEn() ? "Mode" : "接管", run: () => App.doSetTakeover("tun") },
         { title: isEn() ? "Mode: System Proxy (WinINet)" : "切换接管：系统代理（WinINet）", tag: isEn() ? "Mode" : "接管", run: () => App.doSetTakeover("sysproxy") },
       ] : []),
-      { title: isEn() ? "Mode: Local Port Only (:10808 / :10809)" : "切换接管：仅本地端口 (:10808 / :10809)", tag: isEn() ? "Mode" : "接管", run: () => App.doSetTakeover("port") },
+      { title: isEn() ? `Mode: Local Port Only (:${App.localPorts().socks} / :${App.localPorts().http})` : `切换接管：仅本地端口 (:${App.localPorts().socks} / :${App.localPorts().http})`, tag: isEn() ? "Mode" : "接管", run: () => App.doSetTakeover("port") },
       { title: isEn() ? "Routing: Rule Mode (Bypass CN)" : "切换为：规则模式（绕过大陆）", tag: isEn() ? "Route" : "分流", run: () => App.doApplyRouting({ routing_mode: "rule", bypass_cn: true }) },
       { title: isEn() ? "Routing: Global Mode" : "切换为：全局模式", tag: isEn() ? "Route" : "分流", run: () => App.doApplyRouting({ routing_mode: "global", bypass_cn: false }) },
       { title: isEn() ? "Routing: Direct Mode" : "切换为：直连模式", tag: isEn() ? "Route" : "分流", run: () => App.doApplyRouting({ routing_mode: "direct", bypass_cn: false }) },
@@ -187,6 +204,10 @@
       { title: isEn() ? "Check Exit IP & Latency" : "检测真实出口 IP 与延迟", tag: isEn() ? "Exit" : "出口", run: App.doProbeExit },
       { title: isEn() ? "Run 10MB Download Speed Test" : "执行 10MB 真实下行测速", tag: isEn() ? "Speed" : "测速", run: App.doSpeedTest },
       { title: isEn() ? "Run Network Health Check" : "执行网络健康体检", tag: isEn() ? "Diag" : "诊断", run: App.doHealthCheck },
+      ...(!state.linux ? [
+        { title: isEn() ? "Run Network Rescue Kit" : "运行一键网络急救箱", tag: isEn() ? "Rescue" : "急救", run: () => App.doNetworkRescue?.() },
+        { title: isEn() ? "Open Setup Wizard" : "打开快速上手向导", tag: isEn() ? "Guide" : "向导", run: () => App.openOobeModal?.(1) },
+      ] : []),
       { title: isEn() ? `Cycle Theme (Light / Dark / System -> ${nextTheme})` : `切换外观主题（浅色 / 深色 / 跟随系统 -> ${nextTheme}）`, tag: isEn() ? "Theme" : "外观", run: () => App.doSaveRouting({ theme: nextTheme }) },
       { title: isEn() ? "Show Keyboard Shortcuts" : "显示键盘快捷键列表", tag: isEn() ? "Help" : "帮助", run: openShortcutsModal },
       { title: isEn() ? "Go to Overview" : "前往：总览", tag: isEn() ? "Nav" : "页面", run: () => switchPage("home") },
@@ -371,9 +392,63 @@
       $("btn-top-update").textContent = `${isEn() ? "Update" : "更新"} v${info.latest_version}`;
       const sizeTxt = info.installer_size ? `（${(info.installer_size / 1048576).toFixed(1)} MB）` : "";
       $("upd-title").textContent = isEn() ? `New version v${info.latest_version}${sizeTxt}` : `发现新版本 v${info.latest_version}${sizeTxt}`;
+      $("upd-prerelease-pill")?.classList.toggle("hidden", !info.prerelease);
       $("upd-desc").textContent = isEn()
         ? `Current v${info.current_version} · Click to download, verify SHA-256, and upgrade`
         : `当前版本 v${info.current_version} · 点击右侧按钮在应用内下载、校验 SHA-256 并自动覆盖升级`;
+      const notes = (info.release_notes || "").trim();
+      const notesEl = $("upd-notes");
+      const notesBody = $("upd-notes-body");
+      if (notesEl && notesBody) {
+        notesEl.hidden = !notes;
+        notesBody.textContent = notes;
+        if (!notes) notesEl.open = false;
+      }
+    } else if ($("upd-notes")) {
+      $("upd-prerelease-pill")?.classList.add("hidden");
+      $("upd-progress-wrap")?.classList.add("hidden");
+      $("upd-notes").hidden = true;
+      $("upd-notes").open = false;
+    }
+  }
+  function handleUpdateProgress(payload) {
+    const stage = payload?.stage;
+    const btn = $("btn-install-upd");
+    const wrap = $("upd-progress-wrap");
+    const fill = $("upd-progress-fill");
+    const txt = $("upd-progress-text");
+    if (!stage) return;
+    state.updateProgress = payload;
+    if (stage === "downloading") {
+      const dl = Number(payload.downloaded_bytes);
+      const tot = Number(payload.total_bytes);
+      const pct = typeof payload.percent === "number" ? Math.max(0, Math.min(100, payload.percent)) : null;
+      if (wrap && fill && txt) {
+        wrap.classList.remove("hidden");
+        fill.style.width = `${pct != null ? pct : 15}%`;
+        if (Number.isFinite(dl) && dl > 0) {
+          txt.textContent = pct != null && Number.isFinite(tot) && tot > 0
+            ? `${pct}% · ${App.fmtBytes(dl)} / ${App.fmtBytes(tot)}`
+            : App.fmtBytes(dl);
+        } else {
+          txt.textContent = isEn() ? "Starting download…" : "准备下载…";
+        }
+      }
+      if (btn) btn.textContent = pct != null ? `${isEn() ? "Downloading" : "下载中"} ${pct}%` : (isEn() ? "Downloading…" : "正在下载…");
+    } else if (stage === "verifying") {
+      if (wrap && fill && txt) {
+        wrap.classList.remove("hidden");
+        fill.style.width = "100%";
+        txt.textContent = isEn() ? "Verifying SHA-256…" : "正在校验 SHA-256…";
+      }
+      if (btn) btn.textContent = isEn() ? "Verifying SHA-256…" : "正在校验 SHA-256…";
+    } else if (stage === "launching") {
+      if (wrap && fill && txt) {
+        wrap.classList.remove("hidden");
+        fill.style.width = "100%";
+        txt.textContent = isEn() ? "Launching Installer…" : "正在启动安装程序…";
+      }
+      if (btn) btn.textContent = isEn() ? "Launching Installer…" : "正在启动安装程序…";
     }
   }
 
@@ -412,6 +487,7 @@
       });
       App.toast(msg);
     } catch (e) {
+      $("upd-progress-wrap")?.classList.add("hidden");
       App.toast(String(e), true);
     } finally {
       state.busyUpdate = false;
@@ -419,6 +495,84 @@
       $("btn-install-upd").textContent = tr("set.btn_install_upd", "立即下载并更新");
     }
   }
+
+  async function doNetworkRescue(targetBoxId = "rescue-results") {
+    if (!invoke || state.busyRescue) return;
+    state.busyRescue = true;
+    const btns = [$("btn-network-rescue"), $("btn-oobe-rescue")].filter(Boolean);
+    btns.forEach((b) => { b.disabled = true; });
+    App.toast(isEn() ? "Running Network Rescue Kit…" : "正在执行一键网络急救…");
+    try {
+      const report = await invoke("run_network_rescue", { options: null });
+      const items = Array.isArray(report?.items) ? report.items : [];
+      const html = items.map((x) => `<div class="health-item"><strong style="color:${x.ok ? "var(--jade)" : "var(--red)"}">${x.ok ? "✓" : "✗"}</strong><strong>${App.escapeHtml(x.name)}</strong><span class="flex-1" style="color:var(--text-sec)">${App.escapeHtml(x.detail)}</span></div>`).join("");
+      const box = $(targetBoxId) || $("rescue-results");
+      if (box) box.innerHTML = html;
+      App.toast(report?.summary || (isEn() ? "Network rescue complete" : "网络急救完成"), !report?.all_ok);
+      await App.refreshQuickState?.();
+      await App.pollDiag?.();
+    } catch (e) {
+      App.toast(String(e), true);
+    } finally {
+      state.busyRescue = false;
+      btns.forEach((b) => { b.disabled = false; });
+    }
+  }
+
+  function renderOobeModal() {
+    const step = Math.max(1, Math.min(3, Number(state.oobeStep || 1)));
+    state.oobeStep = step;
+    const en = isEn();
+    $("oobe-steps")?.querySelectorAll("[data-oobe-step]").forEach((b) => {
+      b.classList.toggle("active", Number(b.dataset.oobeStep) === step);
+    });
+    for (let i = 1; i <= 3; i++) {
+      $(`oobe-step-${i}`)?.classList.toggle("active", i === step);
+    }
+    if ($("btn-oobe-prev")) $("btn-oobe-prev").disabled = step === 1;
+    $("btn-oobe-next")?.classList.toggle("hidden", step === 3);
+    $("btn-oobe-finish")?.classList.toggle("hidden", step !== 3);
+
+    const nodes = state.store?.nodes || [];
+    const active = nodes.find((n) => n.id === state.store?.active_id);
+    if ($("oobe-node-summary")) {
+      $("oobe-node-summary").innerHTML = nodes.length
+        ? (en
+          ? `${nodes.length} node(s) imported · Primary: <strong class="user-data">${App.escapeHtml(active?.name || "-")}</strong>`
+          : `已导入 ${nodes.length} 个节点 · 当前主节点：<strong class="user-data">${App.escapeHtml(active?.name || "-")}</strong>`)
+        : (en ? "No nodes imported yet — paste a subscription link or import from clipboard" : "尚未导入节点，可粘贴订阅或从剪贴板导入");
+    }
+
+    const prefTake = state.linux ? "port" : (state.store?.routing?.takeover_mode || "sysproxy");
+    $("oobe-take-seg")?.querySelectorAll("[data-oobe-take]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.oobeTake === prefTake);
+    });
+    if ($("oobe-exit-status")) {
+      const ep = state.exitProbe;
+      $("oobe-exit-status").textContent = ep
+        ? (ep.reachable ? `${ep.exit_ip || "-"} (${ep.country || "-"}) · ${ep.latency_ms || 0} ms` : (ep.error || (en ? "Unreachable" : "出口不可达")))
+        : "";
+    }
+  }
+
+  function openOobeModal(step = 1) {
+    state.lastModalTrigger = document.activeElement;
+    state.oobeStep = step;
+    $("oobe-modal-backdrop")?.classList.remove("hidden");
+    renderOobeModal();
+    setTimeout(() => $("btn-oobe-check")?.focus(), 20);
+  }
+
+  function closeOobeModal(markDone = false) {
+    const backdrop = $("oobe-modal-backdrop");
+    if (markDone) {
+      try { localStorage.setItem(App.OOBE_DONE_KEY, "1"); } catch {}
+    }
+    if (!backdrop || backdrop.classList.contains("hidden")) return;
+    backdrop.classList.add("hidden");
+    restoreModalFocus();
+  }
+
   function renderSupportBundleResult() {
     const box = $("support-bundle-result");
     if (!box) return;
@@ -439,5 +593,5 @@
     box.classList.remove("hidden");
   }
 
-  Object.assign(App, { anyModalOpen, applySettingsFilter, applyThemeUi, closeCmd, closeShortcutsModal, cmdEntries, doCheckUpdates, doInstallUpdate, highlightCmdSelection, openCmd, openNetworkRecovery, openShortcutsModal, refreshMcpState, renderCmdList, renderMcpPanel, renderSettings, renderSupportBundleResult, renderUpdateUI, resolveTheme, restoreModalFocus, switchPage, switchSettingsTab, updateDevCmdPreview });
+  Object.assign(App, { anyModalOpen, applySettingsFilter, applyThemeUi, closeCmd, closeOobeModal, closeShortcutsModal, cmdEntries, doCheckUpdates, doInstallUpdate, doNetworkRescue, handleUpdateProgress, highlightCmdSelection, openCmd, openNetworkRecovery, openOobeModal, openShortcutsModal, refreshMcpState, renderCmdList, renderMcpPanel, renderOobeModal, renderSettings, renderSupportBundleResult, renderUpdateUI, resolveTheme, restoreModalFocus, switchPage, switchSettingsTab, updateDevCmdPreview });
 })();

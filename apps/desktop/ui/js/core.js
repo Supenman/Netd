@@ -17,13 +17,14 @@
     diagLoaded: false,
     localCoreRunning: false,
     env: { wintun_ready: true, xray_ready: true, singbox_ready: false, config_ready: true },
-    store: { nodes: [], subscriptions: [], pinned_ids: [], active_id: null, routing: { bypass_cn: true, strict_dns: false, exit_lock: false, auto_bypass_lan: true, allow_lan: false, auto_connect: false, auto_failover: false, sub_auto_update_hours: 0, dns_server: "1.1.1.1", direct_domains: [], proxy_domains: [], block_domains: [], direct_ips: [], proxy_ips: [], block_ips: [], theme: "light" } },
+    store: { nodes: [], subscriptions: [], pinned_ids: [], active_id: null, routing: { bypass_cn: true, strict_dns: false, exit_lock: false, auto_bypass_lan: true, allow_lan: false, local_socks_port: 10808, local_http_port: 10809, auto_connect: false, auto_failover: false, sub_auto_update_hours: 0, dns_server: "1.1.1.1", direct_domains: [], proxy_domains: [], block_domains: [], direct_ips: [], proxy_ips: [], block_ips: [], theme: "light" } },
     autostart: false,
     sysproxy: null,
     uwpText: "",
     gitProxy: null,
     webdav: { url: "", username: "", password: "" },
     lanIp: null,
+    crashNotice: null,
     latencies: {},      // id -> number | "timeout"
     latHistory: {},     // id -> Array<number|null> (max 10)
     conns: [],
@@ -75,6 +76,10 @@
     cmdIndex: 0,
     importInProgress: false,
     busyHealth: false,
+    busyRescue: false,
+    oobeStep: 1,
+    subAlertDismissed: false,
+    updateProgress: null,
     pollDiagBusy: false,
   };
 
@@ -173,27 +178,62 @@
     if (el) el.setAttribute("aria-checked", on ? "true" : "false");
   }
 
+  const NODE_METRICS_KEY = "netd.nodeMetrics.v1";
+  const OOBE_DONE_KEY = "netd.oobeDone.v1";
+
+  function loadNodeMetrics(validIds) {
+    try {
+      const raw = JSON.parse(localStorage.getItem(NODE_METRICS_KEY) || "{}");
+      if (!raw || typeof raw !== "object") return {};
+      const validSet = Array.isArray(validIds) ? new Set(validIds) : null;
+      const cleaned = {};
+      Object.entries(raw).forEach(([id, samples]) => {
+        if (validSet && !validSet.has(id)) return;
+        if (!Array.isArray(samples)) return;
+        const norm = samples.slice(-20).map((v) => (typeof v === "number" && Number.isFinite(v) ? v : null));
+        if (norm.length) cleaned[id] = norm;
+      });
+      return cleaned;
+    } catch { return {}; }
+  }
+
+  function saveNodeMetrics() {
+    try {
+      localStorage.setItem(NODE_METRICS_KEY, JSON.stringify(state.latHistory || {}));
+    } catch {}
+  }
+
+  function nodeAvailability(nodeId) {
+    const hist = state.latHistory[nodeId] || [];
+    if (!hist.length) return { count: 0, okCount: 0, pct: 0, avg: null };
+    const ok = hist.filter((x) => typeof x === "number");
+    const pct = Math.round((ok.length / hist.length) * 100);
+    const avg = ok.length ? Math.round(ok.reduce((a, b) => a + b, 0) / ok.length) : null;
+    return { count: hist.length, okCount: ok.length, pct, avg };
+  }
+
   function latencyTooltip(nodeId) {
     const hist = state.latHistory[nodeId] || [];
     if (!hist.length) return isEn() ? "Click to test latency" : "点击测速";
     const ok = hist.filter((x) => typeof x === "number");
-    const loss = Math.round(((hist.length - ok.length) / hist.length) * 100);
-    if (!ok.length) return isEn() ? `Last ${hist.length} tests timed out (100% loss)` : `最近 ${hist.length} 次均超时 (丢包 100%)`;
+    const avail = Math.round((ok.length / hist.length) * 100);
+    if (!ok.length) return isEn() ? `Last ${hist.length} tests timed out (0% avail)` : `最近 ${hist.length} 次均超时 (可用率 0%)`;
     const min = Math.min(...ok), max = Math.max(...ok);
     const avg = Math.round(ok.reduce((a, b) => a + b, 0) / ok.length);
     return isEn()
-      ? `Last ${hist.length}: min ${min}ms · avg ${avg}ms · max ${max}ms · loss ${loss}%`
-      : `最近 ${hist.length} 次：最小 ${min}ms · 均值 ${avg}ms · 最大 ${max}ms · 丢包 ${loss}%`;
+      ? `Last ${hist.length}: min ${min}ms · avg ${avg}ms · max ${max}ms · avail ${avail}%`
+      : `最近 ${hist.length} 次：最小 ${min}ms · 均值 ${avg}ms · 最大 ${max}ms · 可用率 ${avail}%`;
   }
 
   function buildSigBarsHTML(nodeId) {
-    const hist = state.latHistory[nodeId] || [];
+    const full = state.latHistory[nodeId] || [];
+    const hist = full.slice(-10);
     const latest = state.latencies[nodeId];
-    const okVals = hist.filter((v) => typeof v === "number");
-    const avg = okVals.length ? Math.round(okVals.reduce((a, b) => a + b, 0) / okVals.length) : null;
-    const loss = hist.length ? Math.round(((hist.length - okVals.length) / hist.length) * 100) : 0;
-    const tip = hist.length
-      ? (isEn() ? `Last ${hist.length} · avg ${avg == null ? "--" : avg + "ms"} · loss ${loss}%` : `最近 ${hist.length} 次测速 · 平均 ${avg == null ? "--" : avg + "ms"} · 丢包 ${loss}%`)
+    const okAll = full.filter((v) => typeof v === "number");
+    const avg = okAll.length ? Math.round(okAll.reduce((a, b) => a + b, 0) / okAll.length) : null;
+    const avail = full.length ? Math.round((okAll.length / full.length) * 100) : 0;
+    const tip = full.length
+      ? (isEn() ? `Last ${full.length} · avg ${avg == null ? "--" : avg + "ms"} · avail ${avail}%` : `最近 ${full.length} 次 · 平均 ${avg == null ? "--" : avg + "ms"} · 可用率 ${avail}%`)
       : (isEn() ? "Not tested yet" : "尚未测速");
     let html = `<span class="sig-bars" title="${escapeHtml(tip)}">`;
     if (hist.length === 0) {
@@ -240,8 +280,9 @@
     state.latencies[id] = ms == null ? "timeout" : ms;
     const arr = state.latHistory[id] || [];
     arr.push(ms == null ? null : ms);
-    if (arr.length > 10) arr.shift();
+    if (arr.length > 20) arr.shift();
     state.latHistory[id] = arr;
+    saveNodeMetrics();
   }
 
   function buildCurvePath(data, maxV, w, h) {
@@ -319,11 +360,38 @@
     }
     return Array.from(bytes, (b) => alphabet[b % alphabet.length]).join("");
   }
+  function localPorts() {
+    const r = state.store?.routing || {};
+    const socks = Number(r.local_socks_port) >= 1024 && Number(r.local_socks_port) <= 65535
+      ? Number(r.local_socks_port) : 10808;
+    const rawHttp = Number(r.local_http_port) >= 1024 && Number(r.local_http_port) <= 65535
+      ? Number(r.local_http_port) : 10809;
+    const http = rawHttp !== socks ? rawHttp : (socks < 65535 ? socks + 1 : socks - 1);
+    const isReserved = (p) => p < 1024 || p === socks || p === http || p === 10553 || (p >= 11000 && p < 11128);
+    let lanAuthSocks = 0;
+    let lanAuthHttp = 0;
+    if (socks + 10 <= 65535 && http + 10 <= 65535 && !isReserved(socks + 10) && !isReserved(http + 10)) {
+      lanAuthSocks = socks + 10;
+      lanAuthHttp = http + 10;
+    } else if (socks >= 1034 && http >= 1034 && !isReserved(socks - 10) && !isReserved(http - 10)) {
+      lanAuthSocks = socks - 10;
+      lanAuthHttp = http - 10;
+    } else {
+      for (let p = 20000; p <= 65000; p++) {
+        if (!isReserved(p)) {
+          if (!lanAuthSocks) lanAuthSocks = p;
+          else { lanAuthHttp = p; break; }
+        }
+      }
+    }
+    return { socks, http, lanAuthSocks, lanAuthHttp };
+  }
   function deriveSocksAddr(httpAddr) {
+    const { socks, http } = localPorts();
     const m = /^(.+):(\d+)$/.exec(httpAddr);
-    if (!m) return "127.0.0.1:10808";
+    if (!m) return `127.0.0.1:${socks}`;
     const port = Number(m[2]);
-    return `${m[1]}:${port === 10809 ? 10808 : (port > 1 ? port - 1 : 10808)}`;
+    return `${m[1]}:${port === http ? socks : (port > 1 ? port - 1 : socks)}`;
   }
   function formatImportToast(out) {
     const en = isEn();
@@ -392,5 +460,5 @@
     return s;
   }
 
-  Object.assign(App, { state, $, invoke, tr, isEn, SINGBOX_PROTOS, TRAFFIC_HIST_KEY, themeMediaQuery, buildCurvePath, buildSigBarsHTML, connectionContext, deriveSocksAddr, detectRegion, escapeHtml, fmtBytes, fmtBytesParts, fmtRelativeTime, fmtUptime, formatImportToast, formatRouteLabel, formatTraceNote, formatUwpText, generateLanPassword, isEditableTarget, isPhaseActive, latencyTooltip, loadTrafficHistory, protoInfo, recordDailyTraffic, recordLatency, regionLabel, setSwitch, sortedNodes, toast, todayKey, withButtonBusy });
+  Object.assign(App, { state, $, invoke, tr, isEn, NODE_METRICS_KEY, OOBE_DONE_KEY, SINGBOX_PROTOS, TRAFFIC_HIST_KEY, themeMediaQuery, buildCurvePath, buildSigBarsHTML, connectionContext, deriveSocksAddr, detectRegion, escapeHtml, fmtBytes, fmtBytesParts, fmtRelativeTime, fmtUptime, formatImportToast, formatRouteLabel, formatTraceNote, formatUwpText, generateLanPassword, isEditableTarget, isPhaseActive, latencyTooltip, loadNodeMetrics, loadTrafficHistory, localPorts, nodeAvailability, protoInfo, recordDailyTraffic, recordLatency, regionLabel, saveNodeMetrics, setSwitch, sortedNodes, toast, todayKey, withButtonBusy });
 })();

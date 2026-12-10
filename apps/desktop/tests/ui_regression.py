@@ -37,7 +37,8 @@ MOCK_INIT_JS = r"""
     routing: {
       routing_mode: "rule", bypass_cn: true, strict_dns: true, exit_lock: true,
       auto_bypass_lan: true, fake_ip: true, allow_lan: false, block_ads: true,
-      takeover_mode: "tun", theme: "light", dns_server: "https://1.1.1.1/dns-query",
+      takeover_mode: "tun", theme: "light", language: "zh-CN", update_channel: "stable", local_socks_port: 10808, local_http_port: 10809,
+      dns_server: "https://1.1.1.1/dns-query",
       auto_connect: true, auto_failover: true, failover_interval_secs: 300,
       sub_auto_update_hours: 12, node_strategy: "failover", mcp_write_policy: "deny",
       direct_domains: ["domain:steamcontent.com"], proxy_domains: ["domain:openai.com"],
@@ -61,6 +62,7 @@ MOCK_INIT_JS = r"""
   };
   let tick = 0;
   window.mockTrayEvent = {};
+  window.mockSetLanguages = [];
   window.__TAURI__ = {
     event: { listen: (event, handler) => {
       window.mockTrayEvent[event] = handler;
@@ -73,9 +75,56 @@ MOCK_INIT_JS = r"""
           version: "1.7.0",
           env: { wintun_ready: true, xray_ready: true, singbox_ready: false, config_ready: true },
           store, local_core_running: false, uwp_text: "UWP 已豁免", lan_ip: "192.168.1.42",
+          crash_notice: window.mockCrashDismissed ? null : {
+            timestamp: 1765140000,
+            summary: "[1765140000] thread=main panic at src/main.rs:42: simulated panic",
+            log_path: "C:\\Users\\demo\\AppData\\Local\\Netd\\crash.log"
+          },
           webdav: { url: "", username: "", password: "" },
           settings: { autostart: true, git_proxy: null, sysproxy: { enabled: false, journal_active: false, server: null } }
         };
+        if (cmd === "dismiss_crash_notice") {
+          window.mockCrashDismissed = true;
+          return null;
+        }
+        if (cmd === "set_language") {
+          window.mockSetLanguages.push(args?.lang);
+          store.routing.language = args?.lang;
+          return null;
+        }
+        if (cmd === "check_updates") {
+          const isPre = store.routing.update_channel === "prerelease";
+          const ver = isPre ? "1.8.0-rc.1" : "1.8.0";
+          return {
+            current_version: "1.7.0",
+            latest_version: ver,
+            update_available: true,
+            prerelease: isPre,
+            channel: isPre ? "prerelease" : "stable",
+            release_url: `https://github.com/Supenman/Netd/releases/tag/v${ver}`,
+            installer_url: `https://github.com/Supenman/Netd/releases/download/v${ver}/Netd-Setup-${ver}-x64.exe`,
+            sha256sums_url: `https://github.com/Supenman/Netd/releases/download/v${ver}/SHA256SUMS.txt`,
+            installer_name: `Netd-Setup-${ver}-x64.exe`,
+            installer_size: 18874368,
+            release_notes: "### Highlights\n- DPAPI secret protection\n- Configurable local ports",
+            published_at: "2026-12-10T00:00:00Z"
+          };
+        }
+        if (cmd === "run_network_rescue") {
+          const en = store.routing.language === "en-US";
+          return {
+            items: [
+              { id: "wininet", name: en ? "WinINet System Proxy Reset" : "WinINet 系统代理清理", ok: true, detail: "WinINet system proxy is already clean" },
+              { id: "dns_cache", name: en ? "System DNS Cache Flush" : "系统 DNS 缓存刷新", ok: true, detail: "DNS resolver cache flushed" }
+            ],
+            summary: en ? "Network rescue complete: 2/2 checks passed" : "网络急救完成：2/2 项正常",
+            all_ok: true
+          };
+        }
+        if (cmd === "run_health_check") return [
+          { name: "Local Proxy Ports", ok: true, detail: "Available (SOCKS5 :10808 · HTTP :10809)" },
+          { name: "System Clock Skew", ok: true, detail: "Within 90s (+1s)" }
+        ];
         if (cmd === "get_quick_state") return {
           sysproxy: { enabled: false, journal_active: false, server: null },
           local_core_running: false
@@ -233,7 +282,17 @@ def run_browser(url):
         page.goto(url)
         page.wait_for_timeout(450)
 
-        # 1. Home: Braun hero switch, hero node pill, primary node path, dual-trace sparkline, hydrated latencies, no overflow
+        # 1. Home: crash notice banner, Braun hero switch, hero node pill, primary node path, dual-trace sparkline, hydrated latencies, no overflow
+        assert page.locator("#crash-notice-banner").is_visible(), "Crash notice banner did not render on boot"
+        assert "simulated panic" in page.locator("#crash-notice-text").inner_text()
+        page.click("#btn-crash-export")
+        page.wait_for_timeout(150)
+        assert page.locator("#support-bundle-result").is_visible() or "诊断包已导出" in page.locator("#toast-msg").inner_text()
+        page.click("#btn-crash-dismiss")
+        page.wait_for_timeout(120)
+        assert not page.locator("#crash-notice-banner").is_visible(), "Crash notice banner should hide after dismiss"
+        assert page.evaluate("window.mockCrashDismissed === true"), "dismiss_crash_notice command was not invoked"
+
         sw_box = page.locator("#hero-power-switch").bounding_box()
         assert sw_box and sw_box["width"] >= 100, f"Hero switch too small: {sw_box}"
         assert page.locator("#home-route-strip").is_visible()
@@ -334,6 +393,9 @@ def run_browser(url):
         rule_menu.click()
         assert page.locator("#history-bars .hbar-col").count() == 7, "7-day traffic history chart missing bars"
         assert page.locator("#traffic-history-card").is_visible(), "7-day traffic history should be visible on Connections tab"
+        assert page.locator("#act-route-breakdown").is_visible(), "Local route breakdown should be visible on Connections tab"
+        rb_txt = page.locator("#act-route-breakdown").inner_text()
+        assert "代理 2" in rb_txt and "直连 1" in rb_txt, f"Unexpected route breakdown text: {rb_txt}"
         page.click("#btn-pause-act")
         page.wait_for_timeout(100)
         assert "active" in (page.locator("#btn-pause-act").get_attribute("class") or ""), "Pause button did not activate"
@@ -424,6 +486,31 @@ def run_browser(url):
         assert "服务：运行中" in badges_text and "配置：缺失" not in badges_text, f"Unexpected env badges: {badges_text}"
         assert "v1.7.0" in page.locator("#maint-version-badge").inner_text(), "Maintenance version badge missing v1.7.0"
 
+        page.click("#btn-check-upd")
+        page.wait_for_timeout(150)
+        assert page.locator("#upd-banner").is_visible(), "Update banner did not appear"
+        assert page.locator("#upd-notes").is_visible(), "Collapsible update notes should be visible"
+        page.locator("#upd-notes summary").click()
+        page.wait_for_timeout(80)
+        assert "DPAPI secret protection" in page.locator("#upd-notes-body").inner_text(), "Update notes body missing expected highlights"
+
+        # Batch 2 Maintenance: Network Rescue Kit, Update Channel (prerelease) & progress bar
+        page.click("#btn-network-rescue")
+        page.wait_for_timeout(150)
+        assert page.locator("#rescue-results .health-item").count() >= 2, "Rescue results did not render"
+        assert "WinINet" in page.locator("#rescue-results").inner_text()
+
+        page.click('#upd-channel-seg [data-uchan="prerelease"]')
+        page.wait_for_timeout(200)
+        assert page.locator("#upd-prerelease-pill").is_visible(), "Prerelease pill did not appear after switching channel"
+        assert "1.8.0-rc.1" in page.locator("#upd-title").inner_text()
+        page.evaluate("window.mockTrayEvent['netd://update-progress']({payload:{stage:'downloading',downloaded_bytes:8388608,total_bytes:20971520,percent:40}})")
+        page.wait_for_timeout(100)
+        assert page.locator("#upd-progress-wrap").is_visible(), "Update progress bar did not appear"
+        assert "40%" in page.locator("#upd-progress-text").inner_text(), "Update progress text missing 40%"
+        page.click('#upd-channel-seg [data-uchan="stable"]')
+        page.wait_for_timeout(150)
+
         # Batch 3 Support bundle export card
         page.click("#btn-support")
         page.wait_for_timeout(150)
@@ -434,6 +521,23 @@ def run_browser(url):
 
         page.click('#settings-tabs [data-stab="general"]')
         page.wait_for_timeout(120)
+
+        # Batch 2 OOBE 3-step Setup Wizard (ZH step walkthrough)
+        page.click("#btn-open-oobe")
+        page.wait_for_timeout(120)
+        assert page.locator("#oobe-modal").is_visible(), "OOBE wizard did not open"
+        page.click("#btn-oobe-check")
+        page.wait_for_timeout(150)
+        assert "System Clock Skew" in page.locator("#oobe-health-list").inner_text()
+        page.click("#btn-oobe-next")
+        page.wait_for_timeout(80)
+        assert "6 个节点" in page.locator("#oobe-node-summary").inner_text()
+        page.click("#btn-oobe-next")
+        page.wait_for_timeout(80)
+        assert page.locator("#btn-oobe-finish").is_visible()
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(120)
+        assert not page.locator("#oobe-modal").is_visible(), "Escape did not close OOBE modal"
 
         # Batch 3 Settings live cross-tab search & clear
         page.fill("#settings-search", "WebDAV")
@@ -458,7 +562,19 @@ def run_browser(url):
         page.click("#btn-lang-en")
         page.wait_for_timeout(150)
         assert page.locator('.nav-tab[data-page="home"]').inner_text().strip() == "Overview"
+        assert "en-US" in (page.evaluate("window.mockSetLanguages") or []), "set_language('en-US') was not invoked"
         assert_no_visible_en_cjk(page, "settings-general")
+        page.click("#btn-open-oobe")
+        page.wait_for_timeout(120)
+        assert_no_visible_en_cjk(page, "oobe-step1")
+        page.click("#btn-oobe-next")
+        page.wait_for_timeout(80)
+        assert_no_visible_en_cjk(page, "oobe-step2")
+        page.click("#btn-oobe-next")
+        page.wait_for_timeout(80)
+        assert_no_visible_en_cjk(page, "oobe-step3")
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(120)
         page.click('#settings-tabs [data-stab="devsync"]')
         page.wait_for_timeout(120)
         assert_no_visible_en_cjk(page, "settings-devsync")
@@ -501,6 +617,8 @@ def run_browser(url):
         assert page.locator("#sub-modal").get_attribute("aria-modal") == "true"
         assert page.locator("#cmd-modal").get_attribute("role") == "dialog"
         assert page.locator("#cmd-modal").get_attribute("aria-modal") == "true"
+        assert page.locator("#oobe-modal").get_attribute("role") == "dialog"
+        assert page.locator("#oobe-modal").get_attribute("aria-modal") == "true"
 
         page.click("details.nodes-manage summary")
         page.wait_for_timeout(100)
@@ -529,7 +647,7 @@ def run_browser(url):
         page.wait_for_timeout(150)
         assert page.locator('.nav-tab[data-page="home"]').inner_text().strip() == "总览"
 
-        # Batch 1 LAN auth auto-password & port labels on Settings -> General -> Advanced
+        # Batch 1 LAN auth auto-password, port labels & custom local ports on Settings -> General -> Advanced
         page.click('#settings-tabs [data-stab="general"]')
         page.locator("details.advanced-settings summary").click()
         page.wait_for_timeout(150)
@@ -540,6 +658,22 @@ def run_browser(url):
         assert len(lan_pass) >= 8, f"Expected auto-generated LAN auth password, got: {lan_pass!r}"
         lan_desc = page.locator("#lan-share-desc").inner_text()
         assert ":10818" in lan_desc and ":10819" in lan_desc, f"Expected :10818 and :10819 in {lan_desc!r}"
+
+        page.fill("#input-socks-port", "10828")
+        page.fill("#input-http-port", "10829")
+        page.click("#btn-ports-apply")
+        page.wait_for_timeout(180)
+        assert page.locator("#input-sysproxy").input_value().strip() == "127.0.0.1:10829", "Custom HTTP port did not update #input-sysproxy"
+        lan_desc_custom = page.locator("#lan-share-desc").inner_text()
+        assert ":10838" in lan_desc_custom and ":10839" in lan_desc_custom, f"Custom LAN auth ports missing in {lan_desc_custom!r}"
+        page.click('#settings-tabs [data-stab="devsync"]')
+        page.wait_for_timeout(120)
+        dev_preview_custom = page.locator("#dev-cmd-preview").inner_text()
+        assert "127.0.0.1:10829" in dev_preview_custom and "127.0.0.1:10828" in dev_preview_custom, f"Custom ports missing in dev preview: {dev_preview_custom!r}"
+        page.click('.nav-tab[data-page="home"]')
+        page.wait_for_timeout(120)
+        port_title = page.locator('#home-takeover-seg [data-take="port"]').get_attribute("title") or ""
+        assert ":10828" in port_title and ":10829" in port_title, f"Custom ports missing from Home port button title: {port_title!r}"
 
         # 6. Keyboard shortcuts (Ctrl+F, Ctrl+K toggle & ArrowDown, ? shortcuts modal & Escape)
         page.click('.nav-tab[data-page="activity"]')
@@ -592,6 +726,19 @@ def run_browser(url):
         chained.locator('.nav-tab[data-page="home"]').click()
         chained.locator("#home-route-groups").click()
         assert chained.locator("#page-rules").is_visible()
+
+        sub_alert_page = browser.new_page(viewport={"width": 1080, "height": 720})
+        sub_alert_page.on("pageerror", lambda e: errors.append(f"sub-alert pageerror: {e}"))
+        sub_alert_page.add_init_script(MOCK_INIT_JS.replace(
+            "download: 142000000000",
+            "download: 500000000000",
+        ))
+        sub_alert_page.goto(url)
+        sub_alert_page.locator("#sub-alert-banner").wait_for()
+        assert "主力专线订阅" in sub_alert_page.locator("#sub-alert-text").inner_text()
+        sub_alert_page.click("#btn-sub-alert-dismiss")
+        sub_alert_page.wait_for_timeout(100)
+        assert not sub_alert_page.locator("#sub-alert-banner").is_visible(), "Subscription alert banner did not dismiss"
 
         linux_page = browser.new_page(viewport={"width": 1280, "height": 820})
         linux_page.on("pageerror", lambda e: errors.append(f"linux pageerror: {e}"))

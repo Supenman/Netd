@@ -345,8 +345,9 @@ pub fn spawn_background_auto_failover(app: tauri::AppHandle) {
                 if tun_active {
                     netd_profiles::probe_direct_http_latency_ms(FAILOVER_PROBE_URL)
                 } else {
+                    let proxy_url = format!("http://127.0.0.1:{}", local_core_ports().1);
                     netd_profiles::probe_proxy_http_latency_ms(
-                        Some("http://127.0.0.1:10809"),
+                        Some(&proxy_url),
                         FAILOVER_PROBE_URL,
                     )
                 }

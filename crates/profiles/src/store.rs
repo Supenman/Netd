@@ -94,6 +94,14 @@ pub struct RoutingPreferences {
     pub lan_auth_user: Option<String>,
     #[serde(default)]
     pub lan_auth_pass: Option<String>,
+    #[serde(default = "default_socks_port")]
+    pub local_socks_port: u16,
+    #[serde(default = "default_http_port")]
+    pub local_http_port: u16,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default = "default_update_channel")]
+    pub update_channel: String,
 }
 
 const fn default_true() -> bool {
@@ -104,8 +112,27 @@ const fn default_failover_interval() -> u32 {
     300
 }
 
+const fn default_socks_port() -> u16 {
+    10808
+}
+
+const fn default_http_port() -> u16 {
+    10809
+}
+
 fn default_mcp_policy() -> String {
     "deny".to_owned()
+}
+
+fn default_update_channel() -> String {
+    "stable".to_owned()
+}
+
+pub fn normalize_update_channel(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "prerelease" | "pre-release" | "beta" | "rc" => "prerelease",
+        _ => "stable",
+    }
 }
 
 impl Default for RoutingPreferences {
@@ -141,6 +168,10 @@ impl Default for RoutingPreferences {
             failover_interval_secs: default_failover_interval(),
             lan_auth_user: None,
             lan_auth_pass: None,
+            local_socks_port: default_socks_port(),
+            local_http_port: default_http_port(),
+            language: None,
+            update_channel: default_update_channel(),
         }
     }
 }
@@ -155,9 +186,55 @@ impl RoutingPreferences {
             Some((user.to_owned(), pass.to_owned()))
         }
     }
+
+    pub fn effective_socks_port(&self) -> u16 {
+        if (1024..=65500).contains(&self.local_socks_port) {
+            self.local_socks_port
+        } else {
+            default_socks_port()
+        }
+    }
+
+    pub fn effective_http_port(&self) -> u16 {
+        let socks = self.effective_socks_port();
+        if (1024..=65500).contains(&self.local_http_port) && self.local_http_port != socks {
+            self.local_http_port
+        } else if socks < 65500 {
+            socks + 1
+        } else {
+            socks - 1
+        }
+    }
+
+    pub fn validate_local_ports(&self) -> io::Result<()> {
+        for (label, port) in [
+            ("local_socks_port", self.local_socks_port),
+            ("local_http_port", self.local_http_port),
+        ] {
+            if !(1024..=65500).contains(&port) {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("{label} ({port}) must be between 1024 and 65500"),
+                ));
+            }
+            if port == 10553 || (11000..11128).contains(&port) {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("{label} ({port}) conflicts with reserved internal ports (10553 or 11000-11127)"),
+                ));
+            }
+        }
+        if self.local_socks_port == self.local_http_port {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "local_socks_port and local_http_port cannot be the same",
+            ));
+        }
+        Ok(())
+    }
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 pub struct ProfileStore {
     pub active_id: Option<String>,
     pub nodes: Vec<NodeProfile>,
@@ -194,8 +271,12 @@ pub fn default_store_path() -> io::Result<PathBuf> {
 impl ProfileStore {
     pub fn load(path: &Path) -> io::Result<Self> {
         match fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|error| io::Error::new(ErrorKind::InvalidData, error)),
+            Ok(bytes) => {
+                let mut store: Self = serde_json::from_slice(&bytes)
+                    .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+                crate::secrets::unseal_store_secrets(&mut store)?;
+                Ok(store)
+            }
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error),
         }
@@ -243,14 +324,21 @@ impl ProfileStore {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
+        let mut to_store = self.clone();
+        crate::secrets::seal_store_secrets(&mut to_store)?;
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
         let write_result = (|| -> io::Result<()> {
             let mut file = File::create(&tmp)?;
-            serde_json::to_writer_pretty(&mut file, self).map_err(io::Error::other)?;
+            serde_json::to_writer_pretty(&mut file, &to_store).map_err(io::Error::other)?;
             file.write_all(b"\n")?;
             file.sync_all()?;
             drop(file);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            }
             robust_rename_file(&tmp, path)
         })();
         if write_result.is_err() {
@@ -499,8 +587,9 @@ impl ProfileStore {
     }
 
     pub fn import_json_backup(&mut self, json_text: &str) -> io::Result<usize> {
-        let incoming: ProfileStore = serde_json::from_str(json_text)
+        let mut incoming: ProfileStore = serde_json::from_str(json_text)
             .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+        crate::secrets::unseal_store_secrets(&mut incoming)?;
         let mut added = 0;
         for node in incoming.nodes {
             if let Some(existing) = self.nodes.iter_mut().find(|n| n.id == node.id) {
@@ -618,6 +707,7 @@ pub fn parse_subscription_userinfo(raw: &str) -> Option<SubscriptionTraffic> {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn split_http_headers_and_body(raw: &str) -> (String, Option<SubscriptionTraffic>) {
     let mut rest = raw;
     let mut traffic = None;

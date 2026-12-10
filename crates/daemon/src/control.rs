@@ -133,6 +133,8 @@ impl Control {
             wintun_ready,
             xray_ready,
             config_ready,
+            max_sessions: traffic.max_sessions,
+            dropped_sessions: traffic.dropped_sessions,
         }
     }
 

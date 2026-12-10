@@ -38,6 +38,7 @@ struct AppBootstrap {
     uwp_text: String,
     webdav: WebDavConfig,
     lan_ip: Option<String>,
+    crash_notice: Option<backend::CrashNotice>,
     version: String,
 }
 
@@ -50,6 +51,7 @@ fn make_window_icon() -> Image<'static> {
 struct TrayMenuHandles {
     status_hdr: MenuItem<tauri::Wry>,
     take_toggle: MenuItem<tauri::Wry>,
+    takeover_submenu: Submenu<tauri::Wry>,
     routing_submenu: Submenu<tauri::Wry>,
     take_sysproxy: CheckMenuItem<tauri::Wry>,
     take_port: CheckMenuItem<tauri::Wry>,
@@ -58,6 +60,9 @@ struct TrayMenuHandles {
     mode_global: CheckMenuItem<tauri::Wry>,
     mode_direct: CheckMenuItem<tauri::Wry>,
     nodes_submenu: Submenu<tauri::Wry>,
+    show: MenuItem<tauri::Wry>,
+    open_settings: MenuItem<tauri::Wry>,
+    quit: MenuItem<tauri::Wry>,
 }
 
 #[cfg(windows)]
@@ -105,7 +110,11 @@ fn rebuild_tray_nodes_submenu(app: &AppHandle, sub: &Submenu<tauri::Wry>, store:
             let _ = sub.append(&separator);
         }
     }
-    let (label, enabled) = if has_nodes { ("测速并选最快", true) } else { ("暂无可用节点", false) };
+    let (label, enabled) = if has_nodes {
+        (backend::bi("测速并选最快", "Benchmark & Select Fastest"), true)
+    } else {
+        (backend::bi("暂无可用节点", "No Nodes Available"), false)
+    };
     if let Ok(item) = MenuItem::with_id(app, "fastest", label, enabled, None::<&str>) {
         let _ = sub.append(&item);
     }
@@ -133,8 +142,8 @@ fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
     };
     let preferred_label = match preferred {
         "tun" => "TUN",
-        "port" => "本地端口",
-        _ => "系统代理",
+        "port" => backend::bi("本地端口", "Local Port"),
+        _ => backend::bi("系统代理", "System Proxy"),
     };
     let visual = if engaged {
         "active"
@@ -144,22 +153,22 @@ fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
         "idle"
     };
     let take_lbl = if tun_on {
-        "TUN 虚拟网卡"
+        backend::bi("TUN 虚拟网卡", "TUN Virtual Adapter")
     } else if sp_on {
-        "系统代理"
+        backend::bi("系统代理", "System Proxy")
     } else if port_on {
-        "仅本地端口"
+        backend::bi("仅本地端口", "Local Ports Only")
     } else if restoring {
-        "TUN 待恢复"
+        backend::bi("TUN 待恢复", "TUN Recovery Pending")
     } else if diag_opt.is_none() && preferred == "tun" {
-        "服务离线"
+        backend::bi("服务离线", "Service Offline")
     } else {
-        "未接管"
+        backend::bi("未接管", "Disconnected")
     };
     let mode_lbl = match rmode {
-        "global" => "全局模式",
-        "direct" => "直连模式",
-        _ => "规则模式",
+        "global" => backend::bi("全局模式", "Global Proxy"),
+        "direct" => backend::bi("直连模式", "Direct"),
+        _ => backend::bi("规则模式", "Rule-Based"),
     };
 
     if let Some(tray) = app.tray_by_id("main-tray") {
@@ -168,11 +177,32 @@ fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
     }
     if let Some(h) = app.try_state::<TrayMenuHandles>() {
         let _ = h.status_hdr.set_text(take_lbl);
-        let toggle_label = if engaged { "断开接管".to_owned() }
-            else if restoring && preferred == "tun" { "前往网络恢复".to_owned() }
-            else { format!("连接（{preferred_label}）") };
+        let toggle_label = if engaged {
+            backend::bi("断开接管", "Disconnect").to_owned()
+        } else if restoring && preferred == "tun" {
+            backend::bi("前往网络恢复", "Open Network Recovery").to_owned()
+        } else if backend::ui_is_en() {
+            format!("Connect ({preferred_label})")
+        } else {
+            format!("连接（{preferred_label}）")
+        };
         let _ = h.take_toggle.set_text(toggle_label);
-        let _ = h.routing_submenu.set_text(format!("分流：{mode_lbl}"));
+        let _ = h.takeover_submenu.set_text(backend::bi("接管方式", "Takeover Mode"));
+        let _ = h.take_sysproxy.set_text(backend::bi("系统代理", "System Proxy"));
+        let _ = h.take_port.set_text(backend::bi("仅本地端口", "Local Ports Only"));
+        let _ = h.take_tun.set_text(backend::bi("TUN 网卡", "TUN Adapter"));
+        let _ = h.routing_submenu.set_text(if backend::ui_is_en() {
+            format!("Routing: {mode_lbl}")
+        } else {
+            format!("分流：{mode_lbl}")
+        });
+        let _ = h.mode_rule.set_text(backend::bi("规则模式", "Rule-Based"));
+        let _ = h.mode_global.set_text(backend::bi("全局模式", "Global Proxy"));
+        let _ = h.mode_direct.set_text(backend::bi("直连模式", "Direct"));
+        let _ = h.nodes_submenu.set_text(backend::bi("节点", "Nodes"));
+        let _ = h.show.set_text(backend::bi("打开 Netd", "Show Netd"));
+        let _ = h.open_settings.set_text(backend::bi("设置", "Settings"));
+        let _ = h.quit.set_text(backend::bi("退出 Netd", "Quit Netd"));
         let _ = h.take_tun.set_enabled(!restoring);
         let _ = h.take_sysproxy.set_checked(!tun_on && sp_on);
         let _ = h.take_port.set_checked(port_on);
@@ -219,16 +249,24 @@ fn win_quit(app: AppHandle) {
 async fn get_bootstrap() -> Result<AppBootstrap, String> {
     tokio::task::spawn_blocking(|| {
         let store = backend::load_profiles().unwrap_or_default();
+        backend::set_ui_language(store.routing.language.as_deref().unwrap_or("zh-CN"));
         let settings = backend::load_settings_snapshot();
         #[cfg(windows)]
         let uwp_text = backend::uwp_status()
             .map(|u| {
-                format!(
-                    "已豁免 {}/{} 个 UWP 容器（Netd 新增 {}）",
-                    u.currently_exempt, u.total_containers, u.added_by_netd
-                )
+                if backend::ui_is_en() {
+                    format!(
+                        "{}/{} UWP container(s) exempted ({} added by Netd)",
+                        u.currently_exempt, u.total_containers, u.added_by_netd
+                    )
+                } else {
+                    format!(
+                        "已豁免 {}/{} 个 UWP 容器（Netd 新增 {}）",
+                        u.currently_exempt, u.total_containers, u.added_by_netd
+                    )
+                }
             })
-            .unwrap_or_else(|_| "UWP 状态不可用".to_owned());
+            .unwrap_or_else(|_| backend::bi("UWP 状态不可用", "UWP status unavailable").to_owned());
         #[cfg(target_os = "linux")]
         let uwp_text = String::new();
         AppBootstrap {
@@ -240,11 +278,48 @@ async fn get_bootstrap() -> Result<AppBootstrap, String> {
             uwp_text,
             webdav: backend::load_webdav_config(),
             lan_ip: backend::detect_lan_ipv4(),
+            crash_notice: backend::pending_crash_notice(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
         }
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn dismiss_crash_notice() -> Result<(), String> {
+    tokio::task::spawn_blocking(backend::dismiss_crash_notice)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn set_language(app: AppHandle, lang: String) -> Result<(), String> {
+    let normalized = if lang.trim().eq_ignore_ascii_case("en-US")
+        || lang.trim().eq_ignore_ascii_case("en")
+    {
+        "en-US"
+    } else {
+        "zh-CN"
+    };
+    backend::set_ui_language(normalized);
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(path) = netd_profiles::default_store_path() {
+            let _ = ProfileStore::edit(&path, |store| {
+                store.routing.language = Some(normalized.to_owned());
+                Ok(())
+            });
+        }
+    })
+    .await;
+    #[cfg(windows)]
+    {
+        let diag = backend::fetch_diagnostics().await.ok();
+        sync_tray_state(&app, diag.as_ref());
+    }
+    #[cfg(not(windows))]
+    let _ = app;
+    Ok(())
 }
 
 #[tauri::command]
@@ -490,10 +565,17 @@ async fn set_autostart(on: bool) -> Result<bool, String> {
 async fn exempt_uwp() -> Result<String, String> {
     tokio::task::spawn_blocking(|| {
         let u = backend::uwp_exempt()?;
-        Ok(format!(
-            "已豁免 {}/{} 个 UWP 容器（Netd 新增 {}）",
-            u.currently_exempt, u.total_containers, u.added_by_netd
-        ))
+        Ok(if backend::ui_is_en() {
+            format!(
+                "{}/{} UWP container(s) exempted ({} added by Netd)",
+                u.currently_exempt, u.total_containers, u.added_by_netd
+            )
+        } else {
+            format!(
+                "已豁免 {}/{} 个 UWP 容器（Netd 新增 {}）",
+                u.currently_exempt, u.total_containers, u.added_by_netd
+            )
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -502,7 +584,7 @@ async fn exempt_uwp() -> Result<String, String> {
 #[cfg(target_os = "linux")]
 #[tauri::command]
 async fn exempt_uwp() -> Result<String, String> {
-    Err("UWP 回环设置仅适用于 Windows".to_owned())
+    Err(backend::bi("UWP 回环设置仅适用于 Windows", "UWP loopback exemptions are only available on Windows").to_owned())
 }
 
 #[tauri::command]
@@ -573,12 +655,13 @@ fn open_release_url(url: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn download_and_install_update(
+    app: AppHandle,
     installer_url: String,
     sha256sums_url: Option<String>,
     filename: String,
 ) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
-        backend::download_and_install_update_sync(installer_url, sha256sums_url, filename)
+        backend::download_and_install_update_sync(Some(&app), installer_url, sha256sums_url, filename)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -599,6 +682,21 @@ async fn export_support_bundle() -> Result<backend::SupportBundleResult, String>
 #[tauri::command]
 async fn recover_network() -> Result<Phase, String> {
     backend::netd_recover().await
+}
+
+#[tauri::command]
+async fn run_network_rescue(
+    app: AppHandle,
+    options: Option<backend::NetworkRescueOptions>,
+) -> Result<backend::NetworkRescueReport, String> {
+    let report = backend::run_network_rescue(options.unwrap_or_default()).await;
+    #[cfg(windows)]
+    {
+        let diag = backend::fetch_diagnostics().await.ok();
+        sync_tray_state(&app, diag.as_ref());
+    }
+    let _ = app.emit("netd://sync", ());
+    Ok(report)
 }
 
 #[tauri::command]
@@ -650,6 +748,11 @@ fn main() {
 
     tauri::Builder::default()
         .setup(move |app| {
+            let startup_lang = backend::load_profiles()
+                .ok()
+                .and_then(|s| s.routing.language)
+                .unwrap_or_else(|| "zh-CN".to_owned());
+            backend::set_ui_language(&startup_lang);
             let handle = app.handle().clone();
             backend::spawn_background_subscription_updater(handle.clone());
             backend::spawn_background_auto_failover(handle.clone());
@@ -686,23 +789,28 @@ fn main() {
 
             #[cfg(windows)]
             {
-            let status_hdr = MenuItem::with_id(app, "status_hdr", "待机", false, None::<&str>)?;
-            let take_toggle = MenuItem::with_id(app, "take_toggle", "连接", true, None::<&str>)?;
-            let take_sysproxy = CheckMenuItem::with_id(app, "take_sysproxy", "系统代理", true, false, None::<&str>)?;
-            let take_port = CheckMenuItem::with_id(app, "take_port", "仅本地端口", true, false, None::<&str>)?;
-            let take_tun = CheckMenuItem::with_id(app, "take_tun", "TUN 网卡", true, false, None::<&str>)?;
+            let status_hdr = MenuItem::with_id(app, "status_hdr", backend::bi("待机", "Standby"), false, None::<&str>)?;
+            let take_toggle = MenuItem::with_id(app, "take_toggle", backend::bi("连接", "Connect"), true, None::<&str>)?;
+            let take_sysproxy = CheckMenuItem::with_id(app, "take_sysproxy", backend::bi("系统代理", "System Proxy"), true, false, None::<&str>)?;
+            let take_port = CheckMenuItem::with_id(app, "take_port", backend::bi("仅本地端口", "Local Ports Only"), true, false, None::<&str>)?;
+            let take_tun = CheckMenuItem::with_id(app, "take_tun", backend::bi("TUN 网卡", "TUN Adapter"), true, false, None::<&str>)?;
             let takeover_submenu = Submenu::with_items(
-                app, "接管方式", true, &[&take_sysproxy, &take_port, &take_tun],
+                app, backend::bi("接管方式", "Takeover Mode"), true, &[&take_sysproxy, &take_port, &take_tun],
             )?;
-            let mode_rule = CheckMenuItem::with_id(app, "mode_rule", "规则模式", true, true, None::<&str>)?;
-            let mode_global = CheckMenuItem::with_id(app, "mode_global", "全局模式", true, false, None::<&str>)?;
-            let mode_direct = CheckMenuItem::with_id(app, "mode_direct", "直连模式", true, false, None::<&str>)?;
-            let routing_submenu = Submenu::with_items(app, "分流：规则模式", true, &[&mode_rule, &mode_global, &mode_direct])?;
-            let nodes_submenu = Submenu::with_id(app, "nodes_submenu", "节点", true)?;
+            let mode_rule = CheckMenuItem::with_id(app, "mode_rule", backend::bi("规则模式", "Rule-Based"), true, true, None::<&str>)?;
+            let mode_global = CheckMenuItem::with_id(app, "mode_global", backend::bi("全局模式", "Global Proxy"), true, false, None::<&str>)?;
+            let mode_direct = CheckMenuItem::with_id(app, "mode_direct", backend::bi("直连模式", "Direct"), true, false, None::<&str>)?;
+            let routing_submenu = Submenu::with_items(
+                app,
+                backend::bi("分流：规则模式", "Routing: Rule-Based"),
+                true,
+                &[&mode_rule, &mode_global, &mode_direct],
+            )?;
+            let nodes_submenu = Submenu::with_id(app, "nodes_submenu", backend::bi("节点", "Nodes"), true)?;
             rebuild_tray_nodes_submenu(app.handle(), &nodes_submenu, &backend::load_profiles().unwrap_or_default());
-            let show = MenuItem::with_id(app, "show", "打开 Netd", true, None::<&str>)?;
-            let open_settings = MenuItem::with_id(app, "open_settings", "设置", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "退出 Netd", true, None::<&str>)?;
+            let show = MenuItem::with_id(app, "show", backend::bi("打开 Netd", "Show Netd"), true, None::<&str>)?;
+            let open_settings = MenuItem::with_id(app, "open_settings", backend::bi("设置", "Settings"), true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", backend::bi("退出 Netd", "Quit Netd"), true, None::<&str>)?;
             let menu = Menu::with_items(
                 app,
                 &[
@@ -714,6 +822,7 @@ fn main() {
             app.manage(TrayMenuHandles {
                 status_hdr,
                 take_toggle,
+                takeover_submenu,
                 routing_submenu,
                 take_sysproxy,
                 take_port,
@@ -722,11 +831,14 @@ fn main() {
                 mode_global,
                 mode_direct,
                 nodes_submenu,
+                show,
+                open_settings,
+                quit,
             });
 
             TrayIconBuilder::with_id("main-tray")
                 .icon(make_tray_rgba("idle"))
-                .tooltip("Netd — 瑞士精密系统级代理")
+                .tooltip(backend::bi("Netd — 瑞士精密系统级代理", "Netd — Swiss-Precision System Proxy"))
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, ev| match ev.id().as_ref() {
@@ -864,6 +976,8 @@ fn main() {
             win_hide,
             win_quit,
             get_bootstrap,
+            dismiss_crash_notice,
+            set_language,
             get_quick_state,
             set_close_to_tray,
             get_diagnostics,
@@ -913,6 +1027,7 @@ fn main() {
             read_clipboard,
             export_support_bundle,
             recover_network,
+            run_network_rescue,
             get_mcp_state,
             set_mcp_policy,
             decide_mcp_approval,

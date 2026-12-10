@@ -50,6 +50,22 @@
     <main class="viewport">
       <!-- PAGE 1: 总览 -->
       <section class="page active" id="page-home">
+        <div class="crash-banner hidden" id="crash-notice-banner" role="alert">
+          <div class="flex-1">
+            <strong data-i18n="home.crash_title">检测到上次异常退出</strong>
+            <div class="hw-desc mono user-data" id="crash-notice-text" data-i18n="home.crash_desc">Netd 上次退出时捕获到异常日志，建议导出脱敏诊断包以便排查</div>
+          </div>
+          <button class="btn-soft sm" id="btn-crash-export" type="button" data-i18n="home.crash_export">导出诊断包</button>
+          <button class="btn-soft sm" id="btn-crash-dismiss" type="button" data-i18n="home.crash_dismiss">忽略</button>
+        </div>
+        <div class="sub-alert-banner hidden" id="sub-alert-banner" role="status">
+          <div class="flex-1">
+            <strong id="sub-alert-title" data-i18n="home.sub_alert_title">订阅状态提醒</strong>
+            <div class="hw-desc user-data" id="sub-alert-text"></div>
+          </div>
+          <button class="btn-soft sm" id="btn-sub-alert-refresh" type="button" data-i18n="home.sub_alert_refresh">立即刷新</button>
+          <button class="btn-soft sm" id="btn-sub-alert-dismiss" type="button" data-i18n="home.crash_dismiss">忽略</button>
+        </div>
         <div class="card hero-switch-card">
           <button class="hw-switch hero" id="hero-power-switch" role="switch" aria-checked="false" title="开启或断开代理接管" data-i18n-title="home.power_title">
             <span class="hw-track">
@@ -448,6 +464,7 @@
             <button class="link-btn" id="btn-clear-traffic-hist" data-i18n="act.history_clear">清空记录</button>
           </div>
           <div class="history-bars" id="history-bars"></div>
+          <div class="route-breakdown hidden" id="act-route-breakdown"></div>
         </div>
 
         <div class="card table-card" id="activity-list"></div>
@@ -533,6 +550,11 @@
                 <div class="hw-row" data-keywords="shortcuts hotkey keyboard ctrl+k ctrl+f 快捷键 键盘">
                   <span class="hw-label" data-i18n="set.shortcuts_lbl">键盘快捷键</span>
                   <button class="btn-soft sm" id="btn-open-shortcuts" data-i18n="set.shortcuts_btn">查看 (?)</button>
+                </div>
+                <div data-windows class="hairline"></div>
+                <div data-windows class="hw-row" data-keywords="wizard oobe onboarding setup guide 新手 引导 向导">
+                  <span class="hw-label" data-i18n="set.oobe_lbl">新手引导向导</span>
+                  <button class="btn-soft sm" id="btn-open-oobe" data-i18n="set.oobe_btn">运行向导</button>
                 </div>
               </div>
             </div>
@@ -627,6 +649,22 @@
                 <button class="seg-btn" data-hours="12">12h</button>
                 <button class="seg-btn" data-hours="24">24h</button>
               </div>
+            </div>
+            <div class="hairline"></div>
+            <div class="hw-row wrap-row" data-keywords="local port socks http 10808 10809 本地 端口">
+              <div class="flex-1">
+                <div class="hw-label" data-i18n="set.ports_title">本地代理端口 (SOCKS5 / HTTP)</div>
+                <div class="hw-desc" data-i18n="set.ports_desc">自定义本地监听端口（1024–65535，SOCKS5 与 HTTP 需互不相同）</div>
+              </div>
+              <label class="port-field">
+                <span class="sub-label">SOCKS5</span>
+                <input type="number" class="mini-input port-input mono" id="input-socks-port" min="1024" max="65535" value="10808" />
+              </label>
+              <label class="port-field">
+                <span class="sub-label">HTTP</span>
+                <input type="number" class="mini-input port-input mono" id="input-http-port" min="1024" max="65535" value="10809" />
+              </label>
+              <button class="btn-jade sm" id="btn-ports-apply" type="button" data-i18n="set.apply">应用</button>
             </div>
             <div class="hairline" data-windows></div>
             <div class="hw-row wrap-row" data-windows data-keywords="sysproxy wininet uwp loopback 系统代理 豁免">
@@ -745,6 +783,15 @@
               </div>
               <button class="btn-danger sm" id="btn-recover" data-i18n="set.maint_recover_btn">恢复 TUN 网络</button>
             </div>
+            <div class="hairline" data-windows></div>
+            <div class="hw-row wrap-row" data-windows data-keywords="rescue fix wininet dns env proxy 急救 修复 清理">
+              <div class="flex-1">
+                <div class="hw-label" data-i18n="set.maint_rescue_title">网络急救箱</div>
+                <div class="hw-desc" data-i18n="set.maint_rescue_desc">一键清理残留 WinINet / 环境变量代理、刷新 DNS 缓存并恢复异常网络状态</div>
+              </div>
+              <button class="btn-soft sm" id="btn-network-rescue" data-i18n="set.maint_rescue_btn">一键网络急救</button>
+            </div>
+            <div id="rescue-results" class="health-list"></div>
             <div id="health-results" class="health-list"></div>
           </div>
 
@@ -780,10 +827,10 @@
             </div>
           </div>
 
-          <div class="card settings-card" data-keywords="backup restore directory update version 备份 恢复 目录 更新 版本">
+          <div class="card settings-card" data-keywords="backup restore directory update version channel 备份 恢复 目录 更新 版本 通道">
             <div class="card-head-row" style="margin-bottom:0">
               <h3 class="card-heading no-mb" data-i18n="set.maint_backup">配置备份与版本更新</h3>
-              <span class="version-pill mono" id="maint-version-badge">v1.6.1</span>
+              <span class="version-pill mono" id="maint-version-badge">v1.7.0</span>
             </div>
             <div class="hw-row wrap-row">
               <div class="flex-1">
@@ -797,6 +844,16 @@
             <div class="hairline" data-windows></div>
             <div class="hw-row wrap-row" data-windows>
               <div class="flex-1">
+                <div class="hw-label" data-i18n="set.upd_channel">更新通道</div>
+              </div>
+              <div class="seg-group raised-active" id="upd-channel-seg">
+                <button class="seg-btn active" data-uchan="stable" data-i18n="set.upd_chan_stable">稳定版</button>
+                <button class="seg-btn" data-uchan="prerelease" data-i18n="set.upd_chan_pre">预览版</button>
+              </div>
+            </div>
+            <div class="hairline" data-windows></div>
+            <div class="hw-row wrap-row" data-windows>
+              <div class="flex-1">
                 <div class="hw-label" data-i18n="set.maint_upd_title">应用内更新</div>
                 <div class="hw-desc" data-i18n="set.maint_upd_desc">检查最新版本并校验 SHA-256 后覆盖升级</div>
               </div>
@@ -804,8 +861,19 @@
             </div>
             <div class="upd-banner hidden" id="upd-banner">
               <div class="flex-1">
-                <strong id="upd-title" data-i18n="set.upd_found">发现新版本</strong>
+                <div class="upd-title-line">
+                  <strong id="upd-title" data-i18n="set.upd_found">发现新版本</strong>
+                  <span class="chip-warn hidden" id="upd-prerelease-pill" data-i18n="set.upd_chan_pre">预览版</span>
+                </div>
                 <div class="hw-desc" id="upd-desc" data-i18n="set.upd_found_desc">点击右侧按钮自动下载、校验 SHA-256 并覆盖升级</div>
+                <div class="upd-progress-wrap hidden" id="upd-progress-wrap">
+                  <div class="upd-progress-track"><div class="upd-progress-fill" id="upd-progress-fill"></div></div>
+                  <span class="hw-desc mono" id="upd-progress-text"></span>
+                </div>
+                <details class="upd-notes" id="upd-notes" hidden>
+                  <summary data-i18n="set.upd_notes">查看更新说明</summary>
+                  <pre class="upd-notes-body mono user-data" id="upd-notes-body"></pre>
+                </details>
               </div>
               <button class="btn-jade sm" id="btn-install-upd" data-i18n="set.btn_install_upd">立即下载并更新</button>
             </div>
@@ -942,6 +1010,64 @@
             <div class="shortcut-row"><span data-i18n="shortcuts.refresh">立即刷新实时状态</span><kbd>Ctrl + R</kbd></div>
             <div class="shortcut-row"><span data-i18n="shortcuts.help">显示快捷键列表</span><kbd>? / Ctrl + /</kbd></div>
             <div class="shortcut-row"><span data-i18n="shortcuts.esc">关闭弹窗、菜单或清空聚焦搜索</span><kbd>Esc</kbd></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 3-Step Windows OOBE Onboarding Modal -->
+    <div class="cmd-backdrop hidden" id="oobe-modal-backdrop">
+      <div class="cmd-modal edit-modal oobe-modal" id="oobe-modal" role="dialog" aria-modal="true" aria-labelledby="oobe-modal-title">
+        <div class="modal-head">
+          <h3 id="oobe-modal-title" data-i18n="oobe.title">Netd 快速上手向导</h3>
+          <button class="btn-soft sm" id="btn-oobe-close" data-i18n="modal.close">关闭</button>
+        </div>
+        <div class="modal-body">
+          <div class="oobe-steps" id="oobe-steps">
+            <button type="button" class="oobe-step-pill active" data-oobe-step="1" data-i18n="oobe.step1_tab">1. 环境体检</button>
+            <button type="button" class="oobe-step-pill" data-oobe-step="2" data-i18n="oobe.step2_tab">2. 导入与选优</button>
+            <button type="button" class="oobe-step-pill" data-oobe-step="3" data-i18n="oobe.step3_tab">3. 启用与验证</button>
+          </div>
+          <div class="oobe-panel active" id="oobe-step-1">
+            <div class="hw-desc" data-i18n="oobe.step1_desc">检查本地代理端口占用、系统时钟偏差（防 Reality/TLS 握手失败）以及驱动服务就绪状态。</div>
+            <div class="pill-group">
+              <button type="button" class="btn-jade sm" id="btn-oobe-check" data-i18n="oobe.btn_check">开始环境体检</button>
+              <button type="button" class="btn-soft sm" id="btn-oobe-rescue" data-windows data-i18n="set.maint_rescue_btn">一键网络急救</button>
+              <button type="button" class="btn-soft sm" id="btn-oobe-setup" data-windows data-i18n="oobe.btn_setup">部署 TUN 服务</button>
+            </div>
+            <div class="health-list" id="oobe-health-list"></div>
+          </div>
+          <div class="oobe-panel" id="oobe-step-2">
+            <div class="hw-desc" data-i18n="oobe.step2_desc">粘贴机场订阅链接或从剪贴板导入节点，随后测速选出最低延迟节点。</div>
+            <div class="import-row">
+              <input type="text" id="oobe-sub-url" data-i18n-ph="nodes.sub_url_ph" placeholder="粘贴订阅链接（支持 Clash YAML / Base64 / VLESS / VMess / Trojan）" />
+              <button type="button" class="btn-jade sm" id="btn-oobe-fetch" data-i18n="nodes.btn_fetch">拉取订阅</button>
+            </div>
+            <div class="pill-group">
+              <button type="button" class="btn-soft sm" id="btn-oobe-paste" data-i18n="nodes.btn_paste">剪贴板导入</button>
+              <button type="button" class="btn-soft sm" id="btn-oobe-fastest" data-i18n="home.btn_fastest">测速并切换</button>
+            </div>
+            <div class="hw-desc" id="oobe-node-summary"></div>
+          </div>
+          <div class="oobe-panel" id="oobe-step-3">
+            <div class="hw-desc" data-i18n="oobe.step3_desc">选择流量接管方式并开启代理保护（系统代理免 UAC 即开即用，TUN 可全局接管终端与开发工具）。</div>
+            <div class="seg-group raised-active sm-seg" id="oobe-take-seg">
+              <button type="button" class="seg-btn active" data-oobe-take="sysproxy" data-windows data-i18n="home.take.sysproxy">系统代理</button>
+              <button type="button" class="seg-btn" data-oobe-take="port" data-i18n="home.take.port">仅本地端口</button>
+              <button type="button" class="seg-btn" data-oobe-take="tun" data-windows data-i18n="home.take.tun">TUN 网卡</button>
+            </div>
+            <div class="pill-group">
+              <button type="button" class="btn-jade sm" id="btn-oobe-connect" data-i18n="oobe.btn_connect">立即开启接管</button>
+              <button type="button" class="btn-soft sm" id="btn-oobe-probe" data-i18n="home.btn_probe">检测出口</button>
+            </div>
+            <div class="hw-desc mono user-data" id="oobe-exit-status"></div>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn-soft sm" id="btn-oobe-prev" data-i18n="oobe.prev">上一步</button>
+          <div class="pill-group">
+            <button type="button" class="btn-jade sm" id="btn-oobe-next" data-i18n="oobe.next">下一步</button>
+            <button type="button" class="btn-jade sm hidden" id="btn-oobe-finish" data-i18n="oobe.finish">完成向导</button>
           </div>
         </div>
       </div>

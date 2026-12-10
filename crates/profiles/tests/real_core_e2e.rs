@@ -1,0 +1,406 @@
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use netd_profiles::http::{HttpRequestOptions, http_download_to_file};
+use netd_profiles::{
+    EngineKind, NodeKind, NodeProfile, RenderOptions, RouteMode, fetch_subscription_with_meta_proxy,
+    render_node_configs_with_nodes,
+};
+
+fn read_until_http_header_end(stream: &mut TcpStream) -> Vec<u8> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 32 * 1024 {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    buf
+}
+
+fn pick_adjacent_free_ports() -> (u16, u16) {
+    for _ in 0..32 {
+        let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p1 = l1.local_addr().unwrap().port();
+        if p1 < u16::MAX - 1
+            && let Ok(l2) = TcpListener::bind(("127.0.0.1", p1 + 1))
+        {
+            drop(l2);
+            drop(l1);
+            return (p1, p1 + 1);
+        }
+    }
+    panic!("failed to allocate adjacent free ports");
+}
+
+#[test]
+fn http_client_streams_with_progress_and_enforces_https_only() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let payload: Vec<u8> = (0..128 * 1024).map(|i| (i % 251) as u8).collect();
+    let expected = payload.clone();
+
+    let srv = thread::spawn(move || {
+        if let Ok((mut conn, _)) = listener.accept() {
+            let _req = read_until_http_header_end(&mut conn);
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            let _ = conn.write_all(hdr.as_bytes());
+            for part in payload.chunks(16 * 1024) {
+                let _ = conn.write_all(part);
+                let _ = conn.flush();
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("payload.bin");
+    let url = format!("http://{addr}/payload.bin");
+
+    // 1. https_only must fail closed on plain http:// before connecting.
+    let err = http_download_to_file(
+        &url,
+        &dest,
+        &HttpRequestOptions {
+            direct: true,
+            https_only: true,
+            ..HttpRequestOptions::default()
+        },
+        |_, _| {},
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert!(!dest.exists());
+
+    // 2. HTTP download streams monotonically with progress and writes exact bytes.
+    let mut progress_points = Vec::new();
+    let stats = http_download_to_file(
+        &url,
+        &dest,
+        &HttpRequestOptions {
+            direct: true,
+            https_only: false,
+            timeout_ms: 8_000,
+            max_bytes: Some(1024 * 1024),
+            ..HttpRequestOptions::default()
+        },
+        |downloaded, _total| progress_points.push(downloaded),
+    )
+    .unwrap();
+
+    srv.join().unwrap();
+    assert_eq!(stats.status, 200);
+    assert_eq!(stats.bytes as usize, expected.len());
+    assert!(!progress_points.is_empty());
+    assert_eq!(*progress_points.last().unwrap(), expected.len() as u64);
+    assert!(progress_points.windows(2).all(|w| w[0] <= w[1]));
+    assert_eq!(std::fs::read(&dest).unwrap(), expected);
+}
+
+#[test]
+fn subscription_fetch_parses_real_http_headers_and_body() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let body = "ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ=@node1.example.net:443#Node-One\n\
+                trojan://secretpw@node2.example.net:443#Node-Two\n";
+
+    let srv = thread::spawn(move || {
+        if let Ok((mut conn, _)) = listener.accept() {
+            let _req = read_until_http_header_end(&mut conn);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nSubscription-Userinfo: upload=1024; download=2048; total=1048576; expire=1893456000\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = conn.write_all(resp.as_bytes());
+            let _ = conn.flush();
+        }
+    });
+
+    let url = format!("http://{addr}/sub.txt");
+    let fetched = fetch_subscription_with_meta_proxy(&url, None).unwrap();
+    srv.join().unwrap();
+
+    let traffic = fetched.traffic.expect("expected parsed subscription-userinfo");
+    assert_eq!(traffic.upload, 1024);
+    assert_eq!(traffic.download, 2048);
+    assert_eq!(traffic.total, 1_048_576);
+    assert_eq!(traffic.expire, Some(1_893_456_000));
+    let nodes = netd_profiles::parse_subscription_text(&fetched.body).unwrap();
+    assert_eq!(nodes.len(), 2);
+}
+
+#[test]
+fn rendered_configs_target_custom_ports_and_blackhole_rules() {
+    let node = NodeProfile {
+        id: "n-e2e".to_owned(),
+        name: "Local-Upstream".to_owned(),
+        host: "127.0.0.1".to_owned(),
+        port: 19001,
+        source_id: None,
+        dialer_proxy_id: None,
+        kind: NodeKind::Socks5 {
+            username: None,
+            password: None,
+            tls: false,
+            sni: None,
+            allow_insecure: false,
+        },
+    };
+    let opts = RenderOptions {
+        route_mode: RouteMode::Global,
+        serve_local_proxy: true,
+        sidecar_socks_port: 19010,
+        sidecar_http_port: Some(19011),
+        block_domains: vec!["full:blocked.netd.test".to_owned()],
+        exit_lock: true,
+        auto_bypass_lan: false,
+        ..RenderOptions::default()
+    };
+    let rendered = render_node_configs_with_nodes(&node, std::slice::from_ref(&node), &opts).unwrap();
+    assert_eq!(rendered.engine, EngineKind::Xray);
+    let xray_val: serde_json::Value = serde_json::from_str(rendered.xray_json.as_deref().unwrap()).unwrap();
+    let inbounds = xray_val["inbounds"].as_array().unwrap();
+    assert!(inbounds.iter().any(|i| i["protocol"] == "socks" && i["port"] == 19010));
+    assert!(inbounds.iter().any(|i| i["protocol"] == "http" && i["port"] == 19011));
+    let rules = xray_val["routing"]["rules"].as_array().unwrap();
+    assert!(rules.iter().any(|r| {
+        r["outboundTag"] == "block"
+            && r["domain"]
+                .as_array()
+                .is_some_and(|d| d.iter().any(|x| x == "full:blocked.netd.test"))
+    }));
+}
+
+fn spawn_local_socks5_upstream(hits: Arc<AtomicUsize>, stop: Arc<AtomicBool>) -> (SocketAddr, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut client, _)) => {
+                    let hits = hits.clone();
+                    thread::spawn(move || {
+                        let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = client.set_write_timeout(Some(Duration::from_secs(5)));
+                        // Greeting: VER NMETHODS [METHODS...]
+                        let mut greet = [0u8; 2];
+                        if client.read_exact(&mut greet).is_err() || greet[0] != 0x05 {
+                            return;
+                        }
+                        let mut methods = vec![0u8; greet[1] as usize];
+                        if client.read_exact(&mut methods).is_err() {
+                            return;
+                        }
+                        if client.write_all(&[0x05, 0x00]).is_err() {
+                            return;
+                        }
+
+                        // CONNECT request: VER CMD RSV ATYP
+                        let mut hdr = [0u8; 4];
+                        if client.read_exact(&mut hdr).is_err() || hdr[1] != 0x01 {
+                            let _ = client.write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+                            return;
+                        }
+                        let target = match hdr[3] {
+                            0x01 => {
+                                let mut ip = [0u8; 4];
+                                let mut port_be = [0u8; 2];
+                                if client.read_exact(&mut ip).is_err() || client.read_exact(&mut port_be).is_err() {
+                                    return;
+                                }
+                                format!("{}:{}", Ipv4Addr::from(ip), u16::from_be_bytes(port_be))
+                            }
+                            0x03 => {
+                                let mut len = [0u8; 1];
+                                if client.read_exact(&mut len).is_err() {
+                                    return;
+                                }
+                                let mut dom = vec![0u8; len[0] as usize];
+                                let mut port_be = [0u8; 2];
+                                if client.read_exact(&mut dom).is_err() || client.read_exact(&mut port_be).is_err() {
+                                    return;
+                                }
+                                format!("{}:{}", String::from_utf8_lossy(&dom), u16::from_be_bytes(port_be))
+                            }
+                            _ => {
+                                let _ = client.write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+                                return;
+                            }
+                        };
+
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let Ok(mut upstream) = TcpStream::connect(&target) else {
+                            let _ = client.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+                            return;
+                        };
+                        let _ = upstream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = upstream.set_write_timeout(Some(Duration::from_secs(5)));
+                        if client
+                            .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                            .is_err()
+                        {
+                            return;
+                        }
+
+                        if let (Ok(mut c_read), Ok(mut u_write)) = (client.try_clone(), upstream.try_clone()) {
+                            let t = thread::spawn(move || {
+                                let _ = std::io::copy(&mut c_read, &mut u_write);
+                                let _ = u_write.shutdown(std::net::Shutdown::Write);
+                            });
+                            let _ = std::io::copy(&mut upstream, &mut client);
+                            let _ = client.shutdown(std::net::Shutdown::Write);
+                            let _ = t.join();
+                        }
+                    });
+                }
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(20)),
+                Err(_) => break,
+            }
+        }
+    });
+    (addr, handle)
+}
+
+#[test]
+fn real_xray_binary_routes_traffic_and_blocks_blackhole_domains() {
+    let Ok(xray_bin) = std::env::var("NETD_E2E_XRAY") else {
+        eprintln!("Skipping real_xray_binary_routes_traffic_and_blocks_blackhole_domains (NETD_E2E_XRAY unset)");
+        return;
+    };
+
+    // 1. Start local HTTP echo server.
+    let echo_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    let echo_stop = Arc::new(AtomicBool::new(false));
+    let echo_stop_srv = echo_stop.clone();
+    echo_listener.set_nonblocking(true).unwrap();
+    let echo_handle = thread::spawn(move || {
+        while !echo_stop_srv.load(Ordering::Relaxed) {
+            match echo_listener.accept() {
+                Ok((mut conn, _)) => {
+                    let _ = read_until_http_header_end(&mut conn);
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\nNETD_ECHO_PASS";
+                    let _ = conn.write_all(resp.as_bytes());
+                    let _ = conn.flush();
+                }
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(20)),
+                Err(_) => break,
+            }
+        }
+    });
+
+    // 2. Start local SOCKS5 upstream server.
+    let socks_hits = Arc::new(AtomicUsize::new(0));
+    let socks_stop = Arc::new(AtomicBool::new(false));
+    let (socks_addr, socks_handle) = spawn_local_socks5_upstream(socks_hits.clone(), socks_stop.clone());
+
+    // 3. Render real Netd Xray config targeting our local SOCKS5 upstream.
+    let (local_socks_port, local_http_port) = pick_adjacent_free_ports();
+    let node = NodeProfile {
+        id: "e2e-upstream".to_owned(),
+        name: "E2E-Upstream".to_owned(),
+        host: socks_addr.ip().to_string(),
+        port: socks_addr.port(),
+        source_id: None,
+        dialer_proxy_id: None,
+        kind: NodeKind::Socks5 {
+            username: None,
+            password: None,
+            tls: false,
+            sni: None,
+            allow_insecure: false,
+        },
+    };
+    let opts = RenderOptions {
+        route_mode: RouteMode::Global,
+        serve_local_proxy: true,
+        sidecar_socks_port: local_socks_port,
+        sidecar_http_port: Some(local_http_port),
+        block_domains: vec!["full:blocked.netd.test".to_owned()],
+        auto_bypass_lan: false,
+        exit_lock: true,
+        ..RenderOptions::default()
+    };
+    let rendered = render_node_configs_with_nodes(&node, std::slice::from_ref(&node), &opts).unwrap();
+    assert_eq!(rendered.engine, EngineKind::Xray);
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("xray-e2e.json");
+    std::fs::write(&cfg_path, rendered.xray_json.unwrap()).unwrap();
+
+    // 4. Launch real xray binary wrapped in RAII Drop guard.
+    struct XrayChild(std::process::Child);
+    impl Drop for XrayChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let child = std::process::Command::new(&xray_bin)
+        .args(["run", "-c", &cfg_path.to_string_lossy()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("failed to launch NETD_E2E_XRAY binary");
+    let mut guard = XrayChild(child);
+
+    // 5. Wait for HTTP inbound readiness (up to 5s).
+    let http_addr: SocketAddr = format!("127.0.0.1:{local_http_port}").parse().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        if let Ok(Some(exit)) = guard.0.try_wait() {
+            panic!("xray exited prematurely with {exit}");
+        }
+        if TcpStream::connect_timeout(&http_addr, Duration::from_millis(120)).is_ok() {
+            ready = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready, "xray local HTTP inbound :{local_http_port} never became ready");
+
+    // 6. Allowed HTTP request routes through xray -> SOCKS5 upstream -> echo server.
+    let mut allowed = TcpStream::connect(http_addr).unwrap();
+    let _ = allowed.set_read_timeout(Some(Duration::from_secs(5)));
+    let req = format!("GET http://{echo_addr}/check HTTP/1.1\r\nHost: {echo_addr}\r\nConnection: close\r\n\r\n");
+    allowed.write_all(req.as_bytes()).unwrap();
+    allowed.flush().unwrap();
+    let mut resp_bytes = Vec::new();
+    let _ = allowed.read_to_end(&mut resp_bytes);
+    let resp_text = String::from_utf8_lossy(&resp_bytes);
+    assert!(resp_text.contains("NETD_ECHO_PASS"), "unexpected response via xray: {resp_text}");
+    let hits_after_allowed = socks_hits.load(Ordering::SeqCst);
+    assert!(hits_after_allowed >= 1, "expected SOCKS5 upstream hit >= 1");
+
+    // 7. Blackholed domain must be blocked cleanly without reaching upstream SOCKS5.
+    let mut blocked = TcpStream::connect(http_addr).unwrap();
+    let _ = blocked.set_read_timeout(Some(Duration::from_secs(3)));
+    let blk_req = "GET http://blocked.netd.test/ HTTP/1.1\r\nHost: blocked.netd.test\r\nConnection: close\r\n\r\n";
+    let _ = blocked.write_all(blk_req.as_bytes());
+    let _ = blocked.flush();
+    let mut blk_bytes = Vec::new();
+    let _ = blocked.read_to_end(&mut blk_bytes);
+    let blk_text = String::from_utf8_lossy(&blk_bytes);
+    assert!(!blk_text.contains("200 OK"), "blocked domain unexpectedly returned 200 OK: {blk_text}");
+    assert_eq!(
+        socks_hits.load(Ordering::SeqCst),
+        hits_after_allowed,
+        "blackholed domain leaked to upstream proxy"
+    );
+
+    drop(guard);
+    echo_stop.store(true, Ordering::Relaxed);
+    socks_stop.store(true, Ordering::Relaxed);
+    let _ = echo_handle.join();
+    let _ = socks_handle.join();
+}

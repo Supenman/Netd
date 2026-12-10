@@ -6,6 +6,7 @@ use std::process::Stdio;
 use serde::{Deserialize, Serialize};
 
 use crate::hidden_command;
+use crate::secrets::{protect_secret, unprotect_secret};
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct WebDavConfig {
@@ -18,119 +19,6 @@ pub fn default_webdav_config_path() -> io::Result<PathBuf> {
     Ok(crate::default_data_dir()?.join("webdav.json"))
 }
 
-const DPAPI_PREFIX: &str = "dpapi:";
-
-#[cfg(windows)]
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
-
-#[cfg(windows)]
-fn hex_decode(hex: &str) -> io::Result<Vec<u8>> {
-    if hex.len() % 2 != 0 {
-        return Err(io::Error::new(ErrorKind::InvalidData, "invalid dpapi hex length"));
-    }
-    let mut out = Vec::with_capacity(hex.len() / 2);
-    for chunk in hex.as_bytes().chunks_exact(2) {
-        let s = std::str::from_utf8(chunk)
-            .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
-        let b = u8::from_str_radix(s, 16)
-            .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
-        out.push(b);
-    }
-    Ok(out)
-}
-
-#[cfg(windows)]
-fn protect_password(plain: &str) -> io::Result<String> {
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Cryptography::{
-        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
-    };
-    if plain.is_empty() || plain.starts_with(DPAPI_PREFIX) {
-        return Ok(plain.to_owned());
-    }
-    let mut input_bytes = plain.as_bytes().to_vec();
-    let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: input_bytes.len() as u32,
-        pbData: input_bytes.as_mut_ptr(),
-    };
-    let mut out_blob = CRYPT_INTEGER_BLOB { cbData: 0, pbData: null_mut() };
-    // SAFETY: valid input/output CRYPT_INTEGER_BLOB pointers; LocalFree releases out_blob.pbData.
-    let ok = unsafe {
-        CryptProtectData(
-            &in_blob,
-            null(),
-            null(),
-            null_mut(),
-            null(),
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut out_blob,
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
-    let encoded = format!("{DPAPI_PREFIX}{}", hex_encode(slice));
-    unsafe { LocalFree(out_blob.pbData.cast()) };
-    Ok(encoded)
-}
-
-#[cfg(windows)]
-fn unprotect_password(stored: &str) -> io::Result<String> {
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Cryptography::{
-        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
-    };
-    let Some(hex) = stored.strip_prefix(DPAPI_PREFIX) else {
-        return Ok(stored.to_owned());
-    };
-    let mut cipher = hex_decode(hex)?;
-    let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: cipher.len() as u32,
-        pbData: cipher.as_mut_ptr(),
-    };
-    let mut out_blob = CRYPT_INTEGER_BLOB { cbData: 0, pbData: null_mut() };
-    // SAFETY: valid input/output CRYPT_INTEGER_BLOB pointers; LocalFree releases out_blob.pbData.
-    let ok = unsafe {
-        CryptUnprotectData(
-            &in_blob,
-            null_mut(),
-            null(),
-            null_mut(),
-            null(),
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut out_blob,
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
-    let plain = String::from_utf8(slice.to_vec())
-        .map_err(|e| io::Error::new(ErrorKind::InvalidData, e));
-    unsafe { LocalFree(out_blob.pbData.cast()) };
-    plain
-}
-
-#[cfg(not(windows))]
-fn protect_password(plain: &str) -> io::Result<String> {
-    Ok(plain.to_owned())
-}
-
-#[cfg(not(windows))]
-fn unprotect_password(stored: &str) -> io::Result<String> {
-    Ok(stored.strip_prefix(DPAPI_PREFIX).unwrap_or(stored).to_owned())
-}
-
 impl WebDavConfig {
     pub fn load(path: &Path) -> io::Result<Self> {
         match fs::read(path) {
@@ -138,7 +26,7 @@ impl WebDavConfig {
                 let mut cfg: Self = serde_json::from_slice(&bytes)
                     .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
                 if !cfg.password.is_empty() {
-                    cfg.password = unprotect_password(&cfg.password)?;
+                    cfg.password = unprotect_secret(&cfg.password)?;
                 }
                 Ok(cfg)
             }
@@ -153,7 +41,7 @@ impl WebDavConfig {
         }
         let mut to_store = self.clone();
         if !to_store.password.is_empty() {
-            to_store.password = protect_password(&to_store.password)?;
+            to_store.password = protect_secret(&to_store.password)?;
         }
         let json = serde_json::to_string_pretty(&to_store).map_err(io::Error::other)?;
         fs::write(path, json)?;

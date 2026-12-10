@@ -4,7 +4,8 @@ use std::io::{self, ErrorKind};
 
 use serde::Serialize;
 
-use crate::{FetchedSubscription, hidden_command, split_http_headers_and_body};
+use crate::http::{HttpRequestOptions, header_value, http_download_to_writer, http_get_response, http_probe_status};
+use crate::{FetchedSubscription, parse_subscription_userinfo};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SpeedTestResult {
@@ -15,6 +16,7 @@ pub struct SpeedTestResult {
     pub error: Option<String>,
 }
 
+#[allow(dead_code)]
 pub(crate) fn parse_curl_speed_output(raw: &str) -> Option<(u64, f64)> {
     let mut parts = raw.split_whitespace();
     let bytes: u64 = parts.next()?.parse().ok()?;
@@ -26,61 +28,46 @@ pub(crate) fn parse_curl_speed_output(raw: &str) -> Option<(u64, f64)> {
 }
 
 /// Measures real end-to-end download throughput (in MB/s) through the active route
-/// using a 10 MiB Cloudflare edge payload with `CREATE_NO_WINDOW`.
+/// using a 10 MiB Cloudflare edge payload.
 pub fn measure_download_speed() -> SpeedTestResult {
     measure_download_speed_with_proxy(None)
 }
 
 pub fn measure_download_speed_with_proxy(proxy: Option<&str>) -> SpeedTestResult {
-    let sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
-    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let mut cmd = hidden_command(curl);
-    cmd.args([
-        "-fsSL",
-        "--proto",
-        "=https",
-        "--proto-redir",
-        "=https",
-        "--max-time",
-        "15",
-        "-o",
-        sink,
-        "-w",
-        "%{size_download} %{time_total}",
-    ]);
-    if let Some(p) = proxy {
-        cmd.args(["--noproxy", "", "-x", p]);
-    }
-    cmd.args(["--", "https://speed.cloudflare.com/__down?bytes=10485760"]);
-    let output = cmd.output();
-    match output {
-        Ok(out) if out.status.success() => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            if let Some((bytes, secs)) = parse_curl_speed_output(&text) {
-                let mbps = (bytes as f64 / 1_048_576.0) / secs;
-                SpeedTestResult {
-                    ok: true,
-                    mbps: (mbps * 100.0).round() / 100.0,
-                    bytes,
-                    elapsed_ms: (secs * 1000.0).round() as u64,
-                    error: None,
-                }
-            } else {
-                SpeedTestResult {
-                    ok: false,
-                    mbps: 0.0,
-                    bytes: 0,
-                    elapsed_ms: 0,
-                    error: Some("无法解析测速输出".to_owned()),
-                }
+    let opts = HttpRequestOptions {
+        proxy,
+        direct: proxy.is_none(),
+        https_only: true,
+        connect_timeout_ms: 10_000,
+        timeout_ms: 15_000,
+        max_bytes: Some(32 * 1024 * 1024),
+        user_agent: "Netd-Desktop",
+        headers: &[],
+    };
+    let mut sink = io::sink();
+    match http_download_to_writer(
+        "https://speed.cloudflare.com/__down?bytes=10485760",
+        &opts,
+        &mut sink,
+        |_, _| {},
+    ) {
+        Ok(stats) if stats.bytes > 0 => {
+            let secs = (stats.elapsed_ms.max(1) as f64) / 1000.0;
+            let mbps = (stats.bytes as f64 / 1_048_576.0) / secs;
+            SpeedTestResult {
+                ok: true,
+                mbps: (mbps * 100.0).round() / 100.0,
+                bytes: stats.bytes,
+                elapsed_ms: stats.elapsed_ms,
+                error: None,
             }
         }
-        Ok(out) => SpeedTestResult {
+        Ok(_) => SpeedTestResult {
             ok: false,
             mbps: 0.0,
             bytes: 0,
             elapsed_ms: 0,
-            error: Some(String::from_utf8_lossy(&out.stderr).trim().to_owned()),
+            error: Some("测速返回空响应".to_owned()),
         },
         Err(e) => SpeedTestResult {
             ok: false,
@@ -92,8 +79,8 @@ pub fn measure_download_speed_with_proxy(proxy: Option<&str>) -> SpeedTestResult
     }
 }
 
-/// Fetches a remote HTTP(S) subscription URL using `curl`
-/// and extracts optional `subscription-userinfo` traffic/expiry metadata.
+/// Fetches a remote HTTP(S) subscription URL and extracts optional
+/// `subscription-userinfo` traffic/expiry metadata.
 pub fn fetch_subscription_with_meta(url: &str) -> io::Result<FetchedSubscription> {
     fetch_subscription_with_meta_proxy(url, None)
 }
@@ -109,36 +96,22 @@ pub fn fetch_subscription_with_meta_proxy(
             "subscription URL must start with https:// or http://",
         ));
     }
-    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let mut cmd = hidden_command(curl);
-    cmd.args([
-        "-fsSL",
-        "-i",
-        "--proto",
-        "=http,https",
-        "--proto-redir",
-        "=http,https",
-        "--max-time",
-        "15",
-        "--max-filesize",
-        "16777216",
-        "-A",
-        "ClashMeta/1.18",
-    ]);
-    if let Some(p) = proxy.filter(|s| !s.trim().is_empty()) {
-        cmd.args(["--noproxy", "", "-x", p]);
-    }
-    cmd.args(["--", trimmed]);
-    let output = cmd.output()?;
-    if !output.status.success() {
-        return Err(io::Error::other(format!(
-            "fetch subscription failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    let raw = String::from_utf8(output.stdout)
+    let opts = HttpRequestOptions {
+        proxy: proxy.map(str::trim).filter(|s| !s.is_empty()),
+        direct: false,
+        https_only: false,
+        connect_timeout_ms: 10_000,
+        timeout_ms: 15_000,
+        max_bytes: Some(16_777_216),
+        user_agent: "ClashMeta/1.18",
+        headers: &[],
+    };
+    let resp = http_get_response(trimmed, &opts)
+        .map_err(|e| io::Error::new(e.kind(), format!("fetch subscription failed: {e}")))?;
+    let body = String::from_utf8(resp.body)
         .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
-    let (body, traffic) = split_http_headers_and_body(&raw);
+    let traffic = header_value(&resp.headers, "subscription-userinfo")
+        .and_then(parse_subscription_userinfo);
     Ok(FetchedSubscription { body, traffic })
 }
 
@@ -154,6 +127,8 @@ pub struct ExitProbeResult {
     pub exit_ip: Option<String>,
     pub country: Option<String>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub clock_skew_secs: Option<i64>,
 }
 
 pub(crate) fn parse_cloudflare_trace(raw: &str) -> (Option<String>, Option<String>, Option<u64>) {
@@ -175,6 +150,24 @@ pub(crate) fn parse_cloudflare_trace(raw: &str) -> (Option<String>, Option<Strin
     (ip, country, latency_ms)
 }
 
+pub(crate) fn parse_cloudflare_trace_ts(raw: &str) -> Option<i64> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("ts=") {
+            if let Ok(secs) = val.trim().parse::<f64>() {
+                if secs.is_finite() && secs > 0.0 && secs < 1e12 {
+                    return Some(secs.round() as i64);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn compute_clock_skew_secs(local_unix_secs: i64, remote_unix_secs: i64) -> i64 {
+    local_unix_secs.saturating_sub(remote_unix_secs)
+}
+
 /// Measures real end-to-end HTTPS round-trip latency (ms) against `url` (defaulting to
 /// `generate_204`) through an optional local HTTP/SOCKS proxy. Unlike raw TCP ping, this
 /// validates proxy credentials, TLS handshakes, UDP protocols (Hysteria2/WireGuard), and
@@ -184,7 +177,7 @@ pub fn probe_proxy_http_latency_ms(proxy: Option<&str>, url: &str) -> Option<u64
 }
 
 /// Measures direct end-to-end HTTPS round-trip latency (ms) bypassing any ambient
-/// proxy environment variables (`--noproxy *`), intended for live TUN health checks.
+/// proxy environment variables, intended for live TUN health checks.
 pub fn probe_direct_http_latency_ms(url: &str) -> Option<u64> {
     run_http_latency_probe(None, true, url)
 }
@@ -194,38 +187,17 @@ fn run_http_latency_probe(proxy: Option<&str>, bypass_env_proxy: bool, url: &str
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
         return None;
     }
-    let sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
-    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let mut cmd = hidden_command(curl);
-    cmd.args([
-        "-sS",
-        "-L",
-        "--max-time",
-        "6",
-        "-o",
-        sink,
-        "-w",
-        "%{http_code} %{time_total}",
-    ]);
-    if let Some(p) = proxy {
-        cmd.args(["--noproxy", "", "-x", p]);
-    } else if bypass_env_proxy {
-        cmd.args(["--noproxy", "*"]);
-    }
-    cmd.args(["--", trimmed]);
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut parts = text.split_whitespace();
-    let code: u16 = parts.next()?.parse().ok()?;
-    let secs: f64 = parts.next()?.parse().ok()?;
-    if (200..400).contains(&code) && secs.is_finite() && secs >= 0.0 {
-        Some((secs * 1000.0).round() as u64)
-    } else {
-        None
-    }
+    let opts = HttpRequestOptions {
+        proxy,
+        direct: bypass_env_proxy && proxy.is_none(),
+        https_only: false,
+        connect_timeout_ms: 6_000,
+        timeout_ms: 6_000,
+        max_bytes: Some(256 * 1024),
+        user_agent: "Netd-Desktop",
+        headers: &[],
+    };
+    http_probe_status(trimmed, &opts).ok().map(|s| s.elapsed_ms)
 }
 
 /// Probes real end-to-end HTTPS connectivity, latency, and exit IP/country
@@ -239,51 +211,44 @@ pub fn probe_exit_connectivity_with_proxy(proxy: Option<&str>) -> ExitProbeResul
 }
 
 fn run_exit_probe(proxy: Option<&str>, bypass_env_proxy: bool) -> ExitProbeResult {
-    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let mut cmd = hidden_command(curl);
-    cmd.args([
-        "-fsSL",
-        "--proto",
-        "=https",
-        "--proto-redir",
-        "=https",
-        "--max-time",
-        "6",
-        "-w",
-        "\nNETD_TIME=%{time_total}\n",
-    ]);
-    if let Some(p) = proxy {
-        cmd.args(["--noproxy", "", "-x", p]);
-    } else if bypass_env_proxy {
-        cmd.args(["--noproxy", "*"]);
-    }
-    cmd.args(["--", "https://cloudflare.com/cdn-cgi/trace"]);
-    let output = cmd.output();
-    match output {
-        Ok(out) if out.status.success() => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let (exit_ip, country, latency_ms) = parse_cloudflare_trace(&text);
+    let opts = HttpRequestOptions {
+        proxy,
+        direct: bypass_env_proxy && proxy.is_none(),
+        https_only: true,
+        connect_timeout_ms: 6_000,
+        timeout_ms: 6_000,
+        max_bytes: Some(64 * 1024),
+        user_agent: "Netd-Desktop",
+        headers: &[],
+    };
+    match http_get_response("https://cloudflare.com/cdn-cgi/trace", &opts) {
+        Ok(resp) => {
+            let text = String::from_utf8_lossy(&resp.body);
+            let (exit_ip, country, parsed_lat) = parse_cloudflare_trace(&text);
+            let latency_ms = parsed_lat.or(Some(resp.elapsed_ms));
+            let local_now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|d| i64::try_from(d.as_secs()).ok());
+            let clock_skew_secs = local_now
+                .zip(parse_cloudflare_trace_ts(&text))
+                .map(|(local, remote)| compute_clock_skew_secs(local, remote));
             ExitProbeResult {
                 reachable: exit_ip.is_some(),
                 latency_ms,
                 exit_ip,
                 country,
                 error: None,
+                clock_skew_secs,
             }
         }
-        Ok(out) => ExitProbeResult {
-            reachable: false,
-            latency_ms: None,
-            exit_ip: None,
-            country: None,
-            error: Some(String::from_utf8_lossy(&out.stderr).trim().to_owned()),
-        },
         Err(e) => ExitProbeResult {
             reachable: false,
             latency_ms: None,
             exit_ip: None,
             country: None,
             error: Some(e.to_string()),
+            clock_skew_secs: None,
         },
     }
 }

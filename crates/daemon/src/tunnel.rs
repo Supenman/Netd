@@ -45,7 +45,13 @@ pub struct Config {
     fake_ip_excludes: Vec<String>,
     #[serde(default)]
     dns_proxy: Option<SocketAddr>,
+    #[serde(default = "default_max_sessions")]
+    max_sessions: usize,
     pub sidecar: Option<SidecarConfig>,
+}
+
+const fn default_max_sessions() -> usize {
+    crate::forwarder::DEFAULT_MAX_SESSIONS
 }
 
 impl Config {
@@ -92,6 +98,12 @@ impl Config {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
                 "SOCKS5 username and password must both be set or omitted",
+            ));
+        }
+        if !(256..=8192).contains(&self.max_sessions) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "max_sessions must be between 256 and 8192",
             ));
         }
         if let Some(sidecar) = &self.sidecar {
@@ -159,6 +171,7 @@ impl Config {
             underlay_if_index,
             dns_proxy: self.dns_proxy,
             fake_ip,
+            max_sessions: self.max_sessions,
         }
     }
 
@@ -615,6 +628,7 @@ args = ["run", "-c", 'C:\ProgramData\Netd\sidecars\xray.local.json']
             fake_ip: false,
             fake_ip_excludes: Vec::new(),
             dns_proxy: None,
+            max_sessions: crate::forwarder::DEFAULT_MAX_SESSIONS,
             sidecar: None,
         };
         assert_eq!(
@@ -668,6 +682,7 @@ args = ["run", "-c", 'C:\ProgramData\Netd\sidecars\xray.local.json']
             fake_ip: false,
             fake_ip_excludes: Vec::new(),
             dns_proxy: None,
+            max_sessions: crate::forwarder::DEFAULT_MAX_SESSIONS,
             sidecar: None,
         };
         assert_eq!(
@@ -707,6 +722,7 @@ args = ["run", "-c", 'C:\ProgramData\Netd\sidecars\xray.local.json']
             fake_ip: false,
             fake_ip_excludes: Vec::new(),
             dns_proxy: None,
+            max_sessions: crate::forwarder::DEFAULT_MAX_SESSIONS,
             sidecar: None,
         };
         let error = config.bypass_targets().await.unwrap_err();
@@ -727,5 +743,18 @@ args = ["run", "-c", 'C:\ProgramData\Netd\sidecars\xray.local.json']
         for bad in ["0.0.0.0/0", "0.0.0.0/1", "127.0.0.0/8", "192.168.1.1", "10.0.0.0/33"] {
             assert!(parse_bypass_cidr(bad).is_err(), "expected error for {bad}");
         }
+    }
+
+    #[test]
+    fn validates_max_sessions_bounds() {
+        let base = "upstream = '192.0.2.1:1080'\ndns_server = '192.0.2.53'\n";
+        let default_cfg = Config::parse_and_validate(base).unwrap();
+        assert_eq!(default_cfg.forwarder_config(None).effective_max_sessions(), 2048);
+
+        let custom = Config::parse_and_validate(&format!("{base}max_sessions = 4096\n")).unwrap();
+        assert_eq!(custom.forwarder_config(None).effective_max_sessions(), 4096);
+
+        assert!(Config::parse_and_validate(&format!("{base}max_sessions = 64\n")).is_err());
+        assert!(Config::parse_and_validate(&format!("{base}max_sessions = 99999\n")).is_err());
     }
 }

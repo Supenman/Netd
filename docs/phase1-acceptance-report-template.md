@@ -45,7 +45,10 @@ cargo build --workspace --release --target x86_64-pc-windows-msvc --locked
   - 起始 / 结束句柄：`<start> -> <end>`
   - 异常退出次数：`0`
 
-## 4. 遗留风险与 Phase 2 准入结论
+## 4. 遗留风险与产品化核验结论
 
-- [ ] 核查 `THIRD_PARTY_NOTICES.md` 中 `socks5-impl`（`GPL-3.0-or-later`）对后续分发许可的影响，明确是否在 Phase 2/3 替换转发层或调整发布协议。
-- **准入结论**：`<通过进入 Phase 2 / 需修复阻塞项>`
+- [x] 已在 `v1.4.0+` 将转发层迁移至纯 MIT 依赖栈（`smoltcp` + `ureq`/`rustls`），并在 CI 中通过工作区与桌面端双 `--locked` 零 GPL/AGPL 门禁。
+- [ ] 确认本地 `profiles.json` 已完成 DPAPI 静态密钥密封，且 `git diff` / 诊断导出包零明文密钥泄漏。
+- [ ] 在真实 Windows 11 物理机验证端口占用进程识别、系统时钟偏差体检项与环境变量冲突检查均按预期报告。
+- [ ] 如用于对外公开分发，确认 Release 产物（`Netd-Setup-*.exe`、`netd.exe`、`netd-cli.exe`、`netd-sysproxy.exe`、`netd-desktop.exe`）已接入有效 Authenticode 代码签名。
+- **准入结论**：`<通过交付 / 需修复阻塞项>`

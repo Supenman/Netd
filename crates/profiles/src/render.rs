@@ -35,6 +35,7 @@ pub struct RenderOptions {
     /// Build local HTTP/SOCKS listeners even for a plain SOCKS5 upstream.
     pub serve_local_proxy: bool,
     pub sidecar_socks_port: u16,
+    pub sidecar_http_port: Option<u16>,
     pub sidecar_manifest: String,
     pub xray_config_path: String,
     pub block_ads: bool,
@@ -85,6 +86,7 @@ impl Default for RenderOptions {
             lan_auth: None,
             serve_local_proxy: false,
             sidecar_socks_port: 10808,
+            sidecar_http_port: None,
             sidecar_manifest: "sidecars/xray.manifest.json".to_owned(),
             xray_config_path: r"C:\ProgramData\Netd\sidecars\xray.local.json".to_owned(),
             block_ads: false,
@@ -104,6 +106,54 @@ impl Default for RenderOptions {
             singbox_ruleset_dir: None,
             singbox_managed_rulesets: false,
         }
+    }
+}
+
+impl RenderOptions {
+    pub fn effective_http_port(&self) -> u16 {
+        self.sidecar_http_port
+            .filter(|&p| p != 0 && p != self.sidecar_socks_port)
+            .unwrap_or_else(|| {
+                if self.sidecar_socks_port < u16::MAX {
+                    self.sidecar_socks_port + 1
+                } else {
+                    self.sidecar_socks_port - 1
+                }
+            })
+    }
+
+    pub fn lan_auth_ports(&self) -> (u16, u16) {
+        let socks = self.sidecar_socks_port;
+        let http = self.effective_http_port();
+        let is_reserved = |p: u16| {
+            p < 1024
+                || p == socks
+                || p == http
+                || p == 10553
+                || (11000..11128).contains(&p)
+        };
+        if let (Some(ls), Some(lh)) = (socks.checked_add(10), http.checked_add(10)) {
+            if ls != lh && !is_reserved(ls) && !is_reserved(lh) {
+                return (ls, lh);
+            }
+        }
+        if let (Some(ls), Some(lh)) = (socks.checked_sub(10), http.checked_sub(10)) {
+            if ls != lh && !is_reserved(ls) && !is_reserved(lh) {
+                return (ls, lh);
+            }
+        }
+        let mut picked = [0u16; 2];
+        let mut idx = 0usize;
+        for p in 20000u16..=65000 {
+            if !is_reserved(p) {
+                picked[idx] = p;
+                idx += 1;
+                if idx == 2 {
+                    break;
+                }
+            }
+        }
+        (picked[0], picked[1])
     }
 }
 
@@ -602,7 +652,7 @@ pub fn render_node_configs_with_nodes(
             pin_sha256,
             allow_insecure,
         } if *allow_insecure && pin_sha256.is_none() && node.dialer_proxy_id.is_none() => {
-            let http_port = opts.sidecar_socks_port.saturating_add(1);
+            let http_port = opts.effective_http_port();
             let mut tls_obj = json!({
                 "sni": sni.as_deref().unwrap_or(&node.host),
                 "insecure": *allow_insecure,

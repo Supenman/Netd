@@ -2,7 +2,11 @@ use std::io::{self, ErrorKind};
 
 use serde::Serialize;
 
+use crate::http::{HttpRequestOptions, http_get_text};
+use crate::normalize_update_channel;
+
 const RELEASES_API: &str = "https://api.github.com/repos/Supenman/Netd/releases/latest";
+const RELEASES_LIST_API: &str = "https://api.github.com/repos/Supenman/Netd/releases?per_page=10";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UpdateInfo {
@@ -14,41 +18,114 @@ pub struct UpdateInfo {
     pub installer_name: Option<String>,
     pub installer_size: Option<u64>,
     pub sha256sums_url: Option<String>,
+    #[serde(default)]
+    pub release_notes: Option<String>,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    pub prerelease: bool,
+    #[serde(default)]
+    pub channel: String,
+}
+
+fn truncate_release_notes(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let truncated: String = trimmed.chars().take(max_chars).collect();
+    format!("{truncated}…")
 }
 
 pub fn check_latest_release(current_version: &str) -> io::Result<UpdateInfo> {
-    check_latest_release_with_proxy(current_version, None)
+    check_release_for_channel(current_version, "stable", None)
 }
 
 pub fn check_latest_release_with_proxy(
     current_version: &str,
     proxy: Option<&str>,
 ) -> io::Result<UpdateInfo> {
-    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let mut cmd = crate::hidden_command(curl);
-    cmd.args([
-        "-fsSL",
-        "--proto",
-        "=https",
-        "--proto-redir",
-        "=https",
-        "--max-time",
-        "12",
-        "-H",
-        "Accept: application/vnd.github+json",
-        "-H",
-        "User-Agent: Netd-Desktop",
-    ]);
-    if let Some(p) = proxy {
-        cmd.args(["-x", p]);
-    }
-    cmd.args(["--", RELEASES_API]);
-    let output = cmd.output()?;
-    if !output.status.success() {
-        return Err(io::Error::other("failed to query GitHub releases"));
-    }
-    let body: serde_json::Value = serde_json::from_slice(&output.stdout)
+    check_release_for_channel(current_version, "stable", proxy)
+}
+
+pub fn check_release_for_channel(
+    current_version: &str,
+    channel: &str,
+    proxy: Option<&str>,
+) -> io::Result<UpdateInfo> {
+    let norm_channel = normalize_update_channel(channel);
+    let url = if norm_channel == "prerelease" {
+        RELEASES_LIST_API
+    } else {
+        RELEASES_API
+    };
+    let opts = HttpRequestOptions {
+        proxy: proxy.map(str::trim).filter(|s| !s.is_empty()),
+        direct: false,
+        https_only: true,
+        connect_timeout_ms: 10_000,
+        timeout_ms: 12_000,
+        max_bytes: Some(2 * 1024 * 1024),
+        user_agent: "Netd-Desktop",
+        headers: &[("Accept", "application/vnd.github+json")],
+    };
+    let text = http_get_text(url, &opts)
+        .map_err(|e| io::Error::new(e.kind(), format!("failed to query GitHub releases: {e}")))?;
+    let json: serde_json::Value = serde_json::from_str(&text)
         .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+    let mut info = if norm_channel == "prerelease" {
+        let arr = json
+            .as_array()
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "expected releases array"))?;
+        let selected = select_release_for_channel(arr, norm_channel)
+            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "no matching release found"))?;
+        parse_release_info(current_version, selected)?
+    } else {
+        parse_release_info(current_version, &json)?
+    };
+    info.channel = norm_channel.to_owned();
+    Ok(info)
+}
+
+pub(crate) fn select_release_for_channel<'a>(
+    releases: &'a [serde_json::Value],
+    channel: &str,
+) -> Option<&'a serde_json::Value> {
+    let norm = normalize_update_channel(channel);
+    let mut best: Option<(&'a str, &'a serde_json::Value)> = None;
+    for rel in releases {
+        if rel.get("draft").and_then(serde_json::Value::as_bool).unwrap_or(false) {
+            continue;
+        }
+        let is_pre = rel
+            .get("prerelease")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if norm == "stable" && is_pre {
+            continue;
+        }
+        let Some(tag) = rel.get("tag_name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if parse_semver(tag).is_none() {
+            continue;
+        }
+        match best {
+            None => best = Some((tag, rel)),
+            Some((cur_tag, _)) => {
+                if is_newer_semver(tag, cur_tag) {
+                    best = Some((tag, rel));
+                }
+            }
+        }
+    }
+    best.map(|(_, rel)| rel)
+}
+
+pub(crate) fn parse_release_info(
+    current_version: &str,
+    body: &serde_json::Value,
+) -> io::Result<UpdateInfo> {
     let tag = body
         .get("tag_name")
         .and_then(serde_json::Value::as_str)
@@ -85,6 +162,23 @@ pub fn check_latest_release_with_proxy(
         }
     }
 
+    let release_notes = body
+        .get("body")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_release_notes(s, 1200));
+    let published_at = body
+        .get("published_at")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let prerelease = body
+        .get("prerelease")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+
     let latest = tag.trim_start_matches('v').to_owned();
     let current = current_version.trim_start_matches('v').to_owned();
     let update_available = is_newer_semver(&latest, &current);
@@ -97,6 +191,10 @@ pub fn check_latest_release_with_proxy(
         installer_name,
         installer_size,
         sha256sums_url,
+        release_notes,
+        published_at,
+        prerelease,
+        channel: if prerelease { "prerelease" } else { "stable" }.to_owned(),
     })
 }
 
@@ -205,5 +303,47 @@ mod tests {
         ));
         assert!(!is_trusted_asset_url("https://evil.example/Netd-Setup.exe"));
         assert!(!is_trusted_asset_url("file:///C:/Windows/System32/cmd.exe"));
+    }
+
+    #[test]
+    fn parses_release_notes_and_truncates_utf8_safely() {
+        let long_cjk = "中文更新说明".repeat(300);
+        let payload = serde_json::json!({
+            "tag_name": "v1.8.0-rc.1",
+            "prerelease": true,
+            "html_url": "https://github.com/Supenman/Netd/releases/tag/v1.8.0-rc.1",
+            "published_at": "2026-12-10T12:00:00Z",
+            "body": long_cjk,
+            "assets": [{
+                "name": "Netd-Setup-1.8.0-rc.1-x64.exe",
+                "size": 123456,
+                "browser_download_url": "https://github.com/Supenman/Netd/releases/download/v1.8.0-rc.1/Netd-Setup-1.8.0-rc.1-x64.exe"
+            }]
+        });
+        let info = parse_release_info("1.7.0", &payload).unwrap();
+        assert!(info.update_available);
+        assert!(info.prerelease);
+        assert_eq!(info.channel, "prerelease");
+        assert_eq!(info.published_at.as_deref(), Some("2026-12-10T12:00:00Z"));
+        let notes = info.release_notes.unwrap();
+        assert!(notes.ends_with('…'));
+        assert_eq!(notes.chars().count(), 1201);
+    }
+
+    #[test]
+    fn selects_highest_release_respecting_channel_and_drafts() {
+        let releases = vec![
+            serde_json::json!({ "tag_name": "v2.0.0", "draft": true, "prerelease": false }),
+            serde_json::json!({ "tag_name": "v1.8.0-rc.2", "draft": false, "prerelease": true }),
+            serde_json::json!({ "tag_name": "v1.8.0-rc.10", "draft": false, "prerelease": true }),
+            serde_json::json!({ "tag_name": "v1.7.0", "draft": false, "prerelease": false }),
+            serde_json::json!({ "tag_name": "v1.6.1", "draft": false, "prerelease": false }),
+        ];
+
+        let stable = select_release_for_channel(&releases, "stable").unwrap();
+        assert_eq!(stable.get("tag_name").and_then(|v| v.as_str()), Some("v1.7.0"));
+
+        let pre = select_release_for_channel(&releases, "prerelease").unwrap();
+        assert_eq!(pre.get("tag_name").and_then(|v| v.as_str()), Some("v1.8.0-rc.10"));
     }
 }

@@ -290,7 +290,7 @@ pub fn speed_test_sync() -> SpeedTestResult {
 
 pub(crate) fn active_http_proxy() -> Option<String> {
     if is_local_core_running() {
-        return Some("http://127.0.0.1:10809".to_owned());
+        return Some(format!("http://127.0.0.1:{}", local_core_ports().1));
     }
     sysproxy_status().ok().and_then(|sp| {
         if sp.enabled {

@@ -369,6 +369,8 @@ pub fn build_singbox_config_with_nodes(
 }
 
 fn build_singbox_proxy_inbounds(opts: &RenderOptions) -> Vec<Value> {
+    let http_port = opts.effective_http_port();
+    let (lan_socks_port, lan_http_port) = opts.lan_auth_ports();
     if opts.allow_lan {
         if let Some((user, pass)) = opts.lan_auth.as_ref() {
             return vec![
@@ -382,20 +384,20 @@ fn build_singbox_proxy_inbounds(opts: &RenderOptions) -> Vec<Value> {
                     "type": "http",
                     "tag": "http-in",
                     "listen": "127.0.0.1",
-                    "listen_port": opts.sidecar_socks_port.saturating_add(1)
+                    "listen_port": http_port
                 }),
                 json!({
                     "type": "socks",
                     "tag": "socks-lan",
                     "listen": "0.0.0.0",
-                    "listen_port": opts.sidecar_socks_port.saturating_add(10),
+                    "listen_port": lan_socks_port,
                     "users": [{ "username": user, "password": pass }]
                 }),
                 json!({
                     "type": "http",
                     "tag": "http-lan",
                     "listen": "0.0.0.0",
-                    "listen_port": opts.sidecar_socks_port.saturating_add(11),
+                    "listen_port": lan_http_port,
                     "users": [{ "username": user, "password": pass }]
                 }),
             ];
@@ -417,7 +419,7 @@ fn build_singbox_proxy_inbounds(opts: &RenderOptions) -> Vec<Value> {
             "type": "http",
             "tag": "http-in",
             "listen": listen,
-            "listen_port": opts.sidecar_socks_port.saturating_add(1)
+            "listen_port": http_port
         }),
     ]
 }

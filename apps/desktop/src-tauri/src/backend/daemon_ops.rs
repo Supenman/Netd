@@ -4,7 +4,7 @@ use super::*;
 pub async fn send_command(command: Command) -> Result<Response, String> {
     request(PIPE_PATH, &Request { command })
         .await
-        .map_err(|e| format!("IPC 请求失败: {e}"))
+        .map_err(|e| format!("{}: {e}", bi("IPC 请求失败", "IPC request failed")))
 }
 
 #[cfg(windows)]
@@ -22,6 +22,8 @@ pub async fn fetch_diagnostics() -> Result<Diagnostics, String> {
             sidecar_restarts: 0,
             engine: None,
             active_sessions: 0,
+            max_sessions: 0,
+            dropped_sessions: 0,
             tx_bytes: 0,
             rx_bytes: 0,
             wintun_ready: false,
@@ -29,7 +31,7 @@ pub async fn fetch_diagnostics() -> Result<Diagnostics, String> {
             config_ready: false,
         },
         Ok(Response::Error { message }) => return Err(message),
-        Ok(_) => return Err("意外的响应类型".to_owned()),
+        Ok(_) => return Err(bi("意外的响应类型", "Unexpected daemon response type").to_owned()),
         Err(err) => {
             if let Some((engine, uptime_secs, tx_bytes, rx_bytes)) = local_core_metrics() {
                 let env = environment_status();
@@ -44,6 +46,8 @@ pub async fn fetch_diagnostics() -> Result<Diagnostics, String> {
                     sidecar_restarts: 0,
                     engine: Some(engine),
                     active_sessions: 0,
+                    max_sessions: 0,
+                    dropped_sessions: 0,
                     tx_bytes,
                     rx_bytes,
                     wintun_ready: env.wintun_ready,
@@ -70,7 +74,7 @@ pub async fn netd_start() -> Result<Phase, String> {
         Response::Ok { phase } => Ok(phase),
         Response::Diagnostics { diagnostics } => Ok(diagnostics.phase),
         Response::Error { message } => Err(message),
-        _ => Err("启动响应异常".to_owned()),
+        _ => Err(bi("启动响应异常", "Unexpected start response").to_owned()),
     }
 }
 
@@ -79,7 +83,7 @@ pub async fn netd_stop() -> Result<Phase, String> {
         Response::Ok { phase } => Ok(phase),
         Response::Diagnostics { diagnostics } => Ok(diagnostics.phase),
         Response::Error { message } => Err(message),
-        _ => Err("停止响应异常".to_owned()),
+        _ => Err(bi("停止响应异常", "Unexpected stop response").to_owned()),
     }
 }
 
@@ -88,7 +92,7 @@ pub async fn netd_recover() -> Result<Phase, String> {
         Response::Ok { phase } => Ok(phase),
         Response::Diagnostics { diagnostics } => Ok(diagnostics.phase),
         Response::Error { message } => Err(message),
-        _ => Err("恢复响应异常".to_owned()),
+        _ => Err(bi("恢复响应异常", "Unexpected recover response").to_owned()),
     }
 }
 
@@ -262,13 +266,29 @@ pub async fn fetch_logs() -> Result<Vec<LogEntry>, String> {
 }
 
 pub fn load_profiles() -> Result<ProfileStore, String> {
-    let path = default_store_path().map_err(|e| format!("解析配置路径失败: {e}"))?;
-    ProfileStore::load(&path).map_err(|e| format!("加载节点配置失败: {e}"))
+    let path = default_store_path().map_err(|e| {
+        format!(
+            "{}: {e}",
+            bi("解析配置路径失败", "Failed to resolve profile path")
+        )
+    })?;
+    ProfileStore::load(&path).map_err(|e| {
+        format!(
+            "{}: {e}",
+            bi("加载节点配置失败", "Failed to load profiles")
+        )
+    })
 }
 
 pub fn save_routing_prefs(prefs: RoutingPreferences) -> Result<ProfileStore, String> {
+    prefs.validate_local_ports().map_err(|e| e.to_string())?;
     validate_route_groups(&prefs.route_groups).map_err(|e| e.to_string())?;
-    let path = default_store_path().map_err(|e| format!("解析配置路径失败: {e}"))?;
+    let path = default_store_path().map_err(|e| {
+        format!(
+            "{}: {e}",
+            bi("解析配置路径失败", "Failed to resolve profile path")
+        )
+    })?;
     let (store, ()) = ProfileStore::edit(&path, |store| {
         store.routing = prefs;
         Ok(())
@@ -281,6 +301,8 @@ pub(crate) static WINDOWS_PROXY_OPERATION: tokio::sync::Mutex<()> = tokio::sync:
 
 #[cfg(windows)]
 pub(crate) fn tun_render_options(routing: RoutingPreferences) -> RenderOptions {
+    let socks_port = routing.effective_socks_port();
+    let http_port = routing.effective_http_port();
     RenderOptions {
         dns_server: routing.dns_server.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "1.1.1.1".to_owned()),
         strict_dns: routing.strict_dns,
@@ -303,6 +325,8 @@ pub(crate) fn tun_render_options(routing: RoutingPreferences) -> RenderOptions {
         proxy_ips: routing.proxy_ips,
         bypass_apps: routing.bypass_apps,
         bypass_cidrs: routing.bypass_cidrs,
+        sidecar_socks_port: socks_port,
+        sidecar_http_port: Some(http_port),
         route_groups: routing.route_groups,
         node_latencies: routing.node_latencies,
         fake_ip: routing.fake_ip,
@@ -317,22 +341,37 @@ pub(crate) fn tun_render_options(routing: RoutingPreferences) -> RenderOptions {
 #[cfg(windows)]
 pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<ProfileStore, String> {
     let _guard = WINDOWS_PROXY_OPERATION.lock().await;
+    routing.validate_local_ports().map_err(|e| e.to_string())?;
     validate_route_groups(&routing.route_groups).map_err(|e| e.to_string())?;
-    let path = default_store_path().map_err(|e| format!("解析配置路径失败: {e}"))?;
-    let previous = ProfileStore::load(&path).map_err(|e| format!("加载配置失败: {e}"))?;
+    let path = default_store_path().map_err(|e| {
+        format!(
+            "{}: {e}",
+            bi("解析配置路径失败", "Failed to resolve profile path")
+        )
+    })?;
+    let previous = ProfileStore::load(&path).map_err(|e| {
+        format!(
+            "{}: {e}",
+            bi("加载配置失败", "Failed to load configuration")
+        )
+    })?;
     let node = previous
         .nodes
         .iter()
         .find(|n| n.id == id)
         .cloned()
-        .ok_or_else(|| "未找到目标节点".to_owned())?;
+        .ok_or_else(|| bi("未找到目标节点", "Target node not found").to_owned())?;
     let mut store = previous.clone();
     store.active_id = Some(id);
     store.routing = routing.clone();
 
     let opts = tun_render_options(routing);
-    let rendered = render_node_configs_with_nodes(&node, &store.nodes, &opts)
-        .map_err(|e| format!("渲染节点配置失败: {e}"))?;
+    let rendered = render_node_configs_with_nodes(&node, &store.nodes, &opts).map_err(|e| {
+        format!(
+            "{}: {e}",
+            bi("渲染节点配置失败", "Failed to render node configuration")
+        )
+    })?;
     let tun_active = fetch_diagnostics()
         .await
         .is_ok_and(|d| d.phase == Phase::Active);
@@ -344,7 +383,11 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
             if let Err(error) = start_local_core_for_store(&next_for_core) {
                 if !is_local_core_running() {
                     if let Err(restore) = start_local_core_for_store(&prev_for_core) {
-                        return Err(format!("{error}；恢复原代理失败：{restore}"));
+                        return Err(if ui_is_en() {
+                            format!("{error}; failed to restore prior proxy: {restore}")
+                        } else {
+                            format!("{error}；恢复原代理失败：{restore}")
+                        });
                     }
                 }
                 return Err(error);
@@ -363,10 +406,17 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
                 .map_err(|e| e.to_string())
                 .and_then(|r| r);
             if let Err(restore) = restore_res {
-                return Err(format!("保存配置失败: {error}；恢复原代理失败：{restore}"));
+                return Err(if ui_is_en() {
+                    format!("Failed to save profile: {error}; failed to restore prior proxy: {restore}")
+                } else {
+                    format!("保存配置失败: {error}；恢复原代理失败：{restore}")
+                });
             }
         }
-        return Err(format!("保存配置失败: {error}"));
+        return Err(format!(
+            "{}: {error}",
+            bi("保存配置失败", "Failed to save profile")
+        ));
     }
 
     if let Some(dir) = path.parent() {
@@ -387,8 +437,12 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
             if !tun_active || is_local_core_running() {
                 Ok(store)
             } else {
-                previous.save_if_unchanged(&path, &store)
-                    .map_err(|restore| format!("恢复配置失败: {restore}"))?;
+                previous.save_if_unchanged(&path, &store).map_err(|restore| {
+                    format!(
+                        "{}: {restore}",
+                        bi("恢复配置失败", "Failed to restore profile")
+                    )
+                })?;
                 Err(message)
             }
         }
@@ -396,17 +450,25 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
             if !tun_active || is_local_core_running() {
                 Ok(store)
             } else {
-                previous.save_if_unchanged(&path, &store)
-                    .map_err(|restore| format!("恢复配置失败: {restore}"))?;
-                Err("热切换返回异常响应".to_owned())
+                previous.save_if_unchanged(&path, &store).map_err(|restore| {
+                    format!(
+                        "{}: {restore}",
+                        bi("恢复配置失败", "Failed to restore profile")
+                    )
+                })?;
+                Err(bi("热切换返回异常响应", "Unexpected response during hot reload").to_owned())
             }
         }
         Err(e) => {
             if !tun_active || is_local_core_running() {
                 Ok(store)
             } else {
-                previous.save_if_unchanged(&path, &store)
-                    .map_err(|restore| format!("恢复配置失败: {restore}"))?;
+                previous.save_if_unchanged(&path, &store).map_err(|restore| {
+                    format!(
+                        "{}: {restore}",
+                        bi("恢复配置失败", "Failed to restore profile")
+                    )
+                })?;
                 Err(e)
             }
         }
@@ -423,7 +485,10 @@ pub async fn apply_routing_now(routing: RoutingPreferences) -> Result<ProfileSto
 pub fn test_route_sync(target: String, app: Option<String>) -> Result<RouteTestResult, String> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
-        return Err("请输入域名、URL 或 IP 地址".to_owned());
+        return Err(bi(
+            "请输入域名、URL 或 IP 地址",
+            "Please enter a domain, URL, or IP address",
+        ).to_owned());
     }
     let store = load_profiles()?;
     Ok(test_route_target_with_app(
@@ -461,7 +526,7 @@ pub async fn maybe_auto_connect_on_startup() {
 }
 
 pub fn remove_node(id: String) -> Result<ProfileStore, String> {
-    let path = default_store_path().map_err(|e| format!("解析路径失败: {e}"))?;
+    let path = default_store_path().map_err(|e| format!("{}: {e}", bi("解析路径失败", "Failed to resolve path")))?;
     let (store, ()) = ProfileStore::edit(&path, |store| {
         store.remove_node(&id);
         Ok(())
@@ -470,7 +535,7 @@ pub fn remove_node(id: String) -> Result<ProfileStore, String> {
 }
 
 pub fn remove_subscription(id: String) -> Result<ProfileStore, String> {
-    let path = default_store_path().map_err(|e| format!("解析路径失败: {e}"))?;
+    let path = default_store_path().map_err(|e| format!("{}: {e}", bi("解析路径失败", "Failed to resolve path")))?;
     let (store, ()) = ProfileStore::edit(&path, |store| {
         store.remove_subscription_and_nodes(&id);
         Ok(())
@@ -479,7 +544,7 @@ pub fn remove_subscription(id: String) -> Result<ProfileStore, String> {
 }
 
 pub fn toggle_pin_node(id: String) -> Result<ProfileStore, String> {
-    let path = default_store_path().map_err(|e| format!("解析路径失败: {e}"))?;
+    let path = default_store_path().map_err(|e| format!("{}: {e}", bi("解析路径失败", "Failed to resolve path")))?;
     let (store, ()) = ProfileStore::edit(&path, |store| {
         store.toggle_pin(&id);
         Ok(())
@@ -529,7 +594,10 @@ pub fn remove_nodes_bulk(ids: Vec<String>) -> Result<ProfileStore, String> {
 
 pub fn add_manual_node(mut node: NodeProfile) -> Result<ProfileStore, String> {
     if node.name.trim().is_empty() || node.host.trim().is_empty() || node.port == 0 {
-        return Err("请填写有效的节点名称、地址和端口".to_owned());
+        return Err(bi(
+            "请填写有效的节点名称、地址和端口",
+            "Please enter a valid node name, host, and port",
+        ).to_owned());
     }
     if node.id.trim().is_empty() {
         let ts = std::time::SystemTime::now()
@@ -553,8 +621,13 @@ pub fn export_node_uri(id: String) -> Result<String, String> {
         .nodes
         .iter()
         .find(|n| n.id == id)
-        .ok_or_else(|| "未找到指定节点".to_owned())?;
-    node.to_share_uri()
-        .ok_or_else(|| "当前节点协议暂不支持标准分享链接，请改用复制地址".to_owned())
+        .ok_or_else(|| bi("未找到指定节点", "Node not found").to_owned())?;
+    node.to_share_uri().ok_or_else(|| {
+        bi(
+            "当前节点协议暂不支持标准分享链接，请改用复制地址",
+            "This node protocol does not support share URIs; copy the address instead",
+        )
+        .to_owned()
+    })
 }
 

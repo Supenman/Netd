@@ -41,9 +41,9 @@ jobs:
       - name: Run desktop UI regression
         run: '"$RUNNER_TEMP/netd-ui/bin/python" apps/desktop/tests/ui_regression.py'
       - name: Test Linux desktop
-        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked
       - name: Build Linux desktop
-        run: cargo build --release --manifest-path apps/desktop/src-tauri/Cargo.toml
+        run: cargo build --release --manifest-path apps/desktop/src-tauri/Cargo.toml --locked
       - name: Package Linux desktop
         run: packaging/linux/build-deb.sh apps/desktop/src-tauri/target/release/netd-desktop target/linux-packages
       - name: Verify package installation, upgrade & removal

@@ -79,6 +79,7 @@
         App.closeSubModal();
         App.closeNodeEditor();
         App.closeShortcutsModal();
+        App.closeOobeModal?.(false);
         return;
       }
       const openMenu = document.querySelector("details.row-actions[open]");
@@ -393,6 +394,45 @@
     } catch (e) { App.toast(String(e), true); }
   }));
 
+  $("btn-crash-export")?.addEventListener("click", () => App.withButtonBusy($("btn-crash-export"), isEn() ? "Exporting…" : "导出中…", async () => {
+    try {
+      const res = await invoke("export_support_bundle");
+      const bundle = typeof res === "string"
+        ? { path: res, redacted: true, included_sections: [] }
+        : (res || {});
+      state.supportBundle = bundle;
+      App.renderSupportBundleResult();
+      App.toast(`${isEn() ? "Support bundle exported: " : "诊断包已导出："}${bundle.path || ""}`);
+    } catch (e) { App.toast(String(e), true); }
+  }));
+  $("btn-crash-dismiss")?.addEventListener("click", async () => {
+    try {
+      await invoke("dismiss_crash_notice");
+      state.crashNotice = null;
+      App.renderHome();
+      App.toast(isEn() ? "Crash notice dismissed" : "已忽略本次崩溃提醒");
+    } catch (e) { App.toast(String(e), true); }
+  });
+
+  const applyLocalPorts = async () => {
+    const socks = Number($("input-socks-port")?.value);
+    const http = Number($("input-http-port")?.value);
+    const valid = (p) => Number.isInteger(p) && p >= 1024 && p <= 65535;
+    if (!valid(socks) || !valid(http) || socks === http) {
+      App.toast(isEn() ? "Ports must be distinct integers in 1024–65535" : "SOCKS5 与 HTTP 端口须为 1024–65535 之间且互不相同的整数", true);
+      return;
+    }
+    const conflict = (p) => p === 10553 || (p >= 11000 && p < 11128);
+    if (conflict(socks) || conflict(http)) {
+      App.toast(isEn() ? "Port conflicts with reserved internal ports (10553 / 11000–11127)" : "端口与内置保留端口（10553 / 11000–11127）冲突", true);
+      return;
+    }
+    await App.doApplyRouting({ local_socks_port: socks, local_http_port: http });
+  };
+  $("btn-ports-apply")?.addEventListener("click", applyLocalPorts);
+  bindEnter("input-socks-port", applyLocalPorts);
+  bindEnter("input-http-port", applyLocalPorts);
+
   $("input-sysproxy")?.addEventListener("input", App.updateDevCmdPreview);
   $("btn-sp-on").addEventListener("click", () => App.doSetTakeover("sysproxy"));
   $("btn-sp-off").addEventListener("click", () => App.doSetTakeover("off"));
@@ -414,10 +454,10 @@
   });
 
   const copyShell = async (label, txt) => { try { await navigator.clipboard.writeText(txt); App.toast(isEn() ? `Copied ${label} command` : `已复制 ${label} 代理命令`); } catch (e) { App.toast(String(e), true); } };
-  $("btn-copy-ps").addEventListener("click", () => { const a = $("input-sysproxy").value.trim() || "127.0.0.1:10809"; const s = App.deriveSocksAddr(a); copyShell("PowerShell", `$env:HTTP_PROXY="http://${a}"; $env:HTTPS_PROXY="http://${a}"; $env:ALL_PROXY="socks5h://${s}"`); });
-  $("btn-copy-cmd").addEventListener("click", () => { const a = $("input-sysproxy").value.trim() || "127.0.0.1:10809"; const s = App.deriveSocksAddr(a); copyShell("CMD", `set HTTP_PROXY=http://${a} && set HTTPS_PROXY=http://${a} && set ALL_PROXY=socks5h://${s}`); });
-  $("btn-copy-bash").addEventListener("click", () => { const a = $("input-sysproxy").value.trim() || "127.0.0.1:10809"; const s = App.deriveSocksAddr(a); copyShell("Bash", `export HTTP_PROXY="http://${a}" HTTPS_PROXY="http://${a}" ALL_PROXY="socks5h://${s}"`); });
-  $("btn-git-on").addEventListener("click", async () => { try { const a = $("input-sysproxy").value.trim() || "127.0.0.1:10809"; state.gitProxy = await invoke("set_git_proxy", { url: `http://${a}` }); App.toast(isEn() ? "Git global proxy enabled" : "已启用 Git 全局代理"); App.renderSettings(); } catch (e) { App.toast(String(e), true); } });
+  $("btn-copy-ps").addEventListener("click", () => { const a = $("input-sysproxy").value.trim() || `127.0.0.1:${App.localPorts().http}`; const s = App.deriveSocksAddr(a); copyShell("PowerShell", `$env:HTTP_PROXY="http://${a}"; $env:HTTPS_PROXY="http://${a}"; $env:ALL_PROXY="socks5h://${s}"`); });
+  $("btn-copy-cmd").addEventListener("click", () => { const a = $("input-sysproxy").value.trim() || `127.0.0.1:${App.localPorts().http}`; const s = App.deriveSocksAddr(a); copyShell("CMD", `set HTTP_PROXY=http://${a} && set HTTPS_PROXY=http://${a} && set ALL_PROXY=socks5h://${s}`); });
+  $("btn-copy-bash").addEventListener("click", () => { const a = $("input-sysproxy").value.trim() || `127.0.0.1:${App.localPorts().http}`; const s = App.deriveSocksAddr(a); copyShell("Bash", `export HTTP_PROXY="http://${a}" HTTPS_PROXY="http://${a}" ALL_PROXY="socks5h://${s}"`); });
+  $("btn-git-on").addEventListener("click", async () => { try { const a = $("input-sysproxy").value.trim() || `127.0.0.1:${App.localPorts().http}`; state.gitProxy = await invoke("set_git_proxy", { url: `http://${a}` }); App.toast(isEn() ? "Git global proxy enabled" : "已启用 Git 全局代理"); App.renderSettings(); } catch (e) { App.toast(String(e), true); } });
   $("btn-git-off").addEventListener("click", async () => { try { state.gitProxy = await invoke("set_git_proxy", { url: null }); App.toast(isEn() ? "Git global proxy cleared" : "已清除 Git 全局代理"); App.renderSettings(); } catch (e) { App.toast(String(e), true); } });
 
   const getWd = () => ({ url: $("wd-url").value.trim(), username: $("wd-user").value.trim(), password: $("wd-pass").value });
@@ -791,6 +831,109 @@
 
   $("btn-lang-zh")?.addEventListener("click", () => App.applyLanguageChange("zh-CN"));
   $("btn-lang-en")?.addEventListener("click", () => App.applyLanguageChange("en-US"));
+
+  $("btn-sub-alert-refresh")?.addEventListener("click", async () => {
+    try {
+      state.store = await invoke("refresh_subs");
+      state.subAlertDismissed = false;
+      App.toast(isEn() ? "Subscriptions refreshed" : "订阅刷新完成");
+      App.renderAll();
+    } catch (e) { App.toast(String(e), true); }
+  });
+  $("btn-sub-alert-dismiss")?.addEventListener("click", () => {
+    state.subAlertDismissed = true;
+    App.renderHome();
+  });
+
+  $("btn-network-rescue")?.addEventListener("click", () => App.doNetworkRescue("rescue-results"));
+  $("upd-channel-seg")?.querySelectorAll("[data-uchan]").forEach((b) => {
+    b.addEventListener("click", async () => {
+      const chan = b.dataset.uchan === "prerelease" ? "prerelease" : "stable";
+      await App.doSaveRouting(
+        { update_channel: chan },
+        isEn()
+          ? `Update channel: ${chan === "prerelease" ? "Pre-release" : "Stable"}`
+          : `已切换更新通道：${chan === "prerelease" ? "预览版" : "稳定版"}`,
+      );
+      if (!state.linux) App.doCheckUpdates(true);
+    });
+  });
+
+  $("btn-open-oobe")?.addEventListener("click", () => App.openOobeModal(1));
+  $("btn-oobe-close")?.addEventListener("click", () => App.closeOobeModal(false));
+  $("oobe-modal-backdrop")?.addEventListener("click", (e) => {
+    if (e.target === $("oobe-modal-backdrop")) App.closeOobeModal(false);
+  });
+  $("oobe-steps")?.querySelectorAll("[data-oobe-step]").forEach((b) => {
+    b.addEventListener("click", () => {
+      state.oobeStep = Number(b.dataset.oobeStep || 1);
+      App.renderOobeModal();
+    });
+  });
+  $("btn-oobe-prev")?.addEventListener("click", () => {
+    state.oobeStep = Math.max(1, Number(state.oobeStep || 1) - 1);
+    App.renderOobeModal();
+  });
+  $("btn-oobe-next")?.addEventListener("click", () => {
+    state.oobeStep = Math.min(3, Number(state.oobeStep || 1) + 1);
+    App.renderOobeModal();
+  });
+  $("btn-oobe-finish")?.addEventListener("click", () => {
+    App.closeOobeModal(true);
+    App.toast(isEn() ? "Setup complete" : "新手向导已完成");
+  });
+  $("btn-oobe-check")?.addEventListener("click", () => App.withButtonBusy($("btn-oobe-check"), isEn() ? "Checking…" : "检测中…", async () => {
+    try {
+      const items = await invoke("run_health_check");
+      const list = Array.isArray(items) ? items : [];
+      if ($("oobe-health-list")) {
+        $("oobe-health-list").innerHTML = list.map((x) => `<div class="health-item"><strong style="color:${x.ok ? "var(--jade)" : "var(--red)"}">${x.ok ? "✓" : "✗"}</strong><strong>${App.escapeHtml(x.name)}</strong><span class="flex-1" style="color:var(--text-sec)">${App.escapeHtml(x.detail)}</span></div>`).join("");
+      }
+      const ok = list.filter((x) => x.ok).length;
+      App.toast(isEn() ? `Environment check: ${ok}/${list.length} passed` : `环境体检完成：${ok}/${list.length} 项正常`, ok < list.length);
+    } catch (e) { App.toast(String(e), true); }
+  }));
+  $("btn-oobe-rescue")?.addEventListener("click", () => App.doNetworkRescue("oobe-health-list"));
+  $("btn-oobe-setup")?.addEventListener("click", async () => {
+    await App.doSetupAll(false);
+    App.renderOobeModal();
+  });
+  const doOobeFetch = async () => {
+    const url = ($("oobe-sub-url")?.value || "").trim();
+    if (url && await App.importWithPreview(url, true)) {
+      if ($("oobe-sub-url")) $("oobe-sub-url").value = "";
+      App.renderOobeModal();
+    }
+  };
+  $("btn-oobe-fetch")?.addEventListener("click", doOobeFetch);
+  bindEnter("oobe-sub-url", doOobeFetch);
+  $("btn-oobe-paste")?.addEventListener("click", async () => {
+    await App.doPasteImport();
+    App.renderOobeModal();
+  });
+  $("btn-oobe-fastest")?.addEventListener("click", async () => {
+    await App.runNodeLatencyBatch("switch");
+    App.renderOobeModal();
+  });
+  $("oobe-take-seg")?.querySelectorAll("[data-oobe-take]").forEach((b) => {
+    b.addEventListener("click", async () => {
+      await App.doSaveRouting({ takeover_mode: b.dataset.oobeTake });
+      App.renderOobeModal();
+    });
+  });
+  $("btn-oobe-connect")?.addEventListener("click", async () => {
+    const mode = state.linux ? "port" : (state.store?.routing?.takeover_mode || "sysproxy");
+    await App.doSetTakeover(mode);
+    App.renderOobeModal();
+  });
+  $("btn-oobe-probe")?.addEventListener("click", async () => {
+    await App.doProbeExit();
+    App.renderOobeModal();
+  });
+
+  window.__TAURI__?.event?.listen?.("netd://update-progress", (e) => {
+    App.handleUpdateProgress?.(e?.payload);
+  });
 
   window.NetdI18n?.applyI18n(window.NetdI18n?.getLang());
   App.renderTrafficHistory();

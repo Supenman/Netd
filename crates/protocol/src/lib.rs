@@ -107,6 +107,10 @@ pub struct Diagnostics {
     pub xray_ready: bool,
     #[serde(default)]
     pub config_ready: bool,
+    #[serde(default)]
+    pub max_sessions: usize,
+    #[serde(default)]
+    pub dropped_sessions: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -203,6 +207,8 @@ mod tests {
                 wintun_ready: false,
                 xray_ready: false,
                 config_ready: false,
+                max_sessions: 2048,
+                dropped_sessions: 0,
             },
         };
         let json = serde_json::to_string(&response).unwrap();

@@ -982,3 +982,67 @@ fn masque_with_singbox_route_group_fails_closed_instead_of_leaking_direct() {
     let err = render_node_configs_with_nodes(&masque, &[masque.clone(), anytls], &opts).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Unsupported);
 }
+
+#[test]
+fn custom_local_ports_render_and_validate_without_collisions() {
+    let mut prefs = RoutingPreferences::default();
+    assert_eq!(prefs.effective_socks_port(), 10808);
+    assert_eq!(prefs.effective_http_port(), 10809);
+    assert!(prefs.validate_local_ports().is_ok());
+
+    prefs.local_socks_port = 10828;
+    prefs.local_http_port = 10829;
+    assert!(prefs.validate_local_ports().is_ok());
+
+    let mut bad = prefs.clone();
+    bad.local_http_port = 10828;
+    assert!(bad.validate_local_ports().is_err());
+    bad.local_http_port = 10553;
+    assert!(bad.validate_local_ports().is_err());
+    bad.local_http_port = 11005;
+    assert!(bad.validate_local_ports().is_err());
+    bad.local_socks_port = 80;
+    bad.local_http_port = 81;
+    assert!(bad.validate_local_ports().is_err());
+
+    let vless = parse_node_uri(
+        "vless://11111111-2222-3333-4444-555555555555@203.0.113.10:443?type=tcp&security=tls#V1",
+    )
+    .unwrap();
+    let opts = RenderOptions {
+        allow_lan: true,
+        lan_auth: Some(("u".to_owned(), "p".to_owned())),
+        sidecar_socks_port: 10828,
+        sidecar_http_port: Some(10829),
+        ..RenderOptions::default()
+    };
+    assert_eq!(opts.lan_auth_ports(), (10838, 10839));
+    let xray_cfg = render_node_configs(&vless, &opts).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&xray_cfg.xray_json.unwrap()).unwrap();
+    let inbounds = v["inbounds"].as_array().unwrap();
+    assert_eq!(inbounds.iter().find(|i| i["tag"] == "socks-in").unwrap()["port"], 10828);
+    assert_eq!(inbounds.iter().find(|i| i["tag"] == "http-in").unwrap()["port"], 10829);
+    assert_eq!(inbounds.iter().find(|i| i["tag"] == "socks-lan").unwrap()["port"], 10838);
+    assert_eq!(inbounds.iter().find(|i| i["tag"] == "http-lan").unwrap()["port"], 10839);
+
+    // Avoid reserved 11000..11128 range when deriving LAN ports.
+    let near_reserved = RenderOptions {
+        sidecar_socks_port: 10990,
+        sidecar_http_port: Some(10991),
+        ..RenderOptions::default()
+    };
+    let (ls, lh) = near_reserved.lan_auth_ports();
+    assert!(!(11000..11128).contains(&ls));
+    assert!(!(11000..11128).contains(&lh));
+    assert_ne!(ls, lh);
+}
+
+#[test]
+fn extracts_cloudflare_trace_timestamp_and_computes_clock_skew() {
+    let trace = "fl=1\nip=203.0.113.1\nts=1733840000.42\nloc=JP\n";
+    let remote = crate::probe::parse_cloudflare_trace_ts(trace).unwrap();
+    assert_eq!(remote, 1_733_840_000);
+    assert_eq!(crate::probe::compute_clock_skew_secs(1_733_840_120, remote), 120);
+    assert_eq!(crate::probe::compute_clock_skew_secs(1_733_839_900, remote), -100);
+    assert_eq!(crate::probe::parse_cloudflare_trace_ts("ip=1.1.1.1\n"), None);
+}

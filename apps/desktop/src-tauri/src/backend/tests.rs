@@ -217,3 +217,117 @@ fn sanitize_dns_for_support_strips_userinfo_query_and_custom_paths() {
         Some("quic://dns.example.com/[REDACTED]".to_owned())
     );
 }
+
+#[test]
+fn sha256_file_and_sum_parser_handle_formats_and_bom() {
+    let dir = std::env::temp_dir().join(format!(
+        "netd-sha-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let sample = dir.join("geoip.dat");
+    fs::write(&sample, b"abc").unwrap();
+
+    // SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+    let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    assert_eq!(sha256_file(&sample).unwrap(), expected);
+
+    // Single-line bare hash
+    assert_eq!(parse_sha256sum_for(&format!("{expected}\n"), "geoip.dat").as_deref(), Some(expected));
+    // BOM + asterisk binary flag + multi-line
+    let multi = format!(
+        "\u{feff}0000000000000000000000000000000000000000000000000000000000000000  other.dat\n\
+         {expected} *./geoip.dat\n"
+    );
+    assert_eq!(parse_sha256sum_for(&multi, "geoip.dat").as_deref(), Some(expected));
+    // Unmatched filename in multi-line returns None
+    assert_eq!(parse_sha256sum_for(&multi, "geosite.dat"), None);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn windows_netstat_and_tasklist_parsers_extract_owner() {
+    let netstat = "\
+Active Connections
+
+  Proto  Local Address          Foreign Address        State           PID
+  TCP    127.0.0.1:1080         0.0.0.0:0              LISTENING       4120
+  TCP    127.0.0.1:10808        0.0.0.0:0              LISTENING       9528
+  TCP    127.0.0.1:10809        127.0.0.1:52114        ESTABLISHED     9528
+  TCP    [::1]:10809            [::]:0                 LISTENING       3312
+";
+    assert_eq!(parse_windows_netstat_pid(netstat, 10808), Some(9528));
+    assert_eq!(parse_windows_netstat_pid(netstat, 10809), Some(3312));
+    assert_eq!(parse_windows_netstat_pid(netstat, 1080), Some(4120));
+    assert_eq!(parse_windows_netstat_pid(netstat, 80), None);
+
+    assert_eq!(
+        parse_tasklist_csv_name("\"v2rayN.exe\",\"9528\",\"Console\",\"1\",\"42,100 K\"\r\n"),
+        Some("v2rayN.exe".to_owned())
+    );
+    assert_eq!(
+        parse_tasklist_csv_name("INFO: No tasks are running which match the specified criteria.\r\n"),
+        None
+    );
+    assert_eq!(parse_tasklist_csv_name("   \r\n"), None);
+}
+
+#[test]
+fn crash_notice_ack_preserves_log_and_retriggers_on_new_crash() {
+    let dir = std::env::temp_dir().join(format!(
+        "netd-crash-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    assert_eq!(pending_crash_notice_in(&dir), None);
+
+    let crash_path = dir.join("crash.log");
+    fs::write(
+        &crash_path,
+        "[1700000123] thread=main panic at src/main.rs:10: token=supersecretboom\nstack\n---\n",
+    )
+    .unwrap();
+    let notice = pending_crash_notice_in(&dir).expect("expected crash notice");
+    assert_eq!(notice.timestamp, Some(1700000123));
+    assert!(notice.summary.contains("[REDACTED]"));
+    assert!(!notice.summary.contains("supersecretboom"));
+
+    dismiss_crash_notice_in(&dir).unwrap();
+    assert_eq!(pending_crash_notice_in(&dir), None);
+    assert!(crash_path.is_file(), "crash.log must stay intact for support bundle export");
+
+    // Subsequent panic appends to crash.log -> stamp changes -> notice reappears.
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    let mut f = fs::OpenOptions::new().append(true).open(&crash_path).unwrap();
+    use std::io::Write as _;
+    writeln!(f, "[1700000456] thread=worker panic at src/backend.rs:42: second panic\n---").unwrap();
+    drop(f);
+    let notice2 = pending_crash_notice_in(&dir).expect("new crash should re-trigger notice");
+    assert_eq!(notice2.timestamp, Some(1700000456));
+    assert!(notice2.summary.contains("second panic"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn network_rescue_options_default_enabled_and_report_localizes() {
+    let opts: NetworkRescueOptions = serde_json::from_str("{}").unwrap();
+    assert_eq!(opts, NetworkRescueOptions::default());
+    assert!(opts.reset_wininet && opts.clear_env_proxies && opts.flush_dns && opts.recover_tun);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    set_ui_language("en-US");
+    let report = rt.block_on(run_network_rescue(opts));
+    assert!(!report.items.is_empty());
+    assert!(report.summary.starts_with("Network rescue complete:"));
+    assert!(report.items.iter().any(|it| it.id == "rules_and_cores"));
+    set_ui_language("zh-CN");
+}

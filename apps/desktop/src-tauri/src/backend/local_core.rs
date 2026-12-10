@@ -8,6 +8,8 @@ struct LocalCoreHandle {
     started_at: std::time::Instant,
     access_log_path: Option<PathBuf>,
     clash_api: Option<String>,
+    socks_port: u16,
+    http_port: u16,
 }
 
 static LOCAL_CORE_CHILD: OnceLock<Mutex<Option<LocalCoreHandle>>> = OnceLock::new();
@@ -25,6 +27,86 @@ fn clash_conn_ids_slot() -> &'static Mutex<std::collections::HashMap<u64, String
 
 pub(crate) fn sysproxy_op_lock() -> &'static Mutex<()> {
     SYSPROXY_OP_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+pub(crate) fn local_core_ports() -> (u16, u16) {
+    if let Ok(guard) = local_core_slot().lock()
+        && let Some(h) = guard.as_ref()
+    {
+        return (h.socks_port, h.http_port);
+    }
+    load_profiles()
+        .ok()
+        .map(|s| (s.routing.effective_socks_port(), s.routing.effective_http_port()))
+        .unwrap_or((10808, 10809))
+}
+
+pub(crate) fn parse_windows_netstat_pid(output: &str, port: u16) -> Option<u32> {
+    let suffix = format!(":{port}");
+    for line in output.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 5 {
+            continue;
+        }
+        if !cols[3].eq_ignore_ascii_case("LISTENING") {
+            continue;
+        }
+        if cols[1].ends_with(&suffix)
+            && let Ok(pid) = cols[4].parse::<u32>()
+            && pid > 0
+        {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_tasklist_csv_name(output: &str) -> Option<String> {
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("INFO:") {
+            continue;
+        }
+        if let Some(stripped) = line.strip_prefix('"') {
+            if let Some(end) = stripped.find('"') {
+                let name = stripped[..end].trim();
+                if !name.is_empty() {
+                    return Some(name.to_owned());
+                }
+            }
+        } else if let Some((first, _)) = line.split_once(',') {
+            let name = first.trim().trim_matches('"');
+            if !name.is_empty() {
+                return Some(name.to_owned());
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn find_port_owner(port: u16) -> Option<(u32, String)> {
+    #[cfg(windows)]
+    {
+        let out = hidden_command("netstat")
+            .args(["-ano", "-p", "tcp"])
+            .output()
+            .ok()?;
+        let pid = parse_windows_netstat_pid(&String::from_utf8_lossy(&out.stdout), port)?;
+        let tl = hidden_command("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .output()
+            .ok();
+        let name = tl
+            .as_ref()
+            .and_then(|o| parse_tasklist_csv_name(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_else(|| format!("PID {pid}"));
+        Some((pid, name))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = port;
+        None
+    }
 }
 
 fn fnv1a_u64(s: &str) -> u64 {
@@ -264,7 +346,7 @@ pub fn local_core_kill_connections(id: Option<u64>) -> Result<usize, String> {
     let clash_api = {
         let guard = local_core_slot()
             .lock()
-            .map_err(|_| "本地代理内核锁异常".to_owned())?;
+            .map_err(|_| bi("本地代理内核锁异常", "Local proxy core lock poisoned").to_owned())?;
         guard.as_ref().and_then(|h| h.clash_api.clone())
     };
     if let Some(addr) = clash_api {
@@ -425,19 +507,25 @@ pub(crate) fn find_sidecar_exe(filename: &str) -> Option<PathBuf> {
 }
 
 pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
-    // 1. Validate node and render config BEFORE stopping any running core.
+    // 1. Validate node, ports, and render config BEFORE stopping any running core.
     let active_id = store
         .active_id
         .as_deref()
-        .ok_or_else(|| "请先选择一个节点".to_owned())?;
+        .ok_or_else(|| bi("请先选择一个节点", "Please select a node first").to_owned())?;
     let node = store
         .nodes
         .iter()
         .find(|n| n.id == active_id)
-        .ok_or_else(|| "当前选中节点不存在".to_owned())?;
+        .ok_or_else(|| bi("当前选中节点不存在", "Selected node no longer exists").to_owned())?;
+    store.routing.validate_local_ports().map_err(|e| e.to_string())?;
 
     let local_dir = private_user_work_dir("local-core");
-    fs::create_dir_all(&local_dir).map_err(|e| format!("创建本地内核目录失败: {e}"))?;
+    fs::create_dir_all(&local_dir).map_err(|e| {
+        format!(
+            "{}: {e}",
+            bi("创建本地内核目录失败", "Failed to create local core directory")
+        )
+    })?;
     let access_log_path = local_dir.join("xray.access.log");
     let _ = fs::write(&access_log_path, b"");
     let clash_api_addr = TcpListener::bind("127.0.0.1:0")
@@ -452,8 +540,14 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
 
     let user_sidecars = private_user_work_dir("sidecars");
     let routing = &store.routing;
+    let socks_port = routing.effective_socks_port();
+    let http_port = routing.effective_http_port();
     let opts = RenderOptions {
-        dns_server: routing.dns_server.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "1.1.1.1".to_owned()),
+        dns_server: routing
+            .dns_server
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "1.1.1.1".to_owned()),
         strict_dns: routing.strict_dns,
         exit_lock: routing.exit_lock,
         auto_bypass_lan: routing.auto_bypass_lan,
@@ -475,6 +569,8 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         bypass_apps: routing.bypass_apps.clone(),
         bypass_cidrs: routing.bypass_cidrs.clone(),
         serve_local_proxy: true,
+        sidecar_socks_port: socks_port,
+        sidecar_http_port: Some(http_port),
         enable_app_routes: false,
         route_groups: routing.route_groups.clone(),
         node_latencies: routing.node_latencies.clone(),
@@ -485,34 +581,60 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         singbox_managed_rulesets: true,
         ..RenderOptions::default()
     };
-    let generated = render_node_configs_with_nodes(node, &store.nodes, &opts)
-        .map_err(|e| format!("生成代理配置失败: {e}"))?;
-    let cfg_json = generated
-        .xray_json
-        .ok_or_else(|| "当前节点协议暂不支持系统代理直出，请改用 TUN 模式".to_owned())?;
-    let http_port = opts.sidecar_socks_port.saturating_add(1);
+    let generated = render_node_configs_with_nodes(node, &store.nodes, &opts).map_err(|e| {
+        format!(
+            "{}: {e}",
+            bi("生成代理配置失败", "Failed to render proxy configuration")
+        )
+    })?;
+    let cfg_json = generated.xray_json.ok_or_else(|| {
+        bi(
+            "当前节点协议暂不支持系统代理直出，请改用 TUN 模式",
+            "This node protocol is not supported in local proxy mode; switch to TUN mode",
+        )
+        .to_owned()
+    })?;
+    let http_port = opts.effective_http_port();
 
     let (exe_path, cfg_path, subcmd) = match generated.engine {
         EngineKind::SingBox => {
             let exe = find_sidecar_exe("sing-box.exe").ok_or_else(|| {
-                "当前节点（或路由组/链式代理）需要 sing-box 扩展核心；请前往「设置 → 维护与诊断」一键安装扩展核心 (sing-box) 或本地导入"
-                    .to_owned()
+                bi(
+                    "当前节点（或路由组/链式代理）需要 sing-box 扩展核心；请前往「设置 → 维护与诊断」一键安装扩展核心 (sing-box) 或本地导入",
+                    "This node (or route group / chain) requires sing-box; install it from Settings -> Maintenance & Diagnostics",
+                )
+                .to_owned()
             })?;
             (exe, local_dir.join("sing-box.local.json"), "run")
         }
         EngineKind::Hysteria2 => {
             let exe = find_sidecar_exe("hysteria.exe")
                 .or_else(|| find_sidecar_exe("hysteria-windows-amd64.exe"))
-                .ok_or_else(|| "未找到内置代理内核 hysteria.exe，请使用安装包安装或检查 sidecars 目录".to_owned())?;
+                .ok_or_else(|| {
+                    bi(
+                        "未找到内置代理内核 hysteria.exe，请使用安装包安装或检查 sidecars 目录",
+                        "Built-in core hysteria.exe not found; reinstall or check the sidecars folder",
+                    )
+                    .to_owned()
+                })?;
             (exe, local_dir.join("hysteria.local.json"), "client")
         }
         EngineKind::Xray => {
-            let exe = find_sidecar_exe("xray.exe")
-                .ok_or_else(|| "未找到内置代理内核 xray.exe，请使用安装包安装或检查 sidecars 目录".to_owned())?;
+            let exe = find_sidecar_exe("xray.exe").ok_or_else(|| {
+                bi(
+                    "未找到内置代理内核 xray.exe，请使用安装包安装或检查 sidecars 目录",
+                    "Built-in core xray.exe not found; reinstall or check the sidecars folder",
+                )
+                .to_owned()
+            })?;
             (exe, local_dir.join("xray.local.json"), "run")
         }
         EngineKind::DirectSocks5 => {
-            return Err("当前节点协议暂不支持系统代理直出，请改用 TUN 模式".to_owned());
+            return Err(bi(
+                "当前节点协议暂不支持系统代理直出，请改用 TUN 模式",
+                "This node protocol is not supported in local proxy mode; switch to TUN mode",
+            )
+            .to_owned());
         }
     };
 
@@ -532,11 +654,19 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
                 .map(|tag| format!("{tag}.srs"))
                 .collect();
             if !missing.is_empty() {
-                return Err(format!(
-                    "sing-box 缺少规则集：{}。联网下载后放入 {}，再重试连接。",
-                    missing.join("、"),
-                    user_sidecars.display()
-                ));
+                return Err(if ui_is_en() {
+                    format!(
+                        "sing-box is missing rule-sets: {}. Download and place them in {}, then reconnect.",
+                        missing.join(", "),
+                        user_sidecars.display()
+                    )
+                } else {
+                    format!(
+                        "sing-box 缺少规则集：{}。联网下载后放入 {}，再重试连接。",
+                        missing.join("、"),
+                        user_sidecars.display()
+                    )
+                });
             }
         }
     }
@@ -544,7 +674,7 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
     // 2. Serialize stop -> write -> spawn -> JobObject bind -> port probe under the lock.
     let mut guard = local_core_slot()
         .lock()
-        .map_err(|_| "本地代理内核锁异常".to_owned())?;
+        .map_err(|_| bi("本地代理内核锁异常", "Local proxy core lock poisoned").to_owned())?;
     if let Some(mut old) = guard.take() {
         let _ = old.child.kill();
         let _ = old.child.wait();
@@ -552,17 +682,39 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
     for port in [opts.sidecar_socks_port, http_port] {
         TcpListener::bind(("127.0.0.1", port)).map_err(|error| {
             if error.kind() == std::io::ErrorKind::AddrInUse {
-                format!("本地端口 {port} 已被占用。请关闭占用该端口的应用，然后重试。")
+                if let Some((pid, name)) = find_port_owner(port) {
+                    if ui_is_en() {
+                        format!("Local port {port} is in use by {name} (PID {pid}). Close it or change ports in Settings -> General -> Advanced.")
+                    } else {
+                        format!("本地端口 {port} 已被 {name}（PID {pid}）占用。请关闭该进程或前往「设置 → 常规 → 高级」修改本地端口。")
+                    }
+                } else if ui_is_en() {
+                    format!("Local port {port} is already in use. Close the conflicting app or change ports in Settings -> General -> Advanced.")
+                } else {
+                    format!("本地端口 {port} 已被占用。请关闭占用该端口的应用，或前往「设置 → 常规 → 高级」修改本地端口。")
+                }
+            } else if ui_is_en() {
+                format!("Local proxy port {port} is unavailable: {error}")
             } else {
                 format!("本地代理端口 {port} 不可用：{error}")
             }
         })?;
     }
     if generated.engine == EngineKind::SingBox {
-        TcpListener::bind(&clash_api_addr)
-            .map_err(|error| format!("连接诊断端口 {clash_api_addr} 不可用：{error}"))?;
+        TcpListener::bind(&clash_api_addr).map_err(|error| {
+            if ui_is_en() {
+                format!("Diagnostics port {clash_api_addr} is unavailable: {error}")
+            } else {
+                format!("连接诊断端口 {clash_api_addr} 不可用：{error}")
+            }
+        })?;
     }
-    fs::write(&cfg_path, cfg_json).map_err(|e| format!("写入本地内核配置失败: {e}"))?;
+    fs::write(&cfg_path, cfg_json).map_err(|e| {
+        format!(
+            "{}: {e}",
+            bi("写入本地内核配置失败", "Failed to write local core config")
+        )
+    })?;
 
     let mut cmd = hidden_command(&exe_path.to_string_lossy());
     cmd.args([subcmd, "-c", &cfg_path.to_string_lossy()]);
@@ -597,7 +749,12 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
     let spawned = spawn_local_child(cmd);
     #[cfg(windows)]
     let spawned = cmd.spawn();
-    let mut child = spawned.map_err(|e| format!("启动本地代理内核失败: {e}"))?;
+    let mut child = spawned.map_err(|e| {
+        format!(
+            "{}: {e}",
+            bi("启动本地代理内核失败", "Failed to start local proxy core")
+        )
+    })?;
     #[cfg(windows)]
     let job = {
         use std::os::windows::io::AsRawHandle;
@@ -640,11 +797,18 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
     while std::time::Instant::now() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
             let detail = read_core_err();
-            let extra = if detail.is_empty() { String::new() } else { format!("：{detail}") };
-            return Err(format!(
-                "本地代理内核启动后立即退出（退出码 {:?}）{extra}",
-                status.code()
-            ));
+            let extra = if detail.is_empty() { String::new() } else { format!(" ({detail})") };
+            return Err(if ui_is_en() {
+                format!(
+                    "Local proxy core exited immediately (code {:?}){extra}",
+                    status.code()
+                )
+            } else {
+                format!(
+                    "本地代理内核启动后立即退出（退出码 {:?}）{extra}",
+                    status.code()
+                )
+            });
         }
         if ports.iter().all(|port| {
             let addr = std::net::SocketAddr::from(([127, 0, 0, 1], *port));
@@ -659,11 +823,18 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         let _ = child.kill();
         let _ = child.wait();
         let detail = read_core_err();
-        let extra = if detail.is_empty() { String::new() } else { format!("：{detail}") };
-        return Err(format!(
-            "本地代理内核未能就绪（SOCKS5 {}、HTTP {http_port}）{extra}",
-            opts.sidecar_socks_port
-        ));
+        let extra = if detail.is_empty() { String::new() } else { format!(" ({detail})") };
+        return Err(if ui_is_en() {
+            format!(
+                "Local proxy core failed to become ready (SOCKS5 {}, HTTP {http_port}){extra}",
+                opts.sidecar_socks_port
+            )
+        } else {
+            format!(
+                "本地代理内核未能就绪（SOCKS5 {}、HTTP {http_port}）{extra}",
+                opts.sidecar_socks_port
+            )
+        });
     }
 
     let engine_label = match generated.engine {
@@ -689,6 +860,8 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         } else {
             None
         },
+        socks_port: opts.sidecar_socks_port,
+        http_port,
     });
     Ok(())
 }
