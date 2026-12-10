@@ -219,10 +219,14 @@ pub fn probe_proxy_http_latency_ms(proxy: Option<&str>, url: &str) -> Option<u64
 /// Probes real end-to-end HTTPS connectivity, latency, and exit IP/country
 /// through the currently active system route / TUN tunnel via Cloudflare trace.
 pub fn probe_exit_connectivity() -> ExitProbeResult {
-    probe_exit_connectivity_with_proxy(None)
+    run_exit_probe(None, true)
 }
 
 pub fn probe_exit_connectivity_with_proxy(proxy: Option<&str>) -> ExitProbeResult {
+    run_exit_probe(proxy, false)
+}
+
+fn run_exit_probe(proxy: Option<&str>, bypass_env_proxy: bool) -> ExitProbeResult {
     let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
     let mut cmd = hidden_command(curl);
     cmd.args([
@@ -238,7 +242,7 @@ pub fn probe_exit_connectivity_with_proxy(proxy: Option<&str>) -> ExitProbeResul
     ]);
     if let Some(p) = proxy {
         cmd.args(["--noproxy", "", "-x", p]);
-    } else {
+    } else if bypass_env_proxy {
         cmd.args(["--noproxy", "*"]);
     }
     cmd.args(["--", "https://cloudflare.com/cdn-cgi/trace"]);

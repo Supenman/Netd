@@ -3024,7 +3024,10 @@ pub async fn run_network_health_check() -> Vec<(String, bool, String)> {
         ("系统路由（无显式代理）", None)
     };
     let probe = tokio::task::spawn_blocking(move || {
-        netd_profiles::probe_exit_connectivity_with_proxy(proxy.as_deref())
+        match proxy.as_deref() {
+            Some(proxy) => netd_profiles::probe_exit_connectivity_with_proxy(Some(proxy)),
+            None => netd_profiles::probe_exit_connectivity(),
+        }
     })
         .await
         .unwrap_or(ExitProbeResult {
