@@ -153,9 +153,11 @@ pub(crate) fn parse_release_info(
                 .filter(|u| is_trusted_asset_url(u))
                 .map(str::to_owned);
             if name.starts_with("Netd-Setup-") && name.ends_with(".exe") {
-                installer_url = dl;
-                installer_name = Some(name.to_owned());
-                installer_size = a.get("size").and_then(serde_json::Value::as_u64);
+                if let Some(url) = dl {
+                    installer_url = Some(url);
+                    installer_name = Some(name.to_owned());
+                    installer_size = a.get("size").and_then(serde_json::Value::as_u64);
+                }
             } else if name == "SHA256SUMS.txt" {
                 sha256sums_url = dl;
             }
@@ -345,5 +347,31 @@ mod tests {
 
         let pre = select_release_for_channel(&releases, "prerelease").unwrap();
         assert_eq!(pre.get("tag_name").and_then(|v| v.as_str()), Some("v1.8.0-rc.10"));
+    }
+
+    #[test]
+    fn ignores_untrusted_installer_metadata() {
+        let payload = serde_json::json!({
+            "tag_name": "v1.8.0",
+            "prerelease": false,
+            "html_url": "https://github.com/Supenman/Netd/releases/tag/v1.8.0",
+            "assets": [
+                {
+                    "name": "Netd-Setup-1.8.0-x64.exe",
+                    "size": 999999,
+                    "browser_download_url": "https://evil.example/Netd-Setup-1.8.0-x64.exe"
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "size": 256,
+                    "browser_download_url": "https://github.com/Supenman/Netd/releases/download/v1.8.0/SHA256SUMS.txt"
+                }
+            ]
+        });
+        let info = parse_release_info("1.7.0", &payload).unwrap();
+        assert!(info.installer_url.is_none());
+        assert!(info.installer_name.is_none());
+        assert!(info.installer_size.is_none());
+        assert!(info.sha256sums_url.is_some());
     }
 }

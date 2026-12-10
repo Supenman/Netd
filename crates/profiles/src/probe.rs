@@ -90,7 +90,8 @@ pub fn fetch_subscription_with_meta_proxy(
     proxy: Option<&str>,
 ) -> io::Result<FetchedSubscription> {
     let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
             "subscription URL must start with https:// or http://",
@@ -184,7 +185,8 @@ pub fn probe_direct_http_latency_ms(url: &str) -> Option<u64> {
 
 fn run_http_latency_probe(proxy: Option<&str>, bypass_env_proxy: bool, url: &str) -> Option<u64> {
     let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
         return None;
     }
     let opts = HttpRequestOptions {

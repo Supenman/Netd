@@ -1,5 +1,5 @@
 use std::env;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -329,16 +329,18 @@ impl ProfileStore {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
         let write_result = (|| -> io::Result<()> {
-            let mut file = File::create(&tmp)?;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp)?;
             serde_json::to_writer_pretty(&mut file, &to_store).map_err(io::Error::other)?;
             file.write_all(b"\n")?;
             file.sync_all()?;
             drop(file);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-            }
             robust_rename_file(&tmp, path)
         })();
         if write_result.is_err() {
@@ -736,7 +738,7 @@ pub(crate) fn split_http_headers_and_body(raw: &str) -> (String, Option<Subscrip
 
 /// Creates a `std::process::Command` that suppresses the Windows console window
 /// flash (`CREATE_NO_WINDOW = 0x0800_0000`) when invoked from a GUI process.
-pub fn hidden_command(program: &str) -> std::process::Command {
+pub fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     #[allow(unused_mut)]
     let mut cmd = std::process::Command::new(program);
     #[cfg(windows)]

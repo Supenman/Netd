@@ -12,6 +12,7 @@ pub const MCP_APPROVAL_TTL_SECS: u64 = 120;
 pub const MCP_AUDIT_MAX_BYTES: u64 = 1_048_576;
 const APPROVAL_RETENTION_SECS: u64 = 3600;
 const APPROVALS_FILE: &str = "mcp-approvals.json";
+const APPROVALS_LOCK_FILE: &str = "mcp-approvals.lock";
 const AUDIT_FILE: &str = "mcp-audit.log";
 
 static TICKET_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -104,6 +105,27 @@ fn approvals_path(data_dir: &Path) -> PathBuf {
     data_dir.join(APPROVALS_FILE)
 }
 
+fn with_approvals_lock<T>(
+    data_dir: &Path,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    fs::create_dir_all(data_dir).map_err(|e| format!("failed to create data dir: {e}"))?;
+    let lock_path = data_dir.join(APPROVALS_LOCK_FILE);
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let lock = opts
+        .open(&lock_path)
+        .map_err(|e| format!("failed to open MCP approvals lock: {e}"))?;
+    lock.lock()
+        .map_err(|e| format!("failed to lock MCP approvals: {e}"))?;
+    f()
+}
+
 fn load_tickets(data_dir: &Path) -> Result<Vec<McpApprovalTicket>, String> {
     let path = approvals_path(data_dir);
     if !path.is_file() {
@@ -130,12 +152,14 @@ fn save_tickets(data_dir: &Path, tickets: &[McpApprovalTicket], now_secs: u64) -
     let dst = approvals_path(data_dir);
 
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = fs::File::create(&tmp)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
+        let mut file = opts.open(&tmp)?;
         file.write_all(json.as_bytes())?;
         file.sync_all()?;
         drop(file);
@@ -159,72 +183,74 @@ pub fn request_or_consume_approval(
     approval_id: Option<&str>,
     now_secs: u64,
 ) -> Result<McpApprovalDecision, String> {
-    let mut tickets = load_tickets(data_dir)?;
-    let requested_id = approval_id.map(str::trim).filter(|s| !s.is_empty());
+    with_approvals_lock(data_dir, || {
+        let mut tickets = load_tickets(data_dir)?;
+        let requested_id = approval_id.map(str::trim).filter(|s| !s.is_empty());
 
-    if let Some(id) = requested_id {
-        let Some(pos) = tickets.iter().position(|t| t.id == id) else {
-            return Ok(McpApprovalDecision::Rejected(
-                "approval ticket not found".to_owned(),
-            ));
+        if let Some(id) = requested_id {
+            let Some(pos) = tickets.iter().position(|t| t.id == id) else {
+                return Ok(McpApprovalDecision::Rejected(
+                    "approval ticket not found".to_owned(),
+                ));
+            };
+            let ticket = &mut tickets[pos];
+            if ticket.tool != tool || ticket.args_hash != args_hash {
+                return Ok(McpApprovalDecision::Rejected(
+                    "approval ticket does not match requested tool/arguments".to_owned(),
+                ));
+            }
+            match ticket.status {
+                McpApprovalStatus::Consumed => {
+                    return Ok(McpApprovalDecision::Rejected(
+                        "approval ticket has already been used".to_owned(),
+                    ));
+                }
+                McpApprovalStatus::Denied => {
+                    return Ok(McpApprovalDecision::Rejected(
+                        "approval ticket was denied by user".to_owned(),
+                    ));
+                }
+                McpApprovalStatus::Pending | McpApprovalStatus::Approved
+                    if now_secs > ticket.expires_at_secs =>
+                {
+                    return Ok(McpApprovalDecision::Rejected(
+                        "approval ticket expired".to_owned(),
+                    ));
+                }
+                McpApprovalStatus::Pending => {
+                    return Ok(McpApprovalDecision::StillPending(ticket.clone()));
+                }
+                McpApprovalStatus::Approved => {
+                    ticket.status = McpApprovalStatus::Consumed;
+                    let consumed = ticket.clone();
+                    save_tickets(data_dir, &tickets, now_secs)?;
+                    return Ok(McpApprovalDecision::ApprovedAndConsumed(consumed));
+                }
+            }
+        }
+
+        if let Some(existing) = tickets.iter().find(|t| {
+            t.status == McpApprovalStatus::Pending
+                && t.tool == tool
+                && t.args_hash == args_hash
+                && now_secs <= t.expires_at_secs
+        }) {
+            return Ok(McpApprovalDecision::StillPending(existing.clone()));
+        }
+
+        let ticket = McpApprovalTicket {
+            id: generate_ticket_id(now_secs),
+            tool: tool.to_owned(),
+            summary: sanitize_audit_field(summary, 240),
+            args_hash: args_hash.to_owned(),
+            created_at_secs: now_secs,
+            expires_at_secs: now_secs.saturating_add(MCP_APPROVAL_TTL_SECS),
+            status: McpApprovalStatus::Pending,
         };
-        let ticket = &mut tickets[pos];
-        if ticket.tool != tool || ticket.args_hash != args_hash {
-            return Ok(McpApprovalDecision::Rejected(
-                "approval ticket does not match requested tool/arguments".to_owned(),
-            ));
-        }
-        match ticket.status {
-            McpApprovalStatus::Consumed => {
-                return Ok(McpApprovalDecision::Rejected(
-                    "approval ticket has already been used".to_owned(),
-                ));
-            }
-            McpApprovalStatus::Denied => {
-                return Ok(McpApprovalDecision::Rejected(
-                    "approval ticket was denied by user".to_owned(),
-                ));
-            }
-            McpApprovalStatus::Pending | McpApprovalStatus::Approved
-                if now_secs > ticket.expires_at_secs =>
-            {
-                return Ok(McpApprovalDecision::Rejected(
-                    "approval ticket expired".to_owned(),
-                ));
-            }
-            McpApprovalStatus::Pending => {
-                return Ok(McpApprovalDecision::StillPending(ticket.clone()));
-            }
-            McpApprovalStatus::Approved => {
-                ticket.status = McpApprovalStatus::Consumed;
-                let consumed = ticket.clone();
-                save_tickets(data_dir, &tickets, now_secs)?;
-                return Ok(McpApprovalDecision::ApprovedAndConsumed(consumed));
-            }
-        }
-    }
-
-    if let Some(existing) = tickets.iter().find(|t| {
-        t.status == McpApprovalStatus::Pending
-            && t.tool == tool
-            && t.args_hash == args_hash
-            && now_secs <= t.expires_at_secs
-    }) {
-        return Ok(McpApprovalDecision::StillPending(existing.clone()));
-    }
-
-    let ticket = McpApprovalTicket {
-        id: generate_ticket_id(now_secs),
-        tool: tool.to_owned(),
-        summary: sanitize_audit_field(summary, 240),
-        args_hash: args_hash.to_owned(),
-        created_at_secs: now_secs,
-        expires_at_secs: now_secs.saturating_add(MCP_APPROVAL_TTL_SECS),
-        status: McpApprovalStatus::Pending,
-    };
-    tickets.push(ticket.clone());
-    save_tickets(data_dir, &tickets, now_secs)?;
-    Ok(McpApprovalDecision::PendingCreated(ticket))
+        tickets.push(ticket.clone());
+        save_tickets(data_dir, &tickets, now_secs)?;
+        Ok(McpApprovalDecision::PendingCreated(ticket))
+    })
 }
 
 /// Approves or denies a pending MCP approval ticket.
@@ -238,28 +264,30 @@ pub fn decide_approval(
     if trimmed.is_empty() {
         return Err("approval ticket ID cannot be empty".to_owned());
     }
-    let mut tickets = load_tickets(data_dir)?;
-    let Some(pos) = tickets.iter().position(|t| t.id == trimmed) else {
-        return Err(format!("approval ticket `{trimmed}` not found"));
-    };
-    let ticket = &mut tickets[pos];
-    if ticket.status != McpApprovalStatus::Pending {
-        return Err(format!(
-            "approval ticket `{trimmed}` is not pending (status: {:?})",
-            ticket.status
-        ));
-    }
-    if now_secs > ticket.expires_at_secs {
-        return Err(format!("approval ticket `{trimmed}` has expired"));
-    }
-    ticket.status = if approve {
-        McpApprovalStatus::Approved
-    } else {
-        McpApprovalStatus::Denied
-    };
-    let updated = ticket.clone();
-    save_tickets(data_dir, &tickets, now_secs)?;
-    Ok(updated)
+    with_approvals_lock(data_dir, || {
+        let mut tickets = load_tickets(data_dir)?;
+        let Some(pos) = tickets.iter().position(|t| t.id == trimmed) else {
+            return Err(format!("approval ticket `{trimmed}` not found"));
+        };
+        let ticket = &mut tickets[pos];
+        if ticket.status != McpApprovalStatus::Pending {
+            return Err(format!(
+                "approval ticket `{trimmed}` is not pending (status: {:?})",
+                ticket.status
+            ));
+        }
+        if now_secs > ticket.expires_at_secs {
+            return Err(format!("approval ticket `{trimmed}` has expired"));
+        }
+        ticket.status = if approve {
+            McpApprovalStatus::Approved
+        } else {
+            McpApprovalStatus::Denied
+        };
+        let updated = ticket.clone();
+        save_tickets(data_dir, &tickets, now_secs)?;
+        Ok(updated)
+    })
 }
 
 /// Returns active pending approval tickets (newest first).
@@ -267,12 +295,14 @@ pub fn list_pending_approvals(
     data_dir: &Path,
     now_secs: u64,
 ) -> Result<Vec<McpApprovalTicket>, String> {
-    let mut pending: Vec<McpApprovalTicket> = load_tickets(data_dir)?
-        .into_iter()
-        .filter(|t| t.status == McpApprovalStatus::Pending && now_secs <= t.expires_at_secs)
-        .collect();
-    pending.reverse();
-    Ok(pending)
+    with_approvals_lock(data_dir, || {
+        let mut pending: Vec<McpApprovalTicket> = load_tickets(data_dir)?
+            .into_iter()
+            .filter(|t| t.status == McpApprovalStatus::Pending && now_secs <= t.expires_at_secs)
+            .collect();
+        pending.reverse();
+        Ok(pending)
+    })
 }
 
 pub fn sanitize_audit_field(raw: &str, max_len: usize) -> String {
@@ -517,5 +547,58 @@ mod tests {
         let after = read_recent_mcp_audit_in(dir.path(), 5);
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].detail, "after-rotate");
+    }
+
+    #[test]
+    fn concurrent_consume_allows_exactly_one_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = canonical_args_hash("netd_set_mode", "global");
+        let ticket = match request_or_consume_approval(
+            dir.path(),
+            "netd_set_mode",
+            "Set mode global",
+            &hash,
+            None,
+            1_000,
+        )
+        .unwrap()
+        {
+            McpApprovalDecision::PendingCreated(t) => t,
+            other => panic!("expected PendingCreated, got {other:?}"),
+        };
+        decide_approval(dir.path(), &ticket.id, true, 1_005).unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let b = barrier.clone();
+            let path = dir.path().to_path_buf();
+            let id = ticket.id.clone();
+            let h = hash.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                request_or_consume_approval(
+                    &path,
+                    "netd_set_mode",
+                    "Set mode global",
+                    &h,
+                    Some(&id),
+                    1_010,
+                )
+                .unwrap()
+            }));
+        }
+
+        let mut winners = 0usize;
+        let mut rejected = 0usize;
+        for h in handles {
+            match h.join().unwrap() {
+                McpApprovalDecision::ApprovedAndConsumed(_) => winners += 1,
+                McpApprovalDecision::Rejected(_) => rejected += 1,
+                other => panic!("unexpected decision under contention: {other:?}"),
+            }
+        }
+        assert_eq!(winners, 1);
+        assert_eq!(rejected, 7);
     }
 }

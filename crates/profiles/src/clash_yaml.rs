@@ -49,6 +49,31 @@ pub fn flatten_proxy_mapping(map: &Mapping) -> HashMap<String, String> {
         };
         let key = key_raw.trim().to_ascii_lowercase();
         match v {
+            Value::Mapping(sub) if key == "plugin-opts" => {
+                let mut pairs: Vec<String> = Vec::new();
+                for (sk, sv) in sub {
+                    let Some(skey_raw) = value_to_scalar(sk) else {
+                        continue;
+                    };
+                    let skey = skey_raw.trim();
+                    if skey.is_empty() {
+                        continue;
+                    }
+                    match sv {
+                        Value::Bool(true) => pairs.push(skey.to_owned()),
+                        Value::Bool(false) => {}
+                        _ => {
+                            if let Some(sv_s) = value_to_scalar(sv) {
+                                pairs.push(format!("{skey}={sv_s}"));
+                            }
+                        }
+                    }
+                }
+                pairs.sort();
+                if !pairs.is_empty() {
+                    out.insert(key, pairs.join(";"));
+                }
+            }
             Value::Mapping(sub) => {
                 // Flatten nested transport/TLS option blocks (`ws-opts`, `grpc-opts`, `reality-opts`, etc.)
                 for (sk, sv) in sub {
@@ -65,6 +90,14 @@ pub fn flatten_proxy_mapping(map: &Mapping) -> HashMap<String, String> {
                                     let hkl = hk_s.trim().to_ascii_lowercase();
                                     out.entry(hkl).or_insert(hv_s);
                                 }
+                            }
+                        }
+                        Value::Sequence(seq) => {
+                            let items: Vec<String> = seq.iter().filter_map(value_to_scalar).collect();
+                            if !items.is_empty() {
+                                let joined = items.join(",");
+                                out.entry(skey.clone()).or_insert_with(|| joined.clone());
+                                out.insert(format!("{key}.{skey}"), joined);
                             }
                         }
                         _ => {
@@ -474,5 +507,40 @@ rules:
         assert!(expanded.contains("- IP-CIDR6,2001:db8::/32,DIRECT"));
         assert!(expanded.contains("- DOMAIN-SUFFIX,github.com,Dev"));
         assert!(expanded.contains("- IP-CIDR,140.82.112.0/20,Dev,no-resolve"));
+    }
+
+    #[test]
+    fn flattens_plugin_opts_mapping_and_nested_sequences() {
+        let yaml = r#"
+proxies:
+  - name: ss-obfs
+    type: ss
+    server: 203.0.113.10
+    port: 443
+    cipher: aes-256-gcm
+    password: secret
+    plugin: v2ray-plugin
+    plugin-opts:
+      mode: websocket
+      tls: true
+      mux: false
+      host: cdn.example.com
+    h2-opts:
+      host:
+        - h2a.example.com
+        - h2b.example.com
+      path: /h2
+"#;
+        let maps = extract_yaml_proxy_maps(yaml).unwrap();
+        assert_eq!(maps.len(), 1);
+        let m = &maps[0];
+        assert_eq!(
+            m.get("plugin-opts").map(String::as_str),
+            Some("host=cdn.example.com;mode=websocket;tls")
+        );
+        assert_eq!(
+            m.get("h2-opts.host").map(String::as_str),
+            Some("h2a.example.com,h2b.example.com")
+        );
     }
 }

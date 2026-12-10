@@ -7,6 +7,41 @@ use crate::store::ProfileStore;
 
 pub const DPAPI_PREFIX: &str = "dpapi:";
 
+pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: volatile write zeroes sensitive bytes in-place without compiler elision.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(windows)]
+struct ZeroizingBuf(Vec<u8>);
+
+#[cfg(windows)]
+impl Drop for ZeroizingBuf {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
+#[cfg(windows)]
+struct LocalBlobGuard(*mut u8, usize);
+
+#[cfg(windows)]
+impl Drop for LocalBlobGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            if self.1 > 0 {
+                // SAFETY: self.0..self.0+self.1 is valid Heap/LocalAlloc memory from DPAPI until LocalFree.
+                zeroize_bytes(unsafe { std::slice::from_raw_parts_mut(self.0, self.1) });
+            }
+            // SAFETY: self.0 was allocated by Windows DPAPI and must be freed via LocalFree.
+            unsafe { windows_sys::Win32::Foundation::LocalFree(self.0.cast()) };
+        }
+    }
+}
+
 #[cfg(any(windows, test))]
 pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -19,7 +54,18 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
 
 #[cfg(any(windows, test))]
 pub(crate) fn hex_decode(hex: &str) -> io::Result<Vec<u8>> {
-    if hex.len() % 2 != 0 {
+    fn hex_nibble(b: u8) -> io::Result<u8> {
+        match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            b'A'..=b'F' => Ok(b - b'A' + 10),
+            _ => Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "invalid dpapi hex character",
+            )),
+        }
+    }
+    if !hex.len().is_multiple_of(2) {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             "invalid dpapi hex length",
@@ -27,11 +73,9 @@ pub(crate) fn hex_decode(hex: &str) -> io::Result<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(hex.len() / 2);
     for chunk in hex.as_bytes().chunks_exact(2) {
-        let s = std::str::from_utf8(chunk)
-            .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
-        let b = u8::from_str_radix(s, 16)
-            .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
-        out.push(b);
+        let hi = hex_nibble(chunk[0])?;
+        let lo = hex_nibble(chunk[1])?;
+        out.push((hi << 4) | lo);
     }
     Ok(out)
 }
@@ -39,23 +83,24 @@ pub(crate) fn hex_decode(hex: &str) -> io::Result<Vec<u8>> {
 #[cfg(windows)]
 pub(crate) fn protect_secret(plain: &str) -> io::Result<String> {
     use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
     };
     if plain.is_empty() || plain.starts_with(DPAPI_PREFIX) {
         return Ok(plain.to_owned());
     }
-    let mut input_bytes = plain.as_bytes().to_vec();
+    let mut input_bytes = ZeroizingBuf(plain.as_bytes().to_vec());
+    let cb_data = u32::try_from(input_bytes.0.len())
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "secret too large for DPAPI"))?;
     let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: input_bytes.len() as u32,
-        pbData: input_bytes.as_mut_ptr(),
+        cbData: cb_data,
+        pbData: input_bytes.0.as_mut_ptr(),
     };
     let mut out_blob = CRYPT_INTEGER_BLOB {
         cbData: 0,
         pbData: null_mut(),
     };
-    // SAFETY: valid input/output CRYPT_INTEGER_BLOB pointers; LocalFree releases out_blob.pbData.
+    // SAFETY: valid input/output CRYPT_INTEGER_BLOB pointers; LocalBlobGuard frees out_blob.pbData.
     let ok = unsafe {
         CryptProtectData(
             &in_blob,
@@ -70,32 +115,36 @@ pub(crate) fn protect_secret(plain: &str) -> io::Result<String> {
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
+    let _out_guard = LocalBlobGuard(out_blob.pbData, out_blob.cbData as usize);
+    if out_blob.cbData == 0 || out_blob.pbData.is_null() {
+        return Err(io::Error::other("DPAPI encryption returned empty output blob"));
+    }
+    // SAFETY: out_blob.pbData is valid for out_blob.cbData bytes until _out_guard drops.
     let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
-    let encoded = format!("{DPAPI_PREFIX}{}", hex_encode(slice));
-    unsafe { LocalFree(out_blob.pbData.cast()) };
-    Ok(encoded)
+    Ok(format!("{DPAPI_PREFIX}{}", hex_encode(slice)))
 }
 
 #[cfg(windows)]
 pub(crate) fn unprotect_secret(stored: &str) -> io::Result<String> {
     use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
     };
     let Some(hex) = stored.strip_prefix(DPAPI_PREFIX) else {
         return Ok(stored.to_owned());
     };
-    let mut cipher = hex_decode(hex)?;
+    let mut cipher = ZeroizingBuf(hex_decode(hex)?);
+    let cb_data = u32::try_from(cipher.0.len())
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "dpapi blob too large"))?;
     let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: cipher.len() as u32,
-        pbData: cipher.as_mut_ptr(),
+        cbData: cb_data,
+        pbData: cipher.0.as_mut_ptr(),
     };
     let mut out_blob = CRYPT_INTEGER_BLOB {
         cbData: 0,
         pbData: null_mut(),
     };
-    // SAFETY: valid input/output CRYPT_INTEGER_BLOB pointers; LocalFree releases out_blob.pbData.
+    // SAFETY: valid input/output CRYPT_INTEGER_BLOB pointers; LocalBlobGuard zeroes and frees out_blob.pbData.
     let ok = unsafe {
         CryptUnprotectData(
             &in_blob,
@@ -113,11 +162,15 @@ pub(crate) fn unprotect_secret(stored: &str) -> io::Result<String> {
             "DPAPI decryption failed (profile sealed by another Windows user/machine)",
         ));
     }
+    let _out_guard = LocalBlobGuard(out_blob.pbData, out_blob.cbData as usize);
+    if out_blob.cbData == 0 || out_blob.pbData.is_null() {
+        return Ok(String::new());
+    }
+    // SAFETY: out_blob.pbData is valid for out_blob.cbData bytes until _out_guard drops.
     let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
-    let plain = String::from_utf8(slice.to_vec())
-        .map_err(|e| io::Error::new(ErrorKind::InvalidData, e));
-    unsafe { LocalFree(out_blob.pbData.cast()) };
-    plain
+    std::str::from_utf8(slice)
+        .map(str::to_owned)
+        .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))
 }
 
 #[cfg(not(windows))]
@@ -127,7 +180,13 @@ pub(crate) fn protect_secret(plain: &str) -> io::Result<String> {
 
 #[cfg(not(windows))]
 pub(crate) fn unprotect_secret(stored: &str) -> io::Result<String> {
-    Ok(stored.strip_prefix(DPAPI_PREFIX).unwrap_or(stored).to_owned())
+    if stored.starts_with(DPAPI_PREFIX) {
+        return Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "cannot decrypt Windows DPAPI secret on non-Windows platform",
+        ));
+    }
+    Ok(stored.to_owned())
 }
 
 fn apply_str(val: &mut String, f: &mut impl FnMut(&str) -> io::Result<String>) -> io::Result<()> {
@@ -189,8 +248,9 @@ where
                 apply_str(password, &mut f)?;
                 apply_opt(inner_password, &mut f)?;
             }
-            NodeKind::Hysteria1 { auth, .. } => {
+            NodeKind::Hysteria1 { auth, obfs, .. } => {
                 apply_str(auth, &mut f)?;
+                apply_opt(obfs, &mut f)?;
             }
             NodeKind::Ssh {
                 password,
@@ -296,6 +356,18 @@ pub(crate) fn base64_decode(input: &str) -> io::Result<Vec<u8>> {
         } else {
             val(chunk[3]).ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "bad base64"))?
         };
+        if pad == 1 && (c & 0x03) != 0 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "invalid base64 trailing bits",
+            ));
+        }
+        if pad == 2 && (b & 0x0f) != 0 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "invalid base64 trailing bits",
+            ));
+        }
         let n = (u32::from(a) << 18) | (u32::from(b) << 12) | (u32::from(c) << 6) | u32::from(d);
         out.push(((n >> 16) & 0xff) as u8);
         if pad < 2 {
@@ -310,7 +382,7 @@ pub(crate) fn base64_decode(input: &str) -> io::Result<Vec<u8>> {
 
 pub const ENCRYPTED_BACKUP_FORMAT: &str = "netd-encrypted-backup-v1";
 #[cfg(windows)]
-const BACKUP_KDF_ITERATIONS: u32 = 210_000;
+const BACKUP_KDF_ITERATIONS: u32 = 600_000;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct EncryptedBackupEnvelope {
@@ -324,15 +396,17 @@ struct EncryptedBackupEnvelope {
     ciphertext_b64: String,
 }
 
+#[derive(Deserialize)]
+struct FormatProbe {
+    #[serde(default)]
+    format: Option<String>,
+}
+
 pub fn is_encrypted_backup(raw: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(raw)
+    serde_json::from_str::<FormatProbe>(raw)
         .ok()
-        .and_then(|v| {
-            v.get("format")
-                .and_then(|f| f.as_str())
-                .map(|f| f == ENCRYPTED_BACKUP_FORMAT)
-        })
-        .unwrap_or(false)
+        .and_then(|p| p.format)
+        .is_some_and(|f| f == ENCRYPTED_BACKUP_FORMAT)
 }
 
 #[cfg(windows)]
@@ -348,6 +422,8 @@ mod cng {
         BCryptDeriveKeyPBKDF2, BCryptDestroyKey, BCryptEncrypt, BCryptGenRandom,
         BCryptGenerateSymmetricKey, BCryptOpenAlgorithmProvider, BCryptSetProperty,
     };
+
+    use super::{ZeroizingBuf, zeroize_bytes};
 
     struct AlgGuard(BCRYPT_ALG_HANDLE);
     impl Drop for AlgGuard {
@@ -373,6 +449,19 @@ mod cng {
         }
     }
 
+    // Declaration order drops `key` before `_alg`.
+    struct AesGcmKey {
+        key: KeyGuard,
+        _alg: AlgGuard,
+    }
+
+    struct ZeroizingKey([u8; 32]);
+    impl Drop for ZeroizingKey {
+        fn drop(&mut self) {
+            zeroize_bytes(&mut self.0);
+        }
+    }
+
     fn check_status(status: i32, ctx: &str) -> io::Result<()> {
         if status >= 0 {
             Ok(())
@@ -382,19 +471,30 @@ mod cng {
     }
 
     pub(super) fn random_bytes(buf: &mut [u8]) -> io::Result<()> {
-        // SAFETY: buf points to valid writable memory for buf.len() bytes.
+        let len = u32::try_from(buf.len())
+            .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "random buffer too large"))?;
+        // SAFETY: buf points to valid writable memory for len bytes.
         let status = unsafe {
             BCryptGenRandom(
                 null_mut(),
                 buf.as_mut_ptr(),
-                buf.len() as u32,
+                len,
                 BCRYPT_USE_SYSTEM_PREFERRED_RNG,
             )
         };
         check_status(status, "BCryptGenRandom")
     }
 
-    fn derive_pbkdf2_key(passphrase: &[u8], salt: &[u8], iterations: u32) -> io::Result<[u8; 32]> {
+    fn derive_pbkdf2_key(
+        passphrase: &[u8],
+        salt: &[u8],
+        iterations: u32,
+    ) -> io::Result<ZeroizingKey> {
+        let pass_len = u32::try_from(passphrase.len())
+            .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "passphrase too large"))?;
+        let salt_len = u32::try_from(salt.len())
+            .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "salt too large"))?;
+
         let mut prf: BCRYPT_ALG_HANDLE = null_mut();
         // SAFETY: opening SHA256 HMAC provider for PBKDF2.
         let status = unsafe {
@@ -408,7 +508,7 @@ mod cng {
         check_status(status, "BCryptOpenAlgorithmProvider(SHA256-HMAC)")?;
         let _prf_guard = AlgGuard(prf);
 
-        let mut key = [0u8; 32];
+        let mut key = ZeroizingKey([0u8; 32]);
         // SAFETY: prf is open, passphrase/salt/key pointers and sizes are valid.
         let status = unsafe {
             BCryptDeriveKeyPBKDF2(
@@ -418,12 +518,12 @@ mod cng {
                 } else {
                     passphrase.as_ptr()
                 },
-                passphrase.len() as u32,
+                pass_len,
                 if salt.is_empty() { null() } else { salt.as_ptr() },
-                salt.len() as u32,
+                salt_len,
                 u64::from(iterations),
-                key.as_mut_ptr(),
-                key.len() as u32,
+                key.0.as_mut_ptr(),
+                key.0.len() as u32,
                 0,
             )
         };
@@ -431,7 +531,7 @@ mod cng {
         Ok(key)
     }
 
-    fn open_aes_gcm_key(key: &mut [u8; 32]) -> io::Result<(AlgGuard, KeyGuard)> {
+    fn open_aes_gcm_key(key: &mut ZeroizingKey) -> io::Result<AesGcmKey> {
         let mut aes: BCRYPT_ALG_HANDLE = null_mut();
         // SAFETY: opening AES CNG provider.
         let status = unsafe {
@@ -462,16 +562,24 @@ mod cng {
         check_status(status, "BCryptSetProperty(ChainingModeGCM)")?;
 
         let mut hkey: BCRYPT_KEY_HANDLE = null_mut();
-        // SAFETY: aes has GCM mode set and key holds 32 bytes.
+        // SAFETY: aes has GCM mode set and key.0 holds 32 bytes.
         let status = unsafe {
-            BCryptGenerateSymmetricKey(aes, &mut hkey, null_mut(), 0, key.as_ptr(), key.len() as u32, 0)
+            BCryptGenerateSymmetricKey(
+                aes,
+                &mut hkey,
+                null_mut(),
+                0,
+                key.0.as_ptr(),
+                key.0.len() as u32,
+                0,
+            )
         };
-        for b in key.iter_mut() {
-            // SAFETY: volatile write zeroes sensitive key bytes immediately after key handle creation.
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
+        zeroize_bytes(&mut key.0);
         check_status(status, "BCryptGenerateSymmetricKey")?;
-        Ok((aes_guard, KeyGuard(hkey)))
+        Ok(AesGcmKey {
+            key: KeyGuard(hkey),
+            _alg: aes_guard,
+        })
     }
 
     pub(super) fn aes_gcm_encrypt(
@@ -482,8 +590,13 @@ mod cng {
         aad: &[u8],
         plaintext: &[u8],
     ) -> io::Result<(Vec<u8>, [u8; 16])> {
+        let aad_len = u32::try_from(aad.len())
+            .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "AAD too large"))?;
+        let pt_len = u32::try_from(plaintext.len())
+            .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "plaintext too large for CNG"))?;
+
         let mut key = derive_pbkdf2_key(passphrase, salt, iterations)?;
-        let (_alg, hkey) = open_aes_gcm_key(&mut key)?;
+        let aes_key = open_aes_gcm_key(&mut key)?;
         let mut tag = [0u8; 16];
         // SAFETY: BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO is POD.
         let mut auth_info: BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO = unsafe { std::mem::zeroed() };
@@ -491,28 +604,34 @@ mod cng {
         auth_info.dwInfoVersion = BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION;
         auth_info.pbNonce = nonce.as_mut_ptr();
         auth_info.cbNonce = nonce.len() as u32;
-        auth_info.pbAuthData = aad.as_ptr().cast_mut();
-        auth_info.cbAuthData = aad.len() as u32;
+        auth_info.pbAuthData = if aad.is_empty() {
+            null_mut()
+        } else {
+            aad.as_ptr().cast_mut()
+        };
+        auth_info.cbAuthData = aad_len;
         auth_info.pbTag = tag.as_mut_ptr();
         auth_info.cbTag = tag.len() as u32;
 
         let mut ct = vec![0u8; plaintext.len().max(1)];
+        let ct_len = u32::try_from(ct.len())
+            .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "ciphertext buffer too large"))?;
         let mut out_len: u32 = 0;
         // SAFETY: auth_info, key handle, and buffers stay alive for synchronous BCryptEncrypt call.
         let status = unsafe {
             BCryptEncrypt(
-                hkey.0,
+                aes_key.key.0,
                 if plaintext.is_empty() {
                     null()
                 } else {
                     plaintext.as_ptr()
                 },
-                plaintext.len() as u32,
-                std::ptr::from_ref(&auth_info).cast(),
+                pt_len,
+                std::ptr::from_mut(&mut auth_info).cast(),
                 null_mut(),
                 0,
                 ct.as_mut_ptr(),
-                ct.len() as u32,
+                ct_len,
                 &mut out_len,
                 0,
             )
@@ -530,37 +649,48 @@ mod cng {
         aad: &[u8],
         tag: &mut [u8; 16],
         ciphertext: &[u8],
-    ) -> io::Result<Vec<u8>> {
+    ) -> io::Result<ZeroizingBuf> {
+        let aad_len = u32::try_from(aad.len())
+            .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "AAD too large"))?;
+        let ct_len = u32::try_from(ciphertext.len())
+            .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "ciphertext too large for CNG"))?;
+
         let mut key = derive_pbkdf2_key(passphrase, salt, iterations)?;
-        let (_alg, hkey) = open_aes_gcm_key(&mut key)?;
+        let aes_key = open_aes_gcm_key(&mut key)?;
         // SAFETY: BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO is POD.
         let mut auth_info: BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO = unsafe { std::mem::zeroed() };
         auth_info.cbSize = size_of::<BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO>() as u32;
         auth_info.dwInfoVersion = BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION;
         auth_info.pbNonce = nonce.as_mut_ptr();
         auth_info.cbNonce = nonce.len() as u32;
-        auth_info.pbAuthData = aad.as_ptr().cast_mut();
-        auth_info.cbAuthData = aad.len() as u32;
+        auth_info.pbAuthData = if aad.is_empty() {
+            null_mut()
+        } else {
+            aad.as_ptr().cast_mut()
+        };
+        auth_info.cbAuthData = aad_len;
         auth_info.pbTag = tag.as_mut_ptr();
         auth_info.cbTag = tag.len() as u32;
 
-        let mut pt = vec![0u8; ciphertext.len().max(1)];
+        let mut pt = ZeroizingBuf(vec![0u8; ciphertext.len().max(1)]);
+        let pt_buf_len = u32::try_from(pt.0.len())
+            .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "plaintext buffer too large"))?;
         let mut out_len: u32 = 0;
         // SAFETY: auth_info, key handle, and buffers stay alive for synchronous BCryptDecrypt call.
         let status = unsafe {
             BCryptDecrypt(
-                hkey.0,
+                aes_key.key.0,
                 if ciphertext.is_empty() {
                     null()
                 } else {
                     ciphertext.as_ptr()
                 },
-                ciphertext.len() as u32,
-                std::ptr::from_ref(&auth_info).cast(),
+                ct_len,
+                std::ptr::from_mut(&mut auth_info).cast(),
                 null_mut(),
                 0,
-                pt.as_mut_ptr(),
-                pt.len() as u32,
+                pt.0.as_mut_ptr(),
+                pt_buf_len,
                 &mut out_len,
                 0,
             )
@@ -571,7 +701,7 @@ mod cng {
                 "incorrect backup passphrase or corrupted encrypted backup",
             ));
         }
-        pt.truncate(out_len as usize);
+        pt.0.truncate(out_len as usize);
         Ok(pt)
     }
 }
@@ -663,7 +793,9 @@ pub fn decrypt_backup_payload(raw: &str, passphrase: &str) -> io::Result<String>
             &mut tag,
             &ciphertext,
         )?;
-        String::from_utf8(pt).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))
+        std::str::from_utf8(&pt.0)
+            .map(str::to_owned)
+            .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))
     }
     #[cfg(not(windows))]
     {
@@ -875,7 +1007,7 @@ mod tests {
                 NodeKind::Hysteria1 {
                     auth: "auth-hy1".to_owned(),
                     sni: None,
-                    obfs: None,
+                    obfs: Some("hy1-obfs".to_owned()),
                     up_mbps: None,
                     down_mbps: None,
                     alpn: Vec::new(),
@@ -923,6 +1055,7 @@ mod tests {
             "pw-stls",
             "pw-stls-inner",
             "auth-hy1",
+            "hy1-obfs",
             "pw-ssh",
             "ssh-priv-pem",
             "ssh-passphrase",
@@ -965,6 +1098,25 @@ mod tests {
     }
 
     #[test]
+    fn hex_decode_rejects_plus_sign_and_odd_length() {
+        assert_eq!(hex_decode("deadBEEF").unwrap(), vec![0xde, 0xad, 0xbe, 0xef]);
+        assert!(hex_decode("+a").is_err());
+        assert!(hex_decode("-a").is_err());
+        assert!(hex_decode("0g").is_err());
+        assert!(hex_decode("abc").is_err());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn non_windows_unprotect_rejects_dpapi_prefix() {
+        assert_eq!(
+            unprotect_secret("dpapi:deadbeef").unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(unprotect_secret("plain-secret").unwrap(), "plain-secret");
+    }
+
+    #[test]
     fn base64_codec_matches_rfc4648_vectors() {
         for (plain, expected) in [
             ("", ""),
@@ -981,6 +1133,9 @@ mod tests {
         }
         assert!(base64_decode("abc").is_err());
         assert!(base64_decode("ab*d").is_err());
+        assert!(base64_decode("Zh==").is_err());
+        assert!(base64_decode("Zm9=").is_err());
+        assert!(base64_decode("Zm==Zm9v").is_err());
     }
 
     #[test]
@@ -1023,6 +1178,8 @@ mod tests {
         assert!(is_encrypted_backup(&encrypted));
         assert!(!encrypted.contains("correct-horse-battery"));
         assert!(!encrypted.contains("routing_mode"));
+        let env: serde_json::Value = serde_json::from_str(&encrypted).unwrap();
+        assert_eq!(env["iterations"], 600_000);
 
         let decrypted = decrypt_backup_payload(&encrypted, "correct-horse-battery").unwrap();
         assert_eq!(decrypted, payload);

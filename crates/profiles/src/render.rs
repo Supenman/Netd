@@ -58,6 +58,8 @@ pub struct RenderOptions {
     /// Optional sing-box Clash API controller address (e.g. `127.0.0.1:19090`) for
     /// live connection listing & per-connection termination in System Proxy / Local Port mode.
     pub singbox_clash_api: Option<String>,
+    /// Optional shared secret required by the sing-box Clash API (`experimental.clash_api.secret`).
+    pub singbox_clash_secret: Option<String>,
     /// Optional explicit sing-box `experimental.cache_file.path` (only set for writable
     /// user-space local cores; omitted for daemon IPC / Low-IL TUN / ephemeral probes).
     pub singbox_cache_file: Option<String>,
@@ -102,6 +104,7 @@ impl Default for RenderOptions {
             dns_proxy_port: None,
             xray_access_log: None,
             singbox_clash_api: None,
+            singbox_clash_secret: None,
             singbox_cache_file: None,
             singbox_ruleset_dir: None,
             singbox_managed_rulesets: false,
@@ -264,6 +267,7 @@ pub fn needs_singbox(
             GroupAction::AutoFastest => {
                 if let Some(fastest) = all_nodes
                     .iter()
+                    .filter(|n| !matches!(n.kind, NodeKind::Masque { .. }))
                     .min_by_key(|n| opts.node_latencies.get(&n.id).copied().unwrap_or(u64::MAX))
                 {
                     if fastest.id != node.id {

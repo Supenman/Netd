@@ -14,6 +14,72 @@ use crate::parser::{NodeKind, NodeProfile};
 use crate::routing::{DEV_NET_CIDRS, DEV_NET_DOMAINS, GroupAction};
 use crate::{RenderOptions, RouteMode, resolve_host_bypass_ips, sanitize_outbound_tag};
 
+const RULESET_GEOSITE_CN_TAG: &str = "geosite-cn";
+const RULESET_GEOSITE_CN_URL: &str =
+    "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs";
+const RULESET_GEOIP_CN_TAG: &str = "geoip-cn";
+const RULESET_GEOIP_CN_URL: &str =
+    "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs";
+const RULESET_ADS_TAG: &str = "geosite-category-ads-all";
+const RULESET_ADS_URL: &str =
+    "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs";
+
+fn push_unique_ruleset(tags: &mut Vec<&'static str>, tag: &'static str) {
+    if !tags.contains(&tag) {
+        tags.push(tag);
+    }
+}
+
+fn build_builtin_rulesets(tags: &[&'static str], opts: &RenderOptions) -> Vec<Value> {
+    tags.iter()
+        .filter_map(|tag| {
+            let url = match *tag {
+                RULESET_GEOSITE_CN_TAG => RULESET_GEOSITE_CN_URL,
+                RULESET_GEOIP_CN_TAG => RULESET_GEOIP_CN_URL,
+                RULESET_ADS_TAG => RULESET_ADS_URL,
+                _ => return None,
+            };
+            Some(build_singbox_ruleset(tag, url, opts))
+        })
+        .collect()
+}
+
+fn apply_singbox_experimental(cfg: &mut Value, opts: &RenderOptions) {
+    let mut experimental = serde_json::Map::new();
+    if let Some(cache_path) = opts
+        .singbox_cache_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        experimental.insert(
+            "cache_file".to_owned(),
+            json!({ "enabled": true, "path": cache_path }),
+        );
+    }
+    if let Some(ctrl) = opts
+        .singbox_clash_api
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mut clash_api = json!({ "external_controller": ctrl });
+        if let Some(secret) = opts
+            .singbox_clash_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            clash_api["secret"] = json!(secret);
+            clash_api["access_control_allow_origin"] = json!([]);
+        }
+        experimental.insert("clash_api".to_owned(), clash_api);
+    }
+    if !experimental.is_empty() {
+        cfg["experimental"] = Value::Object(experimental);
+    }
+}
+
 /// Builds a sing-box v1.14+ compliant JSON configuration (new typed DNS servers,
 /// `route.rules` with `{ "action": "sniff" }` and `{ "action": "reject" }`,
 /// `endpoints` for WireGuard, and `detour` chains for `dialer_proxy_id`).
@@ -50,6 +116,7 @@ pub fn build_singbox_config_with_nodes(
     // Build per-group routing rules and lazily materialize secondary node outbounds.
     let mut group_rules: Vec<Value> = Vec::new();
     let mut app_rules: Vec<Value> = Vec::new();
+    let mut referenced_rule_sets: Vec<&'static str> = Vec::new();
 
     for (index, g) in opts.route_groups.iter().enumerate() {
         if !g.applies_in(opts.route_mode) || !g.has_rules(opts.enable_app_routes) {
@@ -124,8 +191,16 @@ pub fn build_singbox_config_with_nodes(
             apply_target(&mut rule, &target_action);
             app_rules.push(Value::Object(rule));
         }
-        group_rules.extend(build_domain_rule(&g.domains, &target_action));
-        group_rules.extend(build_ip_rule(&g.ips, &target_action));
+        group_rules.extend(build_domain_rule(
+            &g.domains,
+            &target_action,
+            &mut referenced_rule_sets,
+        ));
+        group_rules.extend(build_ip_rule(
+            &g.ips,
+            &target_action,
+            &mut referenced_rule_sets,
+        ));
         let mut ports = Vec::new();
         let mut ranges = Vec::new();
         for port in g.ports.iter().filter_map(|rule| crate::routing::parse_port_rule(rule)) {
@@ -154,33 +229,45 @@ pub fn build_singbox_config_with_nodes(
     } else {
         // 1. User custom rules take highest precedence (block > proxy > direct).
         if !opts.block_ips.is_empty() {
-            rules.extend(build_ip_rule(&opts.block_ips, &GroupRouteTarget::Reject));
+            rules.extend(build_ip_rule(
+                &opts.block_ips,
+                &GroupRouteTarget::Reject,
+                &mut referenced_rule_sets,
+            ));
         }
         if !opts.block_domains.is_empty() {
-            rules.extend(build_domain_rule(&opts.block_domains, &GroupRouteTarget::Reject));
+            rules.extend(build_domain_rule(
+                &opts.block_domains,
+                &GroupRouteTarget::Reject,
+                &mut referenced_rule_sets,
+            ));
         }
         if !opts.proxy_ips.is_empty() {
             rules.extend(build_ip_rule(
                 &opts.proxy_ips,
                 &GroupRouteTarget::Outbound("proxy".to_owned()),
+                &mut referenced_rule_sets,
             ));
         }
         if !opts.proxy_domains.is_empty() {
             rules.extend(build_domain_rule(
                 &opts.proxy_domains,
                 &GroupRouteTarget::Outbound("proxy".to_owned()),
+                &mut referenced_rule_sets,
             ));
         }
         if !opts.direct_ips.is_empty() {
             rules.extend(build_ip_rule(
                 &opts.direct_ips,
                 &GroupRouteTarget::Outbound("direct".to_owned()),
+                &mut referenced_rule_sets,
             ));
         }
         if !opts.direct_domains.is_empty() {
             rules.extend(build_domain_rule(
                 &opts.direct_domains,
                 &GroupRouteTarget::Outbound("direct".to_owned()),
+                &mut referenced_rule_sets,
             ));
         }
 
@@ -194,6 +281,7 @@ pub fn build_singbox_config_with_nodes(
             rules.extend(build_domain_rule(
                 &dev_doms,
                 &GroupRouteTarget::Outbound("direct".to_owned()),
+                &mut referenced_rule_sets,
             ));
             let mut dev_cidrs: Vec<String> = Vec::new();
             let mut has_private = false;
@@ -214,41 +302,28 @@ pub fn build_singbox_config_with_nodes(
             rules.push(json!({ "ip_is_private": true, "outbound": "direct" }));
         }
 
-        let mut rule_sets: Vec<Value> = Vec::new();
-
         if opts.block_ads {
-            rule_sets.push(build_singbox_ruleset(
-                "geosite-category-ads-all",
-                "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs",
-                opts,
-            ));
+            push_unique_ruleset(&mut referenced_rule_sets, RULESET_ADS_TAG);
             rules.push(json!({
-                "rule_set": ["geosite-category-ads-all"],
+                "rule_set": [RULESET_ADS_TAG],
                 "action": "reject"
             }));
         }
 
         if opts.route_mode == RouteMode::BypassCn {
-            rule_sets.push(build_singbox_ruleset(
-                "geosite-cn",
-                "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
-                opts,
-            ));
-            rule_sets.push(build_singbox_ruleset(
-                "geoip-cn",
-                "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
-                opts,
-            ));
+            push_unique_ruleset(&mut referenced_rule_sets, RULESET_GEOSITE_CN_TAG);
+            push_unique_ruleset(&mut referenced_rule_sets, RULESET_GEOIP_CN_TAG);
             rules.push(json!({
                 "domain_suffix": [".cn"],
                 "outbound": "direct"
             }));
             rules.push(json!({
-                "rule_set": ["geosite-cn", "geoip-cn"],
+                "rule_set": [RULESET_GEOSITE_CN_TAG, RULESET_GEOIP_CN_TAG],
                 "outbound": "direct"
             }));
         }
 
+        let rule_sets = build_builtin_rulesets(&referenced_rule_sets, opts);
         let dns = build_singbox_dns(opts, opts.route_mode == RouteMode::BypassCn);
 
         let mut inbounds = build_singbox_proxy_inbounds(opts);
@@ -281,38 +356,14 @@ pub fn build_singbox_config_with_nodes(
             "outbounds": outbounds,
             "route": route_obj
         });
-        let mut experimental = serde_json::Map::new();
-        if let Some(cache_path) = opts
-            .singbox_cache_file
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            experimental.insert(
-                "cache_file".to_owned(),
-                json!({ "enabled": true, "path": cache_path }),
-            );
-        }
-        if let Some(ctrl) = opts
-            .singbox_clash_api
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            experimental.insert(
-                "clash_api".to_owned(),
-                json!({ "external_controller": ctrl }),
-            );
-        }
-        if !experimental.is_empty() {
-            cfg["experimental"] = Value::Object(experimental);
-        }
+        apply_singbox_experimental(&mut cfg, opts);
         if !endpoints.is_empty() {
             cfg["endpoints"] = Value::Array(endpoints);
         }
         return Ok((cfg, bypass_ips));
     }
 
+    let rule_sets = build_builtin_rulesets(&referenced_rule_sets, opts);
     let dns = build_singbox_dns(opts, false);
     let mut inbounds = build_singbox_proxy_inbounds(opts);
     append_app_inbounds(&mut inbounds, app_ports);
@@ -325,43 +376,22 @@ pub fn build_singbox_config_with_nodes(
         }));
         rules.insert(0, json!({ "inbound": ["dns-in"], "action": "hijack-dns" }));
     }
+    let mut route_obj = json!({
+        "rules": rules,
+        "final": "direct",
+        "default_domain_resolver": "dns-direct"
+    });
+    if !rule_sets.is_empty() {
+        route_obj["rule_set"] = Value::Array(rule_sets);
+    }
     let mut cfg = json!({
         "log": { "level": "warn" },
         "dns": dns,
         "inbounds": inbounds,
         "outbounds": outbounds,
-        "route": {
-            "rules": rules,
-            "final": "direct",
-            "default_domain_resolver": "dns-direct"
-        }
+        "route": route_obj
     });
-    let mut experimental = serde_json::Map::new();
-    if let Some(cache_path) = opts
-        .singbox_cache_file
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        experimental.insert(
-            "cache_file".to_owned(),
-            json!({ "enabled": true, "path": cache_path }),
-        );
-    }
-    if let Some(ctrl) = opts
-        .singbox_clash_api
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        experimental.insert(
-            "clash_api".to_owned(),
-            json!({ "external_controller": ctrl }),
-        );
-    }
-    if !experimental.is_empty() {
-        cfg["experimental"] = Value::Object(experimental);
-    }
+    apply_singbox_experimental(&mut cfg, opts);
     if !endpoints.is_empty() {
         cfg["endpoints"] = Value::Array(endpoints);
     }
@@ -511,17 +541,23 @@ fn build_singbox_dns(opts: &RenderOptions, split_cn: bool) -> Value {
         }),
     };
 
-    // Use the OS local resolver (non-detoured direct dialer by default in sing-box 1.12+/1.14+)
-    // for `default_domain_resolver` and DoH/DoT/DoQ host bootstrapping so proxy node hostnames
-    // resolve reliably on all networks (domestic, overseas, corporate, DHCP) without stalling on 223.5.5.5.
+    // Use explicit UDP DNS when `dns_proxy_port` is configured (TUN mode, where OS DNS
+    // points into Wintun and `type: local` risks self-recursion), and `local` otherwise.
     // Never set `"detour": "direct"` on typed DNS servers (sing-box rejects empty direct detours).
-    let mut servers = vec![
-        remote_server,
+    let use_udp_direct = opts.dns_proxy_port.is_some();
+    let dns_direct = if use_udp_direct {
+        json!({
+            "type": "udp",
+            "tag": "dns-direct",
+            "server": if split_cn { "223.5.5.5" } else { "1.1.1.1" }
+        })
+    } else {
         json!({
             "type": "local",
             "tag": "dns-direct"
-        }),
-    ];
+        })
+    };
+    let mut servers = vec![remote_server, dns_direct];
     if split_cn {
         let encrypted = parsed
             .as_ref()
@@ -533,6 +569,12 @@ fn build_singbox_dns(opts: &RenderOptions, split_cn: bool) -> Value {
                 "server": "223.5.5.5",
                 "server_port": 443,
                 "path": "/dns-query"
+            }));
+        } else if use_udp_direct {
+            servers.push(json!({
+                "type": "udp",
+                "tag": "dns-local",
+                "server": "223.5.5.5"
             }));
         } else {
             servers.push(json!({
@@ -568,6 +610,7 @@ fn pick_fastest_any_node<'a>(
 ) -> Option<&'a NodeProfile> {
     nodes
         .iter()
+        .filter(|n| !matches!(n.kind, NodeKind::Masque { .. }))
         .min_by_key(|n| latencies.get(&n.id).copied().unwrap_or(u64::MAX))
 }
 
@@ -1271,14 +1314,32 @@ fn build_single_outbound(node: &NodeProfile, tag: &str, detour: Option<&str>) ->
     Some(ob)
 }
 
-fn build_domain_rule(raw_rules: &[String], target: &GroupRouteTarget) -> Vec<Value> {
+fn build_domain_rule(
+    raw_rules: &[String],
+    target: &GroupRouteTarget,
+    rule_set_tags: &mut Vec<&'static str>,
+) -> Vec<Value> {
     let mut exact = Vec::new();
     let mut suffix = Vec::new();
     let mut keyword = Vec::new();
     let mut regex = Vec::new();
+    let mut local_rule_sets: Vec<&'static str> = Vec::new();
     for raw in raw_rules {
         let s = raw.trim();
-        if s.is_empty() || s.starts_with("geosite:") {
+        if s.is_empty() {
+            continue;
+        }
+        if s.eq_ignore_ascii_case("geosite:cn") {
+            push_unique_ruleset(&mut local_rule_sets, RULESET_GEOSITE_CN_TAG);
+            push_unique_ruleset(rule_set_tags, RULESET_GEOSITE_CN_TAG);
+            continue;
+        }
+        if s.eq_ignore_ascii_case("geosite:category-ads-all") {
+            push_unique_ruleset(&mut local_rule_sets, RULESET_ADS_TAG);
+            push_unique_ruleset(rule_set_tags, RULESET_ADS_TAG);
+            continue;
+        }
+        if s.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("geosite:")) {
             continue;
         }
         if let Some(v) = s.strip_prefix("full:") {
@@ -1294,6 +1355,12 @@ fn build_domain_rule(raw_rules: &[String], target: &GroupRouteTarget) -> Vec<Val
         }
     }
     let mut out = Vec::new();
+    if !local_rule_sets.is_empty() {
+        let mut rule = Map::new();
+        rule.insert("rule_set".to_owned(), json!(local_rule_sets));
+        apply_target(&mut rule, target);
+        out.push(Value::Object(rule));
+    }
     for (key, vals) in [
         ("domain", exact),
         ("domain_suffix", suffix),
@@ -1310,9 +1377,14 @@ fn build_domain_rule(raw_rules: &[String], target: &GroupRouteTarget) -> Vec<Val
     out
 }
 
-fn build_ip_rule(raw_ips: &[String], target: &GroupRouteTarget) -> Vec<Value> {
+fn build_ip_rule(
+    raw_ips: &[String],
+    target: &GroupRouteTarget,
+    rule_set_tags: &mut Vec<&'static str>,
+) -> Vec<Value> {
     let mut cidrs = Vec::new();
     let mut is_private = false;
+    let mut local_rule_sets: Vec<&'static str> = Vec::new();
     for raw in raw_ips {
         let s = raw.trim();
         if s.is_empty() {
@@ -1320,7 +1392,10 @@ fn build_ip_rule(raw_ips: &[String], target: &GroupRouteTarget) -> Vec<Value> {
         }
         if s.eq_ignore_ascii_case("geoip:private") {
             is_private = true;
-        } else if s.starts_with("geoip:") {
+        } else if s.eq_ignore_ascii_case("geoip:cn") {
+            push_unique_ruleset(&mut local_rule_sets, RULESET_GEOIP_CN_TAG);
+            push_unique_ruleset(rule_set_tags, RULESET_GEOIP_CN_TAG);
+        } else if s.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("geoip:")) {
             continue;
         } else if s.contains('/') {
             cidrs.push(s.to_owned());
@@ -1330,6 +1405,12 @@ fn build_ip_rule(raw_ips: &[String], target: &GroupRouteTarget) -> Vec<Value> {
         }
     }
     let mut out = Vec::new();
+    if !local_rule_sets.is_empty() {
+        let mut rule = Map::new();
+        rule.insert("rule_set".to_owned(), json!(local_rule_sets));
+        apply_target(&mut rule, target);
+        out.push(Value::Object(rule));
+    }
     if !cidrs.is_empty() {
         let mut rule = Map::new();
         rule.insert("ip_cidr".to_owned(), json!(cidrs));
@@ -1709,5 +1790,94 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn singbox_emits_clash_secret_udp_dns_when_tun_active_and_custom_rulesets() {
+        let node = parse_node_uri("anytls://pw@203.0.113.50:443?sni=a.example.com#A").unwrap();
+        let opts = RenderOptions {
+            route_mode: RouteMode::Global,
+            dns_server: "1.1.1.1".to_owned(),
+            dns_proxy_port: Some(10553),
+            singbox_clash_api: Some("127.0.0.1:19090".to_owned()),
+            singbox_clash_secret: Some("top-secret-token".to_owned()),
+            direct_domains: vec!["geosite:cn".to_owned(), "domain:intra.corp".to_owned()],
+            direct_ips: vec!["geoip:cn".to_owned()],
+            block_domains: vec!["geosite:category-ads-all".to_owned()],
+            ..RenderOptions::default()
+        };
+        let (cfg, _) =
+            build_singbox_config_with_nodes(&node, std::slice::from_ref(&node), &opts, &[])
+                .unwrap();
+
+        assert_eq!(
+            cfg["experimental"]["clash_api"]["secret"],
+            "top-secret-token"
+        );
+        assert_eq!(
+            cfg["experimental"]["clash_api"]["access_control_allow_origin"],
+            json!([])
+        );
+
+        let dns_direct = cfg["dns"]["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["tag"] == "dns-direct")
+            .unwrap();
+        assert_eq!(dns_direct["type"], "udp");
+        assert_eq!(dns_direct["server"], "1.1.1.1");
+
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert!(
+            rules
+                .iter()
+                .any(|r| r["rule_set"] == json!(["geosite-cn"]) && r["outbound"] == "direct")
+        );
+        assert!(
+            rules
+                .iter()
+                .any(|r| r["rule_set"] == json!(["geoip-cn"]) && r["outbound"] == "direct")
+        );
+        assert!(
+            rules.iter().any(
+                |r| r["rule_set"] == json!(["geosite-category-ads-all"]) && r["action"] == "reject"
+            )
+        );
+        let rule_sets = cfg["route"]["rule_set"].as_array().unwrap();
+        assert!(rule_sets.iter().any(|r| r["tag"] == "geosite-cn"));
+        assert!(rule_sets.iter().any(|r| r["tag"] == "geoip-cn"));
+        assert!(rule_sets
+            .iter()
+            .any(|r| r["tag"] == "geosite-category-ads-all"));
+    }
+
+    #[test]
+    fn singbox_emits_referenced_rulesets_in_direct_mode_for_exit_locked_groups() {
+        let node = parse_node_uri("anytls://pw@203.0.113.50:443?sni=a.example.com#A").unwrap();
+        let opts = RenderOptions {
+            route_mode: RouteMode::Direct,
+            dns_server: "1.1.1.1".to_owned(),
+            route_groups: vec![RouteGroup {
+                id: "cn-block".to_owned(),
+                name: "CN Block".to_owned(),
+                enabled: true,
+                domains: vec!["geosite:category-ads-all".to_owned()],
+                ips: vec!["geoip:cn".to_owned()],
+                apps: Vec::new(),
+                ports: Vec::new(),
+                action: GroupAction::Block,
+                exit_lock: true,
+            }],
+            ..RenderOptions::default()
+        };
+        let (cfg, _) =
+            build_singbox_config_with_nodes(&node, std::slice::from_ref(&node), &opts, &[])
+                .unwrap();
+        let rule_sets = cfg["route"]["rule_set"].as_array().unwrap();
+        assert!(rule_sets
+            .iter()
+            .any(|r| r["tag"] == "geosite-category-ads-all"));
+        assert!(rule_sets.iter().any(|r| r["tag"] == "geoip-cn"));
     }
 }

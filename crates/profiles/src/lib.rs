@@ -59,7 +59,8 @@ pub use store::{
 #[allow(unused_imports)]
 pub(crate) use store::{robust_rename_file, split_http_headers_and_body};
 pub use webdav::{
-    WebDavConfig, default_webdav_config_path, webdav_download_json, webdav_upload_json,
+    WebDavConfig, default_webdav_config_path, webdav_download_json,
+    webdav_download_json_with_proxy, webdav_upload_json, webdav_upload_json_with_proxy,
 };
 #[allow(unused_imports)]
 pub(crate) use xray::{build_xray_config_with_nodes, sanitize_outbound_tag};

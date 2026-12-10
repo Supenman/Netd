@@ -528,7 +528,7 @@ pub fn pick_fastest_xray_node<'a>(
 ) -> Option<&'a NodeProfile> {
     nodes
         .iter()
-        .filter(|n| !matches!(n.kind, crate::NodeKind::Hysteria2 { .. }))
+        .filter(|n| !n.kind.requires_singbox() && !matches!(n.kind, crate::NodeKind::Masque { .. }))
         .min_by_key(|n| latencies.get(&n.id).copied().unwrap_or(u64::MAX))
 }
 
@@ -575,10 +575,37 @@ pub fn test_route_target_with_app(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let parsed_ip = target.parse::<IpAddr>().ok();
-    let default_node_name = active_id
-        .and_then(|id| nodes.iter().find(|n| n.id == id))
-        .map(|n| n.name.clone());
+    let active_node = active_id.and_then(|id| nodes.iter().find(|n| n.id == id));
+    let default_node_name = active_node.map(|n| n.name.clone());
     let is_direct_mode = routing.routing_mode == "direct";
+    let route_mode = match routing.routing_mode.as_str() {
+        "direct" => crate::RouteMode::Direct,
+        "global" => crate::RouteMode::Global,
+        "rule" => crate::RouteMode::BypassCn,
+        _ => {
+            if routing.bypass_cn {
+                crate::RouteMode::BypassCn
+            } else {
+                crate::RouteMode::Global
+            }
+        }
+    };
+    let use_singbox = active_node.is_some_and(|active| {
+        crate::needs_singbox(
+            active,
+            nodes,
+            &crate::RenderOptions {
+                route_mode,
+                route_groups: routing.route_groups.clone(),
+                node_latencies: routing.node_latencies.clone(),
+                ..crate::RenderOptions::default()
+            },
+        )
+    }) || routing.route_groups.iter().any(|g| {
+        g.applies_in(route_mode)
+            && g.has_rules(true)
+            && matches!(&g.action, GroupAction::Node(nid) if nodes.iter().any(|n| n.id == *nid && n.kind.requires_singbox()))
+    });
 
     let eval_group = |g: &RouteGroup, matched_rule: String| -> GroupEval {
         match &g.action {
@@ -610,7 +637,15 @@ pub fn test_route_target_with_app(
                 }
             }
             GroupAction::AutoFastest => {
-                let fastest = pick_fastest_xray_node(nodes, &routing.node_latencies)
+                let fastest_node = if use_singbox {
+                    nodes
+                        .iter()
+                        .filter(|n| !matches!(n.kind, crate::NodeKind::Masque { .. }))
+                        .min_by_key(|n| routing.node_latencies.get(&n.id).copied().unwrap_or(u64::MAX))
+                } else {
+                    pick_fastest_xray_node(nodes, &routing.node_latencies)
+                };
+                let fastest = fastest_node
                     .map(|n| n.name.clone())
                     .or_else(|| default_node_name.clone());
                 let fail_closed = g.exit_lock && fastest.is_none();
@@ -1265,6 +1300,62 @@ mod tests {
 
         assert!(apply_custom_rule(&mut routing, "domain:", "proxy").is_err());
         assert!(apply_custom_rule(&mut routing, "example.com", "invalid").is_err());
+    }
+
+    #[test]
+    fn autofastest_filters_by_active_engine_compatibility() {
+        let vless = parse_node_uri(
+            "vless://11111111-2222-3333-4444-555555555555@203.0.113.10:443?security=tls#VlessSlow",
+        )
+        .unwrap();
+        let hy2 = parse_node_uri("hy2://pw@203.0.113.11:443?sni=hy.example.com#Hy2Fast").unwrap();
+        let anytls =
+            parse_node_uri("anytls://pw@203.0.113.12:443?sni=any.example.com#AnyFastest").unwrap();
+        let masque = NodeProfile {
+            id: "masque-fastest".to_owned(),
+            name: "MasqueFastest".to_owned(),
+            host: "203.0.113.13".to_owned(),
+            port: 443,
+            source_id: None,
+            dialer_proxy_id: None,
+            kind: crate::NodeKind::Masque {
+                private_key: "sk".to_owned(),
+                public_key: "pk".to_owned(),
+                local_address: None,
+                mtu: None,
+                sni: Some("masque.example.com".to_owned()),
+            },
+        };
+
+        let mut routing = RoutingPreferences::default();
+        routing.node_latencies.insert(vless.id.clone(), 120);
+        routing.node_latencies.insert(hy2.id.clone(), 45);
+        routing.node_latencies.insert(anytls.id.clone(), 12);
+        routing.node_latencies.insert(masque.id.clone(), 5);
+        routing.route_groups[0].action = GroupAction::AutoFastest;
+
+        // Xray node picker excludes both sing-box-only (AnyTLS) and MASQUE nodes.
+        let all_nodes = [vless.clone(), hy2.clone(), anytls.clone(), masque.clone()];
+        let picked = pick_fastest_xray_node(&all_nodes, &routing.node_latencies).unwrap();
+        assert_eq!(picked.name, "Hy2Fast");
+
+        // Without sing-box-only nodes, AutoFastest picks Hy2Fast while skipping MASQUE.
+        let xray_only = test_route_target(
+            "openai.com",
+            &routing,
+            &[vless.clone(), hy2.clone(), masque.clone()],
+            Some(&vless.id),
+        );
+        assert_eq!(xray_only.node_name.as_deref(), Some("Hy2Fast"));
+
+        // When AnyTLS is present, needs_singbox upgrades to sing-box so AnyFastest is chosen.
+        let sb_res = test_route_target(
+            "openai.com",
+            &routing,
+            &[vless.clone(), hy2, anytls, masque],
+            Some(&vless.id),
+        );
+        assert_eq!(sb_res.node_name.as_deref(), Some("AnyFastest"));
     }
 }
 

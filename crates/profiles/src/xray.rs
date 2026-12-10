@@ -826,7 +826,7 @@ pub(crate) fn build_xray_config_with_nodes(
                     "listen": "0.0.0.0",
                     "port": opts.sidecar_socks_port,
                     "protocol": "socks",
-                    "settings": { "auth": "noauth", "udp": true, "ip": "127.0.0.1" },
+                    "settings": { "auth": "noauth", "udp": true, "ip": "0.0.0.0" },
                     "sniffing": sniffing
                 }),
                 json!({

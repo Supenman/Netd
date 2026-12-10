@@ -1353,8 +1353,12 @@ fn parse_socks5(body: &str, fragment: String, tls: bool) -> io::Result<NodeProfi
         None => (None, None),
     };
     let name = fallback_name(fragment, &host, port);
+    let id = match username.as_deref() {
+        Some(user) => make_id_unique("socks5", &host, port, &format!("{user}:{name}")),
+        None => make_id("socks5", &host, port),
+    };
     Ok(NodeProfile {
-        id: make_id("socks5", &host, port),
+        id,
         name,
         host: host.clone(),
         port,
@@ -1375,11 +1379,13 @@ fn is_truthy(val: Option<&String>) -> bool {
 }
 
 fn parse_http(body: &str, fragment: String, tls: bool) -> io::Result<NodeProfile> {
-    let (auth, host_port) = match body.rsplit_once('@') {
+    let (main, query) = split_query(body);
+    let (auth, host_port) = match main.rsplit_once('@') {
         Some((a, hp)) => (Some(a), hp),
-        None => (None, body),
+        None => (None, main),
     };
     let (host, port) = split_host_port(host_port.split('/').next().unwrap_or(host_port))?;
+    let params = parse_query_params(query);
     let (username, password) = match auth {
         Some(a) => match a.split_once(':') {
             Some((u, p)) => (Some(percent_decode(u)), Some(percent_decode(p))),
@@ -1387,6 +1393,7 @@ fn parse_http(body: &str, fragment: String, tls: bool) -> io::Result<NodeProfile
         },
         None => (None, None),
     };
+    let tls_enabled = tls || is_truthy(params.get("tls"));
     let name = if fragment.is_empty() { format!("{host}:{port}") } else { fragment };
     Ok(NodeProfile {
         id: make_id_unique("http", &host, port, &name),
@@ -1398,9 +1405,9 @@ fn parse_http(body: &str, fragment: String, tls: bool) -> io::Result<NodeProfile
         kind: NodeKind::Http {
             username,
             password,
-            tls,
-            sni: if tls { Some(host) } else { None },
-            allow_insecure: false,
+            tls: tls_enabled,
+            sni: params.get("sni").cloned().or_else(|| if tls_enabled { Some(host) } else { None }),
+            allow_insecure: is_truthy(params.get("insecure").or_else(|| params.get("allowinsecure"))),
         },
     })
 }
@@ -1502,7 +1509,7 @@ fn parse_vmess(body: &str, fragment: String) -> io::Result<NodeProfile> {
     };
     let ws_path = if matches!(
         network.as_deref(),
-        Some("ws" | "httpupgrade" | "xhttp" | "splithttp" | "h2")
+        Some("ws" | "httpupgrade" | "xhttp" | "splithttp" | "h2" | "http" | "kcp")
     ) {
         path_val
     } else {
@@ -2462,6 +2469,56 @@ hy2://pw4@203.0.113.13:443?sni=hy2.example.com#Hy2
                 assert_eq!(*reserved, Some(vec![12, 34, 56]));
             }
             other => panic!("expected WireGuard node, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_multi_account_socks5_http_query_tls_and_vmess_http_kcp_paths() {
+        let s1 = parse_node_uri("socks5://alice:p1@198.51.100.1:1080#S1").unwrap();
+        let s2 = parse_node_uri("socks5://bob:p2@198.51.100.1:1080#S2").unwrap();
+        assert_ne!(s1.id, s2.id);
+
+        let http_tls = parse_node_uri(
+            "http://u1:pw1@203.0.113.20:8443?tls=1&sni=proxy.example.com&insecure=true#HttpTls",
+        )
+        .unwrap();
+        match http_tls.kind {
+            NodeKind::Http {
+                username,
+                password,
+                tls,
+                sni,
+                allow_insecure,
+            } => {
+                assert_eq!(username.as_deref(), Some("u1"));
+                assert_eq!(password.as_deref(), Some("pw1"));
+                assert!(tls);
+                assert_eq!(sni.as_deref(), Some("proxy.example.com"));
+                assert!(allow_insecure);
+            }
+            other => panic!("expected Http node, got {other:?}"),
+        }
+
+        for net in ["http", "kcp"] {
+            let vmess_json = serde_json::json!({
+                "v": "2",
+                "ps": format!("V-{net}"),
+                "add": "203.0.113.21",
+                "port": 443,
+                "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                "aid": 0,
+                "net": net,
+                "path": "/custom-path"
+            })
+            .to_string();
+            let encoded = crate::share::encode_base64_std(vmess_json.as_bytes());
+            let parsed = parse_node_uri(&format!("vmess://{encoded}")).unwrap();
+            match parsed.kind {
+                NodeKind::Vmess { ws_path, .. } => {
+                    assert_eq!(ws_path.as_deref(), Some("/custom-path"));
+                }
+                other => panic!("expected Vmess node, got {other:?}"),
+            }
         }
     }
 }
