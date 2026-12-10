@@ -140,20 +140,17 @@ if ($StartNow) {
         if ($service) {
             $msg += " | State=$($service.State), ExitCode=$($service.ExitCode), Specific=$($service.ServiceSpecificExitCode), Path=$($service.PathName)"
         }
-        $serviceEvents = Get-WinEvent -FilterHashtable @{
-            LogName = "Application", "System"
-            StartTime = (Get-Date).AddMinutes(-2)
-        } -ErrorAction SilentlyContinue | Where-Object {
-            $_.ProviderName -eq $ServiceName -or $_.Message -match [regex]::Escape($ServiceName) -or
-            $_.Message -like "*Netd Tunnel Service*"
-        } | Select-Object -First 3
-        foreach ($event in $serviceEvents) {
-            $detail = if ($event.ProviderName -eq $ServiceName) {
-                ($event.Properties | ForEach-Object { $_.Value }) -join " "
-            } else {
-                $event.Message
-            }
-            if ($detail) { $msg += " | Event $($event.Id): " + ($detail -replace '[\r\n]+', ' ').Trim() }
+        $startTime = (Get-Date).AddMinutes(-2)
+        $daemonEvent = Get-WinEvent -FilterHashtable @{ LogName = "Application"; StartTime = $startTime } -ErrorAction SilentlyContinue |
+            Where-Object ProviderName -eq $ServiceName | Select-Object -First 1
+        if ($daemonEvent) {
+            $detail = ($daemonEvent.Properties | ForEach-Object { $_.Value }) -join " "
+            if ($detail) { $msg += " | Event $($daemonEvent.Id): " + ($detail -replace '[\r\n]+', ' ').Trim() }
+        }
+        $scmEvent = Get-WinEvent -FilterHashtable @{ LogName = "System"; StartTime = $startTime } -ErrorAction SilentlyContinue |
+            Where-Object { $_.ProviderName -eq "Service Control Manager" -and $_.Message -like "*Netd Tunnel Service*" } | Select-Object -First 1
+        if ($scmEvent -and $scmEvent.Message) {
+            $msg += " | Event $($scmEvent.Id): " + ($scmEvent.Message -replace '[\r\n]+', ' ').Trim()
         }
         throw $msg
     }

@@ -69,6 +69,13 @@ jobs:
             if ($LASTEXITCODE -ne 0 -or $phase -ne 'idle') {
               throw "NetdService failed to answer status in the idle phase (received: $phase)."
             }
+          } catch {
+            & icacls.exe "$env:ProgramData\Netd"
+            $diagnostic = Join-Path $env:RUNNER_TEMP 'netd-console.stderr'
+            $console = Start-Process "$buildDir/netd.exe" -ArgumentList '--console' -PassThru -RedirectStandardError $diagnostic
+            if (!$console.WaitForExit(4000)) { Stop-Process -Id $console.Id -ErrorAction SilentlyContinue }
+            Get-Content $diagnostic
+            throw
           } finally {
             Stop-Service -Name NetdService -ErrorAction SilentlyContinue
           }

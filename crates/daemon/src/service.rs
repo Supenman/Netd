@@ -80,6 +80,7 @@ fn run_service() -> io::Result<()> {
             ))
     })();
     if let Err(error) = &result {
+        log::error!("{SERVICE_NAME} stopped: {error}");
         let journal = Path::new(netd_netctl::JOURNAL_PATH);
         if crate::security::ensure_journal_directory(journal, true).is_ok() {
             // The installer reads this file as soon as SCM reports Stopped.
@@ -95,8 +96,7 @@ fn run_service() -> io::Result<()> {
         }
     }
     let exit_code = u32::from(result.is_err());
-    let status_result = set_status(&status, ServiceState::Stopped, exit_code);
-    result.and(status_result)
+    set_status(&status, ServiceState::Stopped, exit_code)
 }
 
 fn set_status(handle: &ServiceStatusHandle, state: ServiceState, exit_code: u32) -> io::Result<()> {
