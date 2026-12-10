@@ -325,6 +325,7 @@ fn real_xray_binary_routes_traffic_and_blocks_blackhole_domains() {
         serve_local_proxy: true,
         sidecar_socks_port: local_socks_port,
         sidecar_http_port: Some(local_http_port),
+        proxy_ips: vec!["127.0.0.1/32".to_owned()],
         block_domains: vec!["full:blocked.netd.test".to_owned()],
         auto_bypass_lan: false,
         exit_lock: true,

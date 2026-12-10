@@ -427,8 +427,12 @@
       App.toast(isEn() ? "Port conflicts with reserved internal ports (10553 / 11000–11127)" : "端口与内置保留端口（10553 / 11000–11127）冲突", true);
       return;
     }
+    if ($("input-socks-port")) delete $("input-socks-port").dataset.dirty;
+    if ($("input-http-port")) delete $("input-http-port").dataset.dirty;
     await App.doApplyRouting({ local_socks_port: socks, local_http_port: http });
   };
+  $("input-socks-port")?.addEventListener("input", (e) => { e.target.dataset.dirty = "1"; });
+  $("input-http-port")?.addEventListener("input", (e) => { e.target.dataset.dirty = "1"; });
   $("btn-ports-apply")?.addEventListener("click", applyLocalPorts);
   bindEnter("input-socks-port", applyLocalPorts);
   bindEnter("input-http-port", applyLocalPorts);

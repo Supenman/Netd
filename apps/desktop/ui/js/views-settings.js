@@ -44,8 +44,16 @@
 
     const socksIn = $("input-socks-port");
     const httpIn = $("input-http-port");
-    if (socksIn && document.activeElement !== socksIn) socksIn.value = String(socks);
-    if (httpIn && document.activeElement !== httpIn) httpIn.value = String(http);
+    if (socksIn && document.activeElement !== socksIn && (!socksIn.dataset.dirty || socksIn.dataset.synced !== String(socks))) {
+      socksIn.value = String(socks);
+      socksIn.dataset.synced = String(socks);
+      delete socksIn.dataset.dirty;
+    }
+    if (httpIn && document.activeElement !== httpIn && (!httpIn.dataset.dirty || httpIn.dataset.synced !== String(http))) {
+      httpIn.value = String(http);
+      httpIn.dataset.synced = String(http);
+      delete httpIn.dataset.dirty;
+    }
     const spIn = $("input-sysproxy");
     if (spIn && document.activeElement !== spIn) {
       spIn.value = `127.0.0.1:${http}`;
