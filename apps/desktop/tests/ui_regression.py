@@ -87,6 +87,16 @@ MOCK_INIT_JS = r"""
           { timestamp_secs: 1765140000, level: "INFO", message: "NetdService active" },
           { timestamp_secs: 1765140012, level: "WARN", message: "DNS fallback check" }
         ];
+        if (cmd === "ping_all_nodes") {
+          await new Promise(resolve => setTimeout(resolve, 250));
+          return [{ id: "node-jp-1", latency_ms: 84 }, { id: "node-hk-1", latency_ms: 12 }];
+        }
+        if (cmd === "switch_node") {
+          window.mockNodeSwitches = (window.mockNodeSwitches || 0) + 1;
+          store.active_id = args.id;
+          store.routing = args.routing;
+          return store;
+        }
         if (cmd === "get_rule_shadows") return [];
         if (cmd === "save_routing" || cmd === "apply_routing") {
           store.routing = { ...store.routing, ...(args?.routing || {}) };
@@ -183,6 +193,23 @@ def run_browser(url):
         nodes_text = page.locator("#nodes-grid").inner_text()
         assert "jp1.example.net:443" in nodes_text, "Node host:port subtitle missing"
         assert "需 sing-box" in nodes_text, "Missing sing-box requirement chip for AnyTLS node"
+
+        page.locator("#btn-nodes-ping").click()
+        assert page.locator("#btn-nodes-ping").inner_text() == "测速中…"
+        assert page.locator("#btn-nodes-fastest").inner_text() == "测速并切换"
+        page.wait_for_function("document.getElementById('nodes-batch-result').textContent.includes('延迟已更新')")
+        assert page.locator("#nodes-primary-label").inner_text() == "日本 东京 IEPL 01"
+        assert page.locator('.node-card[data-id="node-hk-1"] [data-ping]').inner_text() == "12ms"
+        assert page.evaluate("window.mockNodeSwitches || 0") == 0, "Test All invoked a node switch"
+
+        page.locator("#btn-nodes-fastest").click()
+        page.wait_for_function("document.getElementById('nodes-primary-label').textContent === '香港 专线 BGP 02'")
+        assert page.evaluate("window.mockNodeSwitches") == 1, "Test & Switch should apply the fastest node once"
+        page.set_viewport_size({"width": 820, "height": 560})
+        assert page.locator("#nodes-grid").evaluate(
+            "(grid) => grid.scrollWidth <= grid.clientWidth"
+        ), "Node cards exceeded the minimum window width"
+        page.set_viewport_size({"width": 1080, "height": 720})
 
         # 3. Rules: no standalone H1, labeled custom domain & block_ips inputs, missing-node warning, priority reorder
         page.click('.nav-tab[data-page="rules"]')

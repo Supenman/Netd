@@ -50,7 +50,8 @@
     confirmRecover: false,
     busyPower: false,
     takeoverError: null,
-    busyPing: false,
+    busyPing: null,
+    nodeBatchResult: "",
     busyPingNodes: new Set(),
     busyProbe: false,
     busySpeed: false,
@@ -517,19 +518,15 @@
       }
     }
 
-    const testingLbl = tr("home.testing", "测速中…");
-    if ($("btn-home-fastest")) {
-      $("btn-home-fastest").disabled = state.busyPing || !nodes.length;
-      $("btn-home-fastest").textContent = state.busyPing ? testingLbl : tr("home.btn_fastest", "自动选最快");
+    for (const surface of ["home", "nodes"]) {
+      const testButton = $(`btn-${surface}-ping`);
+      const switchButton = $(`btn-${surface}-fastest`);
+      testButton.disabled = switchButton.disabled = !!state.busyPing || !nodes.length;
+      testButton.textContent = state.busyPing === "measure"
+        ? tr("home.testing", "测速中…") : tr("home.btn_ping", "全部测速");
+      switchButton.textContent = state.busyPing === "switch"
+        ? (isEn() ? "Finding fastest…" : "正在选最快…") : tr("home.btn_fastest", "测速并切换");
     }
-    if ($("btn-home-ping")) {
-      $("btn-home-ping").disabled = state.busyPing || !nodes.length;
-      $("btn-home-ping").textContent = state.busyPing ? testingLbl : tr("home.btn_ping", "全部测速");
-    }
-    $("btn-nodes-fastest").disabled = state.busyPing || !nodes.length;
-    $("btn-nodes-ping").disabled = state.busyPing || !nodes.length;
-    $("btn-nodes-fastest").textContent = state.busyPing ? testingLbl : tr("home.btn_fastest", "自动选最快");
-    $("btn-nodes-ping").textContent = state.busyPing ? testingLbl : tr("home.btn_ping", "全部测速");
   }
 
   function renderNodes() {
@@ -641,6 +638,15 @@
     });
 
     const grid = $("nodes-grid");
+    const selected = nodes.find((node) => node.id === state.store.active_id);
+    $("nodes-primary-label").textContent = selected?.name || tr("home.no_node", "未选节点");
+    $("nodes-primary-label").title = selected?.name || "";
+    $("nodes-filter-count").textContent = isEn() ? `${list.length} of ${nodes.length} shown` : `显示 ${list.length} / ${nodes.length} 个节点`;
+    $("nodes-batch-result").textContent = state.busyPing === "measure"
+      ? (isEn() ? "Testing node latencies…" : "正在测量节点延迟…")
+      : state.busyPing === "switch"
+        ? (isEn() ? "Finding the fastest node…" : "正在测速并选择主节点…")
+        : state.nodeBatchResult;
     if (!list.length) {
       grid.innerHTML = `<div class="card empty-box" style="grid-column:1/-1">${isEn() ? "No matching nodes · Click Import to add a subscription or node URI" : "暂无匹配的节点 · 点击「导入」或直接粘贴订阅链接"}</div>`;
       return;
@@ -666,22 +672,29 @@
           <div>
             <span class="proto-pill">${pi.label}</span>${n.dialer_proxy_id ? `<span class="proto-pill" title="${isEn() ? "Chained relay proxy" : "链式代理中转"}">${isEn() ? "Chain" : "链式"}</span>` : ""}${needsSb ? `<span class="proto-pill warn" title="${isEn() ? "Install optional sing-box core in Settings → Maintenance" : "需在「设置 → 维护与诊断」安装 sing-box 扩展核心"}">${escapeHtml(tr("nodes.need_sb", "需 sing-box"))}</span>` : ""}
           </div>
-          <div>
-            <button class="copy-btn" data-share="${safeId}" title="${isEn() ? "Copy share URI" : "复制节点分享链接"}">${isEn() ? "URI" : "分享"}</button>
-            <button class="copy-btn" data-edit="${safeId}" title="${isEn() ? "Edit node" : "编辑节点"}">${isEn() ? "Edit" : "编辑"}</button>
-            <button class="copy-btn" data-copy="${escapeHtml(n.host)}:${n.port}" title="${isEn() ? "Copy server address" : "复制服务器地址"}">${isEn() ? "Copy" : "复制"}</button>
-            <button class="del-btn" data-del="${safeId}" title="${isEn() ? "Delete node" : "删除节点"}">×</button>
-          </div>
+          <details class="row-actions node-more">
+            <summary class="btn-soft sm">${isEn() ? "More" : "更多"}</summary>
+            <div class="row-action-list">
+              <button class="copy-btn" data-share="${safeId}" title="${isEn() ? "Copy share URI" : "复制节点分享链接"}">${isEn() ? "URI" : "分享"}</button>
+              <button class="copy-btn" data-edit="${safeId}" title="${isEn() ? "Edit node" : "编辑节点"}">${isEn() ? "Edit" : "编辑"}</button>
+              <button class="copy-btn" data-copy="${escapeHtml(n.host)}:${n.port}" title="${isEn() ? "Copy server address" : "复制服务器地址"}">${isEn() ? "Copy" : "复制"}</button>
+              <button class="del-btn" data-del="${safeId}" title="${isEn() ? "Delete node" : "删除节点"}">×</button>
+            </div>
+          </details>
         </div>
         <div class="node-card-bot">
           <button class="node-lat-btn mono" data-ping="${safeId}" data-host="${escapeHtml(n.host)}" data-port="${n.port}" ${pinging ? "disabled" : ""} title="${escapeHtml(latencyTooltip(n.id))}">${msTxt}</button>
           ${buildSigBarsHTML(n.id)}
-          <span class="active-dot ${isSel ? "on" : ""}"></span>
+          ${isSel
+            ? `<span class="node-selected">${isEn() ? "Primary" : "主节点"}</span>`
+            : `<button class="btn-soft sm" data-select-node="${safeId}">${isEn() ? "Select" : "选用"}</button>`}
         </div>
       </div>`;
     }).join("");
 
-    grid.querySelectorAll(".node-card").forEach((c) => c.addEventListener("click", () => doSwitchNode(c.dataset.id)));
+    grid.querySelectorAll("[data-select-node]").forEach((button) => {
+      button.addEventListener("click", () => doSwitchNode(button.dataset.selectNode));
+    });
     grid.querySelectorAll("[data-pin]").forEach((b) => b.addEventListener("click", async (e) => {
       e.stopPropagation();
       try { state.store = await invoke("toggle_pin", { id: b.dataset.pin }); renderAll(); } catch (err) { toast(String(err), true); }
@@ -1107,25 +1120,52 @@
     } catch (e) { toast(`${isEn() ? "Switch failed: " : "切换失败："}${e}`, true); }
   }
 
-  async function doPingAll(autoSelect) {
+  async function runNodeLatencyBatch(operation) {
     if (state.busyPing || !state.store.nodes.length) return;
-    state.busyPing = true;
+    state.busyPing = operation;
+    state.nodeBatchResult = "";
+    const initialNode = state.store.active_id;
     renderAll();
     try {
-      const res = await invoke("ping_all_nodes");
-      res.forEach((r) => recordLatency(r.id, r.latency_ms));
-      if (autoSelect) {
-        const best = res
-          .filter((r) => typeof r.latency_ms === "number")
-          .sort((a, b) => a.latency_ms - b.latency_ms)[0];
-        if (best) await doSwitchNode(best.id);
-        else toast(isEn() ? "All nodes timed out" : "全部节点测速超时", true);
-      } else {
-        toast(isEn() ? "Latency test completed" : "全部节点测速完成");
+      const results = await invoke("ping_all_nodes");
+      const liveIds = new Set(state.store.nodes.map((node) => node.id));
+      let best;
+      const cached = { ...state.store.routing.node_latencies };
+      let tested = 0;
+      let reachable = 0;
+      for (const result of results) {
+        if (!liveIds.has(result.id)) continue;
+        tested += 1;
+        const latency = result.latency_ms;
+        recordLatency(result.id, latency);
+        if (Number.isFinite(latency)) {
+          cached[result.id] = latency;
+          reachable += 1;
+          if (!best || latency < best.latency_ms) best = result;
+        } else {
+          delete cached[result.id];
+        }
       }
-    } catch (e) { toast(String(e), true); }
-    state.busyPing = false;
-    renderAll();
+      state.store.routing.node_latencies = cached;
+      if (operation === "measure") {
+        state.nodeBatchResult = isEn()
+          ? `${reachable}/${tested} reachable · Latencies updated`
+          : `${reachable}/${tested} 个节点可达 · 延迟已更新`;
+        toast(state.nodeBatchResult);
+      } else if (!best) {
+        toast(isEn() ? "All nodes timed out" : "全部节点测速超时", true);
+      } else if (operation !== "failover" || (
+        state.store.routing.auto_failover && state.store.active_id === initialNode
+      )) {
+        if (best.id !== state.store.active_id) await doSwitchNode(best.id);
+        else toast(isEn() ? "Current node has the lowest latency" : "当前主节点延迟最低");
+      }
+    } catch (e) {
+      toast(String(e), true);
+    } finally {
+      state.busyPing = null;
+      renderAll();
+    }
   }
 
   async function ensureActiveNodeAfterImport() {
@@ -1381,7 +1421,7 @@
       { title: isEn() ? "Routing: Rule Mode (Bypass CN)" : "切换为：规则模式（绕过大陆）", tag: isEn() ? "Route" : "分流", run: () => doApplyRouting({ routing_mode: "rule", bypass_cn: true }) },
       { title: isEn() ? "Routing: Global Mode" : "切换为：全局模式", tag: isEn() ? "Route" : "分流", run: () => doApplyRouting({ routing_mode: "global", bypass_cn: false }) },
       { title: isEn() ? "Routing: Direct Mode" : "切换为：直连模式", tag: isEn() ? "Route" : "分流", run: () => doApplyRouting({ routing_mode: "direct", bypass_cn: false }) },
-      { title: isEn() ? "Auto Test & Switch to Fastest Node" : "自动测速并切换到最快节点", tag: isEn() ? "Ping" : "测速", run: () => doPingAll(true) },
+      { title: isEn() ? "Auto Test & Switch to Fastest Node" : "自动测速并切换到最快节点", tag: isEn() ? "Ping" : "测速", run: () => runNodeLatencyBatch("switch") },
       { title: isEn() ? "Check Exit IP & Latency" : "检测真实出口 IP 与延迟", tag: isEn() ? "Exit" : "出口", run: doProbeExit },
       { title: isEn() ? "Run 10MB Download Speed Test" : "执行 10MB 真实下行测速", tag: isEn() ? "Speed" : "测速", run: doSpeedTest },
       { title: isEn() ? "Run Network Health Check" : "执行网络健康体检", tag: isEn() ? "Diag" : "诊断", run: doHealthCheck },
@@ -1526,7 +1566,7 @@
       if (triggerFailover) {
         state.lastSidecarRestarts = restarts;
         toast(isEn() ? "Node crashed repeatedly, switching to fastest backup…" : "检测到当前节点异常重启，正在自动切换至最快备用节点…", true);
-        doPingAll(true);
+        runNodeLatencyBatch("failover");
       }
     } catch {
       state.diag = null;
@@ -1697,8 +1737,8 @@
   $("btn-speed-test").addEventListener("click", doSpeedTest);
   $("btn-goto-nodes").addEventListener("click", () => switchPage("nodes"));
   $("btn-act-switch-tun")?.addEventListener("click", () => doSetTakeover("tun"));
-  $("btn-home-fastest")?.addEventListener("click", () => doPingAll(true));
-  $("btn-home-ping")?.addEventListener("click", () => doPingAll(false));
+  $("btn-home-fastest")?.addEventListener("click", () => runNodeLatencyBatch("switch"));
+  $("btn-home-ping")?.addEventListener("click", () => runNodeLatencyBatch("measure"));
   $("sw-home-dns")?.addEventListener("click", () => doApplyRouting({ strict_dns: !state.store.routing.strict_dns }));
   $("sw-home-lock")?.addEventListener("click", () => doApplyRouting({ exit_lock: !state.store.routing.exit_lock }));
   $("home-rmode-seg")?.querySelectorAll("[data-rmode]").forEach((b) => {
@@ -1712,7 +1752,7 @@
       const strat = b.dataset.strat;
       if (strat === "fastest") {
         await doSaveRouting({ node_strategy: "fastest", auto_failover: true });
-        doPingAll(true);
+        runNodeLatencyBatch("switch");
       } else if (strat === "failover") {
         await doSaveRouting({ node_strategy: "failover", auto_failover: true }, isEn() ? "Strategy: Auto Failover" : "已切换策略：异常自动切备用");
       } else {
@@ -1771,8 +1811,8 @@
   }
 
   $("node-search").addEventListener("input", renderNodes);
-  $("btn-nodes-fastest").addEventListener("click", () => doPingAll(true));
-  $("btn-nodes-ping").addEventListener("click", () => doPingAll(false));
+  $("btn-nodes-fastest").addEventListener("click", () => runNodeLatencyBatch("switch"));
+  $("btn-nodes-ping").addEventListener("click", () => runNodeLatencyBatch("measure"));
   $("btn-toggle-import").addEventListener("click", () => $("import-drawer").classList.toggle("hidden"));
   $("btn-paste-import").addEventListener("click", doPasteImport);
   const doFetchUrl = async () => {
