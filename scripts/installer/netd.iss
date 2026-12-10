@@ -70,7 +70,18 @@ Filename: "taskkill.exe"; Parameters: "/F /IM netd-desktop.exe"; Flags: runhidde
 Filename: "{app}\netd-cli.exe"; Parameters: "stop"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "StopNetdTunnel"
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\uninstall-service.ps1"" -InstallDir ""{app}"" -KeepInstallDir"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveNetdService"
 
+[UninstallDelete]
+Type: files; Name: "{app}\sidecars\*.tmp"
+
 [Code]
+procedure RunForUserOrFallback(const Filename, Params: String);
+var
+  ResultCode: Integer;
+begin
+  if not ExecAsOriginalUser(Filename, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    Exec(Filename, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
 function ShouldRelaunchSilent: Boolean;
 begin
   Result := WizardSilent and (Pos('/RELAUNCH', Uppercase(GetCmdTail)) > 0);
@@ -85,12 +96,13 @@ begin
   Result := '';
   SysProxyPath := ExpandConstant('{app}\netd-sysproxy.exe');
   if FileExists(SysProxyPath) then
-    ExecAsOriginalUser(SysProxyPath, 'disable', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    RunForUserOrFallback(SysProxyPath, 'disable');
   Exec('taskkill.exe', '/F /IM netd-desktop.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   CliPath := ExpandConstant('{app}\netd-cli.exe');
   if FileExists(CliPath) then
     Exec(CliPath, 'stop', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('powershell.exe', '-NoProfile -Command "if (Get-Service NetdService -ErrorAction SilentlyContinue) { Stop-Service NetdService -Force -ErrorAction SilentlyContinue; (Get-Service NetdService).WaitForStatus(''Stopped'', [TimeSpan]::FromSeconds(15)) }"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill.exe', '/F /IM netd.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -100,12 +112,13 @@ var
 begin
   if CurUninstallStep = usUninstall then
   begin
+    Exec('taskkill.exe', '/F /IM netd-desktop.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     SysProxyPath := ExpandConstant('{app}\netd-sysproxy.exe');
     if FileExists(SysProxyPath) then
     begin
-      ExecAsOriginalUser(SysProxyPath, 'disable', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-      ExecAsOriginalUser(SysProxyPath, 'uwp restore', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      RunForUserOrFallback(SysProxyPath, 'disable');
+      RunForUserOrFallback(SysProxyPath, 'uwp restore');
     end;
-    ExecAsOriginalUser('reg.exe', 'delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v NetdDesktop /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    RunForUserOrFallback('reg.exe', 'delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v NetdDesktop /f');
   end;
 end;

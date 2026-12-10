@@ -1,0 +1,694 @@
+use super::*;
+
+struct LocalCoreHandle {
+    child: std::process::Child,
+    #[cfg(windows)]
+    _job: Option<netd_sidecar::JobObject>,
+    engine: String,
+    started_at: std::time::Instant,
+    access_log_path: Option<PathBuf>,
+    clash_api: Option<String>,
+}
+
+static LOCAL_CORE_CHILD: OnceLock<Mutex<Option<LocalCoreHandle>>> = OnceLock::new();
+static LOCAL_CLASH_CONN_IDS: OnceLock<Mutex<std::collections::HashMap<u64, String>>> =
+    OnceLock::new();
+static SYSPROXY_OP_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn local_core_slot() -> &'static Mutex<Option<LocalCoreHandle>> {
+    LOCAL_CORE_CHILD.get_or_init(|| Mutex::new(None))
+}
+
+fn clash_conn_ids_slot() -> &'static Mutex<std::collections::HashMap<u64, String>> {
+    LOCAL_CLASH_CONN_IDS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+pub(crate) fn sysproxy_op_lock() -> &'static Mutex<()> {
+    SYSPROXY_OP_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn fnv1a_u64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    if h == 0 { 1 } else { h }
+}
+
+fn http_loopback_request(addr: &str, method: &str, path: &str) -> Option<String> {
+    let sock_addr: std::net::SocketAddr = addr.parse().ok()?;
+    let mut stream = TcpStream::connect_timeout(&sock_addr, Duration::from_millis(400)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+    let req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf);
+    let raw = String::from_utf8_lossy(&buf);
+    let (_, body) = raw.split_once("\r\n\r\n")?;
+    Some(body.to_owned())
+}
+
+fn xray_logged_outbound(accepted: &str) -> Option<&str> {
+    let (_, tags) = accepted.split_once(" [")?;
+    let (tags, _) = tags.split_once(']')?;
+    let outbound = tags
+        .split_once(" ==> ")
+        .or_else(|| tags.split_once(" -> "))
+        .or_else(|| tags.split_once(" >> "))
+        .map_or(tags, |(_, outbound)| outbound)
+        .trim();
+    (!outbound.is_empty()).then_some(outbound)
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use super::xray_logged_outbound;
+
+    #[test]
+    fn reads_xray_outbound_without_fabricating_a_default() {
+        for tags in ["[in ==> exit]", "[in -> exit]", "[in >> exit]", "[exit]"] {
+            let line = format!("tcp:[2001:db8::1]:443 {tags} email:example");
+            assert_eq!(xray_logged_outbound(&line), Some("exit"));
+        }
+        assert_eq!(xray_logged_outbound("tcp:example.test:443"), None);
+    }
+}
+
+fn parse_xray_access_log_connections(path: &std::path::Path) -> Vec<ConnectionEntry> {
+    let Ok(mut file) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let limit = 32 * 1024;
+    let Ok(metadata) = file.metadata() else {
+        return Vec::new();
+    };
+    let mut bytes = Vec::new();
+    if file.seek(SeekFrom::Start(metadata.len().saturating_sub(limit))).is_err()
+        || file.take(limit).read_to_end(&mut bytes).is_err()
+    {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let mut out: Vec<ConnectionEntry> = Vec::new();
+    for (idx, line) in text.lines().rev().enumerate() {
+        if out.len() >= 64 {
+            break;
+        }
+        let Some((_, after_acc)) = line.split_once(" accepted ") else {
+            continue;
+        };
+        let mut tokens = after_acc.split_whitespace();
+        let Some(target_tok) = tokens.next() else {
+            continue;
+        };
+        let (proto, address) = if let Some(rest) = target_tok.strip_prefix("tcp:") {
+            ("tcp", rest.to_owned())
+        } else if let Some(rest) = target_tok.strip_prefix("udp:") {
+            ("udp", rest.to_owned())
+        } else if let Ok(url) = url::Url::parse(target_tok)
+            && matches!(url.scheme(), "http" | "https")
+            && let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default())
+        {
+            ("tcp", format!("{host}:{port}"))
+        } else {
+            ("tcp", target_tok.to_owned())
+        };
+        let host_only = address
+            .rsplit_once(':')
+            .map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']'))
+            .unwrap_or(&address);
+        let route = xray_logged_outbound(after_acc).map(str::to_owned);
+        let host = if host_only.parse::<std::net::IpAddr>().is_err() && !host_only.is_empty() {
+            Some(host_only.to_owned())
+        } else {
+            None
+        };
+        out.push(ConnectionEntry {
+            id: 900_000 + (idx as u64),
+            protocol: proto.to_owned(),
+            destination: address,
+            active: false,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            process_name: Some("local-proxy".to_owned()),
+            host,
+            route,
+            rule: None,
+        });
+    }
+    out.reverse();
+    out
+}
+
+fn fetch_clash_api_connections(addr: &str) -> Vec<ConnectionEntry> {
+    let Some(body) = http_loopback_request(addr, "GET", "/connections") else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.get("connections").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut id_map = std::collections::HashMap::new();
+    let mut out = Vec::with_capacity(arr.len().min(64));
+    for item in arr.iter().take(64) {
+        let uuid = item.get("id").and_then(serde_json::Value::as_str).unwrap_or("");
+        let id = fnv1a_u64(uuid);
+        if !uuid.is_empty() {
+            id_map.insert(id, uuid.to_owned());
+        }
+        let meta = item.get("metadata");
+        let proto = meta
+            .and_then(|m| m.get("network"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("tcp")
+            .to_owned();
+        let host = meta
+            .and_then(|m| m.get("host"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let dst_ip = meta
+            .and_then(|m| m.get("destinationIP"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let dst_port = meta
+            .and_then(|m| m.get("destinationPort"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let dest_host = if !dst_ip.is_empty() {
+            dst_ip
+        } else {
+            host.as_deref().unwrap_or("?")
+        };
+        let destination = if dst_port.is_empty() {
+            dest_host.to_owned()
+        } else if dest_host.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{dest_host}]:{dst_port}")
+        } else {
+            format!("{dest_host}:{dst_port}")
+        };
+        let route = item
+            .get("chains")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(serde_json::Value::as_str)
+            .filter(|tag| !tag.is_empty())
+            .map(str::to_owned);
+        let rule = item
+            .get("rule")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|r| {
+                let payload = item
+                    .get("rulePayload")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if payload.is_empty() {
+                    r.to_owned()
+                } else {
+                    format!("{r} ({payload})")
+                }
+            });
+        let proc_name = meta
+            .and_then(|m| m.get("processPath"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .and_then(|p| std::path::Path::new(p).file_name())
+            .map(|f| f.to_string_lossy().into_owned());
+        out.push(ConnectionEntry {
+            id,
+            protocol: proto,
+            destination,
+            active: true,
+            tx_bytes: item.get("upload").and_then(serde_json::Value::as_u64).unwrap_or(0),
+            rx_bytes: item.get("download").and_then(serde_json::Value::as_u64).unwrap_or(0),
+            process_name: proc_name,
+            host,
+            route,
+            rule,
+        });
+    }
+    if let Ok(mut guard) = clash_conn_ids_slot().lock() {
+        *guard = id_map;
+    }
+    out
+}
+
+pub fn local_core_connections() -> Vec<ConnectionEntry> {
+    let (clash_api, access_log) = {
+        let Ok(guard) = local_core_slot().lock() else {
+            return Vec::new();
+        };
+        match guard.as_ref() {
+            Some(h) => (h.clash_api.clone(), h.access_log_path.clone()),
+            None => (None, None),
+        }
+    };
+    if let Some(addr) = clash_api {
+        let list = fetch_clash_api_connections(&addr);
+        if !list.is_empty() {
+            return list;
+        }
+    }
+    if let Some(path) = access_log {
+        return parse_xray_access_log_connections(&path);
+    }
+    Vec::new()
+}
+
+pub fn local_core_kill_connections(id: Option<u64>) -> Result<usize, String> {
+    let clash_api = {
+        let guard = local_core_slot()
+            .lock()
+            .map_err(|_| "本地代理内核锁异常".to_owned())?;
+        guard.as_ref().and_then(|h| h.clash_api.clone())
+    };
+    if let Some(addr) = clash_api {
+        if let Some(cid) = id {
+            let uuid = clash_conn_ids_slot()
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&cid).cloned());
+            if let Some(u) = uuid {
+                let _ = http_loopback_request(&addr, "DELETE", &format!("/connections/{u}"));
+                return Ok(1);
+            }
+            return Ok(0);
+        } else {
+            let _ = http_loopback_request(&addr, "DELETE", "/connections");
+            return Ok(1);
+        }
+    }
+    // For Xray/Hysteria2 in local-core mode, closing all connections resets the local core cleanly.
+    if id.is_none() {
+        let store = load_profiles()?;
+        start_local_core_for_store(&store)?;
+        return Ok(1);
+    }
+    Ok(0)
+}
+
+#[cfg(windows)]
+fn read_process_io_bytes(child: &std::process::Child) -> (u64, u64) {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+    unsafe extern "system" {
+        fn GetProcessIoCounters(
+            h_process: *mut core::ffi::c_void,
+            lp_io_counters: *mut IoCounters,
+        ) -> i32;
+    }
+    let mut counters = IoCounters::default();
+    let ok = unsafe { GetProcessIoCounters(child.as_raw_handle(), &mut counters) };
+    if ok != 0 {
+        // Each proxied byte traverses the local sidecar twice (client <-> core <-> remote).
+        (
+            counters.write_transfer_count / 2,
+            counters.read_transfer_count / 2,
+        )
+    } else {
+        (0, 0)
+    }
+}
+
+#[cfg(not(windows))]
+fn read_process_io_bytes(_child: &std::process::Child) -> (u64, u64) {
+    (0, 0)
+}
+
+fn fetch_clash_api_totals(addr: &str) -> Option<(u64, u64)> {
+    let body = http_loopback_request(addr, "GET", "/connections")?;
+    let val: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let tx = val.get("uploadTotal").and_then(serde_json::Value::as_u64)?;
+    let rx = val.get("downloadTotal").and_then(serde_json::Value::as_u64)?;
+    Some((tx, rx))
+}
+
+/// Returns `(engine_name, uptime_secs, tx_bytes, rx_bytes)` when the local
+/// System Proxy sidecar is alive.
+pub fn local_core_metrics() -> Option<(String, u64, u64, u64)> {
+    let (engine, uptime, mut tx, mut rx, clash_api) = {
+        let mut guard = local_core_slot().lock().ok()?;
+        let handle = guard.as_mut()?;
+        if !matches!(handle.child.try_wait(), Ok(None)) {
+            *guard = None;
+            return None;
+        }
+        let (tx, rx) = read_process_io_bytes(&handle.child);
+        (
+            handle.engine.clone(),
+            handle.started_at.elapsed().as_secs(),
+            tx,
+            rx,
+            handle.clash_api.clone(),
+        )
+    };
+    if let Some(addr) = clash_api {
+        if let Some((api_tx, api_rx)) = fetch_clash_api_totals(&addr) {
+            tx = api_tx;
+            rx = api_rx;
+        }
+    }
+    Some((engine, uptime, tx, rx))
+}
+
+
+pub fn stop_local_core() {
+    if let Ok(mut guard) = local_core_slot().lock() {
+        if let Some(mut handle) = guard.take() {
+            let _ = handle.child.kill();
+            let _ = handle.child.wait();
+        }
+    }
+}
+
+pub fn is_local_core_running() -> bool {
+    if let Ok(mut guard) = local_core_slot().lock() {
+        if let Some(ref mut handle) = *guard {
+            if matches!(handle.child.try_wait(), Ok(None)) {
+                return true;
+            }
+            *guard = None;
+        }
+    }
+    false
+}
+
+pub(crate) fn find_sidecar_exe(filename: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    let filename = filename.trim_end_matches(".exe").trim_end_matches("-windows-amd64");
+    let user_sc = private_user_work_dir("sidecars").join(filename);
+    if user_sc.is_file() {
+        return Some(user_sc);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let p = dir.join("sidecars").join(filename);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+    let pd = PathBuf::from(r"C:\ProgramData\Netd\sidecars").join(filename);
+    if pd.is_file() {
+        return Some(pd);
+    }
+    let pf = PathBuf::from(r"C:\Program Files\Netd\sidecars").join(filename);
+    if pf.is_file() {
+        return Some(pf);
+    }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(path) = std::env::var_os("PATH") {
+        use std::os::unix::fs::PermissionsExt;
+        return std::env::split_paths(&path)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(filename))
+            .find(|file| file.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0));
+    }
+    None
+}
+
+pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
+    // 1. Validate node and render config BEFORE stopping any running core.
+    let active_id = store
+        .active_id
+        .as_deref()
+        .ok_or_else(|| "请先选择一个节点".to_owned())?;
+    let node = store
+        .nodes
+        .iter()
+        .find(|n| n.id == active_id)
+        .ok_or_else(|| "当前选中节点不存在".to_owned())?;
+
+    let local_dir = private_user_work_dir("local-core");
+    fs::create_dir_all(&local_dir).map_err(|e| format!("创建本地内核目录失败: {e}"))?;
+    let access_log_path = local_dir.join("xray.access.log");
+    let _ = fs::write(&access_log_path, b"");
+    let clash_api_addr = TcpListener::bind("127.0.0.1:0")
+        .ok()
+        .and_then(|l| l.local_addr().ok())
+        .map(|a| format!("127.0.0.1:{}", a.port()))
+        .unwrap_or_else(|| "127.0.0.1:19090".to_owned());
+    let singbox_cache_path = local_dir
+        .join("sing-box.cache.db")
+        .to_string_lossy()
+        .into_owned();
+
+    let user_sidecars = private_user_work_dir("sidecars");
+    let routing = &store.routing;
+    let opts = RenderOptions {
+        dns_server: routing.dns_server.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "1.1.1.1".to_owned()),
+        strict_dns: routing.strict_dns,
+        exit_lock: routing.exit_lock,
+        auto_bypass_lan: routing.auto_bypass_lan,
+        allow_lan: routing.allow_lan,
+        lan_auth: routing.lan_auth_pair(),
+        route_mode: match routing.routing_mode.as_str() {
+            "direct" => RouteMode::Direct,
+            "global" => RouteMode::Global,
+            "rule" => RouteMode::BypassCn,
+            _ => if routing.bypass_cn { RouteMode::BypassCn } else { RouteMode::Global },
+        },
+        direct_domains: routing.direct_domains.clone(),
+        proxy_domains: routing.proxy_domains.clone(),
+        block_domains: routing.block_domains.clone(),
+        block_ips: routing.block_ips.clone(),
+        block_ads: routing.block_ads,
+        direct_ips: routing.direct_ips.clone(),
+        proxy_ips: routing.proxy_ips.clone(),
+        bypass_apps: routing.bypass_apps.clone(),
+        bypass_cidrs: routing.bypass_cidrs.clone(),
+        serve_local_proxy: true,
+        enable_app_routes: false,
+        route_groups: routing.route_groups.clone(),
+        node_latencies: routing.node_latencies.clone(),
+        xray_access_log: Some(access_log_path.to_string_lossy().into_owned()),
+        singbox_clash_api: Some(clash_api_addr.clone()),
+        singbox_cache_file: Some(singbox_cache_path),
+        singbox_ruleset_dir: Some(user_sidecars.to_string_lossy().into_owned()),
+        singbox_managed_rulesets: true,
+        ..RenderOptions::default()
+    };
+    let generated = render_node_configs_with_nodes(node, &store.nodes, &opts)
+        .map_err(|e| format!("生成代理配置失败: {e}"))?;
+    let cfg_json = generated
+        .xray_json
+        .ok_or_else(|| "当前节点协议暂不支持系统代理直出，请改用 TUN 模式".to_owned())?;
+    let http_port = opts.sidecar_socks_port.saturating_add(1);
+
+    let (exe_path, cfg_path, subcmd) = match generated.engine {
+        EngineKind::SingBox => {
+            let exe = find_sidecar_exe("sing-box.exe").ok_or_else(|| {
+                "当前节点（或路由组/链式代理）需要 sing-box 扩展核心；请前往「设置 → 维护与诊断」一键安装扩展核心 (sing-box) 或本地导入"
+                    .to_owned()
+            })?;
+            (exe, local_dir.join("sing-box.local.json"), "run")
+        }
+        EngineKind::Hysteria2 => {
+            let exe = find_sidecar_exe("hysteria.exe")
+                .or_else(|| find_sidecar_exe("hysteria-windows-amd64.exe"))
+                .ok_or_else(|| "未找到内置代理内核 hysteria.exe，请使用安装包安装或检查 sidecars 目录".to_owned())?;
+            (exe, local_dir.join("hysteria.local.json"), "client")
+        }
+        EngineKind::Xray => {
+            let exe = find_sidecar_exe("xray.exe")
+                .ok_or_else(|| "未找到内置代理内核 xray.exe，请使用安装包安装或检查 sidecars 目录".to_owned())?;
+            (exe, local_dir.join("xray.local.json"), "run")
+        }
+        EngineKind::DirectSocks5 => {
+            return Err("当前节点协议暂不支持系统代理直出，请改用 TUN 模式".to_owned());
+        }
+    };
+
+    if generated.engine == EngineKind::SingBox {
+        let mut needed = Vec::new();
+        if opts.route_mode == RouteMode::BypassCn {
+            needed.extend(["geosite-cn", "geoip-cn"]);
+        }
+        if opts.block_ads && opts.route_mode != RouteMode::Direct {
+            needed.push("geosite-category-ads-all");
+        }
+        if needed.iter().any(|tag| !is_srs_file(&user_sidecars.join(format!("{tag}.srs")))) {
+            let proxy = active_http_proxy();
+            ensure_singbox_rulesets(&user_sidecars, proxy.as_deref(), &needed, false);
+            let missing: Vec<_> = needed.into_iter()
+                .filter(|tag| !is_srs_file(&user_sidecars.join(format!("{tag}.srs"))))
+                .map(|tag| format!("{tag}.srs"))
+                .collect();
+            if !missing.is_empty() {
+                return Err(format!(
+                    "sing-box 缺少规则集：{}。联网下载后放入 {}，再重试连接。",
+                    missing.join("、"),
+                    user_sidecars.display()
+                ));
+            }
+        }
+    }
+
+    // 2. Serialize stop -> write -> spawn -> JobObject bind -> port probe under the lock.
+    let mut guard = local_core_slot()
+        .lock()
+        .map_err(|_| "本地代理内核锁异常".to_owned())?;
+    if let Some(mut old) = guard.take() {
+        let _ = old.child.kill();
+        let _ = old.child.wait();
+    }
+    for port in [opts.sidecar_socks_port, http_port] {
+        TcpListener::bind(("127.0.0.1", port)).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AddrInUse {
+                format!("本地端口 {port} 已被占用。请关闭占用该端口的应用，然后重试。")
+            } else {
+                format!("本地代理端口 {port} 不可用：{error}")
+            }
+        })?;
+    }
+    if generated.engine == EngineKind::SingBox {
+        TcpListener::bind(&clash_api_addr)
+            .map_err(|error| format!("连接诊断端口 {clash_api_addr} 不可用：{error}"))?;
+    }
+    fs::write(&cfg_path, cfg_json).map_err(|e| format!("写入本地内核配置失败: {e}"))?;
+
+    let mut cmd = hidden_command(&exe_path.to_string_lossy());
+    cmd.args([subcmd, "-c", &cfg_path.to_string_lossy()]);
+    if generated.engine == EngineKind::SingBox {
+        // Keep sing-box CWD inside the writable user directory (never read-only Program Files).
+        cmd.current_dir(&local_dir);
+    } else if let Some(sidecar_dir) = exe_path.parent() {
+        cmd.current_dir(sidecar_dir);
+    }
+    if generated.engine == EngineKind::Xray {
+        let user_sidecars = private_user_work_dir("sidecars");
+        if user_sidecars.join("geoip.dat").is_file() && user_sidecars.join("geosite.dat").is_file() {
+            cmd.env("XRAY_LOCATION_ASSET", &user_sidecars);
+        }
+    }
+    let stderr_path = local_dir.join("core.stderr.log");
+    let (stdout_stdio, stderr_stdio) = match fs::File::create(&stderr_path) {
+        Ok(f) => {
+            let out = f
+                .try_clone()
+                .map(std::process::Stdio::from)
+                .unwrap_or_else(|_| std::process::Stdio::null());
+            (out, std::process::Stdio::from(f))
+        }
+        Err(_) => (std::process::Stdio::null(), std::process::Stdio::null()),
+    };
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(stdout_stdio)
+        .stderr(stderr_stdio);
+
+    #[cfg(target_os = "linux")]
+    let spawned = spawn_local_child(cmd);
+    #[cfg(windows)]
+    let spawned = cmd.spawn();
+    let mut child = spawned.map_err(|e| format!("启动本地代理内核失败: {e}"))?;
+    #[cfg(windows)]
+    let job = {
+        use std::os::windows::io::AsRawHandle;
+        match netd_sidecar::JobObject::new() {
+            Ok(j) => {
+                let _ = j.assign(child.as_raw_handle());
+                Some(j)
+            }
+            Err(_) => None,
+        }
+    };
+
+    let read_core_err = || -> String {
+        fs::read(&stderr_path)
+            .ok()
+            .map(|b| {
+                let start = b.len().saturating_sub(600);
+                let clean = strip_ansi_codes(&String::from_utf8_lossy(&b[start..]));
+                clean
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .rev()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            })
+            .unwrap_or_default()
+    };
+
+    // Both inbound ports must be ready before reporting a successful start.
+    // sing-box may fetch remote SRS rule-sets on first launch, so give it a generous window.
+    let ports = [opts.sidecar_socks_port, http_port];
+    let wait_secs = if generated.engine == EngineKind::SingBox { 18 } else { 4 };
+    let deadline = std::time::Instant::now() + Duration::from_secs(wait_secs);
+    let mut ready = false;
+    while std::time::Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            let detail = read_core_err();
+            let extra = if detail.is_empty() { String::new() } else { format!("：{detail}") };
+            return Err(format!(
+                "本地代理内核启动后立即退出（退出码 {:?}）{extra}",
+                status.code()
+            ));
+        }
+        if ports.iter().all(|port| {
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], *port));
+            TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
+        }) {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    if !ready {
+        let _ = child.kill();
+        let _ = child.wait();
+        let detail = read_core_err();
+        let extra = if detail.is_empty() { String::new() } else { format!("：{detail}") };
+        return Err(format!(
+            "本地代理内核未能就绪（SOCKS5 {}、HTTP {http_port}）{extra}",
+            opts.sidecar_socks_port
+        ));
+    }
+
+    let engine_label = match generated.engine {
+        EngineKind::Xray => "xray",
+        EngineKind::Hysteria2 => "hysteria2",
+        EngineKind::SingBox => "sing-box",
+        EngineKind::DirectSocks5 => "socks5",
+    }
+    .to_owned();
+    *guard = Some(LocalCoreHandle {
+        child,
+        #[cfg(windows)]
+        _job: job,
+        engine: engine_label,
+        started_at: std::time::Instant::now(),
+        access_log_path: if generated.engine == EngineKind::Xray {
+            Some(access_log_path)
+        } else {
+            None
+        },
+        clash_api: if generated.engine == EngineKind::SingBox {
+            Some(clash_api_addr)
+        } else {
+            None
+        },
+    });
+    Ok(())
+}

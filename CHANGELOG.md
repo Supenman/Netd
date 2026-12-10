@@ -1,5 +1,19 @@
 # Changelog
 
+## [Unreleased]
+
+- **Architecture Modularization & Engineering Governance**:
+  - Split `crates/profiles/src/lib.rs` into focused `store`, `share`, `render`, `xray`, and `tests` submodules while keeping public APIs intact.
+  - Split `apps/desktop/src-tauri/src/backend.rs` into `backend/{lifecycle,daemon_ops,probes,setup,local_core,system,support,imports,linux,tests}` domain modules.
+  - Split `apps/desktop/ui/app.js` into zero-bundler strict-CSP `ui/js/{core,views-home-nodes,views-rules-activity,views-settings,actions}` modules + lean wiring entry.
+  - Added bilingual [`README.md`](README.md) / [`README.en.md`](README.en.md), [`docs/platform-parity.md`](docs/platform-parity.md), [`CONTRIBUTING.md`](CONTRIBUTING.md), updated [`docs/architecture.md`](docs/architecture.md), and GitHub Issue / PR templates.
+- **Installer, Upgrade & CI Rehearsals**:
+  - Hardened [`scripts/installer/netd.iss`](scripts/installer/netd.iss) (`RunForUserOrFallback`, `netd.exe` stop safety fallback, ordered `netd-desktop.exe` kill before WinINet/UWP/Run cleanup) and [`scripts/service/uninstall-service.ps1`](scripts/service/uninstall-service.ps1) (service `DELETE_PENDING` wait).
+  - Upgraded Windows & Linux CI to run real Inno Setup silent install -> in-place upgrade -> clean uninstall rehearsals and Debian `.deb` install -> config-preserving upgrade -> removal checks alongside `netd-cli` and `check_i18n.py` gates.
+- **Product Completeness, Security & Linux Parity (Batches 1–3)**:
+  - Hardened URL/parser limits, UDP NAT capacity/timer bounds, WebDAV HTTPS enforcement, Fail-Closed sing-box rendering, ephemeral TUN 204 probing, 2-strike proxy-verified failover with 10m cooldown, Windows IPv4-only/IPv6 DNS resilience, WinINet PAC/WPAD retention, and Linux parity (XDG autostart, LAN Basic Auth, GeoData & `.srs` updates).
+  - Added interactive Route Hit Tester with `--app` matching & full-chain trace visualization, Activity connection filtering/sorting/batch rule actions/trace jumps, structured redacted support bundles, `light`/`dark`/`system` themes, cross-tab settings filter, `Ctrl+K`/`Ctrl+F`/`?`/`Esc` shortcuts, symmetric 313-key i18n CI gate + zero-CJK EN sweep, CLI subcommands, and 14-tool MCP server with `deny`/`ask`/`allow` atomic approvals and rotating audit logs.
+
 ## v1.6.1 (2026-12-08)
 
 - **Core, Daemon, sing-box & Windows Out-of-the-Box Fixes**: Fixed `validate_for_ipc` bounds, Hysteria2 direct `bindDevice` injection, dynamic `diagnostics()` data dir, 20s sing-box TUN startup readiness, `netd.exe` WFP self-bypass normalization, sing-box `experimental.cache_file` omission under daemon IPC, sing-box DNS circular deadlock (`default_domain_resolver: "dns-direct"`), OR-split mixed domain/IP rules, dual-stack WireGuard `local_address`, single-port Hysteria2 `server_ports`, locale-independent `icacls /setowner "*S-1-5-32-544"`, `runasoriginaluser` uninstaller cleanup, `/RELAUNCH` auto-update relaunch, TUN-mode real ephemeral HTTP 204 latency probing, transactional node/mode switching, and full `stdout`+`stderr` log capture.

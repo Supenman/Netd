@@ -1,0 +1,679 @@
+(() => {
+  const App = window.NetdApp;
+  const { state, $, invoke, tr, isEn, SINGBOX_PROTOS, TRAFFIC_HIST_KEY, themeMediaQuery } = App;
+
+  function classifyConnOutcome(c) {
+    const out = String(c.outbound || "").toLowerCase();
+    const route = String(c.route || "").toLowerCase();
+    const ruleStr = String(c.rule || c.estimated_rule || "").toLowerCase();
+    if (out === "block" || route === "block" || ruleStr.includes("block") || ruleStr.includes("category-ads")) {
+      return "block";
+    }
+    if (route === "direct-app" || out === "direct" || route === "direct"
+      || ruleStr === "direct" || ruleStr.includes("geosite:cn") || ruleStr.includes("private")) {
+      return "direct";
+    }
+    return "proxy";
+  }
+
+  function updateBatchBar() {
+    const bar = $("conn-batch-bar");
+    if (!bar) return;
+    const count = state.selectedConnTargets ? state.selectedConnTargets.size : 0;
+    const visible = state.actTab === "conns" && count > 0;
+    bar.classList.toggle("hidden", !visible);
+    if (visible && $("conn-batch-count")) {
+      $("conn-batch-count").textContent = isEn()
+        ? `${count} selected target(s)`
+        : `已选 ${count} 个目标`;
+    }
+  }
+
+  function renderActivity() {
+    const en = isEn();
+    $("act-tun-hint")?.classList.toggle("hidden", state.actTab !== "conns" || App.isPhaseActive(state.diag?.phase));
+    $("traffic-history-card")?.classList.toggle("hidden", state.actTab !== "conns");
+    const historyOnly = (state.diag?.engine === "xray" && !App.isPhaseActive(state.diag?.phase))
+      || (state.conns.length > 0 && state.conns.every((c) => c.from_access_log));
+    const showLiveControls = state.actTab === "conns" && !historyOnly;
+    $("tab-conns").textContent = historyOnly ? tr("act.conns_log", "连接记录") : tr("act.conns", "连接");
+    $("act-stats").classList.toggle("hidden", state.actTab !== "conns");
+    $("btn-only-active").classList.toggle("hidden", !showLiveControls);
+    const sortSel = $("act-sort");
+    if (sortSel) {
+      sortSel.classList.toggle("hidden", !showLiveControls);
+      sortSel.value = state.actSort || "recent";
+    }
+    const pauseBtn = $("btn-pause-act");
+    if (pauseBtn) {
+      pauseBtn.classList.toggle("active", state.actPaused);
+      pauseBtn.textContent = state.actPaused ? tr("act.resume", "已暂停") : tr("act.pause", "暂停刷新");
+    }
+    const activeCnt = state.conns.filter((c) => c.active).length;
+    const closedCnt = state.conns.length - activeCnt;
+    const total = state.diag ? (state.diag.rx_bytes + state.diag.tx_bytes) : 0;
+    $("stat-active-label").textContent = historyOnly
+      ? tr("act.stat_recorded", "访问记录") : tr("act.stat_active", "活跃会话");
+    $("stat-active").textContent = historyOnly ? state.conns.length : activeCnt;
+    $("stat-ratio-card").classList.toggle("hidden", historyOnly);
+    $("stat-ratio").textContent = `${activeCnt} / ${closedCnt}`;
+    $("stat-total").textContent = App.fmtBytes(total);
+    $("dot-only-active").classList.toggle("on", state.onlyActiveConns);
+
+    $("btn-copy-logs").classList.toggle("hidden", state.actTab !== "logs");
+    $("btn-kill-all-conns")?.classList.toggle("hidden", state.actTab !== "conns" || (historyOnly && !state.localCoreRunning));
+    const sf = $("act-subfilters");
+    const q = ($("act-search").value || "").trim().toLowerCase();
+    const box = $("activity-list");
+
+    if (state.actTab === "conns") {
+      let rows = [...state.conns].reverse().filter((c) => {
+        if (!historyOnly && state.onlyActiveConns && !c.active) return false;
+        if (state.actProtoFilter !== "all" && c.protocol.toLowerCase() !== state.actProtoFilter) return false;
+        if (state.actRouteFilter !== "all" && classifyConnOutcome(c) !== state.actRouteFilter) return false;
+        if (q && !`${c.protocol} ${c.destination} ${c.process_name || ""} ${c.host || ""} ${c.route || ""} ${c.rule || ""} ${c.estimated_rule || ""} ${c.outbound || ""}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      if (state.actSort === "traffic") {
+        rows.sort((a, b) => (b.rx_bytes + b.tx_bytes) - (a.rx_bytes + a.tx_bytes));
+      } else if (state.actSort === "host") {
+        rows.sort((a, b) => String(a.host || a.destination || "").localeCompare(String(b.host || b.destination || "")));
+      } else if (state.actSort === "process") {
+        rows.sort((a, b) => String(a.process_name || "").localeCompare(String(b.process_name || "")));
+      }
+
+      const visibleSlice = rows.slice(0, 80);
+      const getRuleTarget = (c) => {
+        const destination = String(c.destination || "");
+        const bracketedHost = destination.match(/^\[([^\]]+)\](?::\d+)?$/)?.[1];
+        return c.host || bracketedHost || destination.replace(/^([^:]+):\d+$/, "$1");
+      };
+      const visibleTargets = Array.from(new Set(visibleSlice.map(getRuleTarget).filter(Boolean)));
+      const allVisibleSelected = visibleTargets.length > 0 && visibleTargets.every((t) => state.selectedConnTargets.has(t));
+
+      const protoHtml = [["all", tr("nodes.all_protos", "全部协议")], ["tcp", "TCP"], ["udp", "UDP"]]
+        .map(([k, l]) => `<button class="pill-chip ${state.actProtoFilter === k ? "active" : ""}" data-ap="${k}">${App.escapeHtml(l)}</button>`).join("");
+      const routeHtml = [
+        ["all", en ? "All Routes" : "全部出站"],
+        ["proxy", en ? "Proxy" : "代理"],
+        ["direct", en ? "Direct" : "直连"],
+        ["block", en ? "Block" : "拦截"],
+      ].map(([k, l]) => `<button class="pill-chip ${state.actRouteFilter === k ? "active" : ""}" data-ar="${k}">${App.escapeHtml(l)}</button>`).join("");
+      const selHtml = visibleTargets.length
+        ? `<span class="filter-sep"></span><button class="pill-chip ${allVisibleSelected ? "active" : ""}" id="btn-select-visible-conns">${allVisibleSelected ? (en ? "Deselect Visible" : "取消全选") : (en ? "Select Visible" : "全选当前")}</button>`
+        : "";
+      sf.innerHTML = `${protoHtml}<span class="filter-sep"></span>${routeHtml}${selHtml}`;
+      sf.querySelectorAll("[data-ap]").forEach((b) => b.addEventListener("click", () => { state.actProtoFilter = b.dataset.ap; renderActivity(); }));
+      sf.querySelectorAll("[data-ar]").forEach((b) => b.addEventListener("click", () => { state.actRouteFilter = b.dataset.ar; renderActivity(); }));
+      $("btn-select-visible-conns")?.addEventListener("click", () => {
+        if (allVisibleSelected) {
+          visibleTargets.forEach((t) => state.selectedConnTargets.delete(t));
+        } else {
+          visibleTargets.forEach((t) => state.selectedConnTargets.add(t));
+        }
+        renderActivity();
+      });
+
+      updateBatchBar();
+      if (!rows.length) {
+        box.innerHTML = `<div class="empty-box">${en ? "No matching connections" : "暂无匹配的连接记录"}</div>`;
+        return;
+      }
+      box.innerHTML = visibleSlice.map((c) => {
+        const destination = String(c.destination || "");
+        const ruleTarget = getRuleTarget(c);
+        const portMatch = destination.match(/:(\d+)$/)?.[1];
+        const traceTarget = c.host && portMatch ? `${c.host}:${portMatch}` : (c.host || destination);
+        const traceApp = c.process_name && !c.from_access_log ? c.process_name : "";
+        const isSelected = !!ruleTarget && state.selectedConnTargets.has(ruleTarget);
+
+        const procBadge = c.process_name && !c.from_access_log ? `<span class="conn-proc" title="${App.escapeHtml(c.process_name)}">${App.escapeHtml(c.process_name)}</span>` : "";
+        const groupIngress = c.route?.startsWith("app-group:") ? c.route.slice("app-group:".length) : null;
+        const routeBadge = c.route === "direct-app"
+          ? `<span class="tag-direct">${en ? "App Direct" : "应用直连"}</span>`
+          : groupIngress
+            ? `<span class="conn-proc" title="${en ? "TUN app ingress" : "TUN 按应用选择的入口"}">${en ? "App" : "应用入口"} · <span class="user-data" title="${App.escapeHtml(groupIngress)}">${App.escapeHtml(groupIngress)}</span></span>`
+            : c.route === "fakeip"
+            ? `<span class="tag-proxy">FakeIP</span>`
+            : "";
+        const rawRule = c.rule || c.estimated_rule;
+        const rule = App.formatRouteLabel(rawRule, en);
+        const ruleLabel = c.rule ? (en ? "Core" : "内核命中") : (en ? "Rule" : "规则推算");
+        const ruleBadge = rule
+          ? `<span class="conn-proc" title="${ruleLabel}">${ruleLabel} · <span class="user-data" title="${App.escapeHtml(rule)}">${App.escapeHtml(rule)}</span></span>`
+          : "";
+        const outboundBadge = c.outbound
+          ? `<span class="conn-proc" title="${en ? "Outbound: " : "内核报告的出口标签："}${App.escapeHtml(c.outbound)}">${en ? "Out" : "出口"} · ${App.escapeHtml(c.outbound)}</span>`
+          : "";
+        const killBtn = c.active ? `<button class="conn-act-btn blk" data-kill="${c.id}" title="${en ? "Close connection" : "断开此连接"}">${en ? "Kill" : "断开"}</button>` : "";
+        const destHtml = c.host
+          ? `<span class="conn-dest mono">${App.escapeHtml(c.host)}<span class="conn-host-sub">${App.escapeHtml(c.destination)}</span></span>`
+          : `<span class="conn-dest mono">${App.escapeHtml(c.destination)}</span>`;
+        return `<div class="conn-row${isSelected ? " selected" : ""}">
+          <div class="conn-main">
+            <input type="checkbox" class="conn-select-cb" data-conntarget="${App.escapeHtml(ruleTarget)}" aria-label="${App.escapeHtml(ruleTarget)}" ${isSelected ? "checked" : ""} />
+            ${procBadge}
+            ${destHtml}
+            <span class="conn-proto">${App.escapeHtml(c.protocol.toUpperCase())}</span>
+            <span class="${c.active ? "tag-proxy" : "tag-direct"}">${c.from_access_log ? (en ? "Logged" : "已记录") : c.active ? (en ? "Active" : "活跃") : (en ? "Closed" : "已关闭")}</span>
+            ${c.from_access_log ? "" : `<span class="conn-split mono">↑ ${App.fmtBytes(c.tx_bytes)} · ↓ ${App.fmtBytes(c.rx_bytes)}</span>
+            <span class="conn-bytes mono">${App.fmtBytes(c.rx_bytes + c.tx_bytes)}</span>`}
+          </div>
+          <div class="conn-meta">
+            <div class="conn-tags">
+              ${routeBadge}
+              ${ruleBadge}
+              ${outboundBadge}
+            </div>
+            <div class="conn-acts">
+              <button class="conn-act-btn" data-trace-host="${App.escapeHtml(traceTarget)}" data-trace-app="${App.escapeHtml(traceApp)}" title="${en ? "Inspect route rule match & trace" : "跳转规则页检测命中链路"}">${en ? "Trace" : "溯源"}</button>
+              <details class="row-actions conn-rule-actions">
+                <summary class="conn-act-btn">${en ? "Add rule" : "添加规则"}</summary>
+                <div class="row-action-list">
+                  <button class="conn-act-btn" data-qrule="proxy" data-host="${App.escapeHtml(ruleTarget)}">${en ? "Proxy" : "代理"}</button>
+                  <button class="conn-act-btn" data-qrule="direct" data-host="${App.escapeHtml(ruleTarget)}">${en ? "Direct" : "直连"}</button>
+                  <button class="conn-act-btn blk" data-qrule="block" data-host="${App.escapeHtml(ruleTarget)}">${en ? "Block" : "拦截"}</button>
+                </div>
+              </details>
+              ${killBtn}
+            </div>
+          </div>
+        </div>`;
+      }).join("");
+      box.querySelectorAll(".conn-select-cb").forEach((cb) => cb.addEventListener("change", () => {
+        const tgt = cb.dataset.conntarget;
+        if (!tgt) return;
+        if (cb.checked) state.selectedConnTargets.add(tgt);
+        else state.selectedConnTargets.delete(tgt);
+        renderActivity();
+      }));
+      box.querySelectorAll("[data-trace-host]").forEach((b) => b.addEventListener("click", () => {
+        if ($("input-route-test")) $("input-route-test").value = b.dataset.traceHost || "";
+        if ($("input-route-test-app")) $("input-route-test-app").value = b.dataset.traceApp || "";
+        App.switchPage("rules");
+        runRouteTest();
+      }));
+      box.querySelectorAll("[data-qrule]").forEach((b) => b.addEventListener("click", () => {
+        const actions = b.closest("details");
+        actions.open = false;
+        actions.querySelector("summary").focus();
+        quickRouteHost(b.dataset.host, b.dataset.qrule);
+      }));
+      box.querySelectorAll("[data-kill]").forEach((b) => b.addEventListener("click", async () => {
+        try {
+          const n = await invoke("kill_connections", { id: Number(b.dataset.kill) });
+          App.toast(n > 0 ? (isEn() ? "Connection closed" : "已断开该连接") : (isEn() ? "Already closed" : "该连接已关闭"));
+          state.conns = await invoke("get_connections");
+          renderActivity();
+        } catch (err) { App.toast(String(err), true); }
+      }));
+    } else {
+      updateBatchBar();
+      sf.innerHTML = [["all", en ? "All Levels" : "全部级别"], ["info", "INFO"], ["warn", "WARN"], ["error", "ERROR"]]
+        .map(([k, l]) => `<button class="pill-chip ${state.logLevelFilter === k ? "active" : ""}" data-ll="${k}">${App.escapeHtml(l)}</button>`).join("");
+      sf.querySelectorAll("[data-ll]").forEach((b) => b.addEventListener("click", () => { state.logLevelFilter = b.dataset.ll; renderActivity(); }));
+      const rows = [...state.logs].reverse().filter((l) => {
+        if (state.logLevelFilter !== "all" && !String(l.level || "").toLowerCase().includes(state.logLevelFilter)) return false;
+        if (q && !`${l.level} ${l.message}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      if (!rows.length) {
+        box.innerHTML = `<div class="empty-box">${en ? "No runtime logs yet" : "暂无运行日志"}</div>`;
+        return;
+      }
+      box.innerHTML = rows.slice(0, 140).map((l) => {
+        const lvRaw = String(l.level || "info").toLowerCase();
+        const lvCls = lvRaw.includes("err") || lvRaw.includes("fatal") ? "error" : lvRaw.includes("warn") ? "warn" : "info";
+        const tsHtml = l.timestamp_secs
+          ? `<span class="log-ts mono">${new Date(l.timestamp_secs * 1000).toTimeString().slice(0, 8)}</span>`
+          : "";
+        return `<div class="log-row">
+          ${tsHtml}
+          <span class="log-lvl mono ${lvCls}">${App.escapeHtml(lvRaw.toUpperCase())}</span>
+          <span class="log-msg mono">${App.escapeHtml(l.message)}</span>
+        </div>`;
+      }).join("");
+    }
+  }
+  function syncRuleInput(id, arr) {
+    const el = $(id);
+    if (el && document.activeElement !== el) {
+      el.value = (arr || []).join(", ");
+    }
+  }
+
+  function renderRuleControls() {
+    const prefs = state.store.routing || {};
+    const mode = prefs.routing_mode || (prefs.bypass_cn ? "rule" : "global");
+    $("route-mode").querySelectorAll("[data-rmode]").forEach((button) => {
+      const selected = button.dataset.rmode === mode;
+      button.classList.toggle("active", selected);
+      button.setAttribute("aria-pressed", String(selected));
+    });
+    syncRuleInput("input-direct-domains", prefs.direct_domains);
+    syncRuleInput("input-proxy-domains", prefs.proxy_domains);
+    syncRuleInput("input-block-domains", prefs.block_domains);
+    syncRuleInput("input-direct-ips", prefs.direct_ips);
+    syncRuleInput("input-proxy-ips", prefs.proxy_ips);
+    syncRuleInput("input-block-ips", prefs.block_ips);
+    syncRuleInput("input-bypass-cidrs", prefs.bypass_cidrs);
+    renderBypassAppsList();
+    renderRouteGroups();
+  }
+  function togglePreset(key) {
+    const sets = {
+      ai: ["domain:openai.com", "domain:chatgpt.com", "domain:anthropic.com", "domain:claude.ai", "domain:gemini.google.com"],
+      dev: ["domain:github.com", "domain:githubusercontent.com", "domain:npmjs.org", "domain:crates.io", "domain:huggingface.co"],
+      media: ["domain:youtube.com", "domain:googlevideo.com", "domain:netflix.com", "domain:spotify.com", "domain:disneyplus.com"],
+      social: ["domain:t.me", "domain:telegram.org", "domain:x.com", "domain:twitter.com", "domain:discord.com"],
+    };
+    if (key === "game") {
+      const gList = ["domain:steamcontent.com", "domain:steampowered.com", "domain:epicgames.com", "domain:battle.net"];
+      const cur = [...(state.store.routing.direct_domains || [])];
+      const hasAll = gList.every((d) => cur.includes(d));
+      const next = hasAll ? cur.filter((x) => !gList.includes(x)) : Array.from(new Set([...cur, ...gList]));
+      $("input-direct-domains").value = next.join(", ");
+      App.doApplyRouting({ direct_domains: next });
+      return;
+    }
+    const list = sets[key] || [];
+    const cur = [...(state.store.routing.proxy_domains || [])];
+    const hasAll = list.every((d) => cur.includes(d));
+    const next = hasAll ? cur.filter((x) => !list.includes(x)) : Array.from(new Set([...cur, ...list]));
+    $("input-proxy-domains").value = next.join(", ");
+    App.doApplyRouting({ proxy_domains: next });
+  }
+  async function quickRouteHosts(hosts, rtype) {
+    const r = state.store.routing || {};
+    let directIps = [...(r.direct_ips || [])];
+    let proxyIps = [...(r.proxy_ips || [])];
+    let blockIps = [...(r.block_ips || [])];
+    let direct = [...(r.direct_domains || [])];
+    let proxy = [...(r.proxy_domains || [])];
+    let block = [...(r.block_domains || [])];
+    let touchedIps = false;
+    let touchedDomains = false;
+    const seen = new Set();
+
+    for (const host of hosts || []) {
+      const raw = String(host || "").trim().replace(/^\[|\]$/g, "");
+      if (!raw || seen.has(raw.toLowerCase())) continue;
+      seen.add(raw.toLowerCase());
+      const isIpv4 = /^(\d{1,3}\.){3}\d{1,3}$/.test(raw);
+      const isIpv6 = raw.includes(":") && /^[0-9a-fA-F:]+$/.test(raw);
+      if (isIpv4 || isIpv6) {
+        touchedIps = true;
+        const cidr = isIpv4 ? `${raw}/32` : `${raw}/128`;
+        directIps = directIps.filter((x) => x !== cidr && x !== raw);
+        proxyIps = proxyIps.filter((x) => x !== cidr && x !== raw);
+        blockIps = blockIps.filter((x) => x !== cidr && x !== raw);
+        if (rtype === "direct") directIps.push(cidr);
+        else if (rtype === "block") blockIps.push(cidr);
+        else proxyIps.push(cidr);
+      } else {
+        touchedDomains = true;
+        const norm = raw.toLowerCase().replace(/\.$/, "");
+        const entry = norm.startsWith("domain:") || norm.startsWith("full:") || norm.startsWith("keyword:")
+          ? norm
+          : `domain:${norm}`;
+        direct = direct.filter((x) => x !== entry && x !== norm);
+        proxy = proxy.filter((x) => x !== entry && x !== norm);
+        block = block.filter((x) => x !== entry && x !== norm);
+        if (rtype === "direct") direct.push(entry);
+        else if (rtype === "block") block.push(entry);
+        else proxy.push(entry);
+      }
+    }
+
+    if (!touchedIps && !touchedDomains) return;
+    const patch = {};
+    if (touchedIps) {
+      patch.direct_ips = directIps;
+      patch.proxy_ips = proxyIps;
+      patch.block_ips = blockIps;
+      if ($("input-direct-ips")) $("input-direct-ips").value = directIps.join(", ");
+      if ($("input-proxy-ips")) $("input-proxy-ips").value = proxyIps.join(", ");
+      if ($("input-block-ips")) $("input-block-ips").value = blockIps.join(", ");
+    }
+    if (touchedDomains) {
+      patch.direct_domains = direct;
+      patch.proxy_domains = proxy;
+      patch.block_domains = block;
+      if ($("input-direct-domains")) $("input-direct-domains").value = direct.join(", ");
+      if ($("input-proxy-domains")) $("input-proxy-domains").value = proxy.join(", ");
+      if ($("input-block-domains")) $("input-block-domains").value = block.join(", ");
+    }
+    await App.doApplyRouting(patch);
+  }
+
+  function quickRouteHost(host, rtype) {
+    return quickRouteHosts([host], rtype);
+  }
+  function renderBypassAppsList() {
+    const box = $("bypass-apps-list");
+    if (!box) return;
+    const apps = state.store.routing.bypass_apps || [];
+    if (!apps.length) {
+      box.innerHTML = `<span class="hw-desc">${isEn() ? "No bypass apps configured yet (takes effect when DNS Guard or Kill-Switch is enabled)" : "暂未配置直连绕过应用（开启防 DNS 泄漏或出口锁定时生效）"}</span>`;
+      return;
+    }
+    box.innerHTML = apps.map((p, idx) => {
+      const shortName = p.split(/[\\/]/).pop() || p;
+      return `<span class="sub-chip-wrap"><span class="pill-chip" title="${App.escapeHtml(p)}">${App.escapeHtml(shortName)}</span><button class="sub-del-btn" data-delapp="${idx}" title="${isEn() ? "Remove" : "移除"}">×</button></span>`;
+    }).join("");
+    box.querySelectorAll("[data-delapp]").forEach((b) => b.addEventListener("click", () => {
+      const i = Number(b.dataset.delapp);
+      const next = (state.store.routing.bypass_apps || []).filter((_, idx) => idx !== i);
+      App.doApplyRouting({ bypass_apps: next });
+    }));
+  }
+  function groupActionToKey(action) {
+    if (!action || typeof action !== "object") return "default_proxy";
+    if (action.kind === "auto_fastest") return "auto_fastest";
+    if (action.kind === "node" && action.value) return `node:${action.value}`;
+    if (action.kind === "direct") return "direct";
+    if (action.kind === "block") return "block";
+    return "default_proxy";
+  }
+
+  function keyToGroupAction(key) {
+    if (key === "auto_fastest") return { kind: "auto_fastest" };
+    if (key === "direct") return { kind: "direct" };
+    if (key === "block") return { kind: "block" };
+    if (key && key.startsWith("node:")) return { kind: "node", value: key.slice(5) };
+    return { kind: "default_proxy" };
+  }
+
+  async function refreshRuleShadows() {
+    const banner = $("rule-shadow-banner");
+    if (!banner || !invoke) return;
+    try {
+      const list = await invoke("get_rule_shadows");
+      if (!Array.isArray(list) || !list.length) {
+        banner.classList.add("hidden");
+        banner.innerHTML = "";
+        return;
+      }
+      banner.innerHTML = list.slice(0, 6).map((w) => {
+        const isErr = w.severity === "error";
+        return `<div class="shadow-item${isErr ? " err" : ""}"><span>${isErr ? "⛔" : "⚠️"}</span><span>${App.escapeHtml(w.message)}</span></div>`;
+      }).join("");
+      banner.classList.remove("hidden");
+    } catch {}
+  }
+
+  function readGroupRules(domains, ips, apps, ports) {
+    const list = (value) => value.split(/[,\n]+/).map((entry) => entry.trim()).filter(Boolean);
+    const portRules = list(ports);
+    if (portRules.some((rule) => {
+      const match = rule.match(/^(\d+)\s*(?:-\s*(\d+))?$/);
+      return !match || Number(match[1]) < 1 || Number(match[2] || match[1]) > 65535
+        || Number(match[1]) > Number(match[2] || match[1]);
+    })) {
+      App.toast(isEn() ? "Target ports must be in 1–65535 with low-high ranges" : "目标端口须在 1–65535 内，范围按从小到大填写", true);
+      return null;
+    }
+    return {
+      domains: list(domains),
+      ips: list(ips),
+      apps: apps.split(/\n+/).map((entry) => entry.trim()).filter(Boolean),
+      ports: portRules,
+    };
+  }
+
+  function renderRouteGroups() {
+    const box = $("route-groups-list");
+    if (!box) return;
+    if (state.page === "rules") refreshRuleShadows();
+    const groups = state.store.routing?.route_groups || [];
+    const nodes = state.store.nodes || [];
+    const en = isEn();
+    if (!groups.length) {
+      box.innerHTML = `<div class="hw-desc">${en ? 'No route groups yet — click "+ New Group" above to create one' : "暂无路由组，点击右上角「+ 新建路由组」即可创建"}</div>`;
+      return;
+    }
+    box.innerHTML = groups.map((g, idx) => {
+      const curKey = groupActionToKey(g.action);
+      const domains = Array.isArray(g.domains) ? g.domains : [];
+      const ips = Array.isArray(g.ips) ? g.ips : [];
+      const apps = g.apps || [];
+      const ports = g.ports || [];
+      const selectors = [
+        ...apps.map((app) => `${en ? "App" : "应用"}: ${app}`),
+        ...ports.map((port) => `${en ? "Port" : "端口"}: ${port}`),
+        ...domains,
+        ...ips,
+      ];
+      const preview = selectors.slice(0, 4).join(", ") + (selectors.length > 4 ? " …" : "");
+      const lat = state.groupProbeLatency[g.id];
+      const latHtml = lat === "loading"
+        ? `<span class="rg-latency mono">${en ? "Probing…" : "测速中…"}</span>`
+        : typeof lat === "number"
+          ? `<span class="rg-latency mono">${lat} ms</span>`
+          : lat === "fail"
+            ? `<span class="chip-warn">${en ? "Unreachable" : "不可达"}</span>`
+            : "";
+      const missingNode = curKey.startsWith("node:") && !nodes.some((n) => `node:${n.id}` === curKey);
+      const missingOpt = missingNode
+        ? `<option value="${App.escapeHtml(curKey)}" selected>⚠ ${en ? "Missing Node" : "节点已失效"}</option>`
+        : "";
+      const optsHtml = [
+        missingOpt,
+        `<option value="default_proxy"${curKey === "default_proxy" ? " selected" : ""}>${en ? "Follow Primary" : "跟随主节点"}</option>`,
+        `<option value="auto_fastest"${curKey === "auto_fastest" ? " selected" : ""}>⚡ ${en ? "Auto Fastest" : "自动最快节点"}</option>`,
+        `<option value="direct"${curKey === "direct" ? " selected" : ""}>${en ? "Direct" : "直连（Direct）"}</option>`,
+        `<option value="block"${curKey === "block" ? " selected" : ""}>${en ? "Block" : "拦截（Block）"}</option>`,
+        ...nodes.map((n) => {
+          const val = `node:${n.id}`;
+          return `<option value="${App.escapeHtml(val)}"${curKey === val ? " selected" : ""}>${en ? "Node" : "节点"} · ${App.escapeHtml(n.name)}</option>`;
+        }),
+      ].join("");
+      const isEditing = state.editingGroupId === g.id;
+      const editHtml = isEditing
+        ? `<div class="rg-edit-box">
+            <label>${en ? "Domains" : "域名"}<input type="text" class="mono" data-rgdomains value="${App.escapeHtml(domains.join(", "))}" placeholder="domain:example.com" /></label>
+            <label>IP / CIDR<input type="text" class="mono" data-rgips value="${App.escapeHtml(ips.join(", "))}" placeholder="192.0.2.0/24" /></label>
+            <label>${en ? "Apps (TUN)" : "应用（TUN）"}<textarea class="mono" data-rgapps rows="2" placeholder="${en ? "One filename or absolute path per line" : "每行一个文件名或绝对路径"}">${App.escapeHtml(apps.join("\n"))}</textarea></label>
+            <label>${en ? "Target Ports" : "目标端口"}<input type="text" class="mono" data-rgports value="${App.escapeHtml(ports.join(", "))}" placeholder="443, 8000-8100" /></label>
+            <button class="btn-jade sm" data-rgsave="${App.escapeHtml(g.id)}">${en ? "Save" : "保存"}</button>
+            <button class="btn-soft sm" data-rgcancel="${App.escapeHtml(g.id)}">${en ? "Cancel" : "取消"}</button>
+          </div>`
+        : "";
+      const countText = en ? `${selectors.length} rules` : `${selectors.length} 条`;
+      return `<div class="rg-item${g.enabled ? "" : " disabled"}">
+        <div class="rg-row">
+          <button class="hw-switch sm${g.enabled ? " on" : ""}" data-rgtoggle="${App.escapeHtml(g.id)}" role="switch" aria-checked="${g.enabled ? "true" : "false"}">
+            <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
+          </button>
+          <div class="rg-info">
+            <div class="rg-title">${App.escapeHtml(g.name)} <span class="rg-count">${countText}</span> ${missingNode ? `<span class="chip-warn">${en ? "Missing Node" : "节点已失效"}</span>` : ""} ${latHtml} ${g.exit_lock ? `<span class="chip-warn">${en ? "Exit lock" : "出口已锁定"}</span>` : ""}</div>
+            <div class="rg-preview mono" title="${App.escapeHtml(selectors.join(", "))}">${App.escapeHtml(preview || (en ? "No rules" : "暂无规则"))}</div>
+          </div>
+          <select class="rg-select" data-rgaction="${App.escapeHtml(g.id)}">${optsHtml}</select>
+          <button class="btn-soft sm" data-rgedit="${App.escapeHtml(g.id)}">${en ? "Edit" : "编辑"}</button>
+          <details class="row-actions rg-more">
+            <summary class="btn-soft sm">${en ? "More" : "更多"}</summary>
+            <div class="row-action-list">
+              <button class="btn-soft sm" data-rgprobe="${App.escapeHtml(g.id)}" title="${en ? "Probe real HTTPS latency through current proxy" : "通过当前代理实测该路由组目标站点真实 HTTPS 延迟"}">${en ? "Probe" : "测速"}</button>
+              <button class="rg-lock-btn${g.exit_lock ? " active" : ""}" data-rglock="${App.escapeHtml(g.id)}" title="${en ? "Exit Lock: block instead of falling back to direct if node is unavailable" : "出口锁：直连模式不降级，指定节点不可用时自动阻断防泄漏"}">🔒 ${en ? "Lock" : "出口锁"}</button>
+              <div class="rg-order-group">
+                <button class="rg-order-btn" data-rgmove="up" data-rgid="${App.escapeHtml(g.id)}" title="${en ? "Move up (higher priority)" : "上移（提高优先级）"}"${idx === 0 ? " disabled" : ""}>↑</button>
+                <button class="rg-order-btn" data-rgmove="down" data-rgid="${App.escapeHtml(g.id)}" title="${en ? "Move down (lower priority)" : "下移（降低优先级）"}"${idx === groups.length - 1 ? " disabled" : ""}>↓</button>
+              </div>
+              <button class="btn-soft sm" data-rgdel="${App.escapeHtml(g.id)}" title="${en ? "Delete route group" : "删除此路由组"}">${en ? "Delete" : "删除"}</button>
+            </div>
+          </details>
+        </div>
+        ${editHtml}
+      </div>`;
+    }).join("");
+
+    const updateGroups = (mutator) => {
+      const next = (state.store.routing?.route_groups || []).map((x) => ({
+        ...x,
+        domains: [...(x.domains || [])],
+        ips: [...(x.ips || [])],
+        apps: [...(x.apps || [])],
+        ports: [...(x.ports || [])],
+        action: x.action ? { ...x.action } : { kind: "default_proxy" },
+      }));
+      const res = mutator(next);
+      App.doApplyRouting({ route_groups: Array.isArray(res) ? res : next });
+    };
+
+    box.querySelectorAll("[data-rgmove]").forEach((btn) => btn.addEventListener("click", () => {
+      const id = btn.dataset.rgid;
+      const dir = btn.dataset.rgmove;
+      updateGroups((list) => {
+        const i = list.findIndex((x) => x.id === id);
+        if (i < 0) return list;
+        const j = dir === "up" ? i - 1 : i + 1;
+        if (j < 0 || j >= list.length) return list;
+        [list[i], list[j]] = [list[j], list[i]];
+        return list;
+      });
+    }));
+
+    box.querySelectorAll("[data-rgprobe]").forEach((btn) => btn.addEventListener("click", async () => {
+      const id = btn.dataset.rgprobe;
+      state.groupProbeLatency[id] = "loading";
+      renderRouteGroups();
+      try {
+        const ms = await invoke("probe_group_latency", { groupId: id });
+        state.groupProbeLatency[id] = typeof ms === "number" ? ms : "fail";
+      } catch {
+        state.groupProbeLatency[id] = "fail";
+      }
+      renderRouteGroups();
+    }));
+
+    box.querySelectorAll("[data-rgtoggle]").forEach((btn) => btn.addEventListener("click", () => {
+      const id = btn.dataset.rgtoggle;
+      updateGroups((list) => {
+        const g = list.find((x) => x.id === id);
+        if (g) g.enabled = !g.enabled;
+      });
+    }));
+
+    box.querySelectorAll("[data-rgaction]").forEach((sel) => sel.addEventListener("change", () => {
+      const id = sel.dataset.rgaction;
+      const val = sel.value;
+      updateGroups((list) => {
+        const g = list.find((x) => x.id === id);
+        if (g) g.action = keyToGroupAction(val);
+      });
+    }));
+
+    box.querySelectorAll("[data-rglock]").forEach((btn) => btn.addEventListener("click", () => {
+      const id = btn.dataset.rglock;
+      updateGroups((list) => {
+        const g = list.find((x) => x.id === id);
+        if (g) g.exit_lock = !g.exit_lock;
+      });
+    }));
+
+    box.querySelectorAll("[data-rgedit]").forEach((btn) => btn.addEventListener("click", () => {
+      const id = btn.dataset.rgedit;
+      state.editingGroupId = state.editingGroupId === id ? null : id;
+      renderRouteGroups();
+    }));
+
+    box.querySelectorAll("[data-rgcancel]").forEach((btn) => btn.addEventListener("click", () => {
+      state.editingGroupId = null;
+      renderRouteGroups();
+    }));
+
+    box.querySelectorAll("[data-rgsave]").forEach((btn) => btn.addEventListener("click", () => {
+      const id = btn.dataset.rgsave;
+      const editor = btn.closest(".rg-edit-box");
+      const rules = readGroupRules(
+        editor.querySelector("[data-rgdomains]").value,
+        editor.querySelector("[data-rgips]").value,
+        editor.querySelector("[data-rgapps]").value,
+        editor.querySelector("[data-rgports]").value,
+      );
+      if (!rules) return;
+      state.editingGroupId = null;
+      updateGroups((list) => {
+        const g = list.find((x) => x.id === id);
+        if (g) Object.assign(g, rules);
+      });
+    }));
+
+    box.querySelectorAll("[data-rgdel]").forEach((btn) => btn.addEventListener("click", () => {
+      const id = btn.dataset.rgdel;
+      if (state.editingGroupId === id) state.editingGroupId = null;
+      updateGroups((list) => list.filter((x) => x.id !== id));
+    }));
+  }
+  async function runRouteTest() {
+    const target = ($("input-route-test")?.value || "").trim();
+    const appInput = ($("input-route-test-app")?.value || "").trim();
+    const box = $("route-test-result");
+    if (!target) { App.toast(isEn() ? "Enter a domain, URL, or IP to test" : "请输入待测试的域名、URL 或 IP", true); return; }
+    try {
+      const res = await invoke("test_route", { target, app: appInput || null });
+      const en = isEn();
+      const actTag = res.action === "proxy"
+        ? `<span class="tag-proxy">${en ? "Proxy" : "代理 Proxy"}</span>`
+        : res.action === "block"
+          ? `<span class="chip-warn">${en ? "Block" : "拦截 Block"}</span>`
+          : `<span class="tag-direct">${en ? "Direct" : "直连 Direct"}</span>`;
+      const targetDisplay = res.port ? `${res.target}:${res.port}` : res.target;
+      const appTag = res.app ? `<span class="conn-proc">${en ? "App" : "应用"}: ${App.escapeHtml(res.app)}</span>` : "";
+      const nodeHtml = res.node_name ? `<span>${en ? "Outbound: " : "出口节点："}<strong class="mono">${App.escapeHtml(res.node_name)}</strong></span>` : "";
+      const lockHtml = res.exit_locked ? `<span class="rt-lock">🔒 ${en ? "Exit Lock active" : "出口锁生效"}</span>` : "";
+      const matchedBy = App.formatRouteLabel(res.matched_by, en);
+      const matchedRule = App.formatRouteLabel(res.matched_rule, en);
+      const outcomeLabels = {
+        matched: en ? "Matched" : "命中",
+        shadowed: en ? "Shadowed" : "被遮蔽",
+        skipped: en ? "Skipped" : "跳过",
+        unmatched: en ? "Miss" : "未命中",
+      };
+      const traceRows = Array.isArray(res.trace) ? res.trace : [];
+      const traceHtml = traceRows.length
+        ? `<ol class="rt-trace">${traceRows.map((step) => {
+            const o = step.outcome || "unmatched";
+            const label = App.formatRouteLabel(step.label, en);
+            const ruleHtml = step.rule ? `<code class="mono">${App.escapeHtml(App.formatRouteLabel(step.rule, en))}</code>` : "";
+            const actHtml = step.action ? `<span class="mono">→ ${App.escapeHtml(step.action)}</span>` : "";
+            const noteStr = App.formatTraceNote(step.note, en);
+            const noteHtml = noteStr ? `<span class="rt-step-note">(${App.escapeHtml(noteStr)})</span>` : "";
+            return `<li class="rt-step ${App.escapeHtml(o)}">
+              <span class="rt-dot ${App.escapeHtml(o)}" aria-hidden="true"></span>
+              <span class="rt-outcome ${App.escapeHtml(o)}">${App.escapeHtml(outcomeLabels[o] || o)}</span>
+              <span class="rt-step-label">${App.escapeHtml(label)}</span>
+              ${ruleHtml}
+              ${actHtml}
+              ${noteHtml}
+            </li>`;
+          }).join("")}</ol>`
+        : "";
+      box.innerHTML = `<div class="rt-summary">
+        <div class="rt-summary-main">
+          ${actTag}
+          <span class="mono">${App.escapeHtml(targetDisplay)}</span>
+          ${appTag}
+          <span class="rt-meta">${en ? "Matched: " : "命中："}${App.escapeHtml(matchedBy)} (<code class="mono">${App.escapeHtml(matchedRule)}</code>)</span>
+          ${nodeHtml}
+          ${lockHtml}
+        </div>
+        <div class="rt-quick-acts">
+          <button type="button" class="conn-act-btn" data-rtquick="proxy">${en ? "Set Proxy" : "设为代理"}</button>
+          <button type="button" class="conn-act-btn" data-rtquick="direct">${en ? "Set Direct" : "设为直连"}</button>
+          <button type="button" class="conn-act-btn blk" data-rtquick="block">${en ? "Set Block" : "设为拦截"}</button>
+        </div>
+      </div>${traceHtml}`;
+      box.querySelectorAll("[data-rtquick]").forEach((btn) => btn.addEventListener("click", async () => {
+        await quickRouteHosts([res.target], btn.dataset.rtquick);
+        runRouteTest();
+      }));
+      box.classList.remove("hidden");
+    } catch (e) {
+      App.toast(String(e), true);
+    }
+  }
+
+  Object.assign(App, { classifyConnOutcome, groupActionToKey, keyToGroupAction, quickRouteHost, quickRouteHosts, readGroupRules, refreshRuleShadows, renderActivity, renderBypassAppsList, renderRouteGroups, renderRuleControls, runRouteTest, syncRuleInput, togglePreset, updateBatchBar });
+})();

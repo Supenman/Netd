@@ -1,0 +1,560 @@
+use super::*;
+
+#[cfg(windows)]
+pub async fn send_command(command: Command) -> Result<Response, String> {
+    request(PIPE_PATH, &Request { command })
+        .await
+        .map_err(|e| format!("IPC 请求失败: {e}"))
+}
+
+#[cfg(windows)]
+pub async fn fetch_diagnostics() -> Result<Diagnostics, String> {
+    let mut diag = match send_command(Command::Diagnostics).await {
+        Ok(Response::Diagnostics { diagnostics }) => diagnostics,
+        Ok(Response::Ok { phase }) => Diagnostics {
+            phase,
+            uptime_secs: 0,
+            bypass_routes: 0,
+            pending_journal_changes: 0,
+            last_error: None,
+            strict_dns: false,
+            exit_lock: false,
+            sidecar_restarts: 0,
+            engine: None,
+            active_sessions: 0,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            wintun_ready: false,
+            xray_ready: false,
+            config_ready: false,
+        },
+        Ok(Response::Error { message }) => return Err(message),
+        Ok(_) => return Err("意外的响应类型".to_owned()),
+        Err(err) => {
+            if let Some((engine, uptime_secs, tx_bytes, rx_bytes)) = local_core_metrics() {
+                let env = environment_status();
+                return Ok(Diagnostics {
+                    phase: Phase::Idle,
+                    uptime_secs,
+                    bypass_routes: 0,
+                    pending_journal_changes: 0,
+                    last_error: None,
+                    strict_dns: false,
+                    exit_lock: false,
+                    sidecar_restarts: 0,
+                    engine: Some(engine),
+                    active_sessions: 0,
+                    tx_bytes,
+                    rx_bytes,
+                    wintun_ready: env.wintun_ready,
+                    xray_ready: true,
+                    config_ready: env.config_ready,
+                });
+            }
+            return Err(err);
+        }
+    };
+    if diag.phase != Phase::Active {
+        if let Some((engine, uptime_secs, tx_bytes, rx_bytes)) = local_core_metrics() {
+            diag.engine = Some(engine);
+            diag.uptime_secs = uptime_secs;
+            diag.tx_bytes = tx_bytes;
+            diag.rx_bytes = rx_bytes;
+        }
+    }
+    Ok(diag)
+}
+
+pub async fn netd_start() -> Result<Phase, String> {
+    match send_command(Command::Start).await? {
+        Response::Ok { phase } => Ok(phase),
+        Response::Diagnostics { diagnostics } => Ok(diagnostics.phase),
+        Response::Error { message } => Err(message),
+        _ => Err("启动响应异常".to_owned()),
+    }
+}
+
+pub async fn netd_stop() -> Result<Phase, String> {
+    match send_command(Command::Stop).await? {
+        Response::Ok { phase } => Ok(phase),
+        Response::Diagnostics { diagnostics } => Ok(diagnostics.phase),
+        Response::Error { message } => Err(message),
+        _ => Err("停止响应异常".to_owned()),
+    }
+}
+
+pub async fn netd_recover() -> Result<Phase, String> {
+    match send_command(Command::Recover).await? {
+        Response::Ok { phase } => Ok(phase),
+        Response::Diagnostics { diagnostics } => Ok(diagnostics.phase),
+        Response::Error { message } => Err(message),
+        _ => Err("恢复响应异常".to_owned()),
+    }
+}
+
+#[derive(serde::Serialize)]
+pub struct DesktopConnection {
+    #[serde(flatten)]
+    connection: ConnectionEntry,
+    estimated_rule: Option<String>,
+    outbound: Option<String>,
+    from_access_log: bool,
+}
+
+fn estimated_connection_rule(connection: &ConnectionEntry, store: &ProfileStore) -> Option<String> {
+    if connection.rule.is_some()
+        || connection.route.as_deref().is_some_and(|route| route == "direct-app" || route.starts_with("app-group:"))
+    {
+        return None;
+    }
+    let destination = &connection.destination;
+    let host = connection.host.as_deref().filter(|host| !host.is_empty());
+    let target = if let Some(host) = host {
+        if let Some(port) = destination.rsplit_once(':').and_then(|(_, port)| port.parse::<u16>().ok())
+            .filter(|_| destination.parse::<std::net::IpAddr>().is_err())
+        {
+            format!("{host}:{port}")
+        } else {
+            host.to_owned()
+        }
+    } else {
+        if matches!(destination.split(':').next(), Some("" | "?")) && !destination.starts_with("::") {
+            return None;
+        }
+        destination.clone()
+    };
+    let app = connection.process_name.as_deref().filter(|p| *p != "local-proxy");
+    Some(test_route_target_with_app(&target, app, &store.routing, &store.nodes, store.active_id.as_deref()).matched_rule)
+}
+
+pub async fn fetch_connections() -> Result<Vec<DesktopConnection>, String> {
+    let mut connections = match send_command(Command::Connections).await {
+        Ok(Response::Connections { connections }) => connections,
+        Ok(Response::Error { message }) if !is_local_core_running() => return Err(message),
+        _ => Vec::new(),
+    };
+    let use_local_core = connections.is_empty() && is_local_core_running();
+    if use_local_core {
+        connections = tokio::task::spawn_blocking(local_core_connections)
+            .await
+            .unwrap_or_default();
+    }
+    let store = load_profiles().ok();
+    Ok(connections.into_iter().map(|connection| {
+        let outbound = if use_local_core { connection.route.clone() } else { None };
+        let estimated_rule = store.as_ref().and_then(|store| estimated_connection_rule(&connection, store));
+        let from_access_log = use_local_core && connection.process_name.as_deref() == Some("local-proxy");
+        DesktopConnection { connection, estimated_rule, outbound, from_access_log }
+    }).collect())
+}
+
+pub async fn kill_connections(id: Option<u64>) -> Result<usize, String> {
+    if let Ok(Response::ConnectionsKilled { count }) =
+        send_command(Command::KillConnections { id }).await
+    {
+        if count > 0 || !is_local_core_running() {
+            return Ok(count);
+        }
+    }
+    if is_local_core_running() {
+        return tokio::task::spawn_blocking(move || local_core_kill_connections(id))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(0)
+}
+
+pub(crate) fn strip_ansi_codes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for ch in chars.by_ref() {
+                if ch.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn recent_local_core_logs() -> Vec<LogEntry> {
+    let path = private_user_work_dir("local-core").join("core.stderr.log");
+    (|| {
+        let mut file = fs::File::open(path).ok()?;
+        let len = file.metadata().ok()?.len();
+        file.seek(SeekFrom::Start(len.saturating_sub(16_384))).ok()?;
+        let mut bytes = Vec::new();
+        file.take(16_384).read_to_end(&mut bytes).ok()?;
+        let clean = strip_ansi_codes(&String::from_utf8_lossy(&bytes));
+        Some(
+            clean
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    let level = if lower.contains("fatal")
+                        || lower.contains("error")
+                        || lower.contains("failed")
+                    {
+                        "error"
+                    } else if lower.contains("warn") {
+                        "warn"
+                    } else {
+                        "info"
+                    };
+                    LogEntry {
+                        timestamp_secs: 0,
+                        level: level.to_owned(),
+                        message: redact_support_text(line),
+                    }
+                })
+                .collect(),
+        )
+    })()
+    .unwrap_or_default()
+}
+
+#[cfg(windows)]
+pub async fn fetch_logs() -> Result<Vec<LogEntry>, String> {
+    let local_running = is_local_core_running();
+    match send_command(Command::Logs).await {
+        Ok(Response::Logs { mut entries }) => {
+            if local_running {
+                let local = tokio::task::spawn_blocking(recent_local_core_logs)
+                    .await
+                    .unwrap_or_default();
+                if !local.is_empty() {
+                    entries.extend(local);
+                }
+            }
+            Ok(entries)
+        }
+        Ok(Response::Error { message }) => {
+            let local = tokio::task::spawn_blocking(recent_local_core_logs)
+                .await
+                .unwrap_or_default();
+            if !local.is_empty() {
+                Ok(local)
+            } else {
+                Err(message)
+            }
+        }
+        Ok(_) => Ok(tokio::task::spawn_blocking(recent_local_core_logs)
+            .await
+            .unwrap_or_default()),
+        Err(_) => Ok(tokio::task::spawn_blocking(recent_local_core_logs)
+            .await
+            .unwrap_or_default()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub async fn fetch_logs() -> Result<Vec<LogEntry>, String> {
+    tokio::task::spawn_blocking(recent_local_core_logs)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+pub fn load_profiles() -> Result<ProfileStore, String> {
+    let path = default_store_path().map_err(|e| format!("解析配置路径失败: {e}"))?;
+    ProfileStore::load(&path).map_err(|e| format!("加载节点配置失败: {e}"))
+}
+
+pub fn save_routing_prefs(prefs: RoutingPreferences) -> Result<ProfileStore, String> {
+    validate_route_groups(&prefs.route_groups).map_err(|e| e.to_string())?;
+    let path = default_store_path().map_err(|e| format!("解析配置路径失败: {e}"))?;
+    let (store, ()) = ProfileStore::edit(&path, |store| {
+        store.routing = prefs;
+        Ok(())
+    }).map_err(|e| e.to_string())?;
+    Ok(store)
+}
+
+#[cfg(windows)]
+pub(crate) static WINDOWS_PROXY_OPERATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(windows)]
+pub(crate) fn tun_render_options(routing: RoutingPreferences) -> RenderOptions {
+    RenderOptions {
+        dns_server: routing.dns_server.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "1.1.1.1".to_owned()),
+        strict_dns: routing.strict_dns,
+        exit_lock: routing.exit_lock,
+        auto_bypass_lan: routing.auto_bypass_lan,
+        allow_lan: routing.allow_lan,
+        lan_auth: routing.lan_auth_pair(),
+        route_mode: match routing.routing_mode.as_str() {
+            "direct" => RouteMode::Direct,
+            "global" => RouteMode::Global,
+            "rule" => RouteMode::BypassCn,
+            _ => if routing.bypass_cn { RouteMode::BypassCn } else { RouteMode::Global },
+        },
+        direct_domains: routing.direct_domains,
+        proxy_domains: routing.proxy_domains,
+        block_domains: routing.block_domains.clone(),
+        block_ips: routing.block_ips.clone(),
+        block_ads: routing.block_ads,
+        direct_ips: routing.direct_ips,
+        proxy_ips: routing.proxy_ips,
+        bypass_apps: routing.bypass_apps,
+        bypass_cidrs: routing.bypass_cidrs,
+        route_groups: routing.route_groups,
+        node_latencies: routing.node_latencies,
+        fake_ip: routing.fake_ip,
+        fake_ip_excludes: routing.fake_ip_excludes,
+        dns_proxy_port: Some(10553),
+        singbox_ruleset_dir: Some(r"C:\ProgramData\Netd\sidecars".to_owned()),
+        singbox_managed_rulesets: true,
+        ..RenderOptions::default()
+    }
+}
+
+#[cfg(windows)]
+pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<ProfileStore, String> {
+    let _guard = WINDOWS_PROXY_OPERATION.lock().await;
+    validate_route_groups(&routing.route_groups).map_err(|e| e.to_string())?;
+    let path = default_store_path().map_err(|e| format!("解析配置路径失败: {e}"))?;
+    let previous = ProfileStore::load(&path).map_err(|e| format!("加载配置失败: {e}"))?;
+    let node = previous
+        .nodes
+        .iter()
+        .find(|n| n.id == id)
+        .cloned()
+        .ok_or_else(|| "未找到目标节点".to_owned())?;
+    let mut store = previous.clone();
+    store.active_id = Some(id);
+    store.routing = routing.clone();
+
+    let opts = tun_render_options(routing);
+    let rendered = render_node_configs_with_nodes(&node, &store.nodes, &opts)
+        .map_err(|e| format!("渲染节点配置失败: {e}"))?;
+    let tun_active = fetch_diagnostics()
+        .await
+        .is_ok_and(|d| d.phase == Phase::Active);
+    let local_was_running = is_local_core_running();
+    if local_was_running {
+        let next_for_core = store.clone();
+        let prev_for_core = previous.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = start_local_core_for_store(&next_for_core) {
+                if !is_local_core_running() {
+                    if let Err(restore) = start_local_core_for_store(&prev_for_core) {
+                        return Err(format!("{error}；恢复原代理失败：{restore}"));
+                    }
+                }
+                return Err(error);
+            }
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+    }
+
+    if let Err(error) = store.save_if_unchanged(&path, &previous) {
+        if local_was_running {
+            let prev_for_core = previous.clone();
+            let restore_res = tokio::task::spawn_blocking(move || start_local_core_for_store(&prev_for_core))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
+            if let Err(restore) = restore_res {
+                return Err(format!("保存配置失败: {error}；恢复原代理失败：{restore}"));
+            }
+        }
+        return Err(format!("保存配置失败: {error}"));
+    }
+
+    if let Some(dir) = path.parent() {
+        let _ = fs::write(dir.join("netd.draft.toml"), &rendered.netd_toml);
+        if let Some(ref xray_json) = rendered.xray_json {
+            let _ = fs::write(dir.join("xray.draft.json"), xray_json);
+        }
+    }
+    match send_command(Command::ApplyConfig {
+        netd_toml: rendered.netd_toml,
+        xray_json: rendered.xray_json,
+        restart_if_active: true,
+    })
+    .await
+    {
+        Ok(Response::Ok { .. } | Response::Diagnostics { .. }) => Ok(store),
+        Ok(Response::Error { message }) => {
+            if !tun_active || is_local_core_running() {
+                Ok(store)
+            } else {
+                previous.save_if_unchanged(&path, &store)
+                    .map_err(|restore| format!("恢复配置失败: {restore}"))?;
+                Err(message)
+            }
+        }
+        Ok(_) => {
+            if !tun_active || is_local_core_running() {
+                Ok(store)
+            } else {
+                previous.save_if_unchanged(&path, &store)
+                    .map_err(|restore| format!("恢复配置失败: {restore}"))?;
+                Err("热切换返回异常响应".to_owned())
+            }
+        }
+        Err(e) => {
+            if !tun_active || is_local_core_running() {
+                Ok(store)
+            } else {
+                previous.save_if_unchanged(&path, &store)
+                    .map_err(|restore| format!("恢复配置失败: {restore}"))?;
+                Err(e)
+            }
+        }
+    }
+}
+
+pub async fn apply_routing_now(routing: RoutingPreferences) -> Result<ProfileStore, String> {
+    if let Some(active_id) = load_profiles()?.active_id {
+        return switch_node_now(active_id, routing).await;
+    }
+    save_routing_prefs(routing)
+}
+
+pub fn test_route_sync(target: String, app: Option<String>) -> Result<RouteTestResult, String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("请输入域名、URL 或 IP 地址".to_owned());
+    }
+    let store = load_profiles()?;
+    Ok(test_route_target_with_app(
+        trimmed,
+        app.as_deref(),
+        &store.routing,
+        &store.nodes,
+        store.active_id.as_deref(),
+    ))
+}
+
+pub async fn maybe_auto_connect_on_startup() {
+    let Ok(store) = load_profiles() else { return; };
+    if !store.routing.auto_connect {
+        return;
+    }
+    if store.active_id.is_none() {
+        return;
+    }
+    #[cfg(windows)]
+    let mode = match store.routing.takeover_mode.as_str() {
+        "tun" => "tun",
+        "port" => "port",
+        _ => "sysproxy",
+    };
+    #[cfg(target_os = "linux")]
+    let mode = "port";
+    if mode == "tun" {
+        let Ok(Response::Ok { phase }) = send_command(Command::Status).await else { return; };
+        if phase != Phase::Idle {
+            return;
+        }
+    }
+    let _ = apply_takeover_mode(mode).await;
+}
+
+pub fn remove_node(id: String) -> Result<ProfileStore, String> {
+    let path = default_store_path().map_err(|e| format!("解析路径失败: {e}"))?;
+    let (store, ()) = ProfileStore::edit(&path, |store| {
+        store.remove_node(&id);
+        Ok(())
+    }).map_err(|e| e.to_string())?;
+    Ok(store)
+}
+
+pub fn remove_subscription(id: String) -> Result<ProfileStore, String> {
+    let path = default_store_path().map_err(|e| format!("解析路径失败: {e}"))?;
+    let (store, ()) = ProfileStore::edit(&path, |store| {
+        store.remove_subscription_and_nodes(&id);
+        Ok(())
+    }).map_err(|e| e.to_string())?;
+    Ok(store)
+}
+
+pub fn toggle_pin_node(id: String) -> Result<ProfileStore, String> {
+    let path = default_store_path().map_err(|e| format!("解析路径失败: {e}"))?;
+    let (store, ()) = ProfileStore::edit(&path, |store| {
+        store.toggle_pin(&id);
+        Ok(())
+    }).map_err(|e| e.to_string())?;
+    Ok(store)
+}
+
+pub fn clear_all_nodes() -> Result<ProfileStore, String> {
+    let path = default_store_path().map_err(|e| e.to_string())?;
+    let (store, ()) = ProfileStore::edit(&path, |store| {
+        store.nodes.clear();
+        store.pinned_ids.clear();
+        store.routing.node_latencies.clear();
+        store.active_id = None;
+        Ok(())
+    }).map_err(|e| e.to_string())?;
+    Ok(store)
+}
+
+pub async fn update_node_now(node: NodeProfile, routing: RoutingPreferences) -> Result<ProfileStore, String> {
+    let node_id = node.id.clone();
+    let (store, is_active) = tokio::task::spawn_blocking(move || -> Result<(ProfileStore, bool), String> {
+        let path = default_store_path().map_err(|e| e.to_string())?;
+        ProfileStore::edit(&path, |store| {
+            store.update_node(node)?;
+            Ok(store.active_id.as_deref() == Some(node_id.as_str()))
+        }).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    if is_active {
+        if let Some(aid) = store.active_id.clone() {
+            return switch_node_now(aid, routing).await;
+        }
+    }
+    Ok(store)
+}
+
+pub fn remove_nodes_bulk(ids: Vec<String>) -> Result<ProfileStore, String> {
+    let path = default_store_path().map_err(|e| e.to_string())?;
+    let (store, ()) = ProfileStore::edit(&path, |store| {
+        store.remove_nodes_by_ids(&ids);
+        Ok(())
+    }).map_err(|e| e.to_string())?;
+    Ok(store)
+}
+
+pub fn add_manual_node(mut node: NodeProfile) -> Result<ProfileStore, String> {
+    if node.name.trim().is_empty() || node.host.trim().is_empty() || node.port == 0 {
+        return Err("请填写有效的节点名称、地址和端口".to_owned());
+    }
+    if node.id.trim().is_empty() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        node.id = format!("manual-{}-{}-{ts}", node.host.trim(), node.port);
+    }
+    let path = default_store_path().map_err(|e| e.to_string())?;
+    let (store, ()) = ProfileStore::edit(&path, |store| {
+        upsert_nodes_into(store, vec![node]);
+        Ok(())
+    }).map_err(|e| e.to_string())?;
+    Ok(store)
+}
+
+pub fn export_node_uri(id: String) -> Result<String, String> {
+    let path = default_store_path().map_err(|e| e.to_string())?;
+    let store = ProfileStore::load(&path).map_err(|e| e.to_string())?;
+    let node = store
+        .nodes
+        .iter()
+        .find(|n| n.id == id)
+        .ok_or_else(|| "未找到指定节点".to_owned())?;
+    node.to_share_uri()
+        .ok_or_else(|| "当前节点协议暂不支持标准分享链接，请改用复制地址".to_owned())
+}
+

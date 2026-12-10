@@ -11,7 +11,7 @@ pub fn initialize_linux() -> std::io::Result<()> {
         .create(default_data_dir()?)
 }
 
-pub(super) fn spawn_local_child(mut command: StdCommand) -> std::io::Result<std::process::Child> {
+pub(crate) fn spawn_local_child(mut command: StdCommand) -> std::io::Result<std::process::Child> {
     type SpawnResult = std::io::Result<std::process::Child>;
     type SpawnRequest = (StdCommand, mpsc::SyncSender<SpawnResult>);
     static SPAWNER: OnceLock<mpsc::Sender<SpawnRequest>> = OnceLock::new();

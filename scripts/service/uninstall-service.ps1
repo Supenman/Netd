@@ -33,8 +33,17 @@ if ($existing) {
         Stop-Service -Name $ServiceName -Force
         $existing.WaitForStatus("Stopped", [TimeSpan]::FromSeconds(15))
     }
+    Get-Process -Name "netd" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 200
     & sc.exe delete $ServiceName | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "sc.exe delete failed with exit code $LASTEXITCODE" }
+    for ($i = 0; $i -lt 50; $i++) {
+        if (-not (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Milliseconds 200
+    }
+    if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
+        throw "$ServiceName remained registered after deletion timeout (DELETE_PENDING)"
+    }
     Write-Host "Deleted service $ServiceName." -ForegroundColor Green
 } else {
     Write-Host "Service $ServiceName is not installed." -ForegroundColor Yellow

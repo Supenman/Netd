@@ -1,0 +1,605 @@
+use super::*;
+
+#[cfg(windows)]
+pub async fn apply_takeover_mode(mode: &str) -> Result<String, String> {
+    let _guard = WINDOWS_PROXY_OPERATION.lock().await;
+    if mode == "off" {
+        stop_local_core();
+        if let Ok(d) = fetch_diagnostics().await {
+            if d.phase == Phase::Active {
+                netd_stop().await?;
+            }
+        }
+        tokio::task::spawn_blocking(sysproxy_disable)
+            .await
+            .map_err(|e| e.to_string())??;
+        // Preserve store.routing.takeover_mode ("sysproxy" or "tun") so the UI pill and power button stay aligned.
+        return Ok("已断开接管，系统网络已还原".to_owned());
+    }
+    let store = load_profiles()?;
+    let tun_config = if mode == "tun" {
+        if let Some(id) = store.active_id.as_deref() {
+            let node = store.nodes.iter().find(|node| node.id == id)
+                .ok_or_else(|| "未找到当前节点".to_owned())?;
+            let rendered = render_node_configs_with_nodes(
+                node,
+                &store.nodes,
+                &tun_render_options(store.routing.clone()),
+            )
+            .map_err(|error| error.to_string())?;
+            Some(rendered)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let was_tun = fetch_diagnostics().await.is_ok_and(|d| d.phase == Phase::Active);
+    let was_local = is_local_core_running();
+    let previous_proxy = sysproxy_status()?;
+    match change_takeover_mode(mode, &store, tun_config).await {
+        Ok(message) => Ok(message),
+        Err(error) if matches!(mode, "tun" | "port" | "sysproxy") => {
+            match restore_takeover(&store, was_tun, was_local, previous_proxy).await {
+                Ok(()) => Err(error),
+                Err(restore) => Err(format!("{error}；恢复原接管状态失败：{restore}")),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(windows)]
+async fn restore_takeover(
+    store: &ProfileStore,
+    was_tun: bool,
+    was_local: bool,
+    previous_proxy: SysProxyStatus,
+) -> Result<(), String> {
+    let tun_active = fetch_diagnostics().await.is_ok_and(|d| d.phase == Phase::Active);
+    if tun_active && !was_tun {
+        netd_stop().await?;
+    }
+    if !was_local {
+        stop_local_core();
+    } else if !is_local_core_running() {
+        let previous = store.clone();
+        tokio::task::spawn_blocking(move || start_local_core_for_store(&previous))
+            .await
+            .map_err(|error| error.to_string())??;
+    }
+    tokio::task::spawn_blocking(move || {
+        if previous_proxy.journal_active && previous_proxy.enabled {
+            let server = previous_proxy.server.ok_or_else(|| "原系统代理地址缺失".to_owned())?;
+            sysproxy_enable(server).map(|_| ())
+        } else {
+            sysproxy_disable().map(|_| ())
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    if was_tun && !tun_active && netd_start().await? != Phase::Active {
+        return Err("原 TUN 会话未恢复运行".to_owned());
+    }
+    let mut routing = load_profiles()?.routing;
+    if routing.takeover_mode != store.routing.takeover_mode {
+        routing.takeover_mode = store.routing.takeover_mode.clone();
+        save_routing_prefs(routing)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn change_takeover_mode(
+    mode: &str,
+    store: &ProfileStore,
+    tun_config: Option<netd_profiles::GeneratedConfigs>,
+) -> Result<String, String> {
+    match mode {
+        "sysproxy" => {
+            if let Ok(d) = fetch_diagnostics().await {
+                if d.phase == Phase::Active {
+                    netd_stop().await?;
+                }
+            }
+            let store_for_core = store.clone();
+            tokio::task::spawn_blocking(move || {
+                start_local_core_for_store(&store_for_core)?;
+                if let Err(e) = sysproxy_enable("127.0.0.1:10809".to_owned()) {
+                    stop_local_core();
+                    return Err(e);
+                }
+                Ok::<(), String>(())
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            let mut routing = load_profiles()?.routing;
+            routing.takeover_mode = "sysproxy".to_owned();
+            save_routing_prefs(routing)?;
+            Ok("已开启系统代理（127.0.0.1:10809 · 浏览器即时生效）".to_owned())
+        }
+        "port" => {
+            if let Ok(d) = fetch_diagnostics().await {
+                if d.phase == Phase::Active {
+                    netd_stop().await?;
+                }
+            }
+            let store_for_core = store.clone();
+            tokio::task::spawn_blocking(move || {
+                sysproxy_disable()?;
+                start_local_core_for_store(&store_for_core)?;
+                Ok::<(), String>(())
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            let mut routing = load_profiles()?.routing;
+            routing.takeover_mode = "port".to_owned();
+            save_routing_prefs(routing)?;
+            Ok("已开启仅本地端口模式（SOCKS5 :10808 / HTTP :10809，不改系统代理）".to_owned())
+        }
+        "tun" => {
+            if let Some(config) = tun_config {
+                match send_command(Command::ApplyConfig {
+                    netd_toml: config.netd_toml,
+                    xray_json: config.xray_json,
+                    restart_if_active: true,
+                }).await? {
+                    Response::Ok { .. } | Response::Diagnostics { .. } => {}
+                    Response::Error { message } => return Err(message),
+                    _ => return Err("应用 TUN 配置响应异常".to_owned()),
+                }
+            }
+            stop_local_core();
+            tokio::task::spawn_blocking(sysproxy_disable)
+                .await
+                .map_err(|error| error.to_string())??;
+            if netd_start().await? != Phase::Active {
+                return Err("TUN 未进入运行状态".to_owned());
+            }
+            let mut routing = load_profiles()?.routing;
+            routing.takeover_mode = "tun".to_owned();
+            save_routing_prefs(routing)?;
+            Ok("已开启 TUN 虚拟网卡全系统接管".to_owned())
+        }
+        other => Err(format!("未知接管模式: {other}")),
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct QuickTakeoverState {
+    pub sysproxy: SysProxyStatus,
+    pub local_core_running: bool,
+}
+
+pub fn quick_takeover_state() -> QuickTakeoverState {
+    QuickTakeoverState {
+        sysproxy: sysproxy_status().unwrap_or(SysProxyStatus {
+            enabled: false,
+            server: None,
+            journal_active: false,
+        }),
+        local_core_running: is_local_core_running(),
+    }
+}
+
+#[cfg(windows)]
+pub fn sysproxy_status() -> Result<SysProxyStatus, String> {
+    let _op_guard = sysproxy_op_lock()
+        .lock()
+        .map_err(|_| "系统代理锁异常".to_owned())?;
+    let mut backend = WindowsSysProxy::new();
+    let journal = SysProxyJournal::open(
+        default_journal_path().map_err(|e| format!("解析代理日志失败: {e}"))?,
+    )
+    .map_err(|e| format!("打开代理日志失败: {e}"))?;
+    let state = backend.read().map_err(|e| format!("读取系统代理失败: {e}"))?;
+    Ok(SysProxyStatus {
+        journal_active: journal.is_active(),
+        enabled: state.enabled,
+        server: state.server,
+    })
+}
+
+#[cfg(windows)]
+pub fn sysproxy_enable(server: String) -> Result<SysProxyStatus, String> {
+    let trimmed = server.trim();
+    if trimmed.is_empty() {
+        return Err("代理地址不能为空".to_owned());
+    }
+    {
+        let _op_guard = sysproxy_op_lock()
+            .lock()
+            .map_err(|_| "系统代理锁异常".to_owned())?;
+        let mut backend = WindowsSysProxy::new();
+        let mut journal = SysProxyJournal::open(
+            default_journal_path().map_err(|e| format!("解析代理日志失败: {e}"))?,
+        )
+        .map_err(|e| format!("打开代理日志失败: {e}"))?;
+        journal
+            .apply(
+                &mut backend,
+                ProxyState {
+                    enabled: true,
+                    server: Some(trimmed.to_owned()),
+                    bypass: Some(DEFAULT_BYPASS.to_owned()),
+                },
+            )
+            .map_err(|e| format!("启用系统代理失败: {e}"))?;
+    }
+    sysproxy_status()
+}
+
+#[cfg(windows)]
+pub fn sysproxy_disable() -> Result<SysProxyStatus, String> {
+    {
+        let _op_guard = sysproxy_op_lock()
+            .lock()
+            .map_err(|_| "系统代理锁异常".to_owned())?;
+        let mut backend = WindowsSysProxy::new();
+        let mut journal = SysProxyJournal::open(
+            default_journal_path().map_err(|e| format!("解析代理日志失败: {e}"))?,
+        )
+        .map_err(|e| format!("打开代理日志失败: {e}"))?;
+        journal
+            .restore(&mut backend)
+            .map_err(|e| format!("还原系统代理失败: {e}"))?;
+    }
+    sysproxy_status()
+}
+
+#[cfg(windows)]
+pub fn uwp_status() -> Result<netd_sysproxy::uwp::UwpLoopbackStatus, String> {
+    let path = netd_sysproxy::uwp::default_uwp_journal_path().map_err(|e| e.to_string())?;
+    netd_sysproxy::uwp::status(&path).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+pub fn uwp_exempt() -> Result<netd_sysproxy::uwp::UwpLoopbackStatus, String> {
+    let path = netd_sysproxy::uwp::default_uwp_journal_path().map_err(|e| e.to_string())?;
+    netd_sysproxy::uwp::exempt_all(&path).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+pub fn autostart_status() -> bool {
+    hidden_command("reg.exe")
+        .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "NetdDesktop"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+#[cfg(windows)]
+pub fn autostart_set(enabled: bool) -> Result<bool, String> {
+    if enabled {
+        let exe = std::env::current_exe().map_err(|e| format!("解析路径失败: {e}"))?;
+        let cmd = format!("\"{}\" --minimized", exe.display());
+        let st = hidden_command("reg.exe")
+            .args([
+                "add",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "NetdDesktop",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &cmd,
+                "/f",
+            ])
+            .status()
+            .map_err(|e| format!("设置自启失败: {e}"))?;
+        if !st.success() {
+            return Err("写入注册表自启项失败".to_owned());
+        }
+        Ok(true)
+    } else {
+        let _ = hidden_command("reg.exe")
+            .args([
+                "delete",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "NetdDesktop",
+                "/f",
+            ])
+            .status();
+        Ok(false)
+    }
+}
+
+pub fn git_proxy_status() -> Option<String> {
+    let out = hidden_command("git")
+        .args(["config", "--global", "--get", "http.proxy"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if val.is_empty() { None } else { Some(val) }
+}
+
+pub fn git_proxy_set(proxy: Option<String>) -> Result<Option<String>, String> {
+    if let Some(url) = proxy.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        for key in ["http.proxy", "https.proxy"] {
+            let st = hidden_command("git")
+                .args(["config", "--global", key, &url])
+                .status()
+                .map_err(|e| format!("设置 git {key} 失败: {e}"))?;
+            if !st.success() {
+                return Err(format!("设置 git {key} 失败"));
+            }
+        }
+        Ok(Some(url))
+    } else {
+        for key in ["http.proxy", "https.proxy"] {
+            let _ = hidden_command("git")
+                .args(["config", "--global", "--unset-all", key])
+                .status();
+        }
+        Ok(None)
+    }
+}
+
+pub fn export_backup() -> Result<String, String> {
+    let path = default_store_path().map_err(|e| e.to_string())?;
+    let store = ProfileStore::load(&path).map_err(|e| e.to_string())?;
+    let json = store.export_json_pretty().map_err(|e| e.to_string())?;
+    let out = path
+        .parent()
+        .ok_or_else(|| "missing parent dir".to_owned())?
+        .join("netd-profiles-backup.json");
+    fs::write(&out, json).map_err(|e| e.to_string())?;
+    Ok(out.to_string_lossy().into_owned())
+}
+
+pub fn restore_default_backup() -> Result<ProfileStore, String> {
+    let path = default_store_path().map_err(|e| e.to_string())?;
+    let backup = path
+        .parent()
+        .ok_or_else(|| "missing parent dir".to_owned())?
+        .join("netd-profiles-backup.json");
+    if !backup.exists() {
+        return Err(format!("未找到默认备份文件：{}", backup.display()));
+    }
+    let text = fs::read_to_string(&backup).map_err(|e| e.to_string())?;
+    let (store, ()) = ProfileStore::edit(&path, |store| {
+        store.import_json_backup(&text)?;
+        Ok(())
+    }).map_err(|e| e.to_string())?;
+    Ok(store)
+}
+
+pub fn open_data_dir(sidecars: bool) -> Result<String, String> {
+    let mut dir = default_data_dir().map_err(|e| e.to_string())?;
+    if sidecars {
+        dir.push("sidecars");
+    }
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    StdCommand::new(if cfg!(windows) { "explorer.exe" } else { "xdg-open" })
+        .arg(&dir)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(dir.to_string_lossy().into_owned())
+}
+
+pub fn open_release_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !netd_profiles::update::is_trusted_release_url(trimmed) {
+        return Err("不支持的外部链接".to_owned());
+    }
+    #[cfg(target_os = "linux")]
+    return StdCommand::new("xdg-open").arg(trimmed).spawn().map(|_| ()).map_err(|e| e.to_string());
+    #[cfg(windows)]
+    {
+    let url_esc = trimmed.replace('\'', "''");
+    hidden_command("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &format!("Start-Process -FilePath '{url_esc}'"),
+        ])
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+    }
+}
+
+#[cfg(windows)]
+pub fn read_clipboard_sync() -> Result<String, String> {
+    let out = hidden_command("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Clipboard -Raw",
+        ])
+        .output()
+        .map_err(|e| format!("读取剪贴板失败: {e}"))?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub fn proto_label(kind: &NodeKind) -> &'static str {
+    match kind {
+        NodeKind::Vless { .. } => "VLESS",
+        NodeKind::Vmess { .. } => "VMess",
+        NodeKind::Trojan { .. } => "Trojan",
+        NodeKind::Shadowsocks { .. } => "SS",
+        NodeKind::Http { .. } => "HTTP",
+        NodeKind::WireGuard { .. } => "WireGuard",
+        NodeKind::Hysteria2 { .. } => "Hysteria2",
+        NodeKind::Socks5 { .. } => "SOCKS5",
+        NodeKind::AnyTls { .. } => "AnyTLS",
+        NodeKind::Tuic { .. } => "TUIC",
+        NodeKind::ShadowTls { .. } => "ShadowTLS",
+        NodeKind::Hysteria1 { .. } => "Hysteria1",
+        NodeKind::Ssh { .. } => "SSH",
+        NodeKind::Masque { .. } => "MASQUE",
+    }
+}
+
+pub fn proto_key(kind: &NodeKind) -> &'static str {
+    match kind {
+        NodeKind::Vless { .. } => "vless",
+        NodeKind::Vmess { .. } => "vmess",
+        NodeKind::Trojan { .. } => "trojan",
+        NodeKind::Shadowsocks { .. } => "shadowsocks",
+        NodeKind::Http { .. } => "http",
+        NodeKind::WireGuard { .. } => "wireguard",
+        NodeKind::Hysteria2 { .. } => "hysteria2",
+        NodeKind::Socks5 { .. } => "socks5",
+        NodeKind::AnyTls { .. } => "any_tls",
+        NodeKind::Tuic { .. } => "tuic",
+        NodeKind::ShadowTls { .. } => "shadow_tls",
+        NodeKind::Hysteria1 { .. } => "hysteria1",
+        NodeKind::Ssh { .. } => "ssh",
+        NodeKind::Masque { .. } => "masque",
+    }
+}
+
+pub fn detect_region(name: &str) -> &'static str {
+    let u = name.to_ascii_uppercase();
+    if name.contains("香港") || name.contains("🇭🇰") || u.contains("HK") || u.contains("HONG") {
+        "香港"
+    } else if name.contains("台湾") || name.contains("台灣") || name.contains("🇹🇼") || u.contains("TW") || u.contains("TAIWAN") {
+        "台湾"
+    } else if name.contains("日本") || name.contains("东京") || name.contains("大阪") || name.contains("🇯🇵") || u.contains("JP") || u.contains("JAPAN") || u.contains("TOKYO") {
+        "日本"
+    } else if name.contains("新加坡") || name.contains("狮城") || name.contains("🇸🇬") || u.contains("SG") || u.contains("SINGAPORE") {
+        "新加坡"
+    } else if name.contains("美国") || name.contains("美國") || name.contains("洛杉矶") || name.contains("硅谷") || name.contains("🇺🇸") || u.contains("US") || u.contains("USA") {
+        "美国"
+    } else if name.contains("韩国") || name.contains("韓國") || name.contains("首尔") || name.contains("🇰🇷") || u.contains("KR") || u.contains("KOREA") {
+        "韩国"
+    } else if name.contains("英国") || name.contains("德国") || name.contains("法国") || name.contains("荷兰") || name.contains("欧洲") || u.contains("UK") || u.contains("DE") || u.contains("FR") || u.contains("NL") {
+        "欧洲"
+    } else {
+        "其他"
+    }
+}
+
+pub fn format_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut val = n as f64;
+    let mut idx = 0;
+    while val >= 1024.0 && idx < UNITS.len() - 1 {
+        val /= 1024.0;
+        idx += 1;
+    }
+    if val >= 10.0 || idx == 0 {
+        format!("{val:.0} {}", UNITS[idx])
+    } else {
+        format!("{val:.1} {}", UNITS[idx])
+    }
+}
+
+pub fn format_uptime(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+pub fn detect_lan_ipv4() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(v4) if !v4.is_loopback() => Some(v4.to_string()),
+        _ => None,
+    }
+}
+
+pub fn load_webdav_config() -> WebDavConfig {
+    default_webdav_config_path()
+        .ok()
+        .and_then(|p| WebDavConfig::load(&p).ok())
+        .unwrap_or_default()
+}
+
+pub fn webdav_sync_upload(cfg: WebDavConfig) -> Result<String, String> {
+    let wd_path = default_webdav_config_path().map_err(|e| e.to_string())?;
+    cfg.save(&wd_path).map_err(|e| e.to_string())?;
+    let p_path = default_store_path().map_err(|e| e.to_string())?;
+    let store = ProfileStore::load(&p_path).map_err(|e| e.to_string())?;
+    let json = store.export_json_pretty().map_err(|e| e.to_string())?;
+    webdav_upload_json(&cfg, &json).map_err(|e| e.to_string())
+}
+
+pub fn webdav_sync_download(cfg: WebDavConfig) -> Result<ProfileStore, String> {
+    let wd_path = default_webdav_config_path().map_err(|e| e.to_string())?;
+    cfg.save(&wd_path).map_err(|e| e.to_string())?;
+    let text = webdav_download_json(&cfg).map_err(|e| e.to_string())?;
+    let p_path = default_store_path().map_err(|e| e.to_string())?;
+    ProfileStore::edit(&p_path, |store| store.import_json_backup(&text))
+        .map(|(store, _)| store).map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SettingsSnapshot {
+    pub env_status: EnvironmentStatus,
+    pub sysproxy: Option<SysProxyStatus>,
+    pub autostart: bool,
+    pub git_proxy: Option<String>,
+}
+
+pub fn load_settings_snapshot() -> SettingsSnapshot {
+    SettingsSnapshot {
+        env_status: environment_status(),
+        sysproxy: sysproxy_status().ok(),
+        autostart: autostart_status(),
+        git_proxy: git_proxy_status(),
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DetectedApp {
+    pub label: String,
+    pub path: String,
+}
+
+pub fn detect_installed_apps() -> Vec<DetectedApp> {
+    let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_owned());
+    let pf86 = std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".to_owned());
+    let candidates: Vec<(&str, Vec<String>)> = vec![
+        ("微信 (WeChat)", vec![
+            format!(r"{pf}\Tencent\WeChat\WeChat.exe"),
+            format!(r"{pf86}\Tencent\WeChat\WeChat.exe"),
+            format!(r"{pf}\Tencent\Weixin\Weixin.exe"),
+        ]),
+        ("QQ", vec![
+            format!(r"{pf}\Tencent\QQNT\QQ.exe"),
+            format!(r"{pf86}\Tencent\QQ\Bin\QQ.exe"),
+        ]),
+        ("Steam", vec![
+            format!(r"{pf86}\Steam\steam.exe"),
+            format!(r"{pf}\Steam\steam.exe"),
+        ]),
+        ("网易云音乐", vec![
+            format!(r"{pf86}\Netease\CloudMusic\cloudmusic.exe"),
+            format!(r"{pf}\Netease\CloudMusic\cloudmusic.exe"),
+        ]),
+        ("迅雷", vec![
+            format!(r"{pf86}\Thunder Network\Thunder\Program\Thunder.exe"),
+            format!(r"{pf}\Thunder Network\Thunder\Program\Thunder.exe"),
+        ]),
+        ("钉钉", vec![
+            format!(r"{pf86}\DingDing\DingtalkLauncher.exe"),
+            format!(r"{local}\DingTalk\DingtalkLauncher.exe"),
+        ]),
+        ("飞书", vec![
+            format!(r"{local}\Feishu\Feishu.exe"),
+            format!(r"{pf}\Feishu\Feishu.exe"),
+        ]),
+    ];
+    let mut found = Vec::new();
+    for (label, paths) in candidates {
+        if let Some(hit) = paths.into_iter().find(|p| std::path::Path::new(p).is_file()) {
+            found.push(DetectedApp { label: label.to_owned(), path: hit });
+        }
+    }
+    found
+}

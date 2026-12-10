@@ -28,9 +28,9 @@ jobs:
         run: cargo test --locked -p netd-profiles -p netd-protocol -p netd-cli
       - name: Check frontend JavaScript
         run: |
-          node --check apps/desktop/ui/app.js
-          node --check apps/desktop/ui/i18n.js
-          node --check apps/desktop/ui/theme-init.js
+          for f in apps/desktop/ui/*.js apps/desktop/ui/js/*.js; do
+            node --check "$f"
+          done
       - name: Check i18n coverage
         run: python3 apps/desktop/tests/check_i18n.py
       - name: Install Playwright and Chromium
@@ -46,11 +46,23 @@ jobs:
         run: cargo build --release --manifest-path apps/desktop/src-tauri/Cargo.toml
       - name: Package Linux desktop
         run: packaging/linux/build-deb.sh apps/desktop/src-tauri/target/release/netd-desktop target/linux-packages
-      - name: Verify package installation
+      - name: Verify package installation, upgrade & removal
         run: |
           sudo apt-get install -y ./target/linux-packages/*.deb
           test -x /usr/bin/netd-desktop
           dpkg-query --show netd-desktop
+
+          mkdir -p "$HOME/.config/netd"
+          printf '{"test_marker":"keep-user-data"}\n' > "$HOME/.config/netd/profiles.json"
+
+          sudo apt-get install -y --reinstall ./target/linux-packages/*.deb
+          test -x /usr/bin/netd-desktop
+          grep -q 'keep-user-data' "$HOME/.config/netd/profiles.json"
+
+          sudo apt-get remove -y netd-desktop
+          test ! -e /usr/bin/netd-desktop
+          grep -q 'keep-user-data' "$HOME/.config/netd/profiles.json"
+          rm -rf "$HOME/.config/netd"
       - uses: actions/upload-artifact@v4
         with:
           name: netd-linux-x86_64

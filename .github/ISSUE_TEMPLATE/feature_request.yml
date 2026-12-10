@@ -1,0 +1,34 @@
+name: Feature Request
+description: Propose a new protocol, routing capability, UX enhancement, or CLI/MCP tool
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: Describe the workflow gap or scenario you want Netd to solve.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe how this should behave in the UI, CLI, MCP, or daemon.
+    validations:
+      required: true
+  - type: dropdown
+    id: target_platform
+    attributes:
+      label: Target Platform
+      options:
+        - Both Windows & Linux
+        - Windows 11 Only
+        - Linux Only
+        - CLI / MCP Only
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered

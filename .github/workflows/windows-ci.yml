@@ -67,32 +67,101 @@ jobs:
       - name: Build release binaries
         run: cargo build --workspace --release --target x86_64-pc-windows-msvc --locked
 
-      - name: Verify NetdService starts and answers status
+      - name: Rehearse Inno Setup install, in-place upgrade, service & uninstall
         shell: pwsh
         run: |
-          $buildDir = 'target/x86_64-pc-windows-msvc/release'
+          $ErrorActionPreference = "Stop"
+          $iscc = (Get-Command iscc.exe -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) { $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) { throw "Inno Setup ISCC.exe not found at $iscc" }
+
+          New-Item -ItemType Directory -Path "target\release-deps\sidecars" -Force | Out-Null
+          & $iscc scripts\installer\netd.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC compilation failed with exit code $LASTEXITCODE" }
+
+          $installer = Get-ChildItem "target\installer\Netd-Setup-*.exe" | Select-Object -First 1
+          if (-not $installer) { throw "Missing Netd-Setup-*.exe output from ISCC" }
+
+          $installDir = "C:\Program Files\Netd"
+          $runKeyPs = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
           try {
-            .\scripts\service\install-service.ps1 -SourceDir $buildDir -StartNow
-            $phase = & "$buildDir/netd-cli.exe" status
-            if ($LASTEXITCODE -ne 0 -or $phase -ne 'idle') {
-              throw "NetdService failed to answer status in the idle phase (received: $phase)."
+            # 1. Silent fresh install
+            $p1 = Start-Process $installer.FullName -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$installDir`"" -Wait -PassThru
+            if ($p1.ExitCode -ne 0) { throw "Fresh silent install exited with $($p1.ExitCode)" }
+
+            $expectedVer = ([regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
+            $verOut = (& "$installDir\netd-cli.exe" --version | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or -not $expectedVer -or $verOut -notmatch [regex]::Escape($expectedVer)) {
+              throw "Unexpected installed netd-cli --version: $verOut (expected $expectedVer)"
             }
+            $phase1 = (& "$installDir\netd-cli.exe" status | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or $phase1 -ne "idle") {
+              throw "NetdService did not answer 'idle' after fresh install (got: $phase1)"
+            }
+
+            # 2. Seed HKCU autostart key to verify uninstaller cleanup
+            New-Item -Path $runKeyPs -Force | Out-Null
+            Set-ItemProperty -Path $runKeyPs -Name "NetdDesktop" -Value "`"$installDir\netd-desktop.exe`" --minimized"
+
+            # 3. Silent in-place upgrade over running service
+            $p2 = Start-Process $installer.FullName -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$installDir`"" -Wait -PassThru
+            if ($p2.ExitCode -ne 0) { throw "In-place silent upgrade exited with $($p2.ExitCode)" }
+
+            $phase2 = (& "$installDir\netd-cli.exe" status | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or $phase2 -ne "idle") {
+              throw "NetdService did not answer 'idle' after in-place upgrade (got: $phase2)"
+            }
+
+            # 4. Silent uninstall & cleanup verification
+            $unins = Join-Path $installDir "unins000.exe"
+            if (-not (Test-Path $unins)) { throw "Uninstaller not found at $unins" }
+            $p3 = Start-Process $unins -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -Wait -PassThru
+            if ($p3.ExitCode -ne 0) { throw "Silent uninstall exited with $($p3.ExitCode)" }
+
+            $removed = $false
+            for ($i = 0; $i -lt 90; $i++) {
+              $svc = Get-Service -Name NetdService -ErrorAction SilentlyContinue
+              if (-not $svc -and -not (Test-Path "$installDir\netd.exe") -and -not (Test-Path $unins)) {
+                $removed = $true
+                break
+              }
+              Start-Sleep -Milliseconds 500
+            }
+            if (-not $removed) {
+              throw "Clean uninstall timed out (service=$([bool](Get-Service NetdService -ErrorAction SilentlyContinue)), netd=$(Test-Path "$installDir\netd.exe"), unins=$(Test-Path $unins))"
+            }
+
+            if (Get-ItemProperty -Path $runKeyPs -Name "NetdDesktop" -ErrorAction SilentlyContinue) {
+              throw "Uninstaller left behind HKCU Run NetdDesktop autostart value"
+            }
+            Write-Host "Windows Inno Setup install -> in-place upgrade -> uninstall rehearsal passed."
           } catch {
-            & icacls.exe "$env:ProgramData\Netd"
+            & icacls.exe "$env:ProgramData\Netd" 2>$null
+            $buildDir = 'target/x86_64-pc-windows-msvc/release'
             $diagnostic = Join-Path $env:RUNNER_TEMP 'netd-console.stderr'
             $console = Start-Process "$buildDir/netd.exe" -ArgumentList '--console' -PassThru -RedirectStandardError $diagnostic
             if (!$console.WaitForExit(4000)) { Stop-Process -Id $console.Id -ErrorAction SilentlyContinue }
-            Get-Content $diagnostic
+            if (Test-Path $diagnostic) { Get-Content $diagnostic }
             throw
           } finally {
-            Stop-Service -Name NetdService -ErrorAction SilentlyContinue
+            Stop-Service -Name NetdService -Force -ErrorAction SilentlyContinue
+            Get-Process -Name "netd" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Remove-ItemProperty -Path $runKeyPs -Name "NetdDesktop" -ErrorAction SilentlyContinue
+            if (Get-Service -Name NetdService -ErrorAction SilentlyContinue) {
+              & sc.exe delete NetdService 2>$null | Out-Null
+            }
+            Remove-Item -Path $installDir -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -Path "$env:ProgramData\Netd" -Recurse -Force -ErrorAction SilentlyContinue
           }
 
       - name: Verify frontend JS syntax
+        shell: pwsh
         run: |
-          node --check apps/desktop/ui/app.js
-          node --check apps/desktop/ui/i18n.js
-          node --check apps/desktop/ui/theme-init.js
+          $files = @(Get-ChildItem apps/desktop/ui -Filter *.js -File) + @(Get-ChildItem apps/desktop/ui/js -Filter *.js -File)
+          foreach ($f in $files) {
+            node --check $f.FullName
+            if ($LASTEXITCODE -ne 0) { throw "JS syntax check failed for $($f.FullName)" }
+          }
 
       - name: Check i18n coverage
         run: python apps/desktop/tests/check_i18n.py

@@ -1,62 +1,59 @@
-# Netd Architecture & Windows 11 Engineering Design
+# Netd Architecture & Engineering Design (v1.6+)
 
-Netd is a **pure MIT-licensed** (zero GPL/AGPL) Windows 11 x64 full-tunnel proxy daemon, CLI/MCP control plane, and Tauri v2 desktop suite built in Rust.
+Netd is a **pure MIT-licensed** (zero GPL/AGPL crate dependencies) proxy platform built in Rust, delivering a Windows 11 x64 `LocalSystem` TUN daemon, a modular cross-platform Tauri v2 desktop app (Windows 11 + Linux x86_64), and a CLI / MCP control plane.
 
-## 1. High-Level Architecture
+## 1. High-Level System Architecture
 
 ```mermaid
 flowchart TD
-    UI["Tauri v2 Desktop (User Session)"] -->|"Named Pipe \\\\.\\pipe\\netd-ipc (Owner SID = SYSTEM)"| IPC["NetdService (LocalSystem)"]
-    CLI["netd-cli / MCP Server (stdio)"] -->|"Named Pipe / profiles.json"| IPC
-    UI -->|"Zero-UAC System Proxy Mode"| LC["Local Core (JobObject + Port 10809 Probe)"]
-    UI -->|"WinINet PER_CONNECTION_OPTION"| SP["SysProxyJournal (User Registry)"]
+    UI["Tauri v2 Desktop (ui/js/* + app.js)"] -->|"Windows TUN: Named Pipe \\\\.\\pipe\\netd-ipc (SYSTEM SID)"| IPC["NetdService (LocalSystem)"]
+    UI -->|"Zero-UAC / Linux: User-Space Local Core + JobObject"| LC["Xray / Hysteria2 / sing-box Local Core (:10808 / :10809)"]
+    UI -->|"Windows WinINet PER_CONNECTION_OPTION"| SP["SysProxyJournal (User Registry)"]
+    CLI["netd-cli / MCP Server (stdio)"] -->|"Named Pipe / Shared profiles.json / mcp-approvals.json"| IPC
 
-    IPC --> CTRL["Control + Journal (Crash-Safe Rollback)"]
-    CTRL --> NET["netctl (Wintun 0.14.1 + IP Helper + WFP)"]
-    CTRL --> SC["SidecarSupervisor (SHA-256 + Low IL + JobObject + Backoff)"]
-    NET --> FWD["smoltcp TUN Forwarder (TCP/UDP + SNI Sniff + PID Lookup)"]
+    IPC --> CTRL["Control + Atomic Journal (Crash-Safe Rollback)"]
+    CTRL --> NET["netctl (Wintun 0.14.1 + IP Helper + Dynamic WFP)"]
+    CTRL --> SC["SidecarSupervisor (SHA-256 + Low IL + JobObject + 10s Backoff)"]
+    NET --> FWD["smoltcp TUN Forwarder (TCP/UDP + SNI/HTTP Sniff + PID Bypass)"]
     FWD -->|"Bypassed Apps (IP_UNICAST_IF)"| PHY["Physical Underlay NIC"]
-    FWD -->|"SOCKS5 127.0.0.1:10808"| XRAY["Xray-core / Hysteria2 Sidecar"]
-    XRAY -->|"sockopt.interface = Physical Alias"| PHY
+    FWD -->|"SOCKS5 127.0.0.1:10808"| SC
+    SC -->|"sockopt.interface / bindDevice = Physical Alias"| PHY
 ```
 
-## 2. Crate Responsibilities
+## 2. Workspace & Modular Code Layout
 
-| Crate / App | Responsibility |
-|---|---|
-| `crates/protocol` | Length-prefixed JSON IPC framing (`512 KiB` cap), Named Pipe client with `SYSTEM`/`Administrators` Owner SID verification, `Diagnostics` / `ConnectionEntry` / `LogEntry` schemas. |
-| `crates/netctl` | Crash-safe `Journal` state machine; Wintun 0.14.1 SHA-256 verification, MTU=1400 / Metric=1 setup; IP Helper routes & physical underlay alias/index resolution; `WfpDnsGuard` & `WfpExitLock` (with DHCPv4/v6 & NDP permits); `GetExtendedTcpTable` process owner lookup & `IP_UNICAST_IF` direct dialer. |
-| `crates/sidecar` | SHA-256 manifest verification (BOM-safe, intermediate reparse-point check); `CreateRestrictedToken` lowered to Low Integrity Level (`S-1-16-4096`); `KILL_ON_JOB_CLOSE` Job Object; inheritable stderr log capture. |
-| `crates/daemon` | `NetdService` (LocalSystem): `Control` (IPC stays online even if initial journal recovery is pending), `SidecarSupervisor` (exponential backoff, Xray `sockopt.interface` physical-NIC injection, stderr tail surfacing), `smoltcp` TCP/UDP forwarder (process lookup, per-app direct bypass, TLS ClientHello SNI & HTTP Host sniffing), sanitized `events` logger. |
-| `crates/profiles` | Multi-format subscription & node parser (VLESS/VMess/Trojan/SS/HTTP/SOCKS5/WireGuard/Hysteria2, Clash YAML + `rules:` extractor, Sing-box, SIP008, Surge), purpose-based `RouteGroup` + per-group Exit Lock + `AutoFastest` + `DEV_NET_DOMAINS`/`DEV_NET_CIDRS` + `detect_rule_shadows` + `test_route_target`, multi-outbound Xray & Hysteria2 ACL renderer, HTTP 204 proxy latency probe, stdin-config WebDAV sync, fail-closed SHA-256 updater. |
-| `crates/sysproxy` | WinINet `INTERNET_OPTION_PER_CONNECTION_OPTION` atomic updates with rollback, `SysProxyJournal`, UWP loopback exemption (`CheckNetIsolation.exe` absolute path), `watch` signal cleanup. |
-| `crates/cli` | `netd-cli` (`--json` scripting for tunnel, nodes, switch, mode, route test/groups/lock/shadows, `mcp-policy`) and JSON-RPC 2.0 MCP server (`8` read-only tools + `3` policy-gated audited write tools). |
-| `apps/desktop` | Tauri v2 desktop UI (HTML/CSS/JS, strict CSP, zero-UAC live switching via IPC or local JobObject-bound core). |
+### Core Crates (`crates/`)
 
-## 3. TUN Anti-Loop & Developer Network (DevNet) Design
-
-1. **Physical Outbound Binding (`sockopt.interface`)**: Before launching Xray under `NetdService`, Netd resolves the active physical underlay adapter alias (via `GetIpForwardTable2` + `ConvertInterfaceLuidToAlias`) and injects `streamSettings.sockopt.interface` into every non-blackhole outbound (`freedom` direct + primary/secondary proxy outbounds). Windows binds these sockets via `IP_UNICAST_IF` / `IPV6_UNICAST_IF`, preventing `/1` Wintun route loops for `BypassCn`, `Direct`, and domain-hosted proxy servers.
-2. **True Per-App Direct Bypass**: On every accepted TUN TCP flow, the forwarder resolves the owning PID and executable path via `GetExtendedTcpTable(TCP_TABLE_OWNER_PID_ALL)` + `QueryFullProcessImageNameW`. Matching `bypass_apps` are dialed directly via `connect_direct_on_interface()` (`IP_UNICAST_IF` / `IPV6_UNICAST_IF`), genuinely bypassing both the proxy and `/1` TUN routes.
-3. **Developer Networks**: Local/LAN/container/Tailscale domains (`.localhost`, `.local`, `.lan`, `.home.arpa`, `.internal`, `.ts.net`, `.test`, `nip.io`, `sslip.io`) and CIDRs (RFC1918, `100.64.0.0/10`, `fc00::/7`, `fe80::/10`, `fd7a:115c:a1e0::/48`) are emitted into Xray rules (even in Global mode unless overridden by explicit user proxy/block rules), Hysteria2 ACLs, WinINet `DEFAULT_BYPASS`, and TUN bypass routes.
-
-## 4. Security Boundaries
-
-- **Privilege Separation**: `NetdService` runs as `LocalSystem` solely for Wintun, IP Helper, and WFP. Sidecars run under a Low-IL restricted token inside a `KILL_ON_JOB_CLOSE` Job Object.
-- **IPC Validation**: `Command::ApplyConfig` restricts `sidecar.manifest` to bundled `xray`/`hysteria` manifests, pins `sidecar.args` to fixed config flags, forbids Xray `api` / file log / TLS keyFile primitives, and locks `C:\ProgramData\Netd` to `SYSTEM` + `Administrators` via handle-based `SetSecurityInfo`.
-- **MCP Write Policy**: All MCP write tools (`netd_switch_node`, `netd_set_mode`, `netd_set_group_lock`) default to `deny`. Users must explicitly authorize writes from their own terminal (`netd-cli mcp-policy allow`), and every attempt is recorded to `%LOCALAPPDATA%\Netd\mcp-audit.log`.
-- **License Compliance**: Enforced in CI via `License gate (forbid GPL/AGPL crates)`.
-
-## 5. Windows 11 Feature & Verification Matrix
-
-| Capability | Status | Verification |
+| Crate | Modules | Responsibility |
 |---|---|---|
-| Wintun TUN + `smoltcp` TCP/UDP + IPv6 | Implemented | Windows CI unit tests + MSVC release build |
-| Physical NIC binding (`sockopt.interface` / `IP_UNICAST_IF`) | Implemented | Unit tests (`sidecar_manager`) + Windows CI compile |
-| Per-app TUN direct bypass + Process/SNI connection view | Implemented | Unit tests (`forwarder` SNI/HTTP) + Windows CI compile |
-| Purpose-based Route Groups + Per-group Exit Lock + AutoFastest | Implemented | Unit tests (`routing`, `lib`) + Desktop UI |
-| Route Hit Tester + Rule Shadow Warnings | Implemented | Unit tests (`routing`) + Desktop UI + CLI + MCP |
-| WinINet System Proxy + Standalone Local Core (Zero-UAC) | Implemented | Windows CI unit tests + Tauri v2 build |
-| WFP Strict DNS + Global Exit Lock (DHCP/NDP safe) | Implemented | Windows CI compile + integration |
-| Inno Setup 6 Offline Installer + Portable ZIP + SHA256 Updater | Implemented | Verified on `windows-release.yml` (`v1.3.0`) |
-| Native Hysteria2 Engine with Inline ACL | Implemented | Unit tests (`lib`) + Release bundle |
-| Interactive Terminal UI (`tui`) / LAN Gateway Mode | Planned | Future roadmap |
+| `crates/protocol` | `frame.rs`, `lib.rs` | Length-prefixed JSON IPC framing (`512 KiB` cap), Named Pipe client verifying `SYSTEM`/`Administrators` Owner SID, `Command` / `Diagnostics` / `ConnectionEntry` / `LogEntry` schemas. |
+| `crates/netctl` | `windows/*`, `lib.rs` | Crash-safe `Journal` state machine; SHA-256 Wintun 0.14.1 loader (MTU=1400, Metric=1, IPv4-only graceful fallback, companion IPv6 DNS); `NotifyRouteChange2` underlay hot-rebind; `WfpDnsGuard` & `WfpExitLock` (`FWPM_SESSION_FLAG_DYNAMIC` with DHCP/NDP permits); `GetExtendedTcpTable`/`GetExtendedUdpTable` process lookup & `IP_UNICAST_IF` direct dialer. |
+| `crates/sidecar` | `lib.rs` | SHA-256 manifest verification (BOM-safe, intermediate reparse-point check); `CreateRestrictedToken` Low Integrity Level (`S-1-16-4096`); `KILL_ON_JOB_CLOSE` Job Object; full stdout+stderr capture. |
+| `crates/daemon` | `control.rs`, `tunnel.rs`, `forwarder.rs`, `sidecar_manager.rs`, `service.rs`, `events.rs`, `config.rs` | `NetdService` (`LocalSystem`): IPC listener stays online even during pending recovery; `SidecarSupervisor` resets crash backoff only after >=10s healthy uptime; Xray `sockopt.interface` & Hysteria2 `bindDevice` physical-NIC injection; `smoltcp` TCP/UDP forwarder with per-app TCP+UDP direct bypass and TLS ClientHello SNI / HTTP Host sniffing. |
+| `crates/sysproxy` | `windows.rs`, `uwp.rs`, `lib.rs` | WinINet `INTERNET_OPTION_PER_CONNECTION_OPTION` atomic updates preserving pre-existing PAC/WPAD flags, `SysProxyJournal`, UWP loopback exemption (`CheckNetIsolation.exe` absolute path), `watch` signal cleanup. |
+| `crates/profiles` | `store.rs`, `share.rs`, `render.rs`, `xray.rs`, `singbox.rs`, `routing.rs`, `parser.rs`, `clash_yaml.rs`, `mcp.rs`, `probe.rs`, `webdav.rs`, `update.rs`, `tests.rs`, `lib.rs` | Subscription/URI parser & standard Clash YAML (`serde_yaml_ng` anchors + remote `rule-providers`), share-URI formatter, transactional `ProfileStore` with Windows lock retry & dangling-reference pruning, multi-outbound Xray/sing-box/Hysteria2 renderers, purpose-based `RouteGroup` + per-group Exit Lock + interactive `RouteTestStep` tracer + rule-shadow warnings, direct & local-proxy HTTP 204 latency prober, WebDAV sync, fail-closed SHA-256 updater, and shared MCP approval/audit engine. |
+| `crates/cli` | `main.rs`, `ops.rs`, `mcp.rs` | Unprivileged cross-platform CLI (`status`, `diagnostics`, `connections`, `kill-connections`, `singbox-status`, `nodes`, `switch`, `mode`, `route test/add/groups/lock/shadows`, `mcp-*`, `--json`, `--version`) and JSON-RPC 2.0 MCP stdio server (14 tools). |
+
+### Desktop App (`apps/desktop/`)
+
+| Layer | Modules | Responsibility |
+|---|---|---|
+| Rust Backend (`src-tauri/src/`) | `main.rs`, `backend.rs`, `backend/{lifecycle,daemon_ops,probes,setup,local_core,system,support,imports,linux,tests}.rs` | Thin Tauri command & tray host delegating into domain modules: single-instance IPC, 2-strike real-proxy background failover with 10m cooldown, transactional switching, Windows & Linux local-core supervisors, Clash API / Xray access-log connection trackers, Windows DPAPI / Linux `0600` WebDAV secrets, XDG autostart, sanitized support bundle export, and MCP UI approval APIs. |
+| Static UI (`ui/`) | `index.html`, `styles.css`, `theme-init.js`, `i18n.js`, `js/{core,views-home-nodes,views-rules-activity,views-settings,actions}.js`, `app.js` | Zero-bundler strict-CSP (`script-src 'self'`) Swiss Precision UI sharing `window.NetdApp` state and `window.NetdI18n` translations across all 5 views (`home`, `nodes`, `rules`, `activity`, `settings`). |
+| Automated Gates (`tests/`) | `check_i18n.py`, `ui_regression.py` | Symmetric 313-key `zh-CN`/`en-US` check + static HTML/JS hardcoded-CJK scanner; Chromium Playwright E2E regression checking layouts, dark/system themes, EN zero-CJK sweep, route trace, batch connection rules, MCP approvals, support bundle, and keyboard shortcuts. |
+
+## 3. TUN Anti-Loop & Encrypted DNS Design
+
+1. **Physical Outbound Binding**: Before launching cores under `NetdService`, Netd resolves the active physical underlay adapter (via `GetIpForwardTable2` + `ConvertInterfaceLuidToAlias`) and injects `sockopt.interface` (Xray), `bindDevice` (Hysteria2), or `route_options` binding (sing-box) across direct and proxy outbounds, preventing `/1` Wintun routing loops.
+2. **Loop-Free DNS & FakeIP**: Encrypted DNS upstreams (DoH/DoT/DoQ) use dedicated loopback `dns-in` listeners with direct rules protecting CN DoH IPs (e.g. `223.5.5.5/32`) and proxy server host resolution via `default_domain_resolver: "dns-direct"` in sing-box v1.11+.
+3. **True Per-App Bypass (TCP & UDP)**: The `smoltcp` forwarder looks up owning PIDs via `GetExtendedTcpTable` / `GetExtendedUdpTable` and `QueryFullProcessImageNameW`. Matching `bypass_apps` dial directly over `IP_UNICAST_IF` / `IPV6_UNICAST_IF`.
+4. **Developer Networks (`DevNet`)**: Local domains (`.localhost`, `.local`, `.lan`, `.home.arpa`, `.internal`, `.ts.net`, `.test`, `nip.io`, `sslip.io`) and CIDRs (RFC1918, CGNAT `100.64.0.0/10`, ULAs) stay routed directly even in Global mode unless overridden by explicit custom proxy/block rules.
+
+## 4. Security Boundaries, MCP Approval & Sanitization
+
+- **Privilege Separation**: Only `NetdService` runs as `LocalSystem` (Wintun, IP Helper, WFP). All sidecars run under Low-IL restricted tokens inside `KILL_ON_JOB_CLOSE` Job Objects. `C:\ProgramData\Netd` uses locale-independent numeric SID ACLs (`*S-1-5-18` SYSTEM & `*S-1-5-32-544` Administrators).
+- **MCP Write Authorization (`deny` / `ask` / `allow`)**:
+  - Exposed tools: `9` read-only tools (`netd_status`, `netd_diagnostics`, `netd_connections`, `netd_logs`, `netd_nodes`, `netd_route_groups`, `netd_route_test`, `netd_route_shadows`, `netd_mcp_audit`) and `5` write tools (`netd_switch_node`, `netd_set_mode`, `netd_set_group_lock`, `netd_add_rule`, `netd_set_chain`).
+  - Default policy is `deny`. Arguments are schema-validated before policy enforcement. In `ask` mode, Netd issues deterministic FNV-1a hashed approval tickets (`120s` TTL) stored atomically in `mcp-approvals.json` so users can review & approve via `netd-cli mcp-approve <id>` or the Desktop Settings MCP card. All attempts append sanitized records to a `1 MiB` rotating `mcp-audit.log`.
+- **Support Bundle Redaction**: `export_support_bundle` redacts bearer tokens, passwords, UUIDs, custom DNS credentials/query strings/paths (`sanitize_dns_for_support`), and strips sensitive subscription details before bundling diagnostics, shadows, and capped log tails.
+- **License & CI Quality Gates**: Windows CI enforces Zero-GPL crates across both root and desktop manifests, version synchronization across all manifests, and full Inno Setup compile + silent install -> in-place upgrade -> uninstall verification; Linux CI enforces `netd-cli` tests, JS syntax, `check_i18n.py`, Playwright E2E regression, and `.deb` install/upgrade/remove verification.

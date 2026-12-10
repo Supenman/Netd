@@ -1,0 +1,984 @@
+use std::io::{self, ErrorKind};
+
+use serde_json::json;
+use super::*;
+use tempfile::tempdir;
+
+#[test]
+fn generates_sidecar_netd_toml_and_xray_json_with_bypass_ip() {
+    let node = parse_node_uri(
+        "vless://11111111-2222-3333-4444-555555555555@203.0.113.10:443?security=tls&sni=edge.example.com#JP",
+    )
+    .unwrap();
+    let rendered = render_node_configs(&node, &RenderOptions::default()).unwrap();
+    assert!(rendered.netd_toml.contains("upstream = \"127.0.0.1:10808\""));
+    assert!(rendered.netd_toml.contains("extra_bypass_ips = [\"203.0.113.10\"]"));
+    let xray: serde_json::Value = serde_json::from_str(rendered.xray_json.as_deref().unwrap()).unwrap();
+    assert_eq!(xray["outbounds"][0]["protocol"], "vless");
+    assert_eq!(xray["inbounds"][0]["settings"]["udp"], true);
+}
+
+#[test]
+fn profile_edit_preserves_concurrent_changes_and_rejects_stale_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("profiles.json");
+    let previous = ProfileStore::load(&path).unwrap();
+    let mut stale = previous.clone();
+    stale.routing.routing_mode = "direct".to_owned();
+
+    ProfileStore::edit(&path, |store| {
+        store.import_text("socks5://198.51.100.1:1080#New")?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(
+        stale.save_if_unchanged(&path, &previous).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let (latest, ()) = ProfileStore::edit(&path, |store| {
+        store.routing.routing_mode = "direct".to_owned();
+        Ok(())
+    }).unwrap();
+    assert_eq!(latest.nodes.len(), 1);
+    assert_eq!(latest.routing.routing_mode, "direct");
+}
+
+#[test]
+fn profile_store_persists_and_deduplicates_nodes() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("profiles.json");
+    let mut store = ProfileStore::load(&path).unwrap();
+    assert_eq!(store.import_text("socks5://198.51.100.1:1080#One").unwrap(), 1);
+    assert_eq!(store.import_text("socks5://198.51.100.1:1080#OneUpdated").unwrap(), 0);
+    store.save(&path).unwrap();
+
+    let reloaded = ProfileStore::load(&path).unwrap();
+    assert_eq!(reloaded.nodes.len(), 1);
+    assert_eq!(reloaded.nodes[0].name, "OneUpdated");
+}
+
+#[test]
+fn bypass_cn_mode_emits_xray_geosite_and_geoip_direct_rules() {
+    let node = parse_node_uri("trojan://secret@203.0.113.11:443#SG").unwrap();
+    let opts = RenderOptions {
+        route_mode: RouteMode::BypassCn,
+        direct_domains: vec!["domain:example.local".to_owned()],
+        ..RenderOptions::default()
+    };
+    let rendered = render_node_configs(&node, &opts).unwrap();
+    let xray: serde_json::Value = serde_json::from_str(rendered.xray_json.as_deref().unwrap()).unwrap();
+    let rules = xray["routing"]["rules"].as_array().unwrap();
+    assert!(rules.iter().any(|r| r["domain"] == json!(["geosite:cn"])));
+    assert!(rules.iter().any(|r| r["ip"] == json!(["geoip:cn"])));
+    assert!(rules.iter().any(|r| r["domain"] == json!(["domain:example.local"])));
+}
+
+#[test]
+fn manages_saved_subscriptions_with_dedup_and_validation() {
+    let mut store = ProfileStore::default();
+    assert!(store.upsert_subscription("bad", "ftp://example.com").is_err());
+    let s1 = store.upsert_subscription("Main", "https://example.com/sub").unwrap();
+    let s2 = store.upsert_subscription("Main Renamed", "https://example.com/sub").unwrap();
+    assert_eq!(s1.id, s2.id);
+    assert_eq!(store.subscriptions.len(), 1);
+    assert_eq!(store.subscriptions[0].name, "Main Renamed");
+    assert!(store.remove_subscription(&s1.id));
+    assert!(store.subscriptions.is_empty());
+}
+
+#[test]
+fn renders_vless_reality_and_vmess_ws_tls_xray_configs() {
+    let reality = parse_node_uri(
+        "vless://11111111-2222-3333-4444-555555555555@203.0.113.40:443?flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=TESTPBK&sid=99aa#R1",
+    )
+    .unwrap();
+    let out1 = render_node_configs(&reality, &RenderOptions::default()).unwrap();
+    let xray = out1.xray_json.unwrap();
+    assert!(xray.contains("\"realitySettings\""));
+    assert!(xray.contains("\"publicKey\": \"TESTPBK\""));
+    assert!(xray.contains("\"shortId\": \"99aa\""));
+
+    let vmess = parse_node_uri(
+        "vmess://eyJ2IjoiMiIsInBzIjoiVjEiLCJhZGQiOiIyMDMuMC4xMTMuNDEiLCJwb3J0Ijo0NDMsImlkIjoiYWFhYWFhYWEtYmJiYi1jY2NjLWRkZGQtZWVlZWVlZWVlZWVlIiwiYWlkIjowLCJzY3kiOiJhdXRvIiwibmV0Ijoid3MiLCJob3N0IjoiY2RuLmV4YW1wbGUuY29tIiwicGF0aCI6Ii93cyIsInRscyI6InRscyJ9",
+    )
+    .unwrap();
+    let out2 = render_node_configs(&vmess, &RenderOptions::default()).unwrap();
+    let xray2 = out2.xray_json.unwrap();
+    assert!(xray2.contains("\"protocol\": \"vmess\""));
+    assert!(xray2.contains("\"wsSettings\""));
+    assert!(xray2.contains("\"/ws\""));
+    assert!(xray2.contains("\"Host\": \"cdn.example.com\""));
+}
+
+#[test]
+fn parses_subscription_userinfo_headers_and_cloudflare_trace() {
+    let raw = "HTTP/1.1 200 OK\r\nSubscription-Userinfo: upload=1048576; download=2097152; total=10737418240; expire=1800000000\r\n\r\nsocks5://198.51.100.5:1080#NodeA";
+    let (body, traffic) = split_http_headers_and_body(raw);
+    assert_eq!(body, "socks5://198.51.100.5:1080#NodeA");
+    let t = traffic.unwrap();
+    assert_eq!(t.upload, 1_048_576);
+    assert_eq!(t.download, 2_097_152);
+    assert_eq!(t.total, 10_737_418_240);
+    assert_eq!(t.expire, Some(1_800_000_000));
+
+    let trace = "fl=123\nip=203.0.113.88\nloc=HK\nNETD_TIME=0.142\n";
+    let (ip, loc, ms) = parse_cloudflare_trace(trace);
+    assert_eq!(ip.as_deref(), Some("203.0.113.88"));
+    assert_eq!(loc.as_deref(), Some("HK"));
+    assert_eq!(ms, Some(142));
+
+    let (bytes, secs) = parse_curl_speed_output("10485760 0.800000").unwrap();
+    assert_eq!(bytes, 10_485_760);
+    assert!((secs - 0.8).abs() < 1e-6);
+
+    let mut store = ProfileStore::default();
+    assert!(store.toggle_pin("node-1"));
+    assert_eq!(store.pinned_ids, vec!["node-1"]);
+    assert!(!store.toggle_pin("node-1"));
+    assert!(store.pinned_ids.is_empty());
+
+    let hu = parse_node_uri(
+        "vless://11111111-2222-3333-4444-555555555555@203.0.113.45:443?type=httpupgrade&security=tls&path=%2Fhu&host=edge.example.com#HU",
+    )
+    .unwrap();
+    let rendered = render_node_configs(&hu, &RenderOptions::default()).unwrap();
+    let xray = rendered.xray_json.unwrap();
+    assert!(xray.contains("\"httpupgradeSettings\""));
+    assert!(xray.contains("\"/hu\""));
+
+    let wd = WebDavConfig {
+        url: "https://dav.example.com/dav/netd/".to_owned(),
+        username: "u".to_owned(),
+        password: "p".to_owned(),
+    };
+    assert_eq!(wd.remote_backup_url().unwrap(), "https://dav.example.com/dav/netd/netd-profiles-backup.json");
+}
+
+#[test]
+fn renders_vless_xhttp_splithttp_transport() {
+    let node = parse_node_uri(
+        "vless://11111111-2222-3333-4444-555555555555@xhttp.example.com:443?type=xhttp&security=tls&sni=xhttp.example.com&path=%2Fxh&host=cdn.example.com#XHTTP-HK",
+    )
+    .unwrap();
+    let rendered = render_node_configs(&node, &RenderOptions::default()).unwrap();
+    let j: serde_json::Value = serde_json::from_str(rendered.xray_json.as_deref().unwrap()).unwrap();
+    let stream = &j["outbounds"][0]["streamSettings"];
+    assert_eq!(stream["network"], "xhttp");
+    assert_eq!(stream["xhttpSettings"]["path"], "/xh");
+    assert_eq!(stream["xhttpSettings"]["host"], "cdn.example.com");
+}
+
+#[test]
+fn parses_http_wireguard_cdn_duplicates_and_reports_skipped() {
+    let yaml = r#"
+proxies:
+  - { name: "CDN-HK", type: vless, server: cdn.example.com, port: 443, uuid: "11111111-1111-1111-1111-111111111111", tls: true }
+  - { name: "CDN-JP", type: vless, server: cdn.example.com, port: 443, uuid: "22222222-2222-2222-2222-222222222222", tls: true }
+  - { name: "WG-01", type: wireguard, server: 198.51.100.8, port: 51820, private-key: "priv", public-key: "pub", ip: "10.0.0.2/32" }
+  - { name: "HTTP-01", type: http, server: 198.51.100.9, port: 8080, username: "u", password: "p" }
+  - { name: "HY2-01", type: hysteria2, server: 198.51.100.10, port: 443, password: "pw" }
+  - { name: "Unknown-Skip", type: snell, server: 198.51.100.11, port: 443 }
+"#;
+    let (nodes, skipped) = parse_subscription_with_report(yaml).unwrap();
+    assert_eq!(nodes.len(), 5);
+    assert_ne!(nodes[0].id, nodes[1].id);
+    assert_eq!(skipped, vec!["snell"]);
+
+    let wg_cfg = render_node_configs(&nodes[2], &RenderOptions::default()).unwrap();
+    assert!(wg_cfg.xray_json.unwrap().contains("\"wireguard\""));
+
+    let mut store = ProfileStore::default();
+    let sub = store.upsert_subscription("Old", "https://a.example.com/sub").unwrap();
+    let updated = store.update_subscription(&sub.id, "主力机场", "https://b.example.com/sub").unwrap();
+    assert_eq!(updated.name, "主力机场");
+    assert_eq!(updated.url, "https://b.example.com/sub");
+}
+
+#[test]
+fn renders_adblock_and_ip_cidr_rules_and_share_uri() {
+    let node = parse_node_uri(
+        "vless://11111111-2222-3333-4444-555555555555@hk.example.com:443?type=ws&security=tls&sni=hk.example.com&path=%2Fws#HK-01",
+    )
+    .unwrap();
+    let uri = node.to_share_uri().unwrap();
+    assert!(uri.starts_with("vless://11111111-2222-3333-4444-555555555555@hk.example.com:443?"));
+    assert!(uri.contains("#HK-01"));
+
+    let mut opts = RenderOptions::default();
+    opts.block_ads = true;
+    opts.direct_ips = vec!["198.51.100.0/24".to_owned()];
+    opts.proxy_ips = vec!["203.0.113.0/24".to_owned()];
+    let rendered = render_node_configs(&node, &opts).unwrap();
+    let j: serde_json::Value = serde_json::from_str(rendered.xray_json.as_deref().unwrap()).unwrap();
+    let rules = j["routing"]["rules"].as_array().unwrap();
+    assert!(rules.iter().any(|r| r["outboundTag"] == "block"));
+    assert!(rules.iter().any(|r| r["outboundTag"] == "direct" && r["ip"][0] == "198.51.100.0/24"));
+    assert!(rules.iter().any(|r| r["outboundTag"] == "proxy" && r["ip"][0] == "203.0.113.0/24"));
+}
+
+#[test]
+fn renders_custom_block_domains_to_blackhole() {
+    let node = parse_node_uri(
+        "vless://11111111-2222-3333-4444-555555555555@edge.example.com:443?type=tcp&security=tls#HK",
+    )
+    .unwrap();
+    let mut opts = RenderOptions::default();
+    opts.block_domains = vec!["domain:tracker.example.com".to_owned()];
+    let rendered = render_node_configs(&node, &opts).unwrap();
+    let x = rendered.xray_json.unwrap();
+    assert!(x.contains("domain:tracker.example.com"));
+    assert!(x.contains("\"outboundTag\": \"block\""));
+}
+
+#[test]
+fn renders_hysteria2_and_wfp_bypass_apps_and_cidrs() {
+    let hy = parse_node_uri("hy2://secret123@hy.example.com:8443?sni=hy.example.com&obfs=salamander&obfs-password=obfspw&insecure=1#HK-HY2").unwrap();
+    let mut opts = RenderOptions::default();
+    opts.bypass_apps = vec![r"C:\Program Files\WeChat\WeChat.exe".to_owned()];
+    opts.bypass_cidrs = vec!["10.20.0.0/16".to_owned()];
+    let rendered = render_node_configs(&hy, &opts).unwrap();
+    assert!(rendered.netd_toml.contains("hysteria.manifest.json"));
+    let app_pos = rendered.netd_toml.find("dns_bypass_apps").unwrap();
+    let cidr_pos = rendered.netd_toml.find("bypass_cidrs").unwrap();
+    let sidecar_pos = rendered.netd_toml.find("[sidecar]").unwrap();
+    assert!(app_pos < sidecar_pos, "dns_bypass_apps must be before [sidecar]");
+    assert!(cidr_pos < sidecar_pos, "bypass_cidrs must be before [sidecar]");
+    let j: serde_json::Value = serde_json::from_str(rendered.xray_json.as_deref().unwrap()).unwrap();
+    assert_eq!(j["auth"], "secret123");
+    assert_eq!(j["obfs"]["type"], "salamander");
+    assert!(hy.to_share_uri().unwrap().starts_with("hysteria2://secret123@"));
+
+    // Direct mode emits catch-all direct rule
+    let vless = parse_node_uri("vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls#V").unwrap();
+    let dir_opts = RenderOptions { route_mode: RouteMode::Direct, ..RenderOptions::default() };
+    let dir_out = render_node_configs(&vless, &dir_opts).unwrap();
+    let xj: serde_json::Value = serde_json::from_str(dir_out.xray_json.as_deref().unwrap()).unwrap();
+    assert_eq!(xj["routing"]["rules"][0]["outboundTag"], "direct");
+    assert_eq!(xj["routing"]["rules"][0]["port"], "0-65535");
+}
+
+#[test]
+fn parses_singbox_sip008_wireguard_conf_and_surge_formats() {
+    // 1. Sing-box JSON
+    let sb = r#"{"outbounds":[
+        {"type":"vless","tag":"SB-HK","server":"hk.sb.example","server_port":443,"uuid":"11111111-2222-3333-4444-555555555555","tls":{"enabled":true,"server_name":"hk.sb.example"},"transport":{"type":"ws","path":"/ws"}},
+        {"type":"hysteria2","tag":"SB-HY2","server":"jp.sb.example","server_port":8443,"password":"pw","tls":{"server_name":"jp.sb.example"}},
+        {"type":"direct","tag":"direct"}
+    ]}"#;
+    let (sb_nodes, _) = parse_subscription_with_report(sb).unwrap();
+    assert_eq!(sb_nodes.len(), 2);
+    assert_eq!(sb_nodes[0].name, "SB-HK");
+    assert_eq!(sb_nodes[1].name, "SB-HY2");
+
+    // 2. SIP008 Shadowsocks JSON
+    let sip = r#"{"version":1,"servers":[{"remarks":"SIP-SG","server":"sg.sip.example","server_port":8388,"password":"secret","method":"aes-256-gcm"}]}"#;
+    let (sip_nodes, _) = parse_subscription_with_report(sip).unwrap();
+    assert_eq!(sip_nodes.len(), 1);
+    assert_eq!(sip_nodes[0].name, "SIP-SG");
+
+    // 3. WireGuard .conf
+    let wg_conf = "[Interface]
+PrivateKey = privkey123
+Address = 10.0.0.2/32
+MTU = 1380
+
+[Peer]
+PublicKey = pubkey456
+Endpoint = wg.example.com:51820
+";
+    let (wg_nodes, _) = parse_subscription_with_report(wg_conf).unwrap();
+    assert_eq!(wg_nodes.len(), 1);
+    assert_eq!(wg_nodes[0].host, "wg.example.com");
+    assert_eq!(wg_nodes[0].port, 51820);
+
+    // 4. Surge [Proxy]
+    let surge = "[Proxy]
+Surge-HK = trojan, hk.surge.example, 443, password=tpass, sni=hk.surge.example
+Surge-SS = ss, jp.surge.example, 8388, encrypt-method=chacha20-ietf-poly1305, password=spass
+";
+    let (surge_nodes, _) = parse_subscription_with_report(surge).unwrap();
+    assert_eq!(surge_nodes.len(), 2);
+    assert_eq!(surge_nodes[0].name, "Surge-HK");
+    assert_eq!(surge_nodes[1].name, "Surge-SS");
+
+    // 5. wireguard:// URI
+    let wg_uri = parse_node_uri("wireguard://priv123@wg2.example.com:51820?publickey=pub456&address=172.16.0.2/32&mtu=1280#WG-JP").unwrap();
+    assert_eq!(wg_uri.name, "WG-JP");
+    assert_eq!(wg_uri.port, 51820);
+}
+
+#[test]
+fn rejects_toml_injection_and_escapes_control_chars() {
+    let mut node = parse_node_uri(
+        "vless://11111111-2222-3333-4444-555555555555@edge.example.com:443?type=tcp&security=tls#HK",
+    )
+    .unwrap();
+    let mut bad_dns = RenderOptions::default();
+    bad_dns.dns_server = "1.1.1.1\"\n[sidecar]\nmanifest=\"evil\"".to_owned();
+    assert_eq!(
+        render_node_configs(&node, &bad_dns).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+
+    node.host = "evil.com\"\n[sidecar]".to_owned();
+    assert_eq!(
+        render_node_configs(&node, &RenderOptions::default())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+
+    assert_eq!(escape_toml("a\nb\rc\t\"\\"), "a\\nb\\rc\\t\\\"\\\\");
+
+    let hy_ipv6 = NodeProfile {
+        id: "hy-v6".to_owned(),
+        name: "HY-V6".to_owned(),
+        host: "2001:db8::1".to_owned(),
+        port: 443,
+        source_id: None,
+        dialer_proxy_id: None,
+        kind: NodeKind::Hysteria2 {
+            password: "pw".to_owned(),
+            sni: Some("hy.example.com".to_owned()),
+            obfs: None,
+            obfs_password: None,
+            mport: None,
+            up_mbps: None,
+            down_mbps: None,
+            pin_sha256: None,
+            allow_insecure: false,
+        },
+    };
+    let rendered = render_node_configs(&hy_ipv6, &RenderOptions::default()).unwrap();
+    let hy_json = rendered.xray_json.unwrap();
+    assert!(hy_json.contains("\"2001:db8::1\""));
+    assert!(rendered.netd_toml.contains("extra_bypass_ips = [\"2001:db8::1\"]"));
+}
+
+#[test]
+fn renders_block_ips_to_blackhole() {
+    let node = parse_node_uri(
+        "vless://11111111-2222-3333-4444-555555555555@edge.example.com:443?type=tcp&security=tls#HK",
+    )
+    .unwrap();
+    let mut opts = RenderOptions::default();
+    opts.block_ips = vec!["1.2.3.4/32".to_owned()];
+    let rendered = render_node_configs(&node, &opts).unwrap();
+    let x = rendered.xray_json.unwrap();
+    assert!(x.contains("1.2.3.4/32") && x.contains("\"outboundTag\": \"block\""));
+}
+
+#[test]
+fn enables_sniffing_split_dns_and_custom_rule_precedence() {
+    let node = parse_node_uri(
+        "vless://11111111-2222-3333-4444-555555555555@edge.example.com:443?type=tcp&security=tls#HK",
+    )
+    .unwrap();
+    let mut opts = RenderOptions::default();
+    opts.route_mode = RouteMode::BypassCn;
+    opts.block_ads = true;
+    opts.proxy_domains = vec!["domain:allow.example.com".to_owned()];
+    let rendered = render_node_configs(&node, &opts).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&rendered.xray_json.unwrap()).unwrap();
+    assert_eq!(v["inbounds"][0]["sniffing"]["enabled"], true);
+    assert_eq!(v["dns"]["servers"][0]["address"], "223.5.5.5");
+    let rules = v["routing"]["rules"].as_array().unwrap();
+    let proxy_pos = rules
+        .iter()
+        .position(|r| r["outboundTag"] == "proxy")
+        .unwrap();
+    let ads_pos = rules
+        .iter()
+        .position(|r| r["domain"] == json!(["geosite:category-ads-all"]))
+        .unwrap();
+    assert!(proxy_pos < ads_pos, "user proxy_domains must precede block_ads");
+
+    opts.route_mode = RouteMode::Global;
+    let global_v: serde_json::Value =
+        serde_json::from_str(&render_node_configs(&node, &opts).unwrap().xray_json.unwrap())
+            .unwrap();
+    assert_eq!(global_v["routing"]["domainStrategy"], "AsIs");
+}
+
+#[test]
+fn renders_app_and_port_routes_for_both_cores_and_local_mode() {
+    let xray = parse_node_uri("socks5://192.0.2.2:1080#Primary").unwrap();
+    let singbox = parse_node_uri("anytls://password@192.0.2.2:443#Primary").unwrap();
+    let mut app_group = default_route_groups().remove(0);
+    app_group.name = "Dev".to_owned();
+    app_group.domains.clear();
+    app_group.apps = vec!["git.exe".to_owned(), r"C:\Tools\npm.exe".to_owned()];
+    app_group.action = GroupAction::Direct;
+    let mut port_group = app_group.clone();
+    port_group.id = "ports".to_owned();
+    port_group.apps.clear();
+    port_group.ports = vec!["8443".to_owned(), "9000-9100".to_owned()];
+    port_group.action = GroupAction::Block;
+    port_group.exit_lock = true;
+    let mut opts = RenderOptions {
+        route_groups: vec![app_group, port_group],
+        ..RenderOptions::default()
+    };
+
+    let generated = render_node_configs_with_nodes(&xray, std::slice::from_ref(&xray), &opts).unwrap();
+    assert_eq!(generated.engine, EngineKind::Xray);
+    assert!(generated.netd_toml.contains("[[app_routes]]\nport = 11000"));
+    assert!(generated.netd_toml.contains(r#""C:\\Tools\\npm.exe""#));
+    let cfg: serde_json::Value = serde_json::from_str(generated.xray_json.as_deref().unwrap()).unwrap();
+    assert!(cfg["inbounds"].as_array().unwrap().iter().any(|inbound|
+        inbound["tag"] == "app-route-11000" && inbound["listen"] == "127.0.0.1" && inbound["settings"]["udp"] == true
+    ));
+    let rules = cfg["routing"]["rules"].as_array().unwrap();
+    let app = rules.iter().position(|r| r["inboundTag"] == json!(["app-route-11000"]) && r["outboundTag"] == "direct").unwrap();
+    let port = rules.iter().position(|r| r["port"] == "8443,9000-9100" && r["outboundTag"] == "block").unwrap();
+    assert!(app < port);
+
+    let generated = render_node_configs_with_nodes(&singbox, std::slice::from_ref(&singbox), &opts).unwrap();
+    assert_eq!(generated.engine, EngineKind::SingBox);
+    let cfg: serde_json::Value = serde_json::from_str(generated.xray_json.as_deref().unwrap()).unwrap();
+    let rules = cfg["route"]["rules"].as_array().unwrap();
+    assert!(rules.iter().any(|r| r["inbound"] == json!(["app-route-11000"]) && r["outbound"] == "direct"));
+    assert!(rules.iter().any(|r| r["port"] == json!([8443]) && r["action"] == "reject"));
+    assert!(rules.iter().any(|r| r["port_range"] == json!(["9000:9100"]) && r["action"] == "reject"));
+
+    opts.enable_app_routes = false;
+    let generated = render_node_configs_with_nodes(&xray, std::slice::from_ref(&xray), &opts).unwrap();
+    assert!(!generated.netd_toml.contains("app_routes"));
+    let config = generated.xray_json.unwrap();
+    assert!(!config.contains("app-route-"));
+    assert!(config.contains("8443,9000-9100"));
+
+    opts.enable_app_routes = true;
+    opts.route_mode = RouteMode::Direct;
+    let generated = render_node_configs_with_nodes(&xray, std::slice::from_ref(&xray), &opts).unwrap();
+    assert!(!generated.netd_toml.contains("app_routes"));
+    assert!(generated.xray_json.unwrap().contains("8443,9000-9100"));
+}
+
+#[test]
+fn renders_multi_outbound_route_groups_bypass_ips_and_exit_lock() {
+    let main_node = parse_node_uri(
+        "vless://11111111-2222-3333-4444-555555555555@203.0.113.10:443?type=tcp&security=tls#HK-Main",
+    )
+    .unwrap();
+    let ai_node = parse_node_uri(
+        "trojan://ai-pass@203.0.113.20:443?sni=us.example.com#US-AI",
+    )
+    .unwrap();
+    let all_nodes = vec![main_node.clone(), ai_node.clone()];
+
+    let mut opts = RenderOptions::default();
+    opts.route_mode = RouteMode::BypassCn;
+    opts.route_groups = vec![
+        RouteGroup {
+            id: "ai".to_owned(),
+            name: "AI 服务".to_owned(),
+            enabled: true,
+            domains: vec!["domain:openai.com".to_owned()],
+            ips: vec![],
+            apps: Vec::new(),
+            ports: Vec::new(),
+            action: GroupAction::Node(ai_node.id.clone()),
+            exit_lock: true,
+        },
+        RouteGroup {
+            id: "broken-lock".to_owned(),
+            name: "Locked Missing".to_owned(),
+            enabled: true,
+            domains: vec!["domain:locked.example.com".to_owned()],
+            ips: vec![],
+            apps: Vec::new(),
+            ports: Vec::new(),
+            action: GroupAction::Node("missing-node-id".to_owned()),
+            exit_lock: true,
+        },
+    ];
+
+    let rendered = render_node_configs_with_nodes(&main_node, &all_nodes, &opts).unwrap();
+    assert!(rendered.netd_toml.contains("\"203.0.113.10\""));
+    assert!(rendered.netd_toml.contains("\"203.0.113.20\""));
+
+    let v: serde_json::Value = serde_json::from_str(&rendered.xray_json.unwrap()).unwrap();
+    let outbounds = v["outbounds"].as_array().unwrap();
+    let expected_tag = format!("node-{}", sanitize_outbound_tag(&ai_node.id));
+    assert!(outbounds.iter().any(|o| o["tag"] == expected_tag && o["protocol"] == "trojan"));
+
+    let rules = v["routing"]["rules"].as_array().unwrap();
+    assert!(rules
+        .iter()
+        .any(|r| r["domain"] == json!(["domain:openai.com"]) && r["outboundTag"] == expected_tag));
+    assert!(rules
+        .iter()
+        .any(|r| r["domain"] == json!(["domain:locked.example.com"]) && r["outboundTag"] == "block"));
+
+    // Direct mode still preserves exit-locked groups ahead of catch-all direct.
+    opts.route_mode = RouteMode::Direct;
+    let direct_rendered = render_node_configs_with_nodes(&main_node, &all_nodes, &opts).unwrap();
+    let dv: serde_json::Value =
+        serde_json::from_str(&direct_rendered.xray_json.unwrap()).unwrap();
+    let drules = dv["routing"]["rules"].as_array().unwrap();
+    assert_eq!(drules[0]["outboundTag"], expected_tag);
+    assert_eq!(drules[1]["outboundTag"], "block");
+    assert_eq!(drules[2]["outboundTag"], "direct");
+}
+
+#[test]
+fn tun_socks5_uses_xray_when_domain_policy_is_required() {
+    let node = parse_node_uri("socks5://192.0.2.2:1080#Primary").unwrap();
+    let opts = RenderOptions::default();
+    assert_eq!(render_node_configs(&node, &opts).unwrap().engine, EngineKind::DirectSocks5);
+
+    let opts = RenderOptions {
+        block_domains: vec!["domain:blocked.example".to_owned()],
+        ..opts
+    };
+    let rendered = render_node_configs(&node, &opts).unwrap();
+    assert_eq!(rendered.engine, EngineKind::Xray);
+    let config: serde_json::Value = serde_json::from_str(&rendered.xray_json.unwrap()).unwrap();
+    assert!(config["routing"]["rules"].as_array().unwrap().iter().any(|rule| {
+        rule["outboundTag"] == "block" && rule["domain"] == json!(["domain:blocked.example"])
+    }));
+}
+
+#[test]
+fn emits_devnet_rules_in_global_mode_auto_fastest_and_hy2_acl() {
+    let slow = parse_node_uri(
+        "vless://11111111-2222-3333-4444-555555555555@203.0.113.10:443?type=tcp&security=tls#Slow",
+    )
+    .unwrap();
+    let fast = parse_node_uri(
+        "trojan://pass@203.0.113.30:443?sni=fast.example.com#Fast",
+    )
+    .unwrap();
+    let mut opts = RenderOptions::default();
+    opts.route_mode = RouteMode::Global;
+    opts.auto_bypass_lan = true;
+    opts.node_latencies.insert(slow.id.clone(), 180);
+    opts.node_latencies.insert(fast.id.clone(), 28);
+    opts.route_groups = vec![RouteGroup {
+        id: "dev".to_owned(),
+        name: "Dev".to_owned(),
+        enabled: true,
+        domains: vec!["domain:github.com".to_owned()],
+        ips: vec![],
+        apps: Vec::new(),
+        ports: Vec::new(),
+        action: GroupAction::AutoFastest,
+        exit_lock: false,
+    }];
+    let rendered = render_node_configs_with_nodes(&slow, &[slow.clone(), fast.clone()], &opts).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&rendered.xray_json.unwrap()).unwrap();
+    let rules = v["routing"]["rules"].as_array().unwrap();
+    let fast_tag = format!("node-{}", sanitize_outbound_tag(&fast.id));
+    assert!(rules
+        .iter()
+        .any(|r| r["domain"] == json!(["domain:github.com"]) && r["outboundTag"] == fast_tag));
+    assert!(rules
+        .iter()
+        .any(|r| r["domain"] == json!(DEV_NET_DOMAINS) && r["outboundTag"] == "direct"));
+    assert!(rules
+        .iter()
+        .any(|r| r["ip"] == json!(DEV_NET_CIDRS) && r["outboundTag"] == "direct"));
+
+    // Hysteria2 with valid TLS runs natively in Xray-core v26.11.9 with full geosite/geoip/block/direct routing
+    let hy = parse_node_uri("hy2://pw@203.0.113.50:443/?sni=hy.example.com#HY").unwrap();
+    let mut hy_opts = RenderOptions::default();
+    hy_opts.route_mode = RouteMode::BypassCn;
+    hy_opts.block_domains = vec!["domain:ads.example.com".to_owned()];
+    hy_opts.direct_domains = vec!["full:intra.corp".to_owned()];
+    let hy_rendered = render_node_configs_with_nodes(&hy, &[hy.clone()], &hy_opts).unwrap();
+    assert_eq!(hy_rendered.engine, EngineKind::Xray);
+    let hv: serde_json::Value = serde_json::from_str(&hy_rendered.xray_json.unwrap()).unwrap();
+    let hy_rules = hv["routing"]["rules"].as_array().unwrap();
+    assert!(hy_rules.iter().any(|r| r["domain"] == json!(["domain:ads.example.com"]) && r["outboundTag"] == "block"));
+    assert!(hy_rules.iter().any(|r| r["domain"] == json!(["full:intra.corp"]) && r["outboundTag"] == "direct"));
+    assert!(hy_rules.iter().any(|r| r["domain"] == json!(["geosite:cn"]) && r["outboundTag"] == "direct"));
+    assert!(hy_rules.iter().any(|r| r["ip"] == json!(["geoip:cn"]) && r["outboundTag"] == "direct"));
+}
+
+#[test]
+fn renders_dual_engine_chained_proxy_vless_encryption_and_hy2_advanced() {
+    // 1. Xray chained proxy (dialerProxy) + VLESS Encryption + ALPN + XHTTP mode
+    let relay = parse_node_uri(
+        "trojan://relay-pw@198.51.100.20:443?sni=relay.example.com&alpn=h2,http/1.1#Relay",
+    )
+    .unwrap();
+    let mut exit = parse_node_uri(
+        "vless://11111111-2222-3333-4444-555555555555@203.0.113.80:443?encryption=mlkem768.native.0rtt.KEY&type=xhttp&mode=packet-up&security=tls&sni=exit.example.com&alpn=h2#Exit",
+    )
+    .unwrap();
+    exit.dialer_proxy_id = Some(relay.id.clone());
+
+    let xray_out = render_node_configs_with_nodes(
+        &exit,
+        &[relay.clone(), exit.clone()],
+        &RenderOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(xray_out.engine, EngineKind::Xray);
+    assert!(xray_out.netd_toml.contains("198.51.100.20"));
+    assert!(xray_out.netd_toml.contains("203.0.113.80"));
+    let xj: serde_json::Value = serde_json::from_str(&xray_out.xray_json.unwrap()).unwrap();
+    assert_eq!(xj["outbounds"][0]["tag"], "proxy");
+    assert_eq!(
+        xj["outbounds"][0]["settings"]["vnext"][0]["users"][0]["encryption"],
+        "mlkem768.native.0rtt.KEY"
+    );
+    assert_eq!(
+        xj["outbounds"][0]["streamSettings"]["xhttpSettings"]["mode"],
+        "packet-up"
+    );
+    assert_eq!(
+        xj["outbounds"][0]["streamSettings"]["tlsSettings"]["alpn"],
+        json!(["h2"])
+    );
+    assert!(xj["outbounds"][0]["streamSettings"]["sockopt"]["dialerProxy"]
+        .as_str()
+        .unwrap()
+        .starts_with("relay-"));
+
+    // 2a. Hysteria2 with valid TLS or pinSHA256 runs natively in Xray-core v26.11.9 with full geosite/geoip routing
+    let hy2 = parse_node_uri(
+        "hy2://pw@203.0.113.81:443?mport=20000-30000&upmbps=100&downmbps=500&pinSHA256=DEADBEEF#HyAdv",
+    )
+    .unwrap();
+    let hy_out = render_node_configs(&hy2, &RenderOptions::default()).unwrap();
+    assert_eq!(hy_out.engine, EngineKind::Xray);
+    let hj: serde_json::Value = serde_json::from_str(&hy_out.xray_json.unwrap()).unwrap();
+    assert_eq!(hj["outbounds"][0]["protocol"], "hysteria");
+    assert_eq!(hj["outbounds"][0]["streamSettings"]["network"], "hysteria");
+    assert_eq!(hj["outbounds"][0]["streamSettings"]["tlsSettings"]["pinnedPeerCertSha256"], "DEADBEEF");
+    assert_eq!(hj["outbounds"][0]["streamSettings"]["finalmask"]["quicParams"]["brutalUp"], "100 mbps");
+    assert_eq!(hj["outbounds"][0]["streamSettings"]["finalmask"]["quicParams"]["brutalDown"], "500 mbps");
+    assert!(hj["outbounds"][0]["streamSettings"]["finalmask"]["udp"].as_array().unwrap().iter().any(|u| u["type"] == "udphop"));
+
+    // 2b. Unpinned insecure=1 Hysteria2 falls back to built-in MIT hysteria.exe
+    let hy2_insec = parse_node_uri("hy2://pw@203.0.113.81:443?insecure=1&upmbps=50#HyInsec").unwrap();
+    let hy_insec_out = render_node_configs(&hy2_insec, &RenderOptions::default()).unwrap();
+    assert_eq!(hy_insec_out.engine, EngineKind::Hysteria2);
+    let hij: serde_json::Value = serde_json::from_str(&hy_insec_out.xray_json.unwrap()).unwrap();
+    assert_eq!(hij["tls"]["insecure"], true);
+    assert_eq!(hij["bandwidth"]["up"], "50 mbps");
+
+    // 3. AnyTLS automatically switches to optional sing-box engine + manifest
+    let anytls = parse_node_uri("anytls://pw@203.0.113.82:443?sni=any.example.com#Any").unwrap();
+    let sb_out = render_node_configs(&anytls, &RenderOptions::default()).unwrap();
+    assert_eq!(sb_out.engine, EngineKind::SingBox);
+    assert!(sb_out.netd_toml.contains("sidecars/sing-box.manifest.json"));
+    let sbj: serde_json::Value = serde_json::from_str(&sb_out.xray_json.unwrap()).unwrap();
+    assert_eq!(sbj["outbounds"][0]["type"], "anytls");
+
+    // 4. Share URI round-trip for AnyTLS, TUIC, and Hy2 advanced
+    assert!(anytls.to_share_uri().unwrap().starts_with("anytls://pw@"));
+    let tuic = parse_node_uri("tuic://11111111-2222-3333-4444-555555555555:pw@203.0.113.83:8443?congestion_control=bbr#T1").unwrap();
+    let tuic_uri = tuic.to_share_uri().unwrap();
+    assert!(tuic_uri.starts_with("tuic://11111111-2222-3333-4444-555555555555:pw@"));
+    assert!(parse_node_uri(&tuic_uri).is_ok());
+}
+
+#[test]
+fn renders_encrypted_dns_fakeip_dns_proxy_and_observability_for_xray_and_singbox() {
+    let vless = parse_node_uri("vless://11111111-2222-3333-4444-555555555555@edge.example.com:443?security=tls#V1").unwrap();
+    let opts = RenderOptions {
+        dns_server: "https://dns.google/dns-query".to_owned(),
+        route_mode: RouteMode::BypassCn,
+        fake_ip: true,
+        fake_ip_excludes: vec!["corp.internal".to_owned()],
+        dns_proxy_port: Some(10553),
+        xray_access_log: Some("C:\\tmp\\xray.access.log".to_owned()),
+        ..RenderOptions::default()
+    };
+    let xray_out = render_node_configs(&vless, &opts).unwrap();
+    assert!(xray_out.netd_toml.contains("dns_server = \"1.1.1.1\""));
+    assert!(xray_out.netd_toml.contains("fake_ip = true"));
+    assert!(xray_out.netd_toml.contains("edge.example.com"));
+    assert!(xray_out.netd_toml.contains("corp.internal"));
+    assert!(xray_out.netd_toml.contains("dns_proxy = \"127.0.0.1:10553\""));
+    let xj: serde_json::Value = serde_json::from_str(&xray_out.xray_json.unwrap()).unwrap();
+    assert_eq!(xj["log"]["access"], "C:\\tmp\\xray.access.log");
+    assert_eq!(xj["dns"]["servers"][0]["address"], "https://223.5.5.5/dns-query");
+    assert_eq!(xj["dns"]["servers"][1], "https://dns.google/dns-query");
+    assert_eq!(xj["dns"]["servers"][2], "1.1.1.1");
+    assert!(xj["inbounds"].as_array().unwrap().iter().any(|i| i["tag"] == "dns-in" && i["port"] == 10553));
+    assert_eq!(xj["routing"]["rules"][0]["outboundTag"], "dns-out");
+    assert_eq!(xj["routing"]["rules"][1]["ip"], json!(["223.5.5.5/32"]));
+    assert_eq!(xj["routing"]["rules"][1]["port"], "53,443");
+    assert_eq!(xj["routing"]["rules"][1]["outboundTag"], "direct");
+
+    let anytls = parse_node_uri("anytls://pw@203.0.113.82:443?sni=any.example.com#Any").unwrap();
+    let sb_opts = RenderOptions {
+        dns_server: "quic://dns.adguard-dns.com".to_owned(),
+        route_mode: RouteMode::BypassCn,
+        dns_proxy_port: Some(10553),
+        singbox_clash_api: Some("127.0.0.1:19090".to_owned()),
+        ..RenderOptions::default()
+    };
+    let sb_out = render_node_configs(&anytls, &sb_opts).unwrap();
+    let sbj: serde_json::Value = serde_json::from_str(&sb_out.xray_json.unwrap()).unwrap();
+    assert_eq!(sbj["dns"]["servers"][0]["type"], "quic");
+    assert_eq!(sbj["dns"]["servers"][0]["server"], "dns.adguard-dns.com");
+    assert_eq!(sbj["dns"]["servers"][0]["domain_resolver"], "dns-direct");
+    assert_eq!(sbj["route"]["rules"][0]["action"], "hijack-dns");
+    assert_eq!(sbj["experimental"]["clash_api"]["external_controller"], "127.0.0.1:19090");
+}
+
+#[test]
+fn extracts_clash_proxy_groups_into_netd_route_groups() {
+    let yaml = "\
+proxies:
+  - {name: US-01, type: ss, server: us.example.com, port: 443, cipher: aes-256-gcm, password: pw}
+  - {name: JP-01, type: ss, server: jp.example.com, port: 443, cipher: aes-256-gcm, password: pw}
+proxy-groups:
+  - name: AutoFast
+    type: url-test
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    proxies:
+      - US-01
+      - JP-01
+  - name: OpenAI
+    type: select
+    proxies:
+      - US-01
+      - AutoFast
+  - {name: Media, type: fallback, proxies: [JP-01, US-01]}
+rules:
+  - DOMAIN-SUFFIX,openai.com,OpenAI
+  - DOMAIN-SUFFIX,netflix.com,Media
+  - IP-CIDR,198.51.100.0/24,AutoFast,no-resolve
+";
+    let nodes = parse_subscription_text(yaml).unwrap();
+    let groups = extract_clash_route_groups(yaml, &nodes);
+    assert_eq!(groups.len(), 3);
+    let openai = groups.iter().find(|g| g.name == "OpenAI").unwrap();
+    assert!(openai.domains.contains(&"domain:openai.com".to_owned()));
+    assert!(matches!(openai.action, GroupAction::Node(_)));
+    let media = groups.iter().find(|g| g.name == "Media").unwrap();
+    assert!(matches!(media.action, GroupAction::AutoFastest));
+    let auto = groups.iter().find(|g| g.name == "AutoFast").unwrap();
+    assert!(auto.ips.contains(&"198.51.100.0/24".to_owned()));
+    assert!(matches!(auto.action, GroupAction::AutoFastest));
+}
+
+#[test]
+fn stress_500_nodes_clash_routing_and_render() {
+    let mut yaml = String::from("proxies:\n");
+    for i in 0..500 {
+        yaml.push_str(&format!(
+            "  - {{name: Node-{i:03}, type: trojan, server: 203.0.113.{}, port: {}, password: pw-{i}}}\n",
+            (i % 250) + 1,
+            10000 + i
+        ));
+    }
+    yaml.push_str("proxy-groups:\n");
+    for g in 0..12 {
+        yaml.push_str(&format!(
+            "  - {{name: Group-{g:02}, type: select, proxies: [Node-{:03}, Node-{:03}]}}\n",
+            g * 10,
+            g * 10 + 1
+        ));
+    }
+    yaml.push_str("rules:\n");
+    for r in 0..180 {
+        yaml.push_str(&format!("  - DOMAIN-SUFFIX,svc-{r}.example.com,Group-{:02}\n", r % 12));
+    }
+
+    let nodes = parse_subscription_text(&yaml).unwrap();
+    assert_eq!(nodes.len(), 500);
+    let groups = extract_clash_route_groups(&yaml, &nodes);
+    assert_eq!(groups.len(), 12);
+
+    let mut store = ProfileStore::default();
+    store.nodes = nodes.clone();
+    store.active_id = Some(nodes[0].id.clone());
+    store.routing.route_groups = groups.clone();
+    store.routing.fake_ip = true;
+    store.routing.dns_server = Some("https://1.1.1.1/dns-query".to_owned());
+
+    // 1,000 route hit evaluations across domains, ports, and IPs
+    for i in 0..1000 {
+        let target = match i % 4 {
+            0 => format!("api.svc-{}.example.com:443", i % 180),
+            1 => format!("https://sub{i}.openai.com/v1"),
+            2 => format!("198.51.100.{}", (i % 250) + 1),
+            _ => format!("10.0.{}.{}", (i / 250) % 255, (i % 250) + 1),
+        };
+        let res = test_route_target(&target, &store.routing, &store.nodes, store.active_id.as_deref());
+        assert!(!res.matched_by.is_empty());
+    }
+
+    // Render Xray & sing-box configs across all 3 route modes with 12 route groups + FakeIP + DoH
+    let primary = &nodes[0];
+    let sb_node = parse_node_uri("anytls://pw@203.0.113.99:443?sni=a.example.com#SB").unwrap();
+    for mode in [RouteMode::BypassCn, RouteMode::Global, RouteMode::Direct] {
+        let opts = RenderOptions {
+            route_mode: mode,
+            dns_server: "https://1.1.1.1/dns-query".to_owned(),
+            fake_ip: true,
+            dns_proxy_port: Some(10553),
+            route_groups: groups.clone(),
+            ..RenderOptions::default()
+        };
+        let xray = render_node_configs_with_nodes(primary, &nodes, &opts).unwrap();
+        assert_eq!(xray.engine, EngineKind::Xray);
+        let _: serde_json::Value = serde_json::from_str(xray.xray_json.as_deref().unwrap()).unwrap();
+
+        let sb = render_node_configs_with_nodes(&sb_node, &nodes, &opts).unwrap();
+        assert_eq!(sb.engine, EngineKind::SingBox);
+        let _: serde_json::Value = serde_json::from_str(sb.xray_json.as_deref().unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn masque_returns_unsupported_error_without_panicking() {
+    let masque = NodeProfile {
+        id: "masque-1".to_owned(),
+        name: "MasqueTest".to_owned(),
+        host: "203.0.113.50".to_owned(),
+        port: 443,
+        source_id: None,
+        dialer_proxy_id: None,
+        kind: NodeKind::Masque {
+            private_key: "priv".to_owned(),
+            public_key: "pub".to_owned(),
+            local_address: None,
+            mtu: Some(1280),
+            sni: None,
+        },
+    };
+    let err = render_node_configs(&masque, &RenderOptions::default()).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Unsupported);
+}
+
+#[test]
+fn lan_auth_keeps_loopback_open_and_exposes_authenticated_lan_ports() {
+    let vless = parse_node_uri(
+        "vless://11111111-2222-3333-4444-555555555555@203.0.113.10:443?type=tcp&security=tls#V1",
+    )
+    .unwrap();
+    let opts = RenderOptions {
+        allow_lan: true,
+        lan_auth: Some(("lanuser".to_owned(), "lanpass".to_owned())),
+        ..RenderOptions::default()
+    };
+    let xray_cfg = render_node_configs(&vless, &opts).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&xray_cfg.xray_json.unwrap()).unwrap();
+    let inbounds = v["inbounds"].as_array().unwrap();
+    let socks_in = inbounds.iter().find(|i| i["tag"] == "socks-in").unwrap();
+    assert_eq!(socks_in["listen"], "127.0.0.1");
+    assert_eq!(socks_in["port"], 10808);
+    assert_eq!(socks_in["settings"]["auth"], "noauth");
+    let socks_lan = inbounds.iter().find(|i| i["tag"] == "socks-lan").unwrap();
+    assert_eq!(socks_lan["listen"], "0.0.0.0");
+    assert_eq!(socks_lan["port"], 10818);
+    assert_eq!(socks_lan["settings"]["auth"], "password");
+    assert_eq!(socks_lan["settings"]["accounts"][0]["user"], "lanuser");
+    let http_lan = inbounds.iter().find(|i| i["tag"] == "http-lan").unwrap();
+    assert_eq!(http_lan["listen"], "0.0.0.0");
+    assert_eq!(http_lan["port"], 10819);
+    assert_eq!(http_lan["settings"]["accounts"][0]["user"], "lanuser");
+
+    // Hysteria2 unpinned insecure fallback sets socks5/http auth and netd.local.toml credentials
+    let hy2 = parse_node_uri("hy2://pw@203.0.113.80:443?insecure=1&sni=h.example.com#HyInsec").unwrap();
+    let hy_cfg = render_node_configs(&hy2, &opts).unwrap();
+    assert_eq!(hy_cfg.engine, EngineKind::Hysteria2);
+    assert!(hy_cfg.netd_toml.contains("username = \"lanuser\""));
+    assert!(hy_cfg.netd_toml.contains("password = \"lanpass\""));
+    let hy_json: serde_json::Value = serde_json::from_str(&hy_cfg.xray_json.unwrap()).unwrap();
+    assert_eq!(hy_json["socks5"]["username"], "lanuser");
+    assert_eq!(hy_json["http"]["password"], "lanpass");
+}
+
+#[test]
+fn remove_subscription_and_nodes_cleans_orphans_pins_relays_and_active() {
+    let mut store = ProfileStore::default();
+    let s1 = store.upsert_subscription("Sub1", "https://example.com/1").unwrap();
+    let s2 = store.upsert_subscription("Sub2", "https://example.com/2").unwrap();
+    let mut relay = parse_node_uri("trojan://pw1@203.0.113.1:443#Relay").unwrap();
+    relay.source_id = Some(s1.id.clone());
+    let mut exit = parse_node_uri("trojan://pw2@203.0.113.2:443#Exit").unwrap();
+    exit.source_id = Some(s2.id.clone());
+    exit.dialer_proxy_id = Some(relay.id.clone());
+    let relay_id = relay.id.clone();
+    let exit_id = exit.id.clone();
+    store.nodes = vec![relay, exit];
+    store.active_id = Some(relay_id.clone());
+    store.pinned_ids = vec![relay_id.clone(), exit_id.clone()];
+
+    let removed = store.remove_subscription_and_nodes(&s1.id);
+    assert_eq!(removed, 1);
+    assert_eq!(store.subscriptions.len(), 1);
+    assert_eq!(store.nodes.len(), 1);
+    assert_eq!(store.nodes[0].id, exit_id);
+    assert_eq!(store.nodes[0].dialer_proxy_id, None);
+    assert_eq!(store.active_id.as_deref(), Some(exit_id.as_str()));
+    assert_eq!(store.pinned_ids, vec![exit_id]);
+}
+
+#[test]
+fn remove_node_and_bulk_remove_clean_latencies_pins_and_named_relays() {
+    let mut store = ProfileStore::default();
+    let relay = parse_node_uri("trojan://pw1@203.0.113.1:443#RelayName").unwrap();
+    let mut exit1 = parse_node_uri("trojan://pw2@203.0.113.2:443#Exit1").unwrap();
+    exit1.dialer_proxy_id = Some("RelayName".to_owned());
+    let mut exit2 = parse_node_uri("trojan://pw3@203.0.113.3:443#Exit2").unwrap();
+    exit2.dialer_proxy_id = Some(exit1.id.clone());
+
+    let relay_id = relay.id.clone();
+    let exit1_id = exit1.id.clone();
+    let exit2_id = exit2.id.clone();
+    store.nodes = vec![relay, exit1, exit2];
+    store.active_id = Some(relay_id.clone());
+    store.pinned_ids = vec![relay_id.clone(), exit1_id.clone(), exit2_id.clone()];
+    store.routing.node_latencies.insert(relay_id.clone(), 12);
+    store.routing.node_latencies.insert(exit1_id.clone(), 20);
+    store.routing.node_latencies.insert(exit2_id.clone(), 30);
+
+    assert!(store.remove_node(&relay_id));
+    assert!(!store.pinned_ids.contains(&relay_id));
+    assert!(!store.routing.node_latencies.contains_key(&relay_id));
+    assert_eq!(store.nodes[0].dialer_proxy_id, None);
+    assert_eq!(store.active_id.as_deref(), Some(exit1_id.as_str()));
+
+    assert_eq!(store.remove_nodes_by_ids(&[exit1_id.clone()]), 1);
+    assert_eq!(store.pinned_ids, vec![exit2_id.clone()]);
+    assert!(!store.routing.node_latencies.contains_key(&exit1_id));
+    assert_eq!(store.routing.node_latencies.get(&exit2_id), Some(&30));
+    assert_eq!(store.nodes[0].dialer_proxy_id, None);
+    assert_eq!(store.active_id.as_deref(), Some(exit2_id.as_str()));
+}
+
+#[test]
+fn masque_with_singbox_route_group_fails_closed_instead_of_leaking_direct() {
+    let masque = NodeProfile {
+        id: "masque-1".to_owned(),
+        name: "MASQUE".to_owned(),
+        host: "203.0.113.99".to_owned(),
+        port: 443,
+        source_id: None,
+        dialer_proxy_id: None,
+        kind: NodeKind::Masque {
+            private_key: "sk".to_owned(),
+            public_key: "pk".to_owned(),
+            local_address: None,
+            mtu: None,
+            sni: Some("masque.example.com".to_owned()),
+        },
+    };
+    let anytls = parse_node_uri("anytls://pw@203.0.113.50:443?sni=a.example.com#Any").unwrap();
+    let opts = RenderOptions {
+        route_groups: vec![RouteGroup {
+            id: "ai".to_owned(),
+            name: "AI".to_owned(),
+            enabled: true,
+            domains: vec!["domain:openai.com".to_owned()],
+            ips: Vec::new(),
+            apps: Vec::new(),
+            ports: Vec::new(),
+            action: GroupAction::Node(anytls.id.clone()),
+            exit_lock: false,
+        }],
+        ..RenderOptions::default()
+    };
+    let err = render_node_configs_with_nodes(&masque, &[masque.clone(), anytls], &opts).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Unsupported);
+}

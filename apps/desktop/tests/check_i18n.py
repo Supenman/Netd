@@ -127,13 +127,13 @@ class HtmlI18nChecker(HTMLParser):
         )
 
 
-def check_app_js(js_text: str, valid_keys: set[str]) -> list[str]:
+def check_app_js(js_text: str, valid_keys: set[str], rel_name: str = "app.js") -> list[str]:
     errors: list[str] = []
     for line_no, line in enumerate(js_text.splitlines(), 1):
         for m in re.finditer(r"""\btr\(\s*["']([^"']+)["']""", line):
             key = m.group(1)
             if key not in valid_keys:
-                errors.append(f"app.js:{line_no}: unknown i18n key in tr({key!r})")
+                errors.append(f"{rel_name}:{line_no}: unknown i18n key in tr({key!r})")
 
     skip_fns = ("detectRegion", "regionLabel", "formatRouteLabel", "formatTraceNote", "formatUwpText")
     in_skip_fn = False
@@ -171,7 +171,7 @@ def check_app_js(js_text: str, valid_keys: set[str]) -> list[str]:
         )
         if not has_guard:
             errors.append(
-                f"app.js:{line_no}: unlocalized CJK string outside tr()/isEn(): {stripped[:120]}"
+                f"{rel_name}:{line_no}: unlocalized CJK string outside tr()/isEn(): {stripped[:120]}"
             )
     return errors
 
@@ -200,8 +200,10 @@ def run_checks() -> int:
     parser.close()
     errors.extend(parser.errors)
 
-    js_src = (UI_DIR / "app.js").read_text(encoding="utf-8")
-    errors.extend(check_app_js(js_src, valid_keys))
+    js_files = [UI_DIR / "app.js", *sorted((UI_DIR / "js").glob("*.js"))]
+    for js_file in js_files:
+        rel_name = js_file.relative_to(UI_DIR).as_posix()
+        errors.extend(check_app_js(js_file.read_text(encoding="utf-8"), valid_keys, rel_name))
 
     if errors:
         raise AssertionError("i18n coverage check failed:\n" + "\n".join(errors))

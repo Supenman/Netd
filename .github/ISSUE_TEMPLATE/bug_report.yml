@@ -1,0 +1,60 @@
+name: Bug Report
+description: Report a crash, routing leak, UI defect, or installer issue in Netd
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        Please attach a redacted support bundle (`Settings → Maintenance → Export Support Bundle`) when reporting connection, TUN, or DNS issues. Never share raw subscription URLs, passwords, or private keys.
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11 x64
+        - Windows 10 x64
+        - Linux x86_64 (Debian / Ubuntu)
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Netd Version
+      placeholder: e.g. v1.6.1
+    validations:
+      required: true
+  - type: dropdown
+    id: takeover_mode
+    attributes:
+      label: Takeover / Routing Mode
+      options:
+        - TUN Virtual Adapter (Windows)
+        - System Proxy (WinINet)
+        - Local Port Only (:10808 / :10809)
+        - Headless Daemon / netd-cli
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and how it differs from expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Switch to ...
+        2. Enable ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs / Support Bundle Excerpt (Redacted)
+      render: text
