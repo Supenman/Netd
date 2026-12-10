@@ -1031,6 +1031,7 @@ fn curl_download_file(url: &str, dest: &std::path::Path, proxy: Option<&str>) ->
 fn download_url_short_timeout(
     url: &str,
     dest: &std::path::Path,
+    direct: bool,
     proxy: Option<&str>,
 ) -> Result<(), String> {
     let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
@@ -1046,10 +1047,10 @@ fn download_url_short_timeout(
         "--max-time",
         "10",
     ]);
-    if let Some(p) = proxy {
-        cmd.args(["--noproxy", "", "-x", p]);
-    } else {
+    if direct {
         cmd.args(["--noproxy", "*"]);
+    } else if let Some(p) = proxy {
+        cmd.args(["--noproxy", "", "-x", p]);
     }
     cmd.args(["-o", &dest.to_string_lossy(), "--", url]);
     let out = cmd.output().map_err(|e| format!("调用 {curl} 失败: {e}"))?;
@@ -1075,6 +1076,10 @@ fn ensure_singbox_rulesets(
     if fs::create_dir_all(target_dir).is_err() {
         return 0;
     }
+    let has_env_proxy = ["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"]
+        .into_iter()
+        .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()));
+    let fallback = (proxy.is_some() || has_env_proxy).then_some((false, proxy));
     let mut ready = 0usize;
     for &tag in tags {
         let (repo, filename) = match tag {
@@ -1094,10 +1099,10 @@ fn ensure_singbox_rulesets(
         let mut ok = false;
         // An old WinINet entry can point at a stopped proxy. Use the host
         // connection first and retry through a working proxy when available.
-        for connection in std::iter::once(None).chain(proxy.map(Some)) {
+        for (direct, proxy) in std::iter::once((true, None)).chain(fallback) {
             for url in [&cdn_url, &gh_url] {
                 let _ = fs::remove_file(&tmp);
-                if download_url_short_timeout(url, &tmp, connection).is_ok()
+                if download_url_short_timeout(url, &tmp, direct, proxy).is_ok()
                     && is_srs_file(&tmp)
                     && fs::rename(&tmp, &dst).is_ok()
                 {

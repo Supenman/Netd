@@ -136,6 +136,25 @@ if ($StartNow) {
                 $msg += " | daemon: $($detail.Trim())"
             }
         }
+        $service = Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'" -ErrorAction SilentlyContinue
+        if ($service) {
+            $msg += " | State=$($service.State), ExitCode=$($service.ExitCode), Specific=$($service.ServiceSpecificExitCode), Path=$($service.PathName)"
+        }
+        $serviceEvents = Get-WinEvent -FilterHashtable @{
+            LogName = "Application", "System"
+            StartTime = (Get-Date).AddMinutes(-2)
+        } -ErrorAction SilentlyContinue | Where-Object {
+            $_.ProviderName -eq $ServiceName -or $_.Message -match [regex]::Escape($ServiceName) -or
+            $_.Message -like "*Netd Tunnel Service*"
+        } | Select-Object -First 3
+        foreach ($event in $serviceEvents) {
+            $detail = if ($event.ProviderName -eq $ServiceName) {
+                ($event.Properties | ForEach-Object { $_.Value }) -join " "
+            } else {
+                $event.Message
+            }
+            if ($detail) { $msg += " | Event $($event.Id): " + ($detail -replace '[\r\n]+', ' ').Trim() }
+        }
         throw $msg
     }
     Write-Host "$ServiceName is running. Normal users can now control it via `"$InstallDir\netd-cli.exe`" status|start|stop|recover." -ForegroundColor Green

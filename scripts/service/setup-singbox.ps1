@@ -20,7 +20,7 @@ $ProgressPreference = "SilentlyContinue"
 
 function Test-SrsFile([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
-    $stream = [IO.File]::OpenRead($Path)
+    $stream = [IO.File]::OpenRead((Resolve-Path -LiteralPath $Path).ProviderPath)
     try {
         return ($stream.ReadByte() -eq 83 -and $stream.ReadByte() -eq 82 -and
                 $stream.ReadByte() -eq 83 -and $stream.ReadByte() -gt 0)
@@ -122,7 +122,7 @@ try {
                 "https://raw.githubusercontent.com/SagerNet/$repo/rule-set/$name"
             )
             foreach ($ruleUrl in $urls) {
-                $route = if ($ProxyUrl) { @("--noproxy", "", "--proxy", $ProxyUrl) } else { @("--noproxy", "*") }
+                $route = if ($ProxyUrl) { @("--noproxy", "localhost", "--proxy", $ProxyUrl) } else { @("--noproxy", "*") }
                 & curl.exe -fsSL --proto "=https" --proto-redir "=https" --connect-timeout 6 --max-time 10 @route -o $candidate -- $ruleUrl
                 if ($LASTEXITCODE -eq 0 -and (Test-SrsFile $candidate)) { break }
                 Remove-Item -LiteralPath $candidate -Force -ErrorAction SilentlyContinue
