@@ -24,6 +24,16 @@ const DNS_PROXY_TIMEOUT: Duration = Duration::from_secs(4);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_MAX_SESSIONS: usize = 2048;
 const DNS_PORT: u16 = 53;
+const TUN_GATEWAY_V4: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
+const TUN_GATEWAY_V6: Ipv6Addr = Ipv6Addr::new(0xfd4e, 0x6574, 0x6400, 0, 0, 0, 0, 1);
+const IP_PROTO_ICMPV4: u8 = 1;
+const IP_PROTO_ICMPV6: u8 = 58;
+const ICMPV4_TYPE_ECHO_REPLY: u8 = 0;
+const ICMPV4_TYPE_ECHO_REQUEST: u8 = 8;
+const ICMPV4_TYPE_TIME_EXCEEDED: u8 = 11;
+const ICMPV6_TYPE_TIME_EXCEEDED: u8 = 3;
+const ICMPV6_TYPE_ECHO_REQUEST: u8 = 128;
+const ICMPV6_TYPE_ECHO_REPLY: u8 = 129;
 
 #[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -398,8 +408,11 @@ async fn run_loop(
 ) -> io::Result<()> {
     let (mut dev_rx, mut dev_tx) = tokio::io::split(device);
     let (mut stack_sink, mut stack_stream) = stack.split();
+    let (icmp_tx, mut icmp_rx) = mpsc::channel::<Vec<u8>>(128);
 
     let mut runner_task = tokio::spawn(runner);
+    let rx_cfg = config.clone();
+    let rx_stats = stats.clone();
     let mut rx_bridge = tokio::spawn(async move {
         let mut buf = vec![0u8; usize::from(mtu).max(65535)];
         loop {
@@ -407,13 +420,40 @@ async fn run_loop(
             if n == 0 {
                 return Ok::<(), io::Error>(());
             }
-            stack_sink.send(buf[..n].to_vec()).await?;
+            let pkt = &buf[..n];
+            if is_icmp_packet(pkt) {
+                if let Some(reply) = handle_icmp_packet(pkt, &rx_cfg) {
+                    rx_stats.record_tx(n as u64);
+                    rx_stats.record_rx(reply.len() as u64);
+                    let _ = icmp_tx.try_send(reply);
+                }
+                continue;
+            }
+            stack_sink.send(pkt.to_vec()).await?;
         }
     });
     let mut tx_bridge = tokio::spawn(async move {
-        while let Some(pkt) = stack_stream.next().await {
-            let pkt = pkt?;
-            dev_tx.write_all(&pkt).await?;
+        let mut stack_open = true;
+        let mut icmp_open = true;
+        while stack_open || icmp_open {
+            tokio::select! {
+                biased;
+                pkt_opt = icmp_rx.recv(), if icmp_open => {
+                    match pkt_opt {
+                        Some(pkt) => dev_tx.write_all(&pkt).await?,
+                        None => icmp_open = false,
+                    }
+                }
+                pkt_opt = stack_stream.next(), if stack_open => {
+                    match pkt_opt {
+                        Some(pkt) => {
+                            let pkt = pkt?;
+                            dev_tx.write_all(&pkt).await?;
+                        }
+                        None => stack_open = false,
+                    }
+                }
+            }
         }
         Ok::<(), io::Error>(())
     });
@@ -501,6 +541,213 @@ async fn run_loop(
     let _ = udp_task.await;
     while sessions.join_next().await.is_some() {}
     result
+}
+
+fn is_icmp_packet(pkt: &[u8]) -> bool {
+    if pkt.is_empty() {
+        return false;
+    }
+    match pkt[0] >> 4 {
+        4 => pkt.len() >= 20 && pkt[9] == IP_PROTO_ICMPV4,
+        6 => pkt.len() >= 40 && pkt[6] == IP_PROTO_ICMPV6,
+        _ => false,
+    }
+}
+
+fn sum_16bit_words(sum: &mut u32, data: &[u8]) {
+    let mut chunks = data.chunks_exact(2);
+    for chunk in &mut chunks {
+        *sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    }
+    if let Some(&odd) = chunks.remainder().first() {
+        *sum += u32::from(u16::from_be_bytes([odd, 0]));
+    }
+}
+
+fn internet_checksum_fold(mut sum: u32) -> u16 {
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn internet_checksum(data: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    sum_16bit_words(&mut sum, data);
+    internet_checksum_fold(sum)
+}
+
+fn icmpv6_checksum(src: Ipv6Addr, dst: Ipv6Addr, payload: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    sum_16bit_words(&mut sum, &src.octets());
+    sum_16bit_words(&mut sum, &dst.octets());
+    sum_16bit_words(&mut sum, &(payload.len() as u32).to_be_bytes());
+    sum_16bit_words(&mut sum, &[0, 0, 0, IP_PROTO_ICMPV6]);
+    sum_16bit_words(&mut sum, payload);
+    internet_checksum_fold(sum)
+}
+
+fn build_ipv4_icmp_packet(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    tos: u8,
+    id: [u8; 2],
+    ttl: u8,
+    icmp_payload: &[u8],
+) -> Vec<u8> {
+    let total_len = (20 + icmp_payload.len()) as u16;
+    let mut pkt = Vec::with_capacity(usize::from(total_len));
+    pkt.push(0x45);
+    pkt.push(tos);
+    pkt.extend_from_slice(&total_len.to_be_bytes());
+    pkt.extend_from_slice(&id);
+    pkt.extend_from_slice(&[0, 0]);
+    pkt.push(ttl);
+    pkt.push(IP_PROTO_ICMPV4);
+    pkt.extend_from_slice(&[0, 0]);
+    pkt.extend_from_slice(&src.octets());
+    pkt.extend_from_slice(&dst.octets());
+    let hdr_csum = internet_checksum(&pkt[..20]).to_be_bytes();
+    pkt[10] = hdr_csum[0];
+    pkt[11] = hdr_csum[1];
+    pkt.extend_from_slice(icmp_payload);
+    pkt
+}
+
+fn build_ipv6_icmp_packet(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    hop_limit: u8,
+    icmp_payload: &[u8],
+) -> Vec<u8> {
+    let payload_len = icmp_payload.len() as u16;
+    let mut pkt = Vec::with_capacity(40 + icmp_payload.len());
+    pkt.extend_from_slice(&[0x60, 0, 0, 0]);
+    pkt.extend_from_slice(&payload_len.to_be_bytes());
+    pkt.push(IP_PROTO_ICMPV6);
+    pkt.push(hop_limit);
+    pkt.extend_from_slice(&src.octets());
+    pkt.extend_from_slice(&dst.octets());
+    pkt.extend_from_slice(icmp_payload);
+    pkt
+}
+
+pub(crate) fn handle_icmp_packet(pkt: &[u8], config: &ForwarderConfig) -> Option<Vec<u8>> {
+    if pkt.is_empty() {
+        return None;
+    }
+    match pkt[0] >> 4 {
+        4 => {
+            if pkt.len() < 20 || pkt[9] != IP_PROTO_ICMPV4 {
+                return None;
+            }
+            let ihl = usize::from(pkt[0] & 0x0f) * 4;
+            let total_len = usize::from(u16::from_be_bytes([pkt[2], pkt[3]]));
+            if ihl < 20 || total_len < ihl + 8 || total_len > pkt.len() {
+                return None;
+            }
+            if (u16::from_be_bytes([pkt[6], pkt[7]]) & 0x3fff) != 0 {
+                return None;
+            }
+            let src_ip = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
+            let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+            if dst_ip.is_multicast() || dst_ip.is_broadcast() || dst_ip.is_unspecified() {
+                return None;
+            }
+            let ttl = pkt[8];
+            let icmp = &pkt[ihl..total_len];
+            if icmp.len() < 8
+                || internet_checksum(icmp) != 0
+                || icmp[0] != ICMPV4_TYPE_ECHO_REQUEST
+                || icmp[1] != 0
+            {
+                return None;
+            }
+            if dst_ip != TUN_GATEWAY_V4 && matches!(config.fake_host(IpAddr::V4(dst_ip)), Some(None))
+            {
+                return None;
+            }
+            if ttl <= 1 && dst_ip != TUN_GATEWAY_V4 {
+                let quote_end = total_len.min(ihl + 8);
+                let mut reply = Vec::with_capacity(8 + quote_end);
+                reply.extend_from_slice(&[ICMPV4_TYPE_TIME_EXCEEDED, 0, 0, 0, 0, 0, 0, 0]);
+                reply.extend_from_slice(&pkt[..quote_end]);
+                let csum = internet_checksum(&reply).to_be_bytes();
+                reply[2] = csum[0];
+                reply[3] = csum[1];
+                return Some(build_ipv4_icmp_packet(
+                    TUN_GATEWAY_V4,
+                    src_ip,
+                    0,
+                    [pkt[4], pkt[5]],
+                    64,
+                    &reply,
+                ));
+            }
+            let mut reply = icmp.to_vec();
+            reply[0] = ICMPV4_TYPE_ECHO_REPLY;
+            reply[1] = 0;
+            reply[2] = 0;
+            reply[3] = 0;
+            let csum = internet_checksum(&reply).to_be_bytes();
+            reply[2] = csum[0];
+            reply[3] = csum[1];
+            Some(build_ipv4_icmp_packet(
+                dst_ip,
+                src_ip,
+                pkt[1],
+                [pkt[4], pkt[5]],
+                64,
+                &reply,
+            ))
+        }
+        6 => {
+            if pkt.len() < 40 || pkt[6] != IP_PROTO_ICMPV6 {
+                return None;
+            }
+            let payload_len = usize::from(u16::from_be_bytes([pkt[4], pkt[5]]));
+            if payload_len < 8 || 40 + payload_len > pkt.len() {
+                return None;
+            }
+            let src_octets: [u8; 16] = pkt[8..24].try_into().ok()?;
+            let dst_octets: [u8; 16] = pkt[24..40].try_into().ok()?;
+            let src_ip = Ipv6Addr::from(src_octets);
+            let dst_ip = Ipv6Addr::from(dst_octets);
+            if dst_ip.is_multicast() || dst_ip.is_unspecified() {
+                return None;
+            }
+            let hop_limit = pkt[7];
+            let icmp = &pkt[40..40 + payload_len];
+            if icmp.len() < 8
+                || icmpv6_checksum(src_ip, dst_ip, icmp) != 0
+                || icmp[0] != ICMPV6_TYPE_ECHO_REQUEST
+                || icmp[1] != 0
+            {
+                return None;
+            }
+            if hop_limit <= 1 && dst_ip != TUN_GATEWAY_V6 {
+                const MAX_INVOKE_QUOTE: usize = 1280 - 40 - 8;
+                let quote_len = (40 + payload_len).min(MAX_INVOKE_QUOTE);
+                let mut reply = Vec::with_capacity(8 + quote_len);
+                reply.extend_from_slice(&[ICMPV6_TYPE_TIME_EXCEEDED, 0, 0, 0, 0, 0, 0, 0]);
+                reply.extend_from_slice(&pkt[..quote_len]);
+                let csum = icmpv6_checksum(TUN_GATEWAY_V6, src_ip, &reply).to_be_bytes();
+                reply[2] = csum[0];
+                reply[3] = csum[1];
+                return Some(build_ipv6_icmp_packet(TUN_GATEWAY_V6, src_ip, 64, &reply));
+            }
+            let mut reply = icmp.to_vec();
+            reply[0] = ICMPV6_TYPE_ECHO_REPLY;
+            reply[1] = 0;
+            reply[2] = 0;
+            reply[3] = 0;
+            let csum = icmpv6_checksum(dst_ip, src_ip, &reply).to_be_bytes();
+            reply[2] = csum[0];
+            reply[3] = csum[1];
+            Some(build_ipv6_icmp_packet(dst_ip, src_ip, 64, &reply))
+        }
+        _ => None,
+    }
 }
 
 struct ConnCloseGuard {
@@ -1335,5 +1582,163 @@ mod tests {
         let k_r2 = UdpNatKey::for_flow(local, real2);
         assert_eq!(k_r1, k_r2);
         assert_eq!(k_r1.fake_dst, None);
+    }
+
+    fn test_forwarder_config(fake_ip: Option<Arc<FakeIpPool>>) -> ForwarderConfig {
+        ForwarderConfig {
+            upstream: "127.0.0.1:10808".parse().unwrap(),
+            dns_server: "1.1.1.1".parse().unwrap(),
+            credentials: None,
+            bypass_apps: Vec::new(),
+            app_routes: Vec::new(),
+            underlay_if_index: None,
+            dns_proxy: None,
+            fake_ip,
+            max_sessions: DEFAULT_MAX_SESSIONS,
+        }
+    }
+
+    fn make_ipv4_echo(
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+        ttl: u8,
+        id: u16,
+        seq: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut icmp = Vec::with_capacity(8 + payload.len());
+        icmp.extend_from_slice(&[ICMPV4_TYPE_ECHO_REQUEST, 0, 0, 0]);
+        icmp.extend_from_slice(&id.to_be_bytes());
+        icmp.extend_from_slice(&seq.to_be_bytes());
+        icmp.extend_from_slice(payload);
+        let csum = internet_checksum(&icmp).to_be_bytes();
+        icmp[2] = csum[0];
+        icmp[3] = csum[1];
+        build_ipv4_icmp_packet(src, dst, 0, [0x12, 0x34], ttl, &icmp)
+    }
+
+    fn make_ipv6_echo(
+        src: Ipv6Addr,
+        dst: Ipv6Addr,
+        hop_limit: u8,
+        id: u16,
+        seq: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut icmp = Vec::with_capacity(8 + payload.len());
+        icmp.extend_from_slice(&[ICMPV6_TYPE_ECHO_REQUEST, 0, 0, 0]);
+        icmp.extend_from_slice(&id.to_be_bytes());
+        icmp.extend_from_slice(&seq.to_be_bytes());
+        icmp.extend_from_slice(payload);
+        let csum = icmpv6_checksum(src, dst, &icmp).to_be_bytes();
+        icmp[2] = csum[0];
+        icmp[3] = csum[1];
+        build_ipv6_icmp_packet(src, dst, hop_limit, &icmp)
+    }
+
+    #[test]
+    fn handles_ipv4_icmp_echo_including_odd_payload_and_tracert_ttl_exceeded() {
+        let cfg = test_forwarder_config(None);
+        let src = Ipv4Addr::new(198, 18, 0, 1);
+        let dst = Ipv4Addr::new(1, 1, 1, 1);
+
+        // 1. Standard 32-byte Windows ping + odd 33-byte payload
+        for payload in [
+            b"abcdefghijklmnopqrstuvwabcdefghi".as_slice(),
+            b"odd-length-windows-ping-payload-1".as_slice(),
+        ] {
+            let req = make_ipv4_echo(src, dst, 128, 0x0400, 7, payload);
+            assert!(is_icmp_packet(&req));
+            let reply = handle_icmp_packet(&req, &cfg).expect("expected ICMPv4 Echo Reply");
+            assert_eq!(reply[0] >> 4, 4);
+            assert_eq!(internet_checksum(&reply[..20]), 0);
+            assert_eq!(&reply[12..16], &dst.octets());
+            assert_eq!(&reply[16..20], &src.octets());
+            assert_eq!(reply[8], 64);
+            assert_eq!(reply[9], IP_PROTO_ICMPV4);
+            let icmp = &reply[20..];
+            assert_eq!(icmp[0], ICMPV4_TYPE_ECHO_REPLY);
+            assert_eq!(icmp[1], 0);
+            assert_eq!(internet_checksum(icmp), 0);
+            assert_eq!(&icmp[4..6], &0x0400u16.to_be_bytes());
+            assert_eq!(&icmp[6..8], &7u16.to_be_bytes());
+            assert_eq!(&icmp[8..], payload);
+        }
+
+        // 2. TTL = 1 triggers Time Exceeded from TUN_GATEWAY_V4 quoting original header + 8 bytes
+        let req_ttl1 = make_ipv4_echo(src, dst, 1, 0x0500, 1, b"1234567890");
+        let reply_ttl = handle_icmp_packet(&req_ttl1, &cfg).expect("expected Time Exceeded");
+        assert_eq!(internet_checksum(&reply_ttl[..20]), 0);
+        assert_eq!(&reply_ttl[12..16], &TUN_GATEWAY_V4.octets());
+        assert_eq!(&reply_ttl[16..20], &src.octets());
+        let icmp = &reply_ttl[20..];
+        assert_eq!(icmp[0], ICMPV4_TYPE_TIME_EXCEEDED);
+        assert_eq!(icmp[1], 0);
+        assert_eq!(internet_checksum(icmp), 0);
+        assert_eq!(&icmp[4..8], &[0, 0, 0, 0]);
+        assert_eq!(&icmp[8..], &req_ttl1[..28]);
+    }
+
+    #[test]
+    fn icmp_respects_fakeip_pool_and_rejects_invalid_packets() {
+        let pool = Arc::new(FakeIpPool::new(&[]));
+        let mapped_ip = pool.allocate("example.com");
+        let unmapped_ip = Ipv4Addr::new(198, 18, 0, 99);
+        let cfg = test_forwarder_config(Some(pool));
+        let src = TUN_GATEWAY_V4;
+
+        // Mapped FakeIP succeeds; unmapped FakeIP is dropped; TUN gateway always replies even with ttl=1.
+        assert!(handle_icmp_packet(&make_ipv4_echo(src, mapped_ip, 64, 1, 1, b"ok"), &cfg).is_some());
+        assert!(handle_icmp_packet(&make_ipv4_echo(src, unmapped_ip, 64, 1, 1, b"no"), &cfg).is_none());
+        let gw_reply = handle_icmp_packet(&make_ipv4_echo(src, TUN_GATEWAY_V4, 1, 2, 3, b"gw"), &cfg)
+            .expect("gateway ping with ttl=1 should return echo reply");
+        assert_eq!(gw_reply[20], ICMPV4_TYPE_ECHO_REPLY);
+
+        // Echo Reply (type 0) is never answered; corrupted checksum & multicast/broadcast are rejected.
+        let mut echo_reply_in = gw_reply.clone();
+        assert!(handle_icmp_packet(&echo_reply_in, &cfg).is_none());
+        echo_reply_in[20] = ICMPV4_TYPE_ECHO_REQUEST; // corrupts checksum!
+        assert!(handle_icmp_packet(&echo_reply_in, &cfg).is_none());
+        assert!(
+            handle_icmp_packet(
+                &make_ipv4_echo(src, Ipv4Addr::new(224, 0, 0, 1), 64, 1, 1, b"mc"),
+                &cfg
+            )
+            .is_none()
+        );
+        assert!(handle_icmp_packet(&[0x45, 0, 0, 20], &cfg).is_none());
+    }
+
+    #[test]
+    fn handles_ipv6_icmp_echo_and_hop_limit_exceeded() {
+        let cfg = test_forwarder_config(None);
+        let src = TUN_GATEWAY_V6;
+        let dst: Ipv6Addr = "2001:4860:4860::8888".parse().unwrap();
+
+        let req = make_ipv6_echo(src, dst, 64, 0x0a0b, 3, b"v6-ping");
+        assert!(is_icmp_packet(&req));
+        let reply = handle_icmp_packet(&req, &cfg).expect("expected ICMPv6 Echo Reply");
+        assert_eq!(reply[0] >> 4, 6);
+        assert_eq!(reply[6], IP_PROTO_ICMPV6);
+        assert_eq!(reply[7], 64);
+        assert_eq!(&reply[8..24], &dst.octets());
+        assert_eq!(&reply[24..40], &src.octets());
+        let icmp = &reply[40..];
+        assert_eq!(icmp[0], ICMPV6_TYPE_ECHO_REPLY);
+        assert_eq!(icmp[1], 0);
+        assert_eq!(icmpv6_checksum(dst, src, icmp), 0);
+        assert_eq!(&icmp[8..], b"v6-ping");
+
+        // Hop limit = 1 -> ICMPv6 Time Exceeded (type 3, code 0) from TUN_GATEWAY_V6
+        let req_hl1 = make_ipv6_echo(src, dst, 1, 0x0a0b, 4, b"tracert6");
+        let reply_hl = handle_icmp_packet(&req_hl1, &cfg).expect("expected ICMPv6 Time Exceeded");
+        assert_eq!(&reply_hl[8..24], &TUN_GATEWAY_V6.octets());
+        assert_eq!(&reply_hl[24..40], &src.octets());
+        let icmp_hl = &reply_hl[40..];
+        assert_eq!(icmp_hl[0], ICMPV6_TYPE_TIME_EXCEEDED);
+        assert_eq!(icmp_hl[1], 0);
+        assert_eq!(icmpv6_checksum(TUN_GATEWAY_V6, src, icmp_hl), 0);
+        assert_eq!(&icmp_hl[4..8], &[0, 0, 0, 0]);
+        assert_eq!(&icmp_hl[8..], &req_hl1[..]);
     }
 }
