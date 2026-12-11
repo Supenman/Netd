@@ -364,13 +364,6 @@ pub async fn fetch_logs() -> Result<Vec<LogEntry>, String> {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub async fn fetch_logs() -> Result<Vec<LogEntry>, String> {
-    tokio::task::spawn_blocking(recent_local_core_logs)
-        .await
-        .map_err(|e| e.to_string())
-}
-
 pub fn load_profiles() -> Result<ProfileStore, String> {
     let path = default_store_path().map_err(|e| {
         format!(
@@ -614,14 +607,11 @@ pub async fn maybe_auto_connect_on_startup() {
     if store.active_id.is_none() {
         return;
     }
-    #[cfg(windows)]
     let mode = match store.routing.takeover_mode.as_str() {
         "tun" => "tun",
         "port" => "port",
         _ => "sysproxy",
     };
-    #[cfg(target_os = "linux")]
-    let mode = "port";
     if mode == "tun" {
         let Ok(Response::Ok { phase }) = send_command(Command::Status).await else { return; };
         if phase != Phase::Idle {

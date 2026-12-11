@@ -456,21 +456,14 @@ pub fn open_release_url(url: &str) -> Result<(), String> {
     if !netd_profiles::update::is_trusted_release_url(trimmed) {
         return Err(bi("不支持的外部链接", "Unsupported external URL").to_owned());
     }
-    #[cfg(target_os = "linux")]
-    return StdCommand::new("xdg-open").arg(trimmed).spawn().map(|_| ()).map_err(|e| e.to_string());
-    #[cfg(windows)]
-    {
-        netd_sysproxy::open_external_url(trimmed).map_err(|e| e.to_string())
-    }
+    netd_sysproxy::open_external_url(trimmed).map_err(|e| e.to_string())
 }
 
-#[cfg(windows)]
 pub fn read_clipboard_sync() -> Result<String, String> {
     netd_sysproxy::read_clipboard_text()
         .map_err(|e| format!("{}: {e}", bi("读取剪贴板失败", "Failed to read clipboard")))
 }
 
-#[cfg(windows)]
 pub fn write_clipboard_sync(text: &str) -> Result<(), String> {
     netd_sysproxy::write_clipboard_text(text)
         .map_err(|e| format!("{}: {e}", bi("写入剪贴板失败", "Failed to write clipboard")))
@@ -483,18 +476,13 @@ pub struct ProtocolRegistrationStatus {
 }
 
 pub fn protocol_registration_status() -> ProtocolRegistrationStatus {
-    #[cfg(windows)]
-    {
-        let Ok(exe) = std::env::current_exe() else {
-            return ProtocolRegistrationStatus::default();
-        };
-        ProtocolRegistrationStatus {
-            netd_registered: netd_sysproxy::is_url_protocol_registered("netd", &exe),
-            clash_registered: netd_sysproxy::is_url_protocol_registered("clash", &exe),
-        }
+    let Ok(exe) = std::env::current_exe() else {
+        return ProtocolRegistrationStatus::default();
+    };
+    ProtocolRegistrationStatus {
+        netd_registered: netd_sysproxy::is_url_protocol_registered("netd", &exe),
+        clash_registered: netd_sysproxy::is_url_protocol_registered("clash", &exe),
     }
-    #[cfg(not(windows))]
-    ProtocolRegistrationStatus::default()
 }
 
 pub fn set_protocol_handler_sync(
@@ -505,42 +493,30 @@ pub fn set_protocol_handler_sync(
     if !matches!(normalized.as_str(), "netd" | "clash") {
         return Err(bi("不支持的 URL 协议类型", "Unsupported URL protocol scheme").to_owned());
     }
-    #[cfg(windows)]
-    {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        if enabled {
-            let desc = if normalized == "netd" {
-                "URL:Netd Protocol"
-            } else {
-                "URL:Clash Import Protocol (Netd)"
-            };
-            netd_sysproxy::register_url_protocol(&normalized, &exe, desc).map_err(|e| {
-                if ui_is_en() {
-                    format!("Failed to register {normalized}:// handler: {e}")
-                } else {
-                    format!("注册 {normalized}:// 协议失败：{e}")
-                }
-            })?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    if enabled {
+        let desc = if normalized == "netd" {
+            "URL:Netd Protocol"
         } else {
-            netd_sysproxy::unregister_url_protocol_for_exe(&normalized, &exe).map_err(|e| {
-                if ui_is_en() {
-                    format!("Failed to unregister {normalized}:// handler: {e}")
-                } else {
-                    format!("取消 {normalized}:// 协议失败：{e}")
-                }
-            })?;
-        }
-        Ok(protocol_registration_status())
+            "URL:Clash Import Protocol (Netd)"
+        };
+        netd_sysproxy::register_url_protocol(&normalized, &exe, desc).map_err(|e| {
+            if ui_is_en() {
+                format!("Failed to register {normalized}:// handler: {e}")
+            } else {
+                format!("注册 {normalized}:// 协议失败：{e}")
+            }
+        })?;
+    } else {
+        netd_sysproxy::unregister_url_protocol_for_exe(&normalized, &exe).map_err(|e| {
+            if ui_is_en() {
+                format!("Failed to unregister {normalized}:// handler: {e}")
+            } else {
+                format!("取消 {normalized}:// 协议失败：{e}")
+            }
+        })?;
     }
-    #[cfg(not(windows))]
-    {
-        let _ = enabled;
-        Err(bi(
-            "仅支持 Windows 端注册 URL 协议",
-            "URL protocol registration is Windows-only",
-        )
-        .to_owned())
-    }
+    Ok(protocol_registration_status())
 }
 
 pub fn proto_label(kind: &NodeKind) -> &'static str {

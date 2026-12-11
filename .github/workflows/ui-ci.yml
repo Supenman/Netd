@@ -1,0 +1,44 @@
+name: UI & Shared Crates CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ui-and-shared-crates:
+    name: Shared Crates, JS/i18n & Playwright UI Gate
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+
+      - name: Test shared crates
+        run: cargo test --locked -p netd-profiles -p netd-protocol -p netd-cli
+
+      - name: Check frontend JavaScript
+        run: |
+          for f in apps/desktop/ui/*.js apps/desktop/ui/js/*.js; do
+            node --check "$f"
+          done
+
+      - name: Check i18n coverage
+        run: python3 apps/desktop/tests/check_i18n.py
+
+      - name: Install Playwright and Chromium
+        run: |
+          python3 -m venv "$RUNNER_TEMP/netd-ui"
+          "$RUNNER_TEMP/netd-ui/bin/pip" install playwright==1.62.0
+          "$RUNNER_TEMP/netd-ui/bin/python" -m playwright install --with-deps chromium
+
+      - name: Run desktop UI regression
+        run: '"$RUNNER_TEMP/netd-ui/bin/python" apps/desktop/tests/ui_regression.py'

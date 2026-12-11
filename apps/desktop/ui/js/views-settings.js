@@ -8,9 +8,7 @@
     const { http } = App.localPorts();
     const a = $("input-sysproxy")?.value.trim() || `127.0.0.1:${http}`;
     const s = App.deriveSocksAddr(a);
-    el.textContent = state.linux
-      ? `export HTTP_PROXY="http://${a}" HTTPS_PROXY="http://${a}" ALL_PROXY="socks5h://${s}"`
-      : `$env:HTTP_PROXY="http://${a}"; $env:HTTPS_PROXY="http://${a}"; $env:ALL_PROXY="socks5h://${s}"`;
+    el.textContent = `$env:HTTP_PROXY="http://${a}"; $env:HTTPS_PROXY="http://${a}"; $env:ALL_PROXY="socks5h://${s}"`;
   }
   function resolveTheme(pref) {
     if (pref === "dark" || pref === "light") return pref;
@@ -91,9 +89,7 @@
         : (isEn() ? `Open LAN proxy: ${lanIp}:${socks} / :${http} (set password below)` : `已开放局域网代理：${lanIp}:${socks} / :${http}（建议在下方设置认证密码）`))
       : (isEn() ? "Allow devices on your LAN to connect to local proxy ports" : "允许同局域网设备连接本机代理端口");
     if ($("wd-note")) {
-      $("wd-note").textContent = state.linux
-        ? tr("set.wd_note_linux", "凭据以仅本用户可读权限 (0600) 保存于本地 webdav.json，不随备份外泄")
-        : tr("set.wd_note", "凭据使用 DPAPI 加密保存于本地 webdav.json；填写口令后将以 AES-256-GCM 加密上传");
+      $("wd-note").textContent = tr("set.wd_note", "凭据使用 DPAPI 加密保存于本地 webdav.json；填写口令后将以 AES-256-GCM 加密上传");
     }
     const sp = state.sysproxy;
     const spTxt = sp?.journal_active
@@ -107,7 +103,7 @@
       : (isEn() ? "Git global proxy not configured" : "未配置 Git 全局代理");
     updateDevCmdPreview();
     if ($("maint-version-badge")) {
-      $("maint-version-badge").textContent = `v${state.appVersion || "1.7.0"}`;
+      $("maint-version-badge").textContent = `v${state.appVersion || "1.8.0"}`;
     }
 
     const proxyDom = r.proxy_domains || [];
@@ -120,8 +116,8 @@
 
     const sep = isEn() ? ": " : "：";
     $("env-badges").innerHTML = [
-      ...(!state.linux ? [[isEn() ? "Service" : "服务", !!state.diag, isEn() ? "Running" : "运行中", isEn() ? "Stopped" : "未启动", true]] : []),
-      ...(!state.linux ? [["Wintun", state.env.wintun_ready, isEn() ? "Ready" : "就绪", isEn() ? "Pending" : "待部署", false]] : []),
+      [isEn() ? "Service" : "服务", !!state.diag, isEn() ? "Running" : "运行中", isEn() ? "Stopped" : "未启动", true],
+      ["Wintun", state.env.wintun_ready, isEn() ? "Ready" : "就绪", isEn() ? "Pending" : "待部署", false],
       ["Xray", state.env.xray_ready, isEn() ? "Ready" : "就绪", isEn() ? "Missing" : "未找到", true],
       ["sing-box", !!state.env.singbox_ready, isEn() ? "Installed" : "已安装", isEn() ? "On-demand" : "按需安装", false],
     ].map(([k, ok, okTxt, missTxt, warn]) => `<span class="${ok ? "tag-proxy" : (warn ? "chip-warn" : "tag-direct")}">${k}${sep}${ok ? okTxt : missTxt}</span>`).join("");
@@ -207,10 +203,8 @@
     const nextTheme = curTheme === "light" ? "dark" : (curTheme === "dark" ? "system" : "light");
     const actions = [
       { title: active ? (isEn() ? "Disconnect Proxy" : "断开代理") : (isEn() ? "Connect Proxy" : "连接代理"), tag: isEn() ? "Power" : "电源", run: App.doTogglePower },
-      ...(!state.linux ? [
-        { title: isEn() ? "Mode: TUN Virtual NIC" : "切换接管：TUN 虚拟网卡", tag: isEn() ? "Mode" : "接管", run: () => App.doSetTakeover("tun") },
-        { title: isEn() ? "Mode: System Proxy (WinINet)" : "切换接管：系统代理（WinINet）", tag: isEn() ? "Mode" : "接管", run: () => App.doSetTakeover("sysproxy") },
-      ] : []),
+      { title: isEn() ? "Mode: TUN Virtual NIC" : "切换接管：TUN 虚拟网卡", tag: isEn() ? "Mode" : "接管", run: () => App.doSetTakeover("tun") },
+      { title: isEn() ? "Mode: System Proxy (WinINet)" : "切换接管：系统代理（WinINet）", tag: isEn() ? "Mode" : "接管", run: () => App.doSetTakeover("sysproxy") },
       { title: isEn() ? `Mode: Local Port Only (:${App.localPorts().socks} / :${App.localPorts().http})` : `切换接管：仅本地端口 (:${App.localPorts().socks} / :${App.localPorts().http})`, tag: isEn() ? "Mode" : "接管", run: () => App.doSetTakeover("port") },
       { title: isEn() ? "Routing: Rule Mode (Bypass CN)" : "切换为：规则模式（绕过大陆）", tag: isEn() ? "Route" : "分流", run: () => App.doApplyRouting({ routing_mode: "rule", bypass_cn: true }) },
       { title: isEn() ? "Routing: Global Mode" : "切换为：全局模式", tag: isEn() ? "Route" : "分流", run: () => App.doApplyRouting({ routing_mode: "global", bypass_cn: false }) },
@@ -219,10 +213,8 @@
       { title: isEn() ? "Check Exit IP & Latency" : "检测真实出口 IP 与延迟", tag: isEn() ? "Exit" : "出口", run: App.doProbeExit },
       { title: isEn() ? "Run 10MB Download Speed Test" : "执行 10MB 真实下行测速", tag: isEn() ? "Speed" : "测速", run: App.doSpeedTest },
       { title: isEn() ? "Run Network Health Check" : "执行网络健康体检", tag: isEn() ? "Diag" : "诊断", run: App.doHealthCheck },
-      ...(!state.linux ? [
-        { title: isEn() ? "Run Network Rescue Kit" : "运行一键网络急救箱", tag: isEn() ? "Rescue" : "急救", run: () => App.doNetworkRescue?.() },
-        { title: isEn() ? "Open Setup Wizard" : "打开快速上手向导", tag: isEn() ? "Guide" : "向导", run: () => App.openOobeModal?.(1) },
-      ] : []),
+      { title: isEn() ? "Run Network Rescue Kit" : "运行一键网络急救箱", tag: isEn() ? "Rescue" : "急救", run: () => App.doNetworkRescue?.() },
+      { title: isEn() ? "Open Setup Wizard" : "打开快速上手向导", tag: isEn() ? "Guide" : "向导", run: () => App.openOobeModal?.(1) },
       { title: isEn() ? `Cycle Theme (Light / Dark / System -> ${nextTheme})` : `切换外观主题（浅色 / 深色 / 跟随系统 -> ${nextTheme}）`, tag: isEn() ? "Theme" : "外观", run: () => App.doSaveRouting({ theme: nextTheme }) },
       { title: isEn() ? "Show Keyboard Shortcuts" : "显示键盘快捷键列表", tag: isEn() ? "Help" : "帮助", run: openShortcutsModal },
       { title: isEn() ? "Go to Overview" : "前往：总览", tag: isEn() ? "Nav" : "页面", run: () => switchPage("home") },
@@ -640,7 +632,7 @@
         : (en ? "No nodes imported yet — paste a subscription link or import from clipboard" : "尚未导入节点，可粘贴订阅或从剪贴板导入");
     }
 
-    const prefTake = state.linux ? "port" : (state.store?.routing?.takeover_mode || "sysproxy");
+    const prefTake = state.store?.routing?.takeover_mode || "sysproxy";
     $("oobe-take-seg")?.querySelectorAll("[data-oobe-take]").forEach((b) => {
       b.classList.toggle("active", b.dataset.oobeTake === prefTake);
     });

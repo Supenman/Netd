@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(not(windows))]
+compile_error!("Netd desktop targets Windows 11 x64 only.");
+
 mod backend;
 
 use netd_profiles::{
@@ -327,7 +330,6 @@ async fn get_bootstrap(pending: tauri::State<'_, PendingDeepLink>) -> Result<App
         let store = backend::load_profiles().unwrap_or_default();
         backend::set_ui_language(store.routing.language.as_deref().unwrap_or("zh-CN"));
         let settings = backend::load_settings_snapshot();
-        #[cfg(windows)]
         let uwp_text = backend::uwp_status()
             .map(|u| {
                 if backend::ui_is_en() {
@@ -343,8 +345,6 @@ async fn get_bootstrap(pending: tauri::State<'_, PendingDeepLink>) -> Result<App
                 }
             })
             .unwrap_or_else(|_| backend::bi("UWP 状态不可用", "UWP status unavailable").to_owned());
-        #[cfg(target_os = "linux")]
-        let uwp_text = String::new();
         AppBootstrap {
             platform: std::env::consts::OS,
             env: settings.env_status.clone(),
@@ -390,13 +390,8 @@ async fn set_language(app: AppHandle, lang: String) -> Result<(), String> {
         }
     })
     .await;
-    #[cfg(windows)]
-    {
-        let diag = backend::fetch_diagnostics().await.ok();
-        sync_tray_state(&app, diag.as_ref());
-    }
-    #[cfg(not(windows))]
-    let _ = app;
+    let diag = backend::fetch_diagnostics().await.ok();
+    sync_tray_state(&app, diag.as_ref());
     Ok(())
 }
 
@@ -409,7 +404,7 @@ async fn get_quick_state() -> Result<backend::QuickTakeoverState, String> {
 
 #[tauri::command]
 fn set_close_to_tray(enabled: bool) {
-    CLOSE_TO_TRAY.store(cfg!(windows) && enabled, Ordering::Relaxed);
+    CLOSE_TO_TRAY.store(enabled, Ordering::Relaxed);
 }
 
 #[tauri::command]
@@ -638,7 +633,6 @@ async fn set_autostart(on: bool) -> Result<bool, String> {
         .map_err(|e| e.to_string())?
 }
 
-#[cfg(windows)]
 #[tauri::command]
 async fn exempt_uwp() -> Result<String, String> {
     tokio::task::spawn_blocking(|| {
@@ -657,12 +651,6 @@ async fn exempt_uwp() -> Result<String, String> {
     })
     .await
     .map_err(|e| e.to_string())?
-}
-
-#[cfg(target_os = "linux")]
-#[tauri::command]
-async fn exempt_uwp() -> Result<String, String> {
-    Err(backend::bi("UWP 回环设置仅适用于 Windows", "UWP loopback exemptions are only available on Windows").to_owned())
 }
 
 #[tauri::command]
@@ -819,21 +807,13 @@ async fn send_test_notification() -> Result<(), String> {
 
 #[tauri::command]
 fn sync_window_theme(window: tauri::WebviewWindow, dark: bool) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        let _ = window.set_theme(Some(if dark {
-            tauri::Theme::Dark
-        } else {
-            tauri::Theme::Light
-        }));
-        let hwnd = window.hwnd().map_err(|e| e.to_string())?;
-        netd_sysproxy::apply_win11_window_chrome(hwnd.0, dark).map_err(|e| e.to_string())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (window, dark);
-        Ok(())
-    }
+    let _ = window.set_theme(Some(if dark {
+        tauri::Theme::Dark
+    } else {
+        tauri::Theme::Light
+    }));
+    let hwnd = window.hwnd().map_err(|e| e.to_string())?;
+    netd_sysproxy::apply_win11_window_chrome(hwnd.0, dark).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -864,12 +844,6 @@ fn show_main_window(app: &AppHandle) {
 fn main() {
     backend::install_panic_hook();
 
-    #[cfg(target_os = "linux")]
-    if let Err(error) = backend::initialize_linux() {
-        eprintln!("无法创建 Netd 配置目录：{error}");
-        std::process::exit(1);
-    }
-
     let mut raw_deep_link: Option<String> = None;
     let mut parsed_deep_link: Option<backend::DeepLinkImport> = None;
     let mut args = std::env::args().skip(1);
@@ -898,7 +872,7 @@ fn main() {
     backend::stop_local_core();
     backend::restore_sysproxy_if_active();
 
-    let minimized = cfg!(windows) && std::env::args().any(|a| a == "--minimized");
+    let minimized = std::env::args().any(|a| a == "--minimized");
 
     tauri::Builder::default()
         .manage(PendingDeepLink(std::sync::Mutex::new(parsed_deep_link)))
@@ -917,7 +891,6 @@ fn main() {
                 .unwrap_or_else(|| "light".to_owned());
             backend::set_ui_language(&startup_lang);
             let handle = app.handle().clone();
-            #[cfg(windows)]
             {
                 let _ = netd_sysproxy::register_windows_app_user_model_id();
                 let h_click = handle.clone();
@@ -962,13 +935,10 @@ fn main() {
                         let _ = w.maximize();
                     }
                 }
-                #[cfg(windows)]
                 if let Ok(hwnd) = w.hwnd() {
                     let dark = startup_theme.eq_ignore_ascii_case("dark");
                     let _ = netd_sysproxy::apply_win11_window_chrome(hwnd.0, dark);
                 }
-                #[cfg(not(windows))]
-                let _ = startup_theme;
                 if minimized {
                     let _ = w.hide();
                 }

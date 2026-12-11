@@ -811,31 +811,6 @@ def run_browser(url):
         sub_alert_page.wait_for_timeout(100)
         assert not sub_alert_page.locator("#sub-alert-banner").is_visible(), "Subscription alert banner did not dismiss"
 
-        linux_page = browser.new_page(viewport={"width": 1280, "height": 820})
-        linux_page.on("pageerror", lambda e: errors.append(f"linux pageerror: {e}"))
-        linux_page.add_init_script(MOCK_INIT_JS.replace('platform: "windows"', 'platform: "linux"'))
-        linux_page.goto(url)
-        linux_page.locator('.nav-tab[data-page="home"]').wait_for()
-        wd_text = (linux_page.locator("#wd-note").text_content() or "").strip()
-        assert wd_text and "DPAPI" not in wd_text, f"Unexpected Linux #wd-note: {wd_text}"
-        linux_page.click('.nav-tab[data-page="settings"]')
-        linux_page.click('#settings-tabs [data-stab="general"]')
-        linux_page.wait_for_timeout(150)
-        assert linux_page.locator("#sw-autostart").is_visible(), "#sw-autostart should be visible on Linux"
-        linux_page.locator("details.advanced-settings summary").click()
-        linux_page.wait_for_timeout(100)
-        assert linux_page.locator("#sw-allow-lan").is_visible(), "#sw-allow-lan should be visible on Linux"
-        assert not linux_page.locator("#sw-proto-netd").is_visible(), "#sw-proto-netd should be hidden on Linux"
-        linux_page.click('#settings-tabs [data-stab="devsync"]')
-        linux_page.wait_for_timeout(120)
-        assert not linux_page.locator("#wd-passphrase").is_visible(), "#wd-passphrase should be hidden on Linux"
-        linux_page.click('#settings-tabs [data-stab="maint"]')
-        linux_page.wait_for_timeout(150)
-        assert linux_page.locator("#btn-update-geodata").is_visible(), "#btn-update-geodata should be visible on Linux"
-        assert not linux_page.locator("#sw-desktop-notify").is_visible(), "#sw-desktop-notify should be hidden on Linux"
-        assert not linux_page.locator("#btn-test-notify").is_visible(), "#btn-test-notify should be hidden on Linux"
-        assert linux_page.locator("[data-windows]:visible").count() == 0, "[data-windows] should be hidden on Linux"
-
         # Batch 3 Windows High-Frequency Features: Global MCP Banner, Failover Policy Groups, Native Notifications, Connection Detail Drawer
         b3 = browser.new_page(viewport={"width": 1080, "height": 720})
         b3.on("pageerror", lambda e: errors.append(f"batch3 pageerror: {e}"))

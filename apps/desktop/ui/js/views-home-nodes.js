@@ -84,7 +84,7 @@
     const portActive = !active && !spActive && !!state.localCoreRunning;
     const engaged = active || spActive || portActive;
     const preferred = state.store.routing?.takeover_mode;
-    const prefTake = active ? "tun" : spActive ? "sysproxy" : portActive || state.linux ? "port"
+    const prefTake = active ? "tun" : spActive ? "sysproxy" : portActive ? "port"
       : ["sysproxy", "port", "tun"].includes(preferred) ? preferred : "sysproxy";
 
     const power = $("hero-power-switch");
@@ -282,7 +282,7 @@
           <div class="onboard-actions">
             <button class="btn-jade sm" id="btn-empty-paste">${isEn() ? "Import Clipboard" : "剪贴板一键导入"}</button>
             <button class="btn-soft sm" id="btn-empty-import">${isEn() ? "Add Subscription" : "输入订阅链接"}</button>
-            ${!state.linux ? `<button class="btn-soft sm" id="btn-empty-oobe">${isEn() ? "Setup Wizard" : "3 步上手向导"}</button>` : ""}
+            <button class="btn-soft sm" id="btn-empty-oobe">${isEn() ? "Setup Wizard" : "3 步上手向导"}</button>
           </div>
         </div>`;
         $("btn-empty-paste")?.addEventListener("click", App.doPasteImport);

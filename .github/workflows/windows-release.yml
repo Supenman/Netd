@@ -63,6 +63,21 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --target x86_64-pc-windows-msvc --locked
 
+      - name: Verify frontend JS syntax
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem apps/desktop/ui -Filter *.js -File) + @(Get-ChildItem apps/desktop/ui/js -Filter *.js -File)
+          foreach ($f in $files) {
+            node --check $f.FullName
+            if ($LASTEXITCODE -ne 0) { throw "JS syntax check failed for $($f.FullName)" }
+          }
+
+      - name: Check i18n coverage
+        run: python apps/desktop/tests/check_i18n.py
+
+      - name: Test Tauri v2 desktop shell
+        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --locked
+
       - name: Build headless release binaries
         run: cargo build --workspace --release --target x86_64-pc-windows-msvc --locked
 
@@ -126,6 +141,12 @@ jobs:
           } | ConvertTo-Json | Set-Content -Path "$sidecars\hysteria.manifest.json" -Encoding UTF8
 
           Remove-Item $wintunZip, $xrayZip, "$deps\wintun-ext", "$deps\xray-ext" -Recurse -Force
+
+      - name: Run real Xray-core E2E integration test
+        shell: pwsh
+        run: |
+          $env:NETD_E2E_XRAY = (Resolve-Path "target\release-deps\sidecars\xray.exe").Path
+          cargo test -p netd-profiles --test real_core_e2e --target x86_64-pc-windows-msvc --locked -- --nocapture
 
       - name: Copy desktop binary for Inno Setup
         shell: pwsh
@@ -207,13 +228,9 @@ jobs:
             target/release-bundle/Netd-Portable-x64.zip
             target/release-bundle/SHA256SUMS.txt
 
-  linux:
-    if: startsWith(github.ref, 'refs/tags/v')
-    uses: ./.github/workflows/linux-ci.yml
-
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, linux]
+    needs: [windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -223,19 +240,11 @@ jobs:
         with:
           name: netd-release-x64
           path: dist
-      - uses: actions/download-artifact@v4
-        with:
-          name: netd-linux-x86_64
-          path: dist
       - name: Verify release assets, checksums & packaging manifests
         shell: bash
         run: |
           version="${GITHUB_REF_NAME#v}"
-          deb_version="${version/-/~}-1"
-          deb="dist/netd-desktop_${deb_version}_amd64.deb"
-          test "$(dpkg-deb -f "$deb" Version)" = "$deb_version"
-          test "$(dpkg-deb -f "$deb" Architecture)" = amd64
-          (cd dist && sha256sum "Netd-Setup-${version}-x64.exe" Netd-Portable-x64.zip "$(basename "$deb")" > SHA256SUMS.txt)
+          (cd dist && sha256sum "Netd-Setup-${version}-x64.exe" Netd-Portable-x64.zip > SHA256SUMS.txt)
           setup_sha="$(awk -v f="Netd-Setup-${version}-x64.exe" '$2 == f { print $1 }' dist/SHA256SUMS.txt)"
           portable_sha="$(awk '$2 == "Netd-Portable-x64.zip" { print $1 }' dist/SHA256SUMS.txt)"
           cp packaging/winget/Supenman.Netd.yaml dist/Supenman.Netd.yaml
@@ -262,7 +271,6 @@ jobs:
           files: |
             dist/Netd-Setup-*.exe
             dist/Netd-Portable-x64.zip
-            dist/*.deb
             dist/SHA256SUMS.txt
             dist/Supenman.Netd.yaml
             dist/netd.json

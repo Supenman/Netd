@@ -103,11 +103,6 @@ pub(crate) fn find_port_owner(port: u16) -> Option<(u32, String)> {
             .unwrap_or_else(|| format!("PID {pid}"));
         Some((pid, name))
     }
-    #[cfg(not(windows))]
-    {
-        let _ = port;
-        None
-    }
 }
 
 fn fnv1a_u64(s: &str) -> u64 {
@@ -510,11 +505,6 @@ fn read_process_io_bytes(child: &std::process::Child) -> (u64, u64) {
     }
 }
 
-#[cfg(not(windows))]
-fn read_process_io_bytes(_child: &std::process::Child) -> (u64, u64) {
-    (0, 0)
-}
-
 fn fetch_clash_api_totals(addr: &str, secret: Option<&str>) -> Option<(u64, u64)> {
     let body = http_loopback_request(addr, "GET", "/connections", secret)?;
     let val: serde_json::Value = serde_json::from_str(&body).ok()?;
@@ -575,8 +565,6 @@ pub fn is_local_core_running() -> bool {
 }
 
 pub(crate) fn find_sidecar_exe(filename: &str) -> Option<PathBuf> {
-    #[cfg(target_os = "linux")]
-    let filename = filename.trim_end_matches(".exe").trim_end_matches("-windows-amd64");
     let user_sc = private_user_work_dir("sidecars").join(filename);
     if user_sc.is_file() {
         return Some(user_sc);
@@ -589,8 +577,6 @@ pub(crate) fn find_sidecar_exe(filename: &str) -> Option<PathBuf> {
             }
         }
     }
-    #[cfg(windows)]
-    {
     let pd = PathBuf::from(r"C:\ProgramData\Netd\sidecars").join(filename);
     if pd.is_file() {
         return Some(pd);
@@ -598,15 +584,6 @@ pub(crate) fn find_sidecar_exe(filename: &str) -> Option<PathBuf> {
     let pf = PathBuf::from(r"C:\Program Files\Netd\sidecars").join(filename);
     if pf.is_file() {
         return Some(pf);
-    }
-    }
-    #[cfg(target_os = "linux")]
-    if let Some(path) = std::env::var_os("PATH") {
-        use std::os::unix::fs::PermissionsExt;
-        return std::env::split_paths(&path)
-            .filter(|dir| dir.is_absolute())
-            .map(|dir| dir.join(filename))
-            .find(|file| file.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0));
     }
     None
 }
@@ -889,9 +866,6 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         .stdout(stdout_stdio)
         .stderr(stderr_stdio);
 
-    #[cfg(target_os = "linux")]
-    let spawned = spawn_local_child(cmd);
-    #[cfg(windows)]
     let spawned = cmd.spawn();
     let mut child = spawned.map_err(|e| {
         format!(

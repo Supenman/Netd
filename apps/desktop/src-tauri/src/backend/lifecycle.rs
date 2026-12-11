@@ -218,11 +218,6 @@ pub fn install_panic_hook() {
             }
             let mut open_opts = fs::OpenOptions::new();
             open_opts.create(true).append(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                open_opts.mode(0o600);
-            }
             if let Ok(mut file) = open_opts.open(&crash_path) {
                 let _ = file.write_all(entry.as_bytes());
             }
@@ -380,46 +375,31 @@ pub fn notify_windows_if_enabled(
     tag: &str,
     level: DesktopNotificationLevel,
 ) -> bool {
-    #[cfg(windows)]
-    {
-        let enabled = load_profiles()
-            .map(|s| s.routing.desktop_notifications)
-            .unwrap_or(true);
-        if !enabled {
-            return false;
-        }
-        let win_level = match level {
-            DesktopNotificationLevel::Info => netd_sysproxy::NotificationLevel::Info,
-            DesktopNotificationLevel::Warning => netd_sysproxy::NotificationLevel::Warning,
-            DesktopNotificationLevel::Error => netd_sysproxy::NotificationLevel::Error,
-        };
-        netd_sysproxy::show_windows_notification(title, body, tag, win_level).is_ok()
+    let enabled = load_profiles()
+        .map(|s| s.routing.desktop_notifications)
+        .unwrap_or(true);
+    if !enabled {
+        return false;
     }
-    #[cfg(not(windows))]
-    {
-        let _ = (title, body, tag, level);
-        false
-    }
+    let win_level = match level {
+        DesktopNotificationLevel::Info => netd_sysproxy::NotificationLevel::Info,
+        DesktopNotificationLevel::Warning => netd_sysproxy::NotificationLevel::Warning,
+        DesktopNotificationLevel::Error => netd_sysproxy::NotificationLevel::Error,
+    };
+    netd_sysproxy::show_windows_notification(title, body, tag, win_level).is_ok()
 }
 
 pub fn send_test_notification_sync() -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        netd_sysproxy::show_windows_notification(
-            bi("Netd 通知测试", "Netd Notification Test"),
-            bi(
-                "Windows 原生通知已就绪，点击通知可回到 Netd 窗口。",
-                "Windows native notifications are active. Click to focus Netd.",
-            ),
-            "settings",
-            netd_sysproxy::NotificationLevel::Info,
-        )
-        .map_err(|e| e.to_string())
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(())
-    }
+    netd_sysproxy::show_windows_notification(
+        bi("Netd 通知测试", "Netd Notification Test"),
+        bi(
+            "Windows 原生通知已就绪，点击通知可回到 Netd 窗口。",
+            "Windows native notifications are active. Click to focus Netd.",
+        ),
+        "settings",
+        netd_sysproxy::NotificationLevel::Info,
+    )
+    .map_err(|e| e.to_string())
 }
 
 fn approvals_file_stamp(data_dir: &std::path::Path) -> Option<(u64, u128)> {

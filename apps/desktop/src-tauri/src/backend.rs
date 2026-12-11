@@ -3,8 +3,6 @@ use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -18,15 +16,6 @@ pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<(
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)?;
-        }
-        #[cfg(not(unix))]
         fs::create_dir_all(parent)?;
     }
     let seq = PRIVATE_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -38,11 +27,6 @@ pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<(
     let write_res = (|| -> std::io::Result<()> {
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
         let mut file = opts.open(&tmp)?;
         file.write_all(bytes)?;
         file.flush()?;
@@ -141,13 +125,6 @@ pub(crate) use setup::{
 pub(crate) use support::{
     classify_conflicting_processes, dismiss_crash_notice_in, pending_crash_notice_in,
 };
-
-#[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "linux")]
-pub use linux::*;
-#[cfg(target_os = "linux")]
-pub(crate) use linux::spawn_local_child;
 
 #[cfg(test)]
 #[path = "backend/tests.rs"]

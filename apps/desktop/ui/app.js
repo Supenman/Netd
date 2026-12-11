@@ -522,7 +522,7 @@
   });
   $("btn-check-upd").addEventListener("click", () => App.doCheckUpdates(false));
   $("btn-install-upd").addEventListener("click", App.doInstallUpdate);
-  setTimeout(() => { if (!state.linux) App.doCheckUpdates(true); }, 5000);
+  setTimeout(() => App.doCheckUpdates(true), 5000);
 
   $("btn-support").addEventListener("click", () => App.withButtonBusy($("btn-support"), isEn() ? "Exporting…" : "导出中…", async () => {
     try {
@@ -897,7 +897,7 @@
           ? `Update channel: ${chan === "prerelease" ? "Pre-release" : "Stable"}`
           : `已切换更新通道：${chan === "prerelease" ? "预览版" : "稳定版"}`,
       );
-      if (!state.linux) App.doCheckUpdates(true);
+      App.doCheckUpdates(true);
     });
   });
 
@@ -964,7 +964,7 @@
     });
   });
   $("btn-oobe-connect")?.addEventListener("click", async () => {
-    const mode = state.linux ? "port" : (state.store?.routing?.takeover_mode || "sysproxy");
+    const mode = state.store?.routing?.takeover_mode || "sysproxy";
     await App.doSetTakeover(mode);
     App.renderOobeModal();
   });

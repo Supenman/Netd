@@ -1,9 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=Netd
-Comment=Manage proxy nodes and local proxy ports
-Exec=netd-desktop %u
-Icon=netd
-Terminal=false
-Categories=Network;
-MimeType=x-scheme-handler/netd;

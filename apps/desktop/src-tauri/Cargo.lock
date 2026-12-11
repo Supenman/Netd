@@ -1994,7 +1994,6 @@ dependencies = [
 name = "netd-desktop"
 version = "1.8.0"
 dependencies = [
- "libc",
  "netd-profiles",
  "netd-protocol",
  "netd-sidecar",

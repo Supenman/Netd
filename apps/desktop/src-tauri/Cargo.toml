@@ -25,6 +25,3 @@ url = "2"
 tauri = { version = "2", features = ["tray-icon"] }
 netd-sidecar = { path = "../../../crates/sidecar" }
 netd-sysproxy = { path = "../../../crates/sysproxy" }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2"

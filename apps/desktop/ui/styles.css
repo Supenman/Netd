@@ -1327,7 +1327,6 @@ html, body {
 #import-preview .modal-foot { margin: 0; padding: 12px 18px; flex-wrap: wrap; border-top: 1px solid var(--hairline); }
 #import-preview-protocols:empty { display: none; }
 
-[data-platform="linux"] [data-windows] { display: none !important; }
 .connection-help { margin-top: 6px; font-size: 12px; color: var(--text-sec); overflow-wrap: anywhere; user-select: text; }
 .connection-help:empty { display: none; }
 .compact-select {

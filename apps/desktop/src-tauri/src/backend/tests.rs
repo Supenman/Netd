@@ -465,12 +465,6 @@ fn write_private_file_writes_restrictive_permissions_and_overwrites() {
     let target = dir.join("nested").join("secret.json");
     write_private_file(&target, b"first").unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), b"first");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-    }
     write_private_file(&target, b"second").unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), b"second");
     let _ = std::fs::remove_dir_all(&dir);
@@ -489,31 +483,6 @@ fn git_proxy_set_rejects_invalid_schemes_whitespace_and_controls() {
             "expected git_proxy_set to reject `{bad}`"
         );
     }
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn autostart_set_at_escapes_shell_metacharacters_and_rejects_controls() {
-    let dir = std::env::temp_dir().join(format!("netd-test-{}-autostart", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let desktop_path = dir.join("autostart").join("netd.desktop");
-    assert!(super::linux::autostart_set_at(
-        &desktop_path,
-        std::path::Path::new("/tmp/netd\nexec"),
-        true
-    )
-    .is_err());
-
-    let ok = super::linux::autostart_set_at(
-        &desktop_path,
-        std::path::Path::new("/tmp/netd$`\"%20/netd"),
-        true,
-    )
-    .unwrap();
-    assert!(ok);
-    let content = std::fs::read_to_string(&desktop_path).unwrap();
-    assert!(content.contains(r#"Exec="/tmp/netd\$\`\"%%20/netd""#));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

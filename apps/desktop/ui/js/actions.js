@@ -27,7 +27,7 @@
       $("import-drawer").classList.remove("hidden");
       return;
     }
-    if (mode === "tun" && !state.linux && (!state.diag || !state.env.wintun_ready || !state.env.xray_ready)) {
+    if (mode === "tun" && (!state.diag || !state.env.wintun_ready || !state.env.xray_ready)) {
       const ok = await doSetupAll(true);
       if (!ok) return;
     }
@@ -63,7 +63,7 @@
       await doSetTakeover("off");
     } else {
       const m = state.store.routing?.takeover_mode;
-      const pref = state.linux ? "port" : (m === "tun" || m === "port") ? m : "sysproxy";
+      const pref = (m === "tun" || m === "port") ? m : "sysproxy";
       const node = state.store.nodes.find((entry) => entry.id === state.store.active_id);
       if (!node) {
         App.toast(isEn() ? "Please import and select a node first" : "请先导入并选择一个节点", true);
@@ -72,11 +72,6 @@
           $("import-drawer").classList.remove("hidden");
           $("input-sub-text").focus();
         }
-        return;
-      }
-      if (state.diagLoaded && state.linux && !state.env.xray_ready && !state.env.singbox_ready) {
-        App.toast(isEn() ? "Proxy core not found, opening sidecars folder…" : "未找到代理内核，正在打开 sidecars 目录…", true);
-        await invoke("open_data_dir", { sidecars: true }).catch((error) => App.toast(String(error), true));
         return;
       }
       await doSetTakeover(pref);
@@ -420,7 +415,7 @@
     try {
       const [d] = await Promise.all([
         invoke("get_diagnostics"),
-        state.linux ? Promise.resolve() : refreshQuickState(),
+        refreshQuickState(),
       ]);
       const now = performance.now();
       if (state.prevTraffic) {
@@ -451,7 +446,6 @@
         && (state.store.nodes || []).length > 1
         && !state.busyPing;
       state.diag = d;
-      if (state.linux) state.localCoreRunning = !!d.engine;
       state.env = {
         wintun_ready: !!d.wintun_ready,
         xray_ready: !!d.xray_ready,
@@ -467,7 +461,7 @@
       state.diag = null;
       state.rxSpeed = 0;
       state.txSpeed = 0;
-      if (!state.linux) await refreshQuickState();
+      await refreshQuickState();
     } finally {
       state.diagLoaded = true;
       state.pollDiagBusy = false;
@@ -499,13 +493,8 @@
     if (!invoke) { renderAll(); return; }
     try {
       const b = await invoke("get_bootstrap");
-      state.linux = b.platform === "linux";
-      state.appVersion = b.version || "1.7.0";
-      document.documentElement.dataset.platform = state.linux ? "linux" : "windows";
-      if (state.linux) {
-        state.closeToTray = false;
-        $("btn-close").title = isEn() ? "Quit Netd" : "退出 Netd";
-      }
+      state.appVersion = b.version || "1.8.0";
+      document.documentElement.dataset.platform = "windows";
       state.env = b.env;
       state.store = b.store;
       state.crashNotice = b.crash_notice || null;
@@ -547,7 +536,7 @@
       App.refreshMcpState?.();
       if (b.pending_deep_link) {
         openDeepLinkModal(b.pending_deep_link);
-      } else if (!state.linux && validIds.length === 0 && !localStorage.getItem(App.OOBE_DONE_KEY)) {
+      } else if (validIds.length === 0 && !localStorage.getItem(App.OOBE_DONE_KEY)) {
         App.openOobeModal?.(1);
       }
     } catch (e) { App.toast(String(e), true); }
@@ -589,9 +578,6 @@
     });
     window.NetdI18n?.applyI18n(lang);
     invoke?.("set_language", { lang }).catch(() => {});
-    if (state.linux && $("btn-close")) {
-      $("btn-close").title = isEn() ? "Quit Netd" : "退出 Netd";
-    }
     renderAll();
     App.renderTrafficHistory();
     App.renderUpdateUI();
