@@ -369,6 +369,8 @@ pub enum DesktopNotificationLevel {
     Error,
 }
 
+static NOTIFICATION_GATE: OnceLock<Mutex<NotificationGate>> = OnceLock::new();
+
 pub fn notify_windows_if_enabled(
     title: &str,
     body: &str,
@@ -380,6 +382,13 @@ pub fn notify_windows_if_enabled(
         .unwrap_or(true);
     if !enabled {
         return false;
+    }
+    let gate = NOTIFICATION_GATE.get_or_init(|| Mutex::new(NotificationGate::default()));
+    if let Ok(mut guard) = gate.lock() {
+        let key = format!("{tag}|{title}|{body}");
+        if !guard.should_send(std::time::Instant::now(), &key) {
+            return false;
+        }
     }
     let win_level = match level {
         DesktopNotificationLevel::Info => netd_sysproxy::NotificationLevel::Info,
@@ -1036,6 +1045,15 @@ pub fn spawn_local_network_watcher(app: tauri::AppHandle) {
                     false
                 });
                 if refreshed {
+                    notify_windows_if_enabled(
+                        bi("本地代理已自动恢复", "Local Proxy Reconnected"),
+                        bi(
+                            "检测到休眠唤醒或网络切换，已自动重建本地代理连接。",
+                            "Network switch or wake from sleep detected; local proxy reconnected automatically.",
+                        ),
+                        "home",
+                        DesktopNotificationLevel::Info,
+                    );
                     let _ = app.emit("netd://sync", ());
                     let _ = app.emit("netd://tray-sync", ());
                 }

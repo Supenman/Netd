@@ -833,3 +833,148 @@ fn local_kill_outcome_messages_cover_clash_api_and_non_clash_engines() {
     set_ui_language("zh-CN");
 }
 
+#[test]
+fn tray_four_states_speed_tooltip_and_notification_gate_behave_accurately() {
+    assert_eq!(
+        classify_tray_visual_state(false, false, false, false, false, 0, false),
+        TrayVisualState::Off
+    );
+    assert_eq!(
+        classify_tray_visual_state(false, true, false, false, false, 0, false),
+        TrayVisualState::SysProxy
+    );
+    assert_eq!(
+        classify_tray_visual_state(false, false, true, false, false, 0, false),
+        TrayVisualState::SysProxy
+    );
+    assert_eq!(
+        classify_tray_visual_state(true, false, false, false, false, 0, false),
+        TrayVisualState::Tun
+    );
+    assert_eq!(
+        classify_tray_visual_state(false, true, false, true, false, 0, false),
+        TrayVisualState::Alert
+    );
+    assert_eq!(
+        classify_tray_visual_state(true, false, false, false, true, 0, false),
+        TrayVisualState::Alert
+    );
+    assert_eq!(
+        classify_tray_visual_state(false, true, false, false, false, 1, false),
+        TrayVisualState::Alert
+    );
+    assert_eq!(
+        classify_tray_visual_state(false, false, false, false, false, 0, true),
+        TrayVisualState::Alert
+    );
+
+    let off = render_tray_icon_rgba(TrayVisualState::Off);
+    let sp = render_tray_icon_rgba(TrayVisualState::SysProxy);
+    let tun = render_tray_icon_rgba(TrayVisualState::Tun);
+    let alert = render_tray_icon_rgba(TrayVisualState::Alert);
+    for icon in [&off, &sp, &tun, &alert] {
+        assert_eq!(icon.len(), 32 * 32 * 4);
+    }
+    assert_ne!(off, sp);
+    assert_ne!(sp, tun);
+    assert_ne!(tun, alert);
+    assert_ne!(off, alert);
+
+    let t0 = std::time::Instant::now();
+    let mut tracker = TraySpeedTracker::default();
+    assert_eq!(tracker.observe(t0, 1000, 500, true), (0, 0));
+    let (rx_bps, tx_bps) = tracker.observe(
+        t0 + Duration::from_secs(2),
+        1000 + 2 * 1024 * 1024,
+        500 + 256 * 1024,
+        true,
+    );
+    assert_eq!(rx_bps, 1024 * 1024);
+    assert_eq!(tx_bps, 128 * 1024);
+    assert_eq!(format_rate_compact(rx_bps), "1.0 MB/s");
+    assert_eq!(format_rate_compact(tx_bps), "128 KB/s");
+    // Counter reset or disconnect returns zero.
+    assert_eq!(tracker.observe(t0 + Duration::from_secs(3), 100, 50, true), (0, 0));
+    assert_eq!(tracker.observe(t0 + Duration::from_secs(4), 900, 300, false), (0, 0));
+
+    let tip_en = format_tray_tooltip(
+        TrayVisualState::SysProxy,
+        "System Proxy",
+        "Rule-Based",
+        Some("Tokyo-IEPL-01"),
+        Some(42),
+        1024 * 1024,
+        128 * 1024,
+        0,
+        true,
+    );
+    assert!(tip_en.chars().count() <= 120);
+    assert!(tip_en.contains("Tokyo-IEPL-01 (42 ms)"));
+    assert!(tip_en.contains("↓ 1.0 MB/s ↑ 128 KB/s"));
+
+    let tip_long = format_tray_tooltip(
+        TrayVisualState::Tun,
+        "TUN Virtual Adapter",
+        "Rule-Based",
+        Some(&"VeryLongNodeName".repeat(10)),
+        Some(88),
+        512,
+        256,
+        2,
+        false,
+    );
+    assert!(tip_long.chars().count() <= 120);
+
+    let mut gate = NotificationGate::new(Duration::from_secs(30));
+    assert!(gate.should_send(t0, "reconnect|home"));
+    assert!(!gate.should_send(t0 + Duration::from_secs(10), "reconnect|home"));
+    assert!(gate.should_send(t0 + Duration::from_secs(10), "mcp|apr-1"));
+    assert!(gate.should_send(t0 + Duration::from_secs(31), "reconnect|home"));
+}
+
+#[test]
+fn rendered_config_preview_masks_secrets_applies_draft_patch_and_enforces_guardrails() {
+    let mut store = ProfileStore::default();
+    let vless = netd_profiles::parse_node_uri(
+        "vless://aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee@edge.example.com:443?type=tcp&security=tls#HK-Secret",
+    )
+    .unwrap();
+    let nid = vless.id.clone();
+    store.nodes.push(vless);
+    store.active_id = Some(nid);
+
+    let redacted = build_rendered_config_preview_for_store(&store, "sysproxy", None, true).unwrap();
+    assert_eq!(redacted.engine, "xray");
+    assert!(!redacted.patch_applied);
+    assert!(redacted.redacted);
+    let rjson = redacted.core_config_json.unwrap();
+    assert!(!rjson.contains("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+    assert!(rjson.contains("\"***\""));
+    assert!(redacted.protected_paths.contains(&"/inbounds".to_owned()));
+
+    let draft = build_rendered_config_preview_for_store(
+        &store,
+        "sysproxy",
+        Some(r#"{"log":{"loglevel":"debug"}}"#.to_owned()),
+        true,
+    )
+    .unwrap();
+    assert!(draft.patch_applied);
+    let dv: serde_json::Value = serde_json::from_str(&draft.core_config_json.unwrap()).unwrap();
+    assert_eq!(dv["log"]["loglevel"], "debug");
+
+    let unmasked = build_rendered_config_preview_for_store(&store, "sysproxy", None, false).unwrap();
+    assert!(unmasked
+        .core_config_json
+        .unwrap()
+        .contains("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+
+    let bad = build_rendered_config_preview_for_store(
+        &store,
+        "sysproxy",
+        Some(r#"{"inbounds":[]}"#.to_owned()),
+        true,
+    );
+    assert!(bad.is_err());
+}
+

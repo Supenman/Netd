@@ -775,6 +775,7 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         singbox_cache_file: Some(singbox_cache_path),
         singbox_ruleset_dir: Some(user_sidecars.to_string_lossy().into_owned()),
         singbox_managed_rulesets: true,
+        config_override_patch: routing.config_override_patch.clone(),
         ..RenderOptions::default()
     };
     let generated = render_node_configs_with_nodes(node, &store.nodes, &opts).map_err(|e| {

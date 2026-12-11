@@ -79,27 +79,35 @@ struct TrayMenuHandles {
 }
 
 #[cfg(windows)]
-fn make_tray_rgba(state: &str) -> Image<'static> {
-    const TRAY_ON: &[u8] = include_bytes!("../icons/tray_on.rgba");
-    const TRAY_OFF: &[u8] = include_bytes!("../icons/tray_off.rgba");
-    const TRAY_ERR: &[u8] = include_bytes!("../icons/tray_err.rgba");
-    let raw = match state {
-        "active" => TRAY_ON,
-        "offline" => TRAY_ERR,
-        _ => TRAY_OFF,
-    };
-    Image::new_owned(raw.to_vec(), 32, 32)
-}
-
+static TRAY_SPEED_TRACKER: std::sync::OnceLock<std::sync::Mutex<backend::TraySpeedTracker>> =
+    std::sync::OnceLock::new();
 #[cfg(windows)]
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_owned()
-    } else {
-        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
+static LAST_TRAY_SYNC_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static QUITTING: AtomicBool = AtomicBool::new(false);
+
+fn perform_safe_quit(app: AppHandle) {
+    if QUITTING.swap(true, Ordering::SeqCst) {
+        return;
     }
+    flush_window_geometry(&app);
+    tauri::async_runtime::spawn(async move {
+        backend::stop_local_core();
+        backend::restore_sysproxy_if_active();
+        if let Ok(Ok(diag)) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            backend::fetch_diagnostics(),
+        )
+        .await
+            && diag.phase == Phase::Active
+        {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                backend::netd_stop(),
+            )
+            .await;
+        }
+        app.exit(0);
+    });
 }
 
 #[cfg(windows)]
@@ -147,6 +155,11 @@ fn rebuild_tray_nodes_submenu(app: &AppHandle, sub: &Submenu<tauri::Wry>, store:
 
 #[cfg(windows)]
 fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    LAST_TRAY_SYNC_MS.store(now_ms, Ordering::Relaxed);
+
     let tun_on = diag_opt.is_some_and(|d| d.phase == Phase::Active);
     let sp_on = backend::sysproxy_status().ok().is_some_and(|s| s.journal_active);
     let port_on = !tun_on && !sp_on && backend::is_local_core_running();
@@ -159,6 +172,11 @@ fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
     };
     let engaged = tun_on || sp_on || port_on;
     let restoring = diag_opt.is_some_and(|d| d.phase == Phase::Restoring);
+    let has_error = diag_opt.is_some_and(|d| {
+        d.last_error
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    });
     let preferred = match store.routing.takeover_mode.as_str() {
         "tun" => "tun",
         "port" => "port",
@@ -168,13 +186,6 @@ fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
         "tun" => "TUN",
         "port" => backend::bi("本地端口", "Local Port"),
         _ => backend::bi("系统代理", "System Proxy"),
-    };
-    let visual = if engaged {
-        "active"
-    } else if restoring || diag_opt.is_none() && preferred == "tun" {
-        "offline"
-    } else {
-        "idle"
     };
     let take_lbl = if tun_on {
         backend::bi("TUN 虚拟网卡", "TUN Virtual Adapter")
@@ -195,18 +206,12 @@ fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
         _ => backend::bi("规则模式", "Rule-Based"),
     };
 
-    let node_part = store
+    let active_node = store
         .active_id
         .as_deref()
-        .and_then(|id| store.nodes.iter().find(|n| n.id == id))
-        .map(|n| {
-            if let Some(ms) = store.routing.node_latencies.get(&n.id) {
-                format!(" · {} ({ms} ms)", n.name)
-            } else {
-                format!(" · {}", n.name)
-            }
-        })
-        .unwrap_or_default();
+        .and_then(|id| store.nodes.iter().find(|n| n.id == id));
+    let node_name = active_node.map(|n| n.name.as_str());
+    let latency_ms = active_node.and_then(|n| store.routing.node_latencies.get(&n.id).copied());
 
     let mcp_pending_count = netd_profiles::default_data_dir()
         .ok()
@@ -217,21 +222,59 @@ fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
             netd_profiles::list_pending_approvals(&dir, now).ok()
         })
         .map_or(0, |v| v.len());
-    let mcp_part = if mcp_pending_count > 0 {
-        format!(" · {mcp_pending_count} MCP")
-    } else {
-        String::new()
-    };
+
+    let visual = backend::classify_tray_visual_state(
+        tun_on,
+        sp_on,
+        port_on,
+        restoring,
+        has_error,
+        mcp_pending_count,
+        diag_opt.is_none() && preferred == "tun",
+    );
+
+    let tracker = TRAY_SPEED_TRACKER
+        .get_or_init(|| std::sync::Mutex::new(backend::TraySpeedTracker::default()));
+    let (rx_bps, tx_bps) = tracker
+        .lock()
+        .map(|mut t| {
+            t.observe(
+                std::time::Instant::now(),
+                diag_opt.map_or(0, |d| d.rx_bytes),
+                diag_opt.map_or(0, |d| d.tx_bytes),
+                engaged,
+            )
+        })
+        .unwrap_or((0, 0));
+
+    let tooltip = backend::format_tray_tooltip(
+        visual,
+        take_lbl,
+        mode_lbl,
+        node_name,
+        latency_ms,
+        rx_bps,
+        tx_bps,
+        mcp_pending_count,
+        backend::ui_is_en(),
+    );
 
     if let Some(tray) = app.tray_by_id("main-tray") {
-        let _ = tray.set_icon(Some(make_tray_rgba(visual)));
-        let _ = tray.set_tooltip(Some(truncate_chars(
-            &format!("Netd · {take_lbl} · {mode_lbl}{node_part}{mcp_part}"),
-            120,
-        )));
+        let icon_buf = backend::render_tray_icon_rgba(visual);
+        let _ = tray.set_icon(Some(Image::new_owned(icon_buf, 32, 32)));
+        let _ = tray.set_tooltip(Some(tooltip));
     }
     if let Some(h) = app.try_state::<TrayMenuHandles>() {
-        let _ = h.status_hdr.set_text(take_lbl);
+        let hdr_text = if engaged {
+            format!(
+                "{take_lbl} · ↓ {} ↑ {}",
+                backend::format_rate_compact(rx_bps),
+                backend::format_rate_compact(tx_bps)
+            )
+        } else {
+            take_lbl.to_owned()
+        };
+        let _ = h.status_hdr.set_text(hdr_text);
         let toggle_label = if engaged {
             backend::bi("断开接管", "Disconnect").to_owned()
         } else if restoring && preferred == "tun" {
@@ -270,7 +313,7 @@ fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
         let _ = h.network_rescue.set_text(backend::bi("网络急救箱", "Network Rescue Kit"));
         let _ = h.show.set_text(backend::bi("打开 Netd", "Show Netd"));
         let _ = h.open_settings.set_text(backend::bi("设置", "Settings"));
-        let _ = h.quit.set_text(backend::bi("退出 Netd", "Quit Netd"));
+        let _ = h.quit.set_text(backend::bi("安全退出（恢复网络）", "Safe Quit (Restore Network)"));
         let _ = h.take_tun.set_enabled(!restoring);
         let _ = h.take_sysproxy.set_checked(!tun_on && sp_on);
         let _ = h.take_port.set_checked(port_on);
@@ -317,10 +360,7 @@ fn win_hide(window: tauri::WebviewWindow) -> Result<(), String> {
 
 #[tauri::command]
 fn win_quit(app: AppHandle) {
-    flush_window_geometry(&app);
-    backend::stop_local_core();
-    backend::restore_sysproxy_if_active();
-    app.exit(0);
+    perform_safe_quit(app);
 }
 
 #[tauri::command]
@@ -424,6 +464,17 @@ async fn set_takeover_mode(_app: AppHandle, mode: String) -> Result<String, Stri
         sync_tray_state(&_app, diag.as_ref());
     }
     Ok(msg)
+}
+
+#[tauri::command]
+async fn preview_rendered_config(
+    mode: Option<String>,
+    patch: Option<String>,
+    redact: Option<bool>,
+) -> Result<backend::RenderedConfigPreview, String> {
+    tokio::task::spawn_blocking(move || backend::preview_rendered_config(mode, patch, redact))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1059,7 +1110,11 @@ fn main() {
             });
 
             TrayIconBuilder::with_id("main-tray")
-                .icon(make_tray_rgba("idle"))
+                .icon(tauri::image::Image::new_owned(
+                    backend::render_tray_icon_rgba(backend::TrayVisualState::Off),
+                    32,
+                    32,
+                ))
                 .tooltip(backend::bi("Netd — 瑞士精密系统级代理", "Netd — Swiss-Precision System Proxy"))
                 .menu(&menu)
                 .show_menu_on_left_click(false)
@@ -1119,6 +1174,38 @@ fn main() {
                                     backend::DesktopNotificationLevel::Error,
                                 );
                                 show_main_window(&h);
+                            } else {
+                                let hidden = h
+                                    .get_webview_window("main")
+                                    .and_then(|w| w.is_visible().ok())
+                                    .map(|v| !v)
+                                    .unwrap_or(false);
+                                if hidden {
+                                    let (zh_msg, en_msg) = match target {
+                                        "tun" => (
+                                            "已切换到 TUN 全局接管模式。",
+                                            "Switched to TUN takeover mode.",
+                                        ),
+                                        "sysproxy" => (
+                                            "已切换到系统代理模式。",
+                                            "Switched to System Proxy mode.",
+                                        ),
+                                        "port" => (
+                                            "已切换到本地端口代理模式。",
+                                            "Switched to Local Port mode.",
+                                        ),
+                                        _ => (
+                                            "代理接管已关闭，本地网络已恢复直连。",
+                                            "Proxy takeover turned off; direct connection restored.",
+                                        ),
+                                    };
+                                    backend::notify_windows_if_enabled(
+                                        backend::bi("模式已切换", "Mode Switched"),
+                                        backend::bi(zh_msg, en_msg),
+                                        "home",
+                                        backend::DesktopNotificationLevel::Info,
+                                    );
+                                }
                             }
                             let _ = h.emit("netd://takeover-result", (target, error));
                             let diag = backend::fetch_diagnostics().await.ok();
@@ -1159,10 +1246,7 @@ fn main() {
                         });
                     }
                     "quit" => {
-                        flush_window_geometry(app);
-                        backend::stop_local_core();
-                        backend::restore_sysproxy_if_active();
-                        app.exit(0);
+                        perform_safe_quit(app.clone());
                     }
                     other if other.starts_with("node:") => {
                         let node_id = other.strip_prefix("node:").unwrap_or("").to_owned();
@@ -1197,6 +1281,26 @@ fn main() {
                     let diag = backend::fetch_diagnostics().await.ok();
                     sync_tray_state(&h, diag.as_ref());
                 });
+            });
+            let h_tray_loop = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(3));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    if QUITTING.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                    let last = LAST_TRAY_SYNC_MS.load(Ordering::Relaxed);
+                    if now_ms.saturating_sub(last) >= 2500 {
+                        let diag = backend::fetch_diagnostics().await.ok();
+                        sync_tray_state(&h_tray_loop, diag.as_ref());
+                    }
+                }
             });
             }
 
@@ -1243,8 +1347,8 @@ fn main() {
                         api.prevent_close();
                         let _ = window.hide();
                     } else {
-                        backend::stop_local_core();
-                        backend::restore_sysproxy_if_active();
+                        api.prevent_close();
+                        perform_safe_quit(window.app_handle().clone());
                     }
                 }
                 _ => {}
@@ -1307,6 +1411,7 @@ fn main() {
             detect_dev_environments,
             apply_coexistence_preset,
             open_data_dir,
+            preview_rendered_config,
             check_updates,
             open_release_url,
             download_and_install_update,

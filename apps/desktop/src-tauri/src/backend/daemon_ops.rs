@@ -416,16 +416,40 @@ pub fn load_profiles() -> Result<ProfileStore, String> {
 pub fn save_routing_prefs(prefs: RoutingPreferences) -> Result<ProfileStore, String> {
     prefs.validate_local_ports().map_err(|e| e.to_string())?;
     validate_route_groups(&prefs.route_groups).map_err(|e| e.to_string())?;
+    if let Some(patch) = prefs.config_override_patch.as_deref() {
+        let _ = validate_config_override_patch(patch).map_err(|e| e.to_string())?;
+    }
     let path = default_store_path().map_err(|e| {
         format!(
             "{}: {e}",
             bi("解析配置路径失败", "Failed to resolve profile path")
         )
     })?;
+    let mut active_preview_err = None;
     let (store, ()) = ProfileStore::edit(&path, |store| {
+        if let Some(patch) = prefs.config_override_patch.as_deref()
+            && !patch.trim().is_empty()
+            && let Some(active_id) = store.active_id.as_deref()
+            && store.nodes.iter().any(|n| n.id == active_id)
+        {
+            let mut probe_store = store.clone();
+            probe_store.routing = prefs.clone();
+            if let Err(err) = build_rendered_config_preview_for_store(
+                &probe_store,
+                &prefs.takeover_mode,
+                Some(patch.to_owned()),
+                true,
+            ) {
+                active_preview_err = Some(err);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    active_preview_err.clone().unwrap_or_default(),
+                ));
+            }
+        }
         store.routing = prefs;
         Ok(())
-    }).map_err(|e| e.to_string())?;
+    }).map_err(|e| active_preview_err.unwrap_or_else(|| e.to_string()))?;
     Ok(store)
 }
 
@@ -467,6 +491,7 @@ pub(crate) fn tun_render_options(routing: RoutingPreferences) -> RenderOptions {
         dns_proxy_port: Some(10553),
         singbox_ruleset_dir: Some(r"C:\ProgramData\Netd\sidecars".to_owned()),
         singbox_managed_rulesets: true,
+        config_override_patch: routing.config_override_patch,
         ..RenderOptions::default()
     }
 }
@@ -759,5 +784,205 @@ pub fn export_node_uri(id: String) -> Result<String, String> {
         )
         .to_owned()
     })
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RenderedConfigPreview {
+    pub engine: String,
+    pub mode: String,
+    pub node_name: String,
+    pub patch_applied: bool,
+    pub redacted: bool,
+    pub core_config_json: Option<String>,
+    pub netd_toml: String,
+    pub protected_paths: Vec<String>,
+}
+
+fn mask_json_node(val: &mut serde_json::Value, under_users: bool) {
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                let kl = k.to_ascii_lowercase();
+                let is_secret_key = matches!(
+                    kl.as_str(),
+                    "password" | "auth" | "secret" | "private_key" | "privatekey" | "uuid"
+                ) || (under_users && kl == "id");
+                if is_secret_key {
+                    if let Some(s) = v.as_str()
+                        && !s.is_empty()
+                    {
+                        *v = serde_json::Value::String("***".to_owned());
+                    }
+                } else {
+                    mask_json_node(v, kl == "users");
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                mask_json_node(item, under_users);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn redact_config_json_value(val: &mut serde_json::Value) {
+    mask_json_node(val, false);
+}
+
+pub fn redact_netd_toml(toml: &str) -> String {
+    toml.lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("password") && line.contains('=') {
+                "password = \"***\"".to_owned()
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + if toml.ends_with('\n') { "\n" } else { "" }
+}
+
+pub fn build_rendered_config_preview_for_store(
+    store: &ProfileStore,
+    mode: &str,
+    draft_patch: Option<String>,
+    redact: bool,
+) -> Result<RenderedConfigPreview, String> {
+    let active_id = store
+        .active_id
+        .as_deref()
+        .ok_or_else(|| bi("请先选择一个代理节点再预览配置", "Select an active node first to preview config").to_owned())?;
+    let node = store
+        .nodes
+        .iter()
+        .find(|n| n.id == active_id)
+        .ok_or_else(|| bi("当前选中节点不存在", "Selected node not found").to_owned())?;
+
+    let mut routing = store.routing.clone();
+    if let Some(p) = draft_patch {
+        routing.config_override_patch = if p.trim().is_empty() { None } else { Some(p) };
+    }
+    let patch_applied = routing
+        .config_override_patch
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+
+    let mode_norm = if mode.eq_ignore_ascii_case("tun") {
+        "tun"
+    } else {
+        "sysproxy"
+    };
+    let mut opts = if mode_norm == "tun" {
+        #[cfg(windows)]
+        {
+            tun_render_options(routing.clone())
+        }
+        #[cfg(not(windows))]
+        {
+            RenderOptions::default()
+        }
+    } else {
+        let local_dir = private_user_work_dir("local-core");
+        let user_sidecars = private_user_work_dir("sidecars");
+        RenderOptions {
+            dns_server: routing
+                .dns_server
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "1.1.1.1".to_owned()),
+            strict_dns: routing.strict_dns,
+            exit_lock: routing.exit_lock,
+            auto_bypass_lan: routing.auto_bypass_lan,
+            allow_lan: routing.allow_lan,
+            lan_auth: routing.lan_auth_pair(),
+            route_mode: match routing.routing_mode.as_str() {
+                "direct" => RouteMode::Direct,
+                "global" => RouteMode::Global,
+                "rule" => RouteMode::BypassCn,
+                _ => if routing.bypass_cn { RouteMode::BypassCn } else { RouteMode::Global },
+            },
+            direct_domains: routing.direct_domains.clone(),
+            proxy_domains: routing.proxy_domains.clone(),
+            block_domains: routing.block_domains.clone(),
+            block_ips: routing.block_ips.clone(),
+            block_ads: routing.block_ads,
+            direct_ips: routing.direct_ips.clone(),
+            proxy_ips: routing.proxy_ips.clone(),
+            bypass_apps: routing.bypass_apps.clone(),
+            bypass_cidrs: routing.bypass_cidrs.clone(),
+            serve_local_proxy: true,
+            sidecar_socks_port: routing.effective_socks_port(),
+            sidecar_http_port: Some(routing.effective_http_port()),
+            enable_app_routes: false,
+            route_groups: routing.route_groups.clone(),
+            node_latencies: routing.node_latencies.clone(),
+            xray_access_log: Some(local_dir.join("xray.access.log").to_string_lossy().into_owned()),
+            singbox_clash_api: Some("127.0.0.1:19090".to_owned()),
+            singbox_clash_secret: Some("preview-clash-secret".to_owned()),
+            singbox_cache_file: Some(local_dir.join("sing-box.cache.db").to_string_lossy().into_owned()),
+            singbox_ruleset_dir: Some(user_sidecars.to_string_lossy().into_owned()),
+            singbox_managed_rulesets: true,
+            config_override_patch: routing.config_override_patch.clone(),
+            ..RenderOptions::default()
+        }
+    };
+    if mode_norm == "tun" && patch_applied {
+        opts.config_override_patch = routing.config_override_patch;
+    }
+
+    let rendered = render_node_configs_with_nodes(node, &store.nodes, &opts)
+        .map_err(|e| e.to_string())?;
+    let engine_lbl = match rendered.engine {
+        EngineKind::Xray => "xray",
+        EngineKind::Hysteria2 => "hysteria2",
+        EngineKind::SingBox => "sing-box",
+        EngineKind::DirectSocks5 => "socks5",
+    }
+    .to_owned();
+    let protected_paths = protected_config_paths(rendered.engine)
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+
+    let core_config_json = match rendered.xray_json {
+        Some(raw) if redact => {
+            let mut val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            redact_config_json_value(&mut val);
+            Some(serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?)
+        }
+        other => other,
+    };
+    let netd_toml = if redact {
+        redact_netd_toml(&rendered.netd_toml)
+    } else {
+        rendered.netd_toml
+    };
+
+    Ok(RenderedConfigPreview {
+        engine: engine_lbl,
+        mode: mode_norm.to_owned(),
+        node_name: node.name.clone(),
+        patch_applied,
+        redacted: redact,
+        core_config_json,
+        netd_toml,
+        protected_paths,
+    })
+}
+
+pub fn preview_rendered_config(
+    mode: Option<String>,
+    patch: Option<String>,
+    redact: Option<bool>,
+) -> Result<RenderedConfigPreview, String> {
+    let store = load_profiles()?;
+    let target_mode = mode
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| store.routing.takeover_mode.clone());
+    build_rendered_config_preview_for_store(&store, &target_mode, patch, redact.unwrap_or(true))
 }
 

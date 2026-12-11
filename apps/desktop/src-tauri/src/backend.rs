@@ -61,14 +61,16 @@ use netd_profiles::{
     McpApprovalTicket, McpAuditEntry, NodeKind, NodeProfile, PingResult, ProfileStore,
     RenderOptions, RouteGroup, RouteMode, RouteTestResult, RoutingPreferences, SpeedTestResult,
     SubscriptionTraffic, WebDavConfig, append_mcp_audit_in,
-    apply_coexistence_preset as apply_profile_coexistence_preset, decide_approval, default_data_dir,
-    default_store_path, default_webdav_config_path, detect_rule_shadows, dev_coexistence_presets,
-    extract_clash_route_groups, fetch_subscription_with_meta_proxy, hidden_command,
-    inspect_clash_routes, is_coexistence_preset_applied, list_pending_approvals,
-    normalize_mcp_policy, parse_subscription_with_report, parse_wslconfig_networking_mode,
-    ping_all_nodes, read_recent_mcp_audit_in, render_node_configs_with_nodes, tcp_ping_ms,
-    test_route_target_with_app, validate_route_groups, webdav_download_json,
-    webdav_download_json_with_proxy, webdav_upload_json, webdav_upload_json_with_proxy,
+    apply_coexistence_preset as apply_profile_coexistence_preset, apply_config_override_patch,
+    decide_approval, default_data_dir, default_store_path, default_webdav_config_path,
+    detect_rule_shadows, dev_coexistence_presets, extract_clash_route_groups,
+    fetch_subscription_with_meta_proxy, hidden_command, inspect_clash_routes,
+    is_coexistence_preset_applied, list_pending_approvals, normalize_mcp_policy,
+    parse_subscription_with_report, parse_wslconfig_networking_mode, ping_all_nodes,
+    protected_config_paths, read_recent_mcp_audit_in, render_node_configs_with_nodes, tcp_ping_ms,
+    test_route_target_with_app, validate_config_override_patch, validate_route_groups,
+    webdav_download_json, webdav_download_json_with_proxy, webdav_upload_json,
+    webdav_upload_json_with_proxy,
 };
 use netd_protocol::{
     Command, ConnectionEntry, Diagnostics, LogEntry, Phase, Response,
@@ -90,6 +92,7 @@ mod probes;
 mod setup;
 mod support;
 mod system;
+mod tray;
 
 pub use daemon_ops::*;
 pub use imports::*;
@@ -99,6 +102,7 @@ pub use probes::*;
 pub use setup::*;
 pub use support::*;
 pub use system::*;
+pub use tray::*;
 
 pub(crate) use daemon_ops::strip_ansi_codes;
 #[cfg(test)]
