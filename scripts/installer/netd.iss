@@ -64,7 +64,7 @@ Name: "{autodesktop}\Netd"; Filename: "{app}\netd-desktop.exe"; Tasks: desktopic
 Root: HKCR; Subkey: "netd"; ValueType: string; ValueData: "URL:Netd Protocol"; Flags: uninsdeletekey
 Root: HKCR; Subkey: "netd"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
 Root: HKCR; Subkey: "netd\DefaultIcon"; ValueType: string; ValueData: """{app}\netd-desktop.exe"",0"
-Root: HKCR; Subkey: "netd\shell\open\command"; ValueType: string; ValueData: """{app}\netd-desktop.exe"" ""%1"""
+Root: HKCR; Subkey: "netd\shell\open\command"; ValueType: string; ValueData: """{app}\netd-desktop.exe"" --deep-link ""%1"""
 
 [Run]
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\install-service.ps1"" -SourceDir ""{app}"" -InstallDir ""{app}"" -StartNow"; Flags: runhidden waituntilterminated; StatusMsg: "Registering NetdService..."
@@ -122,10 +122,10 @@ begin
     SysProxyPath := ExpandConstant('{app}\netd-sysproxy.exe');
     if FileExists(SysProxyPath) then
     begin
-      Exec(SysProxyPath, 'disable', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-      Exec(SysProxyPath, 'uwp restore', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      RunForUserOrFallback(SysProxyPath, 'disable');
+      RunForUserOrFallback(SysProxyPath, 'uwp restore');
     end;
-    Exec('reg.exe', 'delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v NetdDesktop /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('reg.exe', 'delete "HKCU\Software\Classes\netd" /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    RunForUserOrFallback('reg.exe', 'delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v NetdDesktop /f');
+    RunForUserOrFallback('reg.exe', 'delete "HKCU\Software\Classes\netd" /f');
   end;
 end;

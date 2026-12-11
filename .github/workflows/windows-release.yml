@@ -91,6 +91,10 @@ jobs:
           # 2. Xray-core v26.11.9 (MPL-2.0) + geoip.dat + geosite.dat
           $xrayZip = "$deps\Xray-windows-64.zip"
           Invoke-WebRequest -Uri "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-windows-64.zip" -OutFile $xrayZip
+          $xrayZipHash = (Get-FileHash $xrayZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($xrayZipHash -ne "1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d") {
+            throw "Xray zip SHA-256 mismatch: $xrayZipHash"
+          }
           Expand-Archive -Path $xrayZip -DestinationPath "$deps\xray-ext" -Force
           foreach ($f in @("xray.exe", "geoip.dat", "geosite.dat")) {
             if (Test-Path "$deps\xray-ext\$f") {
@@ -110,6 +114,9 @@ jobs:
           $hyExe = "$sidecars\hysteria.exe"
           Invoke-WebRequest -Uri "https://github.com/HyNetworks/hysteria/releases/download/app/v2.14.0/hysteria-windows-amd64.exe" -OutFile $hyExe
           $hySha = (Get-FileHash $hyExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hySha -ne "6ee18e99f826670a249ad20400c536900cb6fb5369237e30768df9032ac92d80") {
+            throw "Hysteria2 SHA-256 mismatch: $hySha"
+          }
           @{
             name = "hysteria2"
             version = "2.14.0"
@@ -142,7 +149,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
             exit 0
           }
-          $tsUrl = if ([string]::IsNullOrWhiteSpace($env:SIGN_TS_URL)) { "http://timestamp.digicert.com" } else { $env:SIGN_TS_URL.Trim() }
+          $tsUrl = if ([string]::IsNullOrWhiteSpace($env:SIGN_TS_URL)) { "https://timestamp.digicert.com" } else { $env:SIGN_TS_URL.Trim() }
           $pfx = Join-Path $env:RUNNER_TEMP "netd-sign.pfx"
           [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGN_PFX_B64))
           try {

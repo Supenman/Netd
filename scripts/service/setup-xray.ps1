@@ -30,15 +30,32 @@ New-Item -ItemType Directory -Path $tmp -Force | Out-Null
 
 try {
     $zip = Join-Path $tmp "Xray-windows-64.zip"
+    $dgst = Join-Path $tmp "Xray-windows-64.zip.dgst"
     Write-Host "Downloading Xray-core v$Version (MPL-2.0) from $url..."
     $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
     if ($curl) {
-        & curl.exe -fsSL --proto =https --proto-redir =https --retry 2 --connect-timeout 15 --max-time 120 -o $zip -- $url
+        & curl.exe -fsSL --tlsv1.2 --proto =https --proto-redir =https --retry 2 --connect-timeout 15 --max-time 120 -o $zip -- $url
         if ($LASTEXITCODE -ne 0) {
             Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
         }
+        & curl.exe -fsSL --tlsv1.2 --proto =https --proto-redir =https --retry 2 --connect-timeout 15 --max-time 60 -o $dgst -- "$url.dgst"
+        if ($LASTEXITCODE -ne 0) {
+            Invoke-WebRequest -Uri "$url.dgst" -OutFile $dgst -UseBasicParsing
+        }
     } else {
         Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+        Invoke-WebRequest -Uri "$url.dgst" -OutFile $dgst -UseBasicParsing
+    }
+    $dgstText = Get-Content $dgst -Raw
+    $m = [regex]::Match($dgstText, '(?im)SHA2?-256\s*=\s*([0-9a-f]{64})')
+    if (-not $m.Success) { throw "Failed to parse SHA256 from Xray-windows-64.zip.dgst" }
+    $expectedZipSha = $m.Groups[1].Value.ToLowerInvariant()
+    if ($Version -eq "26.11.9" -and $expectedZipSha -ne "1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d") {
+        throw "Pinned Xray v26.11.9 digest mismatch in .dgst: $expectedZipSha"
+    }
+    $actualZipSha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualZipSha -ne $expectedZipSha) {
+        throw "Xray zip SHA-256 mismatch: expected $expectedZipSha, got $actualZipSha"
     }
     Expand-Archive -Path $zip -DestinationPath $tmp -Force
 
