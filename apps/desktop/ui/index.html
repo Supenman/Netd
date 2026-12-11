@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="light">
+<html lang="zh-CN" data-theme="light" data-ui-mode="simple">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -33,15 +33,19 @@
         <nav class="nav-tabs" id="nav-tabs" role="tablist">
           <button class="nav-tab active" data-page="home" role="tab" aria-selected="true"><span data-i18n="nav.home">总览</span><i class="tab-dot"></i></button>
           <button class="nav-tab" data-page="nodes" role="tab" aria-selected="false"><span data-i18n="nav.nodes">节点</span><i class="tab-dot"></i></button>
-          <button class="nav-tab" data-page="rules" role="tab" aria-selected="false"><span data-i18n="nav.rules">规则</span><i class="tab-dot"></i></button>
-          <button class="nav-tab" data-page="activity" role="tab" aria-selected="false"><span data-i18n="nav.activity">连接</span><i class="tab-dot"></i></button>
+          <button class="nav-tab adv-only" data-page="rules" role="tab" aria-selected="false"><span data-i18n="nav.rules">规则</span><i class="tab-dot"></i></button>
+          <button class="nav-tab adv-only" data-page="activity" role="tab" aria-selected="false"><span data-i18n="nav.activity">连接</span><i class="tab-dot"></i></button>
           <button class="nav-tab" data-page="settings" role="tab" aria-selected="false"><span data-i18n="nav.settings">设置</span><i class="tab-dot"></i></button>
         </nav>
       </div>
       <div class="nav-drag-spacer" id="nav-drag" data-tauri-drag-region></div>
       <button class="mcp-top-badge hidden" id="btn-top-mcp" type="button" title="查看待审批的 MCP Agent 写操作" data-i18n-title="nav.mcp_title"><span data-i18n="nav.mcp_pending">MCP 待审批</span> <strong class="mono" id="btn-top-mcp-count">0</strong></button>
       <button class="upd-badge hidden" id="btn-top-update" title="发现新版本，点击前往应用内更新" data-i18n-title="nav.update_title" data-i18n="nav.update">新版本</button>
-      <button class="search-pill" id="btn-cmd-open" title="全局快捷指令 (Ctrl+K)" data-i18n-title="nav.search_title">
+      <button class="ui-mode-pill" id="btn-ui-mode" type="button" aria-pressed="false" title="切换极简模式 / 高级模式" data-i18n-title="nav.ui_mode_title">
+        <span class="ui-mode-dot" aria-hidden="true"></span>
+        <span id="btn-ui-mode-label" data-i18n="nav.ui_mode_simple">极简模式</span>
+      </button>
+      <button class="search-pill adv-only" id="btn-cmd-open" title="全局快捷指令 (Ctrl+K)" data-i18n-title="nav.search_title">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7.5"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
         <span data-i18n="nav.search">搜索节点 / Ctrl K</span>
       </button>
@@ -106,7 +110,7 @@
               <span class="takeover-lbl" data-i18n="home.takeover">流量接管</span>
               <div class="seg-group raised-active sm-seg" id="home-takeover-seg">
                 <button class="seg-btn active" data-take="sysproxy" data-i18n="home.take.sysproxy" data-i18n-title="home.take.sysproxy_title" title="浏览器与日常应用即开即用，免 UAC">系统代理</button>
-                <button class="seg-btn" data-take="port" data-i18n="home.take.port" data-i18n-title="home.take.port_title" title="仅启动本地 SOCKS5 :10808 / HTTP :10809 端口，不改动系统代理（适合 SwitchyOmega / 终端）">仅本地端口</button>
+                <button class="seg-btn adv-only" data-take="port" data-i18n="home.take.port" data-i18n-title="home.take.port_title" title="仅启动本地 SOCKS5 :10808 / HTTP :10809 端口，不改动系统代理（适合 SwitchyOmega / 终端）">仅本地端口</button>
                 <button class="seg-btn" data-take="tun" data-i18n="home.take.tun" data-i18n-title="home.take.tun_title" title="全局虚拟网卡，接管终端、游戏与 Docker 等全部应用">TUN 网卡</button>
               </div>
             </div>
@@ -168,7 +172,7 @@
           <div class="card active-nodes-card">
             <div class="card-head-row">
               <span class="card-title-sm"><span data-i18n="home.active_nodes">活动节点</span> <span class="card-count-badge mono" id="home-nodes-count"></span></span>
-              <div class="mini-seg" id="home-strategy-seg">
+              <div class="mini-seg adv-only" id="home-strategy-seg">
                 <button class="mseg-btn active" data-strat="fixed" data-i18n="home.strat.fixed" data-i18n-title="home.strat.fixed_title" title="固定使用当前手动选择的节点">固定</button>
                 <button class="mseg-btn" data-strat="fastest" data-i18n="home.strat.fastest" data-i18n-title="home.strat.fastest_title" title="立即测速并切换到最低延迟节点，同时启用故障切换">最快</button>
                 <button class="mseg-btn" data-strat="failover" data-i18n="home.strat.failover" data-i18n-title="home.strat.failover_title" title="当前节点异常时自动切换至最快可用节点">备用</button>
@@ -178,41 +182,46 @@
             <div class="quick-node-list" id="home-node-list"></div>
             <div class="card-foot-actions">
               <button class="btn-jade sm" id="btn-home-fastest" data-i18n="home.btn_fastest">测速并切换</button>
-              <button class="btn-soft sm" id="btn-home-ping" data-i18n="home.btn_ping">全部测速</button>
+              <button class="btn-soft sm simple-only" id="btn-home-quick-import" type="button" data-i18n="home.btn_quick_import">导入订阅</button>
+              <button class="btn-soft sm adv-only" id="btn-home-ping" data-i18n="home.btn_ping">全部测速</button>
             </div>
           </div>
 
           <!-- Card 3: 3 Braun Hardware Protection Switches -->
           <div class="card switches-card">
-            <div class="hw-row" id="home-row-dns">
+            <div class="hw-row adv-only" id="home-row-dns">
               <span class="hw-label"><span data-i18n="home.dns_guard">防DNS泄漏</span> <span class="scope-pill" data-i18n="home.tun_only">仅 TUN</span></span>
               <button class="hw-switch sm" id="sw-home-dns" role="switch" aria-checked="false">
                 <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
               </button>
             </div>
-            <div class="hairline"></div>
-            <div class="hw-row" id="home-row-lock">
+            <div class="hairline adv-only"></div>
+            <div class="hw-row adv-only" id="home-row-lock">
               <span class="hw-label"><span data-i18n="home.exit_lock">出口锁定</span> <span class="scope-pill" data-i18n="home.tun_only">仅 TUN</span></span>
               <button class="hw-switch sm" id="sw-home-lock" role="switch" aria-checked="false">
                 <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
               </button>
             </div>
-            <div class="hairline"></div>
+            <div class="hairline adv-only"></div>
             <div class="hw-row">
               <span class="hw-label" data-i18n="home.routing">分流</span>
               <div class="seg-group raised-active sm-seg" id="home-rmode-seg">
                 <button class="seg-btn active" data-rmode="rule" data-i18n="home.rmode.rule">规则</button>
                 <button class="seg-btn" data-rmode="global" data-i18n="home.rmode.global">全局</button>
-                <button class="seg-btn" data-rmode="direct" data-i18n="home.rmode.direct">直连</button>
+                <button class="seg-btn adv-only" data-rmode="direct" data-i18n="home.rmode.direct">直连</button>
               </div>
             </div>
             <div class="switches-foot">
               <span id="home-mode-hint" data-i18n="home.mode_hint_rule">绕过大陆 · 自动内网</span>
               <span class="jade-tag" id="home-mode-tag" data-i18n="home.no_uac">免 UAC</span>
             </div>
+            <div class="simple-mode-foot simple-only" id="home-simple-adv-row">
+              <span class="hw-desc" data-i18n="home.simple_hint">规则编排、连接监控与配置覆写已收起</span>
+              <button type="button" class="link-btn" id="btn-home-open-adv" data-i18n="home.unlock_adv">进入高级模式 →</button>
+            </div>
           </div>
         </div>
-        <section class="card route-strip" id="home-route-strip" aria-labelledby="home-route-title">
+        <section class="card route-strip adv-only" id="home-route-strip" aria-labelledby="home-route-title">
           <header class="route-strip-head">
             <h2 id="home-route-title" data-i18n="home.primary_route">主节点链路</h2>
             <button class="link-btn" id="home-route-groups"></button>
@@ -500,7 +509,7 @@
         <div class="settings-tabs-wrap">
           <div class="seg-group dark-active" id="settings-tabs">
             <button class="seg-btn active" data-stab="general" data-i18n="set.tab.general">常规</button>
-            <button class="seg-btn" data-stab="devsync" data-i18n="set.tab.devsync">开发与同步</button>
+            <button class="seg-btn adv-only" data-stab="devsync" data-i18n="set.tab.devsync">开发与同步</button>
             <button class="seg-btn" data-stab="maint" data-i18n="set.tab.maint">维护与诊断</button>
           </div>
           <div class="input-icon-wrap settings-filter-wrap">
@@ -515,8 +524,18 @@
         <div class="stab-panel active" id="stab-general">
           <div class="settings-2col">
             <div class="settings-col">
-              <div class="card settings-card" data-keywords="general startup autostart autoconnect failover tray 开机 自启 故障 托盘">
+              <div class="card settings-card" data-keywords="general startup autostart autoconnect failover tray simple advanced 开机 自启 故障 托盘 极简 高级">
                 <h3 class="card-heading" data-i18n="set.basic_title">基础与启动</h3>
+                <div class="hw-row" id="row-ui-advanced" data-keywords="simple advanced mode ui 极简 高级 模式">
+                  <div>
+                    <div class="hw-label" data-i18n="set.ui_advanced">高级模式</div>
+                    <div class="hw-desc" data-i18n="set.ui_advanced_desc">显示规则编排、连接监控、FakeIP / 自定义 DNS、MCP 审批及配置预览覆写</div>
+                  </div>
+                  <button class="hw-switch sm" id="sw-ui-advanced" role="switch" aria-checked="false">
+                    <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
+                  </button>
+                </div>
+                <div class="hairline"></div>
                 <div class="hw-row" data-keywords="autostart login boot 开机 自启">
                   <span class="hw-label" data-i18n="set.autostart">开机静默自启</span>
                   <button class="hw-switch sm" id="sw-autostart" role="switch" aria-checked="false">
@@ -617,8 +636,8 @@
                     <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
                   </button>
                 </div>
-                <div class="hairline"></div>
-                <div class="hw-row" data-keywords="fakeip fake ip virtual dns 虚拟 加速">
+                <div class="hairline adv-only"></div>
+                <div class="hw-row adv-only" data-keywords="fakeip fake ip virtual dns 虚拟 加速">
                   <div>
                     <span class="hw-label"><span data-i18n="set.fake_ip">FakeIP 加速</span> <span class="scope-pill" data-i18n="home.tun_only">仅 TUN</span></span>
                     <div class="hw-desc" data-i18n="set.fake_ip_desc">198.18.0.0/15 虚拟 IP，降低首包延迟并精准按域名分流</div>
@@ -627,8 +646,8 @@
                     <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
                   </button>
                 </div>
-                <div class="hairline"></div>
-                <div class="hw-row dns-presets" data-keywords="dns encrypted doh dot doq 1.1.1.1 上游">
+                <div class="hairline adv-only"></div>
+                <div class="hw-row dns-presets adv-only" data-keywords="dns encrypted doh dot doq 1.1.1.1 上游">
                   <span class="hw-label" data-i18n="set.enc_dns">加密 DNS 解析</span>
                   <div class="seg-group raised-active" id="dns-seg">
                     <button class="seg-btn mono active" data-dns="1.1.1.1">1.1.1.1</button>
@@ -637,7 +656,7 @@
                     <button class="seg-btn mono" data-dns="quic://dns.adguard-dns.com">DoQ</button>
                   </div>
                 </div>
-                <div class="hw-row dns-custom-row" data-keywords="dns custom 自定义">
+                <div class="hw-row dns-custom-row adv-only" data-keywords="dns custom 自定义">
                   <input type="text" id="dns-custom-input" class="full-input mono flex-1" data-i18n-ph="set.dns_custom_ph" placeholder="自定义 IP 或 https:// / tls:// / quic:// 上游" />
                   <button class="btn-soft sm" id="btn-dns-custom-apply" data-i18n="set.apply">应用</button>
                 </div>
@@ -645,7 +664,7 @@
               </div>
             </div>
           </div>
-          <details class="card settings-card advanced-settings" data-keywords="advanced adblock lan sharing sysproxy uwp subscription 高级 去广告 局域网 共享 系统代理 订阅">
+          <details class="card settings-card advanced-settings adv-only" data-keywords="advanced adblock lan sharing sysproxy uwp subscription 高级 去广告 局域网 共享 系统代理 订阅">
             <summary data-i18n="set.advanced">高级网络设置</summary>
             <div class="hw-row" data-keywords="adblock tracker ads 广告 拦截">
               <div>
@@ -738,7 +757,7 @@
         </div>
 
         <!-- Settings Tab 2: 开发与同步 -->
-        <div class="stab-panel" id="stab-devsync">
+        <div class="stab-panel adv-only" id="stab-devsync">
           <div class="card settings-card" data-keywords="terminal powershell cmd bash git proxy 终端 环境变量 全局代理">
             <h3 class="card-heading" data-i18n="set.dev_title">终端与 Git 全局代理</h3>
             <div class="hw-row wrap-row">
@@ -802,6 +821,38 @@
             <div class="mcp-subblock">
               <span class="hw-label" data-i18n="set.mcp_audit_title">近期审计日志</span>
               <div id="mcp-audit-list" class="mcp-audit-list"></div>
+            </div>
+          </div>
+
+          <div class="card settings-card" id="card-config-override" data-keywords="config preview override patch json xray singbox hysteria2 配置 预览 覆写 补丁">
+            <div class="card-head-row">
+              <div>
+                <h3 class="card-heading no-mb" data-i18n="set.cfg_title">最终配置预览与受控覆写</h3>
+                <div class="hw-desc" data-i18n="set.cfg_desc">只读查看最终传给内核的完整配置（默认脱敏），或附加局部 JSON 补丁</div>
+              </div>
+              <div class="cfg-preview-controls">
+                <div class="seg-group raised-active sm-seg" id="cfg-preview-mode">
+                  <button type="button" class="seg-btn active" data-cfg-mode="sysproxy" data-i18n="home.take.sysproxy">系统代理</button>
+                  <button type="button" class="seg-btn" data-cfg-mode="tun" data-i18n="home.take.tun">TUN 网卡</button>
+                </div>
+                <button type="button" class="btn-soft sm" id="btn-cfg-redact" data-i18n="set.cfg_redacted">已脱敏</button>
+                <button type="button" class="btn-soft sm" id="btn-cfg-refresh" data-i18n="set.cfg_refresh">刷新预览</button>
+                <button type="button" class="btn-soft sm" id="btn-cfg-copy" data-i18n="set.cfg_copy">复制配置</button>
+              </div>
+            </div>
+            <div class="cfg-preview-meta mono" id="cfg-preview-meta"></div>
+            <pre class="cfg-preview-code mono user-data" id="cfg-preview-code"></pre>
+            <div class="hairline"></div>
+            <div>
+              <div class="hw-label" data-i18n="set.cfg_patch_lbl">受控 JSON 覆写补丁 (Merge Patch / JSON Patch)</div>
+              <div class="hw-desc" data-i18n="set.cfg_patch_hint">支持 RFC 7396 对象合并或 RFC 6902 操作数组；受保护入站与控制接口路径不可修改</div>
+            </div>
+            <textarea class="cfg-patch-input mono" id="cfg-patch-input" rows="4" spellcheck="false" data-i18n-ph="set.cfg_patch_ph" placeholder='{"log": {"loglevel": "warning"}}'></textarea>
+            <div class="cfg-patch-status hidden" id="cfg-patch-status" role="status"></div>
+            <div class="pill-group">
+              <button type="button" class="btn-soft sm" id="btn-cfg-preview-patch" data-i18n="set.cfg_btn_preview">预览补丁效果</button>
+              <button type="button" class="btn-jade sm" id="btn-cfg-apply-patch" data-i18n="set.cfg_btn_apply">校验并应用</button>
+              <button type="button" class="btn-soft sm" id="btn-cfg-clear-patch" data-i18n="set.cfg_btn_clear">清空补丁</button>
             </div>
           </div>
         </div>
@@ -1096,7 +1147,7 @@
       </div>
     </dialog>
 
-    <!-- 3-Step Windows OOBE Onboarding Modal -->
+    <!-- 2-Step Windows OOBE Onboarding Modal -->
     <div class="cmd-backdrop hidden" id="oobe-modal-backdrop">
       <div class="cmd-modal edit-modal oobe-modal" id="oobe-modal" role="dialog" aria-modal="true" aria-labelledby="oobe-modal-title">
         <div class="modal-head">
@@ -1105,21 +1156,11 @@
         </div>
         <div class="modal-body">
           <div class="oobe-steps" id="oobe-steps">
-            <button type="button" class="oobe-step-pill active" data-oobe-step="1" data-i18n="oobe.step1_tab">1. 环境体检</button>
-            <button type="button" class="oobe-step-pill" data-oobe-step="2" data-i18n="oobe.step2_tab">2. 导入与选优</button>
-            <button type="button" class="oobe-step-pill" data-oobe-step="3" data-i18n="oobe.step3_tab">3. 启用与验证</button>
+            <button type="button" class="oobe-step-pill active" data-oobe-step="1" data-i18n="oobe.step1_tab">1. 导入与选优</button>
+            <button type="button" class="oobe-step-pill" data-oobe-step="2" data-i18n="oobe.step2_tab">2. 一键开启保护</button>
           </div>
           <div class="oobe-panel active" id="oobe-step-1">
-            <div class="hw-desc" data-i18n="oobe.step1_desc">检查本地代理端口占用、系统时钟偏差（防 Reality/TLS 握手失败）以及驱动服务就绪状态。</div>
-            <div class="pill-group">
-              <button type="button" class="btn-jade sm" id="btn-oobe-check" data-i18n="oobe.btn_check">开始环境体检</button>
-              <button type="button" class="btn-soft sm" id="btn-oobe-rescue" data-i18n="set.maint_rescue_btn">一键网络急救</button>
-              <button type="button" class="btn-soft sm" id="btn-oobe-setup" data-i18n="oobe.btn_setup">部署 TUN 服务</button>
-            </div>
-            <div class="health-list" id="oobe-health-list"></div>
-          </div>
-          <div class="oobe-panel" id="oobe-step-2">
-            <div class="hw-desc" data-i18n="oobe.step2_desc">粘贴机场订阅链接或从剪贴板导入节点，随后测速选出最低延迟节点。</div>
+            <div class="hw-desc" data-i18n="oobe.step1_desc">粘贴订阅链接或从剪贴板导入节点，随后测速选出最低延迟节点。</div>
             <div class="import-row">
               <input type="text" id="oobe-sub-url" data-i18n-ph="nodes.sub_url_ph" placeholder="粘贴订阅链接（支持 Clash YAML / Base64 / VLESS / VMess / Trojan）" />
               <button type="button" class="btn-jade sm" id="btn-oobe-fetch" data-i18n="nodes.btn_fetch">拉取订阅</button>
@@ -1130,11 +1171,11 @@
             </div>
             <div class="hw-desc" id="oobe-node-summary"></div>
           </div>
-          <div class="oobe-panel" id="oobe-step-3">
-            <div class="hw-desc" data-i18n="oobe.step3_desc">选择流量接管方式并开启代理保护（系统代理免 UAC 即开即用，TUN 可全局接管终端与开发工具）。</div>
+          <div class="oobe-panel" id="oobe-step-2">
+            <div class="hw-desc" data-i18n="oobe.step2_desc">选择流量接管方式并开启代理保护（系统代理免 UAC 即开即用，TUN 可全局接管终端与开发工具）。</div>
             <div class="seg-group raised-active sm-seg" id="oobe-take-seg">
               <button type="button" class="seg-btn active" data-oobe-take="sysproxy" data-i18n="home.take.sysproxy">系统代理</button>
-              <button type="button" class="seg-btn" data-oobe-take="port" data-i18n="home.take.port">仅本地端口</button>
+              <button type="button" class="seg-btn adv-only" data-oobe-take="port" data-i18n="home.take.port">仅本地端口</button>
               <button type="button" class="seg-btn" data-oobe-take="tun" data-i18n="home.take.tun">TUN 网卡</button>
             </div>
             <div class="pill-group">
@@ -1142,6 +1183,15 @@
               <button type="button" class="btn-soft sm" id="btn-oobe-probe" data-i18n="home.btn_probe">检测出口</button>
             </div>
             <div class="hw-desc mono user-data" id="oobe-exit-status"></div>
+            <details class="oobe-diag-details" id="oobe-diag-details">
+              <summary data-i18n="oobe.diag_summary">可选：环境体检与 TUN 服务部署</summary>
+              <div class="pill-group">
+                <button type="button" class="btn-soft sm" id="btn-oobe-check" data-i18n="oobe.btn_check">开始环境体检</button>
+                <button type="button" class="btn-soft sm" id="btn-oobe-rescue" data-i18n="set.maint_rescue_btn">一键网络急救</button>
+                <button type="button" class="btn-soft sm" id="btn-oobe-setup" data-i18n="oobe.btn_setup">部署 TUN 服务</button>
+              </div>
+              <div class="health-list" id="oobe-health-list"></div>
+            </details>
           </div>
         </div>
         <div class="modal-foot">

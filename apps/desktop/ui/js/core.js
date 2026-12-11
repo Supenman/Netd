@@ -16,7 +16,7 @@
     diagLoaded: false,
     localCoreRunning: false,
     env: { wintun_ready: true, xray_ready: true, singbox_ready: false, config_ready: true },
-    store: { nodes: [], subscriptions: [], pinned_ids: [], active_id: null, routing: { bypass_cn: true, strict_dns: false, exit_lock: false, auto_bypass_lan: true, allow_lan: false, desktop_notifications: true, local_socks_port: 10808, local_http_port: 10809, auto_connect: false, auto_failover: false, sub_auto_update_hours: 0, dns_server: "1.1.1.1", direct_domains: [], proxy_domains: [], block_domains: [], direct_ips: [], proxy_ips: [], block_ips: [], theme: "light" } },
+    store: { nodes: [], subscriptions: [], pinned_ids: [], active_id: null, routing: { ui_advanced_mode: false, config_override_patch: null, bypass_cn: true, strict_dns: false, exit_lock: false, auto_bypass_lan: true, allow_lan: false, desktop_notifications: true, local_socks_port: 10808, local_http_port: 10809, auto_connect: false, auto_failover: false, sub_auto_update_hours: 0, dns_server: "1.1.1.1", direct_domains: [], proxy_domains: [], block_domains: [], direct_ips: [], proxy_ips: [], block_ips: [], theme: "light" } },
     autostart: false,
     sysproxy: null,
     uwpText: "",
@@ -89,6 +89,12 @@
     pollDiagBusy: false,
     devEnv: null,
     busyDevScan: false,
+    cfgPreviewMode: "sysproxy",
+    cfgRedact: true,
+    cfgPreview: null,
+    cfgPreviewError: null,
+    cfgPreviewLoading: false,
+    cfgPatchFeedback: null,
   };
 
   function toast(msg, isErr = false) {

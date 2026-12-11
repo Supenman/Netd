@@ -572,6 +572,8 @@
   function applyLanguageChange(lang) {
     clearTimeout(state.toastTimer);
     $("toast")?.classList.add("hidden");
+    state.cfgPatchFeedback = null;
+    state.cfgPreviewError = null;
     ["rescue-results", "health-results", "oobe-health-list"].forEach((id) => {
       const el = $(id);
       if (el) el.innerHTML = "";

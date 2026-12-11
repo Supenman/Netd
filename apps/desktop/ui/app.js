@@ -27,17 +27,21 @@
   $("btn-close").addEventListener("click", () => invoke?.(state.closeToTray ? "win_hide" : "win_quit"));
 
   const navTabs = Array.from($("nav-tabs").querySelectorAll(".nav-tab"));
-  navTabs.forEach((t, idx) => {
+  navTabs.forEach((t) => {
     t.addEventListener("click", () => App.switchPage(t.dataset.page));
     t.addEventListener("keydown", (e) => {
       if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      const visibleTabs = navTabs.filter((el) => el.offsetParent !== null);
+      if (!visibleTabs.length) return;
+      const curIdx = Math.max(0, visibleTabs.indexOf(t));
+      const delta = e.key === "ArrowRight" ? 1 : -1;
       e.preventDefault();
-      const nextIdx = (idx + (e.key === "ArrowRight" ? 1 : -1) + navTabs.length) % navTabs.length;
-      const targetTab = navTabs[nextIdx];
+      const targetTab = visibleTabs[(curIdx + delta + visibleTabs.length) % visibleTabs.length];
       targetTab.focus();
       App.switchPage(targetTab.dataset.page);
     });
   });
+  $("btn-ui-mode")?.addEventListener("click", () => App.setUiAdvancedMode?.(!App.isAdvancedMode?.()));
   $("btn-cmd-open").addEventListener("click", App.openCmd);
   $("cmd-backdrop").addEventListener("click", (e) => { if (e.target === $("cmd-backdrop")) App.closeCmd(); });
   $("cmd-input").addEventListener("input", (e) => App.renderCmdList(e.target.value));
@@ -129,8 +133,8 @@
     if (mod && e.shiftKey && keyLower === "c") { e.preventDefault(); App.doTogglePower(); }
     else if (mod && e.key === "1") { e.preventDefault(); App.switchPage("home"); }
     else if (mod && e.key === "2") { e.preventDefault(); App.switchPage("nodes"); }
-    else if (mod && e.key === "3") { e.preventDefault(); App.switchPage("rules"); }
-    else if (mod && e.key === "4") { e.preventDefault(); App.switchPage("activity"); }
+    else if (mod && e.key === "3" && App.isAdvancedMode?.()) { e.preventDefault(); App.switchPage("rules"); }
+    else if (mod && e.key === "4" && App.isAdvancedMode?.()) { e.preventDefault(); App.switchPage("activity"); }
     else if (mod && e.key === "5") { e.preventDefault(); App.switchPage("settings"); }
     else if (mod && !e.shiftKey && keyLower === "r") { e.preventDefault(); App.pollDiag(); App.toast(isEn() ? "Telemetry refreshed" : "已刷新实时状态"); }
   });
@@ -158,6 +162,12 @@
   $("btn-probe-exit").addEventListener("click", App.doProbeExit);
   $("btn-speed-test").addEventListener("click", App.doSpeedTest);
   $("btn-goto-nodes").addEventListener("click", () => App.switchPage("nodes"));
+  $("btn-home-open-adv")?.addEventListener("click", () => App.setUiAdvancedMode?.(true));
+  $("btn-home-quick-import")?.addEventListener("click", () => {
+    App.switchPage("nodes");
+    $("import-drawer")?.classList.remove("hidden");
+    setTimeout(() => $("input-sub-url")?.focus(), 20);
+  });
   $("btn-act-switch-tun")?.addEventListener("click", () => App.doSetTakeover("tun"));
   $("btn-home-fastest")?.addEventListener("click", () => App.runNodeLatencyBatch("switch"));
   $("btn-home-ping")?.addEventListener("click", () => App.runNodeLatencyBatch("measure"));
@@ -327,6 +337,7 @@
     if (e.target === $("shortcuts-modal-backdrop")) App.closeShortcutsModal();
   });
 
+  $("sw-ui-advanced")?.addEventListener("click", () => App.setUiAdvancedMode?.(!App.isAdvancedMode?.()));
   $("sw-autostart").addEventListener("click", async () => {
     try { state.autostart = await invoke("set_autostart", { on: !state.autostart }); App.toast(state.autostart ? (isEn() ? "Launch at login enabled" : "已开启开机静默自启") : (isEn() ? "Launch at login disabled" : "已关闭开机自启")); App.renderSettings(); } catch (e) { App.toast(String(e), true); }
   });
@@ -917,7 +928,7 @@
     App.renderOobeModal();
   });
   $("btn-oobe-next")?.addEventListener("click", () => {
-    state.oobeStep = Math.min(3, Number(state.oobeStep || 1) + 1);
+    state.oobeStep = Math.min(2, Number(state.oobeStep || 1) + 1);
     App.renderOobeModal();
   });
   $("btn-oobe-finish")?.addEventListener("click", () => {
@@ -1003,7 +1014,10 @@
     } catch (e) { App.toast(String(e), true); }
   });
 
-  const openMcpReviewSection = () => {
+  const openMcpReviewSection = async () => {
+    if (!App.isAdvancedMode?.()) {
+      await App.setUiAdvancedMode?.(true);
+    }
     App.switchPage("settings");
     App.switchSettingsTab("devsync");
     App.refreshMcpState?.();
@@ -1028,6 +1042,79 @@
       App.renderMcpPanel?.();
       App.toast(isEn() ? "MCP write request denied" : "已拒绝 MCP 写请求");
     } catch (e) { App.toast(String(e), true); }
+  });
+
+  $("cfg-preview-mode")?.querySelectorAll("[data-cfg-mode]").forEach((b) => {
+    b.addEventListener("click", () => {
+      state.cfgPreviewMode = b.dataset.cfgMode === "tun" ? "tun" : "sysproxy";
+      App.refreshConfigPreview?.(false);
+    });
+  });
+  $("btn-cfg-redact")?.addEventListener("click", () => {
+    state.cfgRedact = !state.cfgRedact;
+    App.refreshConfigPreview?.(false);
+  });
+  $("btn-cfg-refresh")?.addEventListener("click", () => {
+    state.cfgPatchFeedback = null;
+    App.refreshConfigPreview?.(false);
+  });
+  $("btn-cfg-copy")?.addEventListener("click", async () => {
+    const text = $("cfg-preview-code")?.textContent || "";
+    if (!text.trim()) {
+      App.toast(isEn() ? "Nothing to copy yet" : "当前暂无可复制的配置内容", true);
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      App.toast(isEn() ? "Rendered config copied" : "已复制当前渲染配置");
+    } catch (e) { App.toast(String(e), true); }
+  });
+  $("cfg-patch-input")?.addEventListener("input", () => {
+    $("cfg-patch-input").dataset.dirty = "1";
+  });
+  $("btn-cfg-preview-patch")?.addEventListener("click", () => App.refreshConfigPreview?.(true));
+  $("btn-cfg-apply-patch")?.addEventListener("click", async () => {
+    const patchIn = $("cfg-patch-input");
+    const raw = (patchIn?.value || "").trim();
+    if (!raw) {
+      state.cfgPatchFeedback = null;
+      if (patchIn) delete patchIn.dataset.dirty;
+      await App.doApplyRouting({ config_override_patch: null });
+      await App.refreshConfigPreview?.(false);
+      return;
+    }
+    try {
+      const preview = await invoke("preview_rendered_config", {
+        mode: state.cfgPreviewMode,
+        patch: raw,
+        redact: !!state.cfgRedact,
+      });
+      if (patchIn) delete patchIn.dataset.dirty;
+      await App.doApplyRouting({ config_override_patch: raw });
+      state.cfgPreview = preview;
+      state.cfgPreviewError = null;
+      state.cfgPatchFeedback = {
+        ok: true,
+        message: isEn() ? "Override patch validated and applied." : "覆写补丁已校验保存并生效。",
+      };
+      await App.refreshConfigPreview?.(false);
+    } catch (e) {
+      const msg = String(e);
+      state.cfgPatchFeedback = { ok: false, message: msg };
+      App.renderConfigPreview?.();
+      App.toast(msg, true);
+    }
+  });
+  $("btn-cfg-clear-patch")?.addEventListener("click", async () => {
+    const patchIn = $("cfg-patch-input");
+    if (patchIn) {
+      patchIn.value = "";
+      patchIn.dataset.synced = "";
+      delete patchIn.dataset.dirty;
+    }
+    state.cfgPatchFeedback = null;
+    await App.doApplyRouting({ config_override_patch: null });
+    await App.refreshConfigPreview?.(false);
   });
 
   $("btn-conn-drawer-close")?.addEventListener("click", () => App.closeConnectionDrawer?.());

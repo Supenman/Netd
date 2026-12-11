@@ -35,6 +35,7 @@ MOCK_INIT_JS = r"""
       { id: "sub-2", name: "AI 备用订阅", url: "https://ai.example.net/sub", traffic: { upload: 2100000000, download: 19500000000, total: 107374182400, expire: 1804000000 } }
     ],
     routing: {
+      ui_advanced_mode: window.mockSimpleMode ? false : true, config_override_patch: null,
       routing_mode: "rule", bypass_cn: true, strict_dns: true, exit_lock: true,
       auto_bypass_lan: true, fake_ip: true, allow_lan: false, block_ads: true, desktop_notifications: true,
       takeover_mode: "tun", theme: "light", language: "zh-CN", update_channel: "stable", local_socks_port: 10808, local_http_port: 10809,
@@ -289,7 +290,88 @@ MOCK_INIT_JS = r"""
         if (cmd === "probe_exit") return { reachable: true, exit_ip: "203.0.113.9", country: "JP", latency_ms: 38, error: null };
         if (cmd === "run_speed_test") return { ok: true, mbps: 42.5, bytes: 10485760, duration_ms: 247, error: null };
         if (cmd === "update_subscription" || cmd === "remove_subscription") return store;
+        const PROTECTED_CFG_PATHS = ["/inbounds", "/api"];
+        const isProtectedPointer = (ptr) => PROTECTED_CFG_PATHS.some((p) => ptr === p || ptr.startsWith(p + "/") || p.startsWith(ptr + "/"));
+        const applyMockConfigPatch = (baseObj, rawPatch) => {
+          const trimmed = String(rawPatch || "").trim();
+          if (!trimmed) return { doc: baseObj, patchApplied: false };
+          let parsed;
+          try { parsed = JSON.parse(trimmed); } catch (e) { throw `Invalid JSON patch: ${e.message}`; }
+          if (Array.isArray(parsed)) {
+            for (const op of parsed) {
+              if (!op || typeof op !== "object" || typeof op.path !== "string") throw "Invalid RFC 6902 patch op";
+              if (!["add", "replace", "remove"].includes(op.op)) throw `Unsupported op: ${op.op}`;
+              if (isProtectedPointer(op.path)) throw `Blocked protected path: ${op.path}`;
+              const segs = op.path.replace(/^\//, "").split("/").filter(Boolean);
+              if (!segs.length) throw "Blocked root overwrite";
+              let cur = baseObj;
+              for (let i = 0; i < segs.length - 1; i++) {
+                if (typeof cur[segs[i]] !== "object" || cur[segs[i]] === null) cur[segs[i]] = {};
+                cur = cur[segs[i]];
+              }
+              const last = segs[segs.length - 1];
+              if (op.op === "remove") delete cur[last];
+              else cur[last] = op.value;
+            }
+            return { doc: baseObj, patchApplied: true };
+          }
+          if (parsed && typeof parsed === "object") {
+            const mergeObj = (target, patchObj, prefix = "") => {
+              for (const [k, v] of Object.entries(patchObj)) {
+                const ptr = `${prefix}/${k}`;
+                if (isProtectedPointer(ptr)) throw `Blocked protected path: ${ptr}`;
+                if (v === null) {
+                  delete target[k];
+                } else if (v && typeof v === "object" && !Array.isArray(v) && target[k] && typeof target[k] === "object" && !Array.isArray(target[k])) {
+                  mergeObj(target[k], v, ptr);
+                } else {
+                  target[k] = v;
+                }
+              }
+            };
+            mergeObj(baseObj, parsed);
+            return { doc: baseObj, patchApplied: true };
+          }
+          throw "Patch must be JSON object or array";
+        };
+        if (cmd === "preview_rendered_config") {
+          const node = store.nodes.find((n) => n.id === store.active_id) || store.nodes[0];
+          const redact = args?.redact !== false;
+          const mode = args?.mode === "tun" ? "tun" : "sysproxy";
+          const baseCfg = {
+            log: { loglevel: "warning" },
+            inbounds: [{ tag: "socks-in", port: store.routing.local_socks_port || 10808, protocol: "socks" }],
+            api: { tag: "api", services: ["StatsService"] },
+            outbounds: [{
+              tag: "proxy",
+              protocol: "vless",
+              settings: {
+                vnext: [{
+                  address: node?.host || "jp1.example.net",
+                  port: node?.port || 443,
+                  users: [{ id: redact ? "***REDACTED***" : "11111111-2222-3333-4444-555555555555" }]
+                }]
+              }
+            }]
+          };
+          const rawPatch = args?.patch != null ? args.patch : store.routing.config_override_patch;
+          const { doc, patchApplied } = applyMockConfigPatch(baseCfg, rawPatch);
+          return {
+            node_name: node?.name || "-",
+            engine: "xray",
+            mode,
+            redacted: redact,
+            patch_applied: patchApplied,
+            protected_paths: PROTECTED_CFG_PATHS,
+            core_config_json: JSON.stringify(doc, null, 2),
+            netd_toml: 'mode = "tun"\n'
+          };
+        }
         if (cmd === "save_routing" || cmd === "apply_routing") {
+          const nextPatch = args?.routing?.config_override_patch;
+          if (typeof nextPatch === "string" && nextPatch.trim()) {
+            applyMockConfigPatch({ log: { loglevel: "warning" } }, nextPatch);
+          }
           store.routing = { ...store.routing, ...(args?.routing || {}) };
           return store;
         }
@@ -618,19 +700,19 @@ def run_browser(url):
         page.click('#settings-tabs [data-stab="general"]')
         page.wait_for_timeout(120)
 
-        # Batch 2 OOBE 3-step Setup Wizard (ZH step walkthrough)
+        # Batch 2 OOBE 2-step Setup Wizard (ZH step walkthrough)
         page.click("#btn-open-oobe")
         page.wait_for_timeout(120)
         assert page.locator("#oobe-modal").is_visible(), "OOBE wizard did not open"
-        page.click("#btn-oobe-check")
-        page.wait_for_timeout(150)
-        assert "System Clock Skew" in page.locator("#oobe-health-list").inner_text()
-        page.click("#btn-oobe-next")
-        page.wait_for_timeout(80)
         assert "6 个节点" in page.locator("#oobe-node-summary").inner_text()
         page.click("#btn-oobe-next")
         page.wait_for_timeout(80)
         assert page.locator("#btn-oobe-finish").is_visible()
+        page.locator("#oobe-diag-details summary").click()
+        page.wait_for_timeout(80)
+        page.click("#btn-oobe-check")
+        page.wait_for_timeout(150)
+        assert "System Clock Skew" in page.locator("#oobe-health-list").inner_text()
         page.keyboard.press("Escape")
         page.wait_for_timeout(120)
         assert not page.locator("#oobe-modal").is_visible(), "Escape did not close OOBE modal"
@@ -678,9 +760,6 @@ def run_browser(url):
         page.click("#btn-oobe-next")
         page.wait_for_timeout(80)
         assert_no_visible_en_cjk(page, "oobe-step2")
-        page.click("#btn-oobe-next")
-        page.wait_for_timeout(80)
-        assert_no_visible_en_cjk(page, "oobe-step3")
         page.keyboard.press("Escape")
         page.wait_for_timeout(120)
         page.click('#settings-tabs [data-stab="devsync"]')
@@ -977,6 +1056,113 @@ def run_browser(url):
         b3.click('.nav-tab[data-page="activity"]')
         b3.wait_for_function("document.getElementById('btn-kill-all-conns')?.textContent === '重置全部连接'")
         assert "Xray" in b3.locator("#act-tun-hint-title").inner_text()
+
+        # Block 3: Default Simple Mode -> 2-step OOBE -> Advanced Mode -> Config Preview/Patch -> Revert to Simple Mode
+        simple_page = browser.new_page(viewport={"width": 1080, "height": 720})
+        simple_page.on("pageerror", lambda e: errors.append(f"simple pageerror: {e}"))
+        simple_page.on("console", lambda m: errors.append(f"simple console error: {m.text}") if m.type == "error" else None)
+        simple_page.add_init_script("window.mockSimpleMode = true;\n" + MOCK_INIT_JS)
+        simple_page.goto(url)
+        simple_page.wait_for_timeout(350)
+
+        assert simple_page.evaluate("document.documentElement.getAttribute('data-ui-mode')") == "simple", "Expected default data-ui-mode=simple"
+        assert not simple_page.locator('.nav-tab[data-page="rules"]').is_visible(), "Rules tab should be hidden in Simple Mode"
+        assert not simple_page.locator('.nav-tab[data-page="activity"]').is_visible(), "Connections tab should be hidden in Simple Mode"
+        assert not simple_page.locator("#btn-cmd-open").is_visible(), "Command palette pill should be hidden in Simple Mode"
+        assert not simple_page.locator('#home-takeover-seg [data-take="port"]').is_visible(), "Local port mode should be hidden in Simple Mode"
+        assert not simple_page.locator('#home-rmode-seg [data-rmode="direct"]').is_visible(), "Direct routing mode should be hidden in Simple Mode"
+        assert not simple_page.locator("#home-row-dns").is_visible(), "Home DNS guard switch should be hidden in Simple Mode"
+        assert not simple_page.locator("#home-row-lock").is_visible(), "Home kill-switch should be hidden in Simple Mode"
+        assert not simple_page.locator("#home-strategy-seg").is_visible(), "Home strategy selector should be hidden in Simple Mode"
+        assert not simple_page.locator("#home-route-strip").is_visible(), "Home route strip should be hidden in Simple Mode"
+        assert simple_page.locator("#btn-home-quick-import").is_visible(), "#btn-home-quick-import missing in Simple Mode"
+        assert simple_page.locator("#btn-home-open-adv").is_visible(), "#btn-home-open-adv missing in Simple Mode"
+
+        simple_page.click("#btn-home-quick-import")
+        simple_page.wait_for_timeout(120)
+        assert simple_page.locator("#page-nodes").is_visible(), "#btn-home-quick-import did not switch to Nodes"
+        assert simple_page.locator("#import-drawer").is_visible(), "#btn-home-quick-import did not open #import-drawer"
+
+        simple_page.click('.nav-tab[data-page="settings"]')
+        simple_page.wait_for_timeout(120)
+        assert not simple_page.locator('#settings-tabs [data-stab="devsync"]').is_visible(), "Dev & Sync tab should be hidden in Simple Mode"
+        assert not simple_page.locator("details.advanced-settings").is_visible(), "Advanced settings card should be hidden in Simple Mode"
+        assert not simple_page.locator("#sw-fake-ip").is_visible(), "FakeIP toggle should be hidden in Simple Mode"
+        assert not simple_page.locator("#dns-custom-input").is_visible(), "Custom DNS input should be hidden in Simple Mode"
+        assert simple_page.locator("#sw-ui-advanced").is_visible(), "#sw-ui-advanced should be visible in Settings"
+        assert simple_page.locator("#sw-ui-advanced").get_attribute("aria-checked") == "false"
+
+        simple_page.fill("#settings-search", "WebDAV")
+        simple_page.wait_for_timeout(120)
+        assert simple_page.locator("#settings-search-empty").is_visible(), "Searching WebDAV in Simple Mode should show #settings-search-empty"
+        assert not simple_page.locator("#wd-url").is_visible(), "#wd-url must not leak into Simple Mode search"
+        simple_page.click("#btn-settings-search-clear")
+        simple_page.wait_for_timeout(100)
+
+        simple_page.click("#btn-open-oobe")
+        simple_page.wait_for_timeout(120)
+        assert simple_page.locator("#oobe-steps [data-oobe-step]").count() == 2, "OOBE should have exactly 2 steps"
+        simple_page.click("#btn-oobe-next")
+        simple_page.wait_for_timeout(100)
+        assert not simple_page.locator('[data-oobe-take="port"]').is_visible(), "OOBE port takeover option should be hidden in Simple Mode"
+        assert simple_page.locator("#btn-oobe-finish").is_visible(), "#btn-oobe-finish missing on OOBE Step 2"
+        simple_page.keyboard.press("Escape")
+        simple_page.wait_for_timeout(100)
+
+        simple_page.click("#btn-lang-en")
+        simple_page.wait_for_timeout(120)
+        assert_no_visible_en_cjk(simple_page, "simple-settings-en")
+        simple_page.click("#btn-open-oobe")
+        simple_page.wait_for_timeout(100)
+        assert_no_visible_en_cjk(simple_page, "simple-oobe-step1-en")
+        simple_page.click("#btn-oobe-next")
+        simple_page.wait_for_timeout(80)
+        assert_no_visible_en_cjk(simple_page, "simple-oobe-step2-en")
+        simple_page.keyboard.press("Escape")
+        simple_page.wait_for_timeout(100)
+        simple_page.click('.nav-tab[data-page="home"]')
+        simple_page.wait_for_timeout(120)
+        assert_no_visible_en_cjk(simple_page, "simple-home-en")
+
+        simple_page.click("#btn-ui-mode")
+        simple_page.wait_for_timeout(150)
+        assert simple_page.evaluate("document.documentElement.getAttribute('data-ui-mode')") == "advanced", "Failed to toggle to Advanced Mode"
+        assert simple_page.locator('.nav-tab[data-page="rules"]').is_visible(), "Rules tab did not appear in Advanced Mode"
+        simple_page.click('.nav-tab[data-page="settings"]')
+        simple_page.wait_for_timeout(100)
+        assert simple_page.locator('#settings-tabs [data-stab="devsync"]').is_visible(), "Dev & Sync tab did not appear in Advanced Mode"
+        simple_page.click('#settings-tabs [data-stab="devsync"]')
+        simple_page.wait_for_function("(document.getElementById('cfg-preview-code')?.textContent || '').includes('***REDACTED***')")
+        assert "/inbounds" in simple_page.locator("#cfg-preview-meta").inner_text()
+
+        simple_page.click("#btn-cfg-redact")
+        simple_page.wait_for_function("(document.getElementById('cfg-preview-code')?.textContent || '').includes('11111111-2222-3333-4444-555555555555')")
+        simple_page.click("#btn-cfg-redact")
+        simple_page.wait_for_function("(document.getElementById('cfg-preview-code')?.textContent || '').includes('***REDACTED***')")
+
+        simple_page.fill("#cfg-patch-input", '{"inbounds": []}')
+        simple_page.click("#btn-cfg-preview-patch")
+        simple_page.wait_for_timeout(150)
+        assert simple_page.locator("#cfg-patch-status").is_visible(), "Protected path error status missing"
+        assert "/inbounds" in simple_page.locator("#cfg-patch-status").inner_text()
+
+        simple_page.fill("#cfg-patch-input", '{"log": {"loglevel": "debug"}}')
+        simple_page.click("#btn-cfg-apply-patch")
+        simple_page.wait_for_function("(document.getElementById('cfg-preview-code')?.textContent || '').includes('debug')")
+        assert "is-ok" in (simple_page.locator("#cfg-patch-status").get_attribute("class") or "")
+        assert_no_visible_en_cjk(simple_page, "block3-config-override-en")
+
+        simple_page.click("#btn-cfg-clear-patch")
+        simple_page.wait_for_function("!(document.getElementById('cfg-preview-code')?.textContent || '').includes('debug')")
+        assert simple_page.locator("#cfg-patch-input").input_value() == ""
+
+        simple_page.click('.nav-tab[data-page="rules"]')
+        simple_page.wait_for_timeout(120)
+        assert simple_page.locator("#page-rules").is_visible()
+        simple_page.click("#btn-ui-mode")
+        simple_page.wait_for_timeout(150)
+        assert simple_page.evaluate("document.documentElement.getAttribute('data-ui-mode')") == "simple"
+        assert simple_page.locator("#page-home").is_visible(), "Returning to Simple Mode from Rules should redirect to Home"
 
         browser.close()
         assert not errors, f"Runtime JS/console errors: {errors}"
