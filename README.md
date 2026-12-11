@@ -92,7 +92,7 @@ netd-cli mcp-audit [--limit 20]
 | `crates/cli` | `netd-cli` | 无特权跨平台 CLI 与 14 工具 MCP stdio 服务端（参数预校验、三态审批流、轮转审计日志） |
 | `crates/sysproxy` | `netd-sysproxy` | 用户态 WinINet 系统代理管理器，自带独立恢复日志、PAC/WPAD 保留、UWP 环回豁免与 `watch` 守护 |
 | `crates/sidecar` | 库 | 经 SHA-256 校验、低完整性受限令牌与 `KILL_ON_JOB_CLOSE` Job Object 监管的外部内核运行器 |
-| `crates/profiles` | 库 | 模块化配置与内核生态库：`store` / `share` / `render` / `xray` / `singbox` / `routing` / `parser` / `clash_yaml` / `mcp` / `probe` / `webdav` / `update` |
+| `crates/profiles` | 库 | 模块化配置与内核生态库：`store` / `share` / `render` / `xray` / `singbox` / `routing` / `parser` / `clash_yaml` / `mcp` / `probe` / `webdav` / `secrets` / `http` / `update` |
 | `apps/desktop` | `netd-desktop` | 模块化 Tauri v2 跨平台桌面应用（后端 `src-tauri/src/backend/*`，无构建器静态前端 `ui/js/*` + `ui/app.js`） |
 
 更详细的系统设计与平台对比请参阅 [架构文档](docs/architecture.md)、[平台功能矩阵](docs/platform-parity.md)、[贡献指南](CONTRIBUTING.md) 与 [更新日志](CHANGELOG.md)。
@@ -104,11 +104,11 @@ netd-cli mcp-audit [--limit 20]
 ```powershell
 # 运行工作区与桌面壳层测试
 cargo test --workspace --target x86_64-pc-windows-msvc --locked
-cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
+cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --locked
 
 # 构建发布二进制与桌面客户端
 cargo build --workspace --release --target x86_64-pc-windows-msvc --locked
-cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml --release --target x86_64-pc-windows-msvc
+cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml --release --target x86_64-pc-windows-msvc --locked
 ```
 
 ### Linux x64（核心库、CLI 与桌面回归）
@@ -116,7 +116,7 @@ cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml --release --target
 ```bash
 # 运行核心库、协议栈、CLI 及桌面端测试
 cargo test --locked -p netd-profiles -p netd-protocol -p netd-cli
-cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked
 
 # 校验前端 JS 语法、双语覆盖率门禁与 Playwright 端到端回归
 for f in apps/desktop/ui/*.js apps/desktop/ui/js/*.js; do node --check "$f"; done

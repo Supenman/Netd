@@ -28,10 +28,10 @@ Netd shares a single Rust configuration/routing engine (`crates/profiles`), IPC 
 | Shortcuts (`Ctrl+K`, `Ctrl+F`, `?`, `Esc`) & Settings Live Filter | ✅ | ✅ | Cross-tab settings search |
 | Activity Connections, Filter/Sort, Batch Quick-Rules, Kill & Trace | ✅ | ✅ | Powered by daemon IPC / Clash API / Xray access logs |
 | 7-Day Traffic History & Dual-Trace Speed Sparkline | ✅ | ✅ | Persisted in webview storage |
-| Launch at Login (Autostart) | ✅ (`HKCU\...\Run`) | ✅ (XDG `.desktop`) | `~/.config/autostart/netd-desktop.desktop` on Linux |
-| Tray Icon & Menu Control | ✅ Full | ✅ Local Mode | Linux tray hides Windows-only TUN/SysProxy toggles |
+| Launch at Login (Autostart) | ✅ (`HKCU\...\Run`) | ✅ (XDG `.desktop`) | `~/.config/autostart/netd.desktop` on Linux |
+| Tray Icon & Menu Control | ✅ Full | ➖ Windows-only | Tray icon & menu on Windows; Linux uses main window |
 | GeoIP / GeoSite / `.srs` One-Click Updater | ✅ | ✅ | Downloads via active local proxy when running |
-| WebDAV Cloud Backup & Secret Storage | ✅ (DPAPI Encrypted) | ✅ (`0600` File) | Windows encrypts via `CryptProtectData` |
+| WebDAV Cloud Backup & Secret Storage | ✅ (DPAPI Encrypted) | ✅ (`0600` File) | AES-256-GCM (600k PBKDF2) HTTPS cloud backup; DPAPI / `0600` local secrets |
 | Redacted Support Bundle Export (`netd-support-bundle.json`) | ✅ | ✅ | Sanitizes tokens, UUIDs, custom DNS paths/queries |
 | SHA-256 Verified In-App Self-Updater | ✅ (Inno Setup) | ❌ Use `.deb` / `apt` | Linux upgrades cleanly via package manager |
 | **CLI, MCP & Packaging** | | | |

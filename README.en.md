@@ -76,7 +76,7 @@ netd-cli mcp-audit [--limit 20]
 | `crates/cli` | `netd-cli` | Unprivileged cross-platform CLI & 14-tool MCP stdio server with parameter validation, 3-state approvals, and audit log |
 | `crates/sysproxy` | `netd-sysproxy` | User-session WinINet manager with independent rollback journal, PAC/WPAD preservation, UWP exemptions, and `watch` cleanup |
 | `crates/sidecar` | Library | SHA-256 verified sidecar runner with Low-IL restricted tokens & `KILL_ON_JOB_CLOSE` Job Objects |
-| `crates/profiles` | Library | Modular config & engine suite (`store`, `share`, `render`, `xray`, `singbox`, `routing`, `parser`, `clash_yaml`, `mcp`, `probe`, `webdav`, `update`) |
+| `crates/profiles` | Library | Modular config & engine suite (`store`, `share`, `render`, `xray`, `singbox`, `routing`, `parser`, `clash_yaml`, `mcp`, `probe`, `webdav`, `secrets`, `http`, `update`) |
 | `apps/desktop` | `netd-desktop` | Modular Tauri v2 desktop app (`src-tauri/src/backend/*` Rust modules; zero-bundler static frontend `ui/js/*` + `ui/app.js`) |
 
 See [docs/architecture.md](docs/architecture.md), [docs/platform-parity.md](docs/platform-parity.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [CHANGELOG.md](CHANGELOG.md).
@@ -87,16 +87,16 @@ See [docs/architecture.md](docs/architecture.md), [docs/platform-parity.md](docs
 
 ```powershell
 cargo test --workspace --target x86_64-pc-windows-msvc --locked
-cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
+cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --locked
 cargo build --workspace --release --target x86_64-pc-windows-msvc --locked
-cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml --release --target x86_64-pc-windows-msvc
+cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml --release --target x86_64-pc-windows-msvc --locked
 ```
 
 ### Linux x64
 
 ```bash
 cargo test --locked -p netd-profiles -p netd-protocol -p netd-cli
-cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked
 
 for f in apps/desktop/ui/*.js apps/desktop/ui/js/*.js; do node --check "$f"; done
 python3 apps/desktop/tests/check_i18n.py

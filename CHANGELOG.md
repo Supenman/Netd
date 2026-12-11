@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+- **Daemon, Netctl & IPC Hardening**: Hardened Windows Named Pipe / ACL / WFP / DNS / forwarder bounds and RAII `LocalFreeGuard` cleanup in `crates/protocol/src/pipe_client.rs`.
+- **Profiles, Secrets & WebDAV Security**: Encrypted cloud WebDAV backups with `AES-256-GCM` (`600,000`-round PBKDF2), enforced HTTPS-only transport, added MCP file locking, and hardened Clash YAML / URI renderers and parsers.
+- **SysProxy & Desktop Hardening**: Hardened Win32 clipboard, URL protocol registration (`--deep-link`), WinINet & journal rollback; added per-instance Clash API Bearer auth, pinned Xray zip SHA-256 verification, restrictive `0600`/`0700` private file writes, XDG autostart control-character/metacharacter escaping, redacted support-bundle authority scoping, and UI WebDAV/confirm-timer guards.
+- **Release & Installer Hardening**: Pinned upstream Xray-core (`v26.11.9`) and Hysteria2 (`app/v2.14.0`) SHA-256 digests in CI/release workflows and `setup-xray.ps1`, switched default Authenticode timestamp URL to HTTPS, updated `netd.iss` deep-link registration and `RunForUserOrFallback` uninstall cleanup, and added `x-scheme-handler/netd` to `netd.desktop`.
+
 ## v1.7.0 (2026-12-10)
 
 - **Architecture Modularization & Engineering Governance**:
