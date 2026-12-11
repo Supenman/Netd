@@ -273,7 +273,21 @@ pub fn rule_shadows_sync() -> Result<Vec<netd_profiles::RuleShadowWarning>, Stri
 
 pub fn probe_group_latency_sync(group_id: String) -> Option<u64> {
     let proxy = active_http_proxy();
-    let url = netd_profiles::group_probe_url(&group_id);
+    let custom_url = load_profiles()
+        .ok()
+        .and_then(|store| {
+            store
+                .routing
+                .route_groups
+                .into_iter()
+                .find(|g| g.id == group_id)
+                .and_then(|g| g.probe_url)
+        })
+        .map(|u| u.trim().to_owned())
+        .filter(|u| !u.is_empty() && (u.starts_with("http://") || u.starts_with("https://")));
+    let url = custom_url
+        .as_deref()
+        .unwrap_or_else(|| netd_profiles::group_probe_url(&group_id));
     netd_profiles::probe_proxy_http_latency_ms(proxy.as_deref(), url)
 }
 

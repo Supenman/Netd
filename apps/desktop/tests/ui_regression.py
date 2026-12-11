@@ -36,7 +36,7 @@ MOCK_INIT_JS = r"""
     ],
     routing: {
       routing_mode: "rule", bypass_cn: true, strict_dns: true, exit_lock: true,
-      auto_bypass_lan: true, fake_ip: true, allow_lan: false, block_ads: true,
+      auto_bypass_lan: true, fake_ip: true, allow_lan: false, block_ads: true, desktop_notifications: true,
       takeover_mode: "tun", theme: "light", language: "zh-CN", update_channel: "stable", local_socks_port: 10808, local_http_port: 10809,
       dns_server: "https://1.1.1.1/dns-query",
       auto_connect: true, auto_failover: true, failover_interval_secs: 300,
@@ -45,8 +45,9 @@ MOCK_INIT_JS = r"""
       block_domains: ["domain:ads.example.com"], direct_ips: ["10.0.0.0/8"],
       proxy_ips: ["149.154.160.0/20"], block_ips: ["198.51.100.1/32"], bypass_apps: [], bypass_cidrs: [],
       route_groups: [
-        { id: "grp-ai", name: "AI 服务", enabled: true, domains: ["domain:openai.com"], ips: [], apps: [], ports: [], action: { kind: "node", value: "node-us-1" }, exit_lock: true },
-        { id: "grp-stale", name: "失效分组", enabled: true, domains: ["domain:old.example.com"], ips: [], apps: [], ports: [], action: { kind: "node", value: "node-deleted" }, exit_lock: false }
+        { id: "grp-ai", name: "AI 服务", enabled: true, domains: ["domain:openai.com"], ips: [], apps: [], ports: [], action: { kind: "node", value: "node-us-1" }, exit_lock: true, candidate_node_ids: [], node_filter: null, probe_url: null, tolerance_ms: null },
+        { id: "grp-stale", name: "失效分组", enabled: true, domains: ["domain:old.example.com"], ips: [], apps: [], ports: [], action: { kind: "node", value: "node-deleted" }, exit_lock: false, candidate_node_ids: [], node_filter: null, probe_url: null, tolerance_ms: null },
+        { id: "grp-media", name: "流媒体", enabled: true, domains: ["domain:netflix.com"], ips: [], apps: [], ports: [], action: { kind: "fallback" }, exit_lock: false, candidate_node_ids: ["node-hk-1", "node-tw-1"], node_filter: "(?i)HK|TW|香港|台湾", probe_url: "https://www.youtube.com/generate_204", tolerance_ms: 40 }
       ],
       node_latencies: { "node-jp-1": 42, "node-hk-1": 28, "node-sg-1": 65, "node-us-1": 148 }
     }
@@ -64,6 +65,7 @@ MOCK_INIT_JS = r"""
   window.mockTrayEvent = {};
   window.mockSetLanguages = [];
   window.mockSyncedThemes = [];
+  window.mockTestNotifyCount = 0;
   window.mockProtocolStatus = { netd_registered: true, clash_registered: false };
   window.__TAURI__ = {
     event: { listen: (event, handler) => {
@@ -89,6 +91,10 @@ MOCK_INIT_JS = r"""
         };
         if (cmd === "sync_window_theme") {
           window.mockSyncedThemes.push(!!args?.dark);
+          return null;
+        }
+        if (cmd === "send_test_notification") {
+          window.mockTestNotifyCount += 1;
           return null;
         }
         if (cmd === "get_protocol_status") {
@@ -162,9 +168,9 @@ MOCK_INIT_JS = r"""
           { id: 3, active: false, from_access_log: true, protocol: "tcp", destination: "192.0.2.10:443", tx_bytes: 0, rx_bytes: 0 }
         ];
         if (cmd === "get_connections") return [
-          { id: 1, active: true, protocol: "tcp", host: "api.openai.com", destination: "104.18.7.192:443", process_name: "chrome.exe", route: "fakeip", rule: "AI 服务", outbound: "grp-ai", tx_bytes: 184200, rx_bytes: 2941200 },
-          { id: 2, active: true, protocol: "udp", host: "rr2---sn-oguesnzz.googlevideo.com", destination: "142.250.196.78:443", process_name: "msedge.exe", route: "fakeip", rule: "流媒体", outbound: "grp-media", tx_bytes: 512000, rx_bytes: 48200000 },
-          { id: 3, active: false, protocol: "tcp", host: "cn.example.cn", destination: "223.5.5.5:443", process_name: "curl.exe", route: "direct", rule: "geosite:cn", outbound: "direct", tx_bytes: 1200, rx_bytes: 8400 }
+          { id: 1, active: true, protocol: "tcp", host: "api.openai.com", destination: "104.18.7.192:443", process_name: "chrome.exe", process_path: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", source: "127.0.0.1:53120", inbound_type: "Mixed", start_time: "2026-12-10T10:00:00Z", chains: ["grp-ai", "node-us-1"], resolved_node: "美国 洛杉矶 AI 专线", route: "fakeip", rule: "AI 服务", outbound: "grp-ai", tx_bytes: 184200, rx_bytes: 2941200 },
+          { id: 2, active: true, protocol: "udp", host: "rr2---sn-oguesnzz.googlevideo.com", destination: "142.250.196.78:443", process_name: "msedge.exe", process_path: "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe", source: "127.0.0.1:53122", inbound_type: "Mixed", start_time: "2026-12-10T10:01:00Z", chains: ["grp-media", "node-hk-1"], resolved_node: "香港 专线 BGP 02", route: "fakeip", rule: "流媒体", outbound: "grp-media", tx_bytes: 512000, rx_bytes: 48200000 },
+          { id: 3, active: false, protocol: "tcp", host: "cn.example.cn", destination: "223.5.5.5:443", process_name: "curl.exe", process_path: "C:\\Windows\\System32\\curl.exe", source: "127.0.0.1:53124", inbound_type: "SOCKS5", start_time: "2026-12-10T10:02:00Z", chains: ["direct"], resolved_node: null, route: "direct", rule: "geosite:cn", outbound: "direct", tx_bytes: 1200, rx_bytes: 8400 }
         ];
         if (cmd === "get_logs") return [
           { timestamp_secs: 1765140000, level: "INFO", message: "NetdService active" },
@@ -826,7 +832,86 @@ def run_browser(url):
         linux_page.click('#settings-tabs [data-stab="maint"]')
         linux_page.wait_for_timeout(150)
         assert linux_page.locator("#btn-update-geodata").is_visible(), "#btn-update-geodata should be visible on Linux"
+        assert not linux_page.locator("#sw-desktop-notify").is_visible(), "#sw-desktop-notify should be hidden on Linux"
+        assert not linux_page.locator("#btn-test-notify").is_visible(), "#btn-test-notify should be hidden on Linux"
         assert linux_page.locator("[data-windows]:visible").count() == 0, "[data-windows] should be hidden on Linux"
+
+        # Batch 3 Windows High-Frequency Features: Global MCP Banner, Failover Policy Groups, Native Notifications, Connection Detail Drawer
+        b3 = browser.new_page(viewport={"width": 1080, "height": 720})
+        b3.on("pageerror", lambda e: errors.append(f"batch3 pageerror: {e}"))
+        b3.on("console", lambda m: errors.append(f"batch3 console error: {m.text}") if m.type == "error" else None)
+        b3.add_init_script(MOCK_INIT_JS)
+        b3.goto(url)
+        b3.locator("#mcp-approval-banner").wait_for()
+        assert b3.locator("#btn-top-mcp").is_visible(), "Header #btn-top-mcp badge missing on pending approval"
+        assert "1" in b3.locator("#mcp-banner-count").inner_text()
+        assert "netd_set_mode" in b3.locator("#mcp-banner-summary").inner_text()
+        assert "s" in b3.locator("#mcp-banner-ttl").inner_text()
+
+        # Windows native notifications toggle + test button
+        b3.click('.nav-tab[data-page="settings"]')
+        b3.wait_for_timeout(150)
+        assert b3.locator("#sw-desktop-notify").is_visible(), "#sw-desktop-notify should be visible on Windows"
+        assert b3.locator("#btn-test-notify").is_visible(), "#btn-test-notify should be visible on Windows"
+        b3.click("#btn-test-notify")
+        b3.wait_for_timeout(100)
+        assert b3.evaluate("window.mockTestNotifyCount === 1"), "Clicking #btn-test-notify did not invoke send_test_notification"
+
+        # Rules: Fallback group + candidate picker + node filter + probe URL + tolerance
+        b3.click('.nav-tab[data-page="rules"]')
+        b3.wait_for_timeout(180)
+        assert b3.locator('[data-rgaction="grp-media"]').input_value() == "fallback"
+        media_text = b3.locator('#route-groups-list').inner_text()
+        assert "香港 专线 BGP 02" in media_text, f"Resolved fallback node missing in #route-groups-list: {media_text}"
+        b3.click('[data-rgcand-toggle="grp-media"]')
+        b3.wait_for_timeout(100)
+        assert b3.locator('.rg-cand-picker .rg-cand-chip.active').count() == 2, "Candidate picker did not highlight selected nodes"
+        b3.click('[data-rgedit="grp-media"]')
+        b3.wait_for_timeout(100)
+        assert "(?i)HK|TW" in b3.locator('[data-rgfilter]').input_value()
+        assert "youtube.com/generate_204" in b3.locator('[data-rgprobeurl]').input_value()
+        assert b3.locator('[data-rgtol]').input_value() == "40"
+
+        # Connection Detail Drawer (metadata, chains, embedded trace, Escape close) + EN zero-CJK verification
+        b3.click('.nav-tab[data-page="settings"]')
+        b3.click("#btn-lang-en")
+        b3.wait_for_timeout(150)
+        assert_no_visible_en_cjk(b3, "batch3-settings-mcp-banner")
+
+        b3.click('.nav-tab[data-page="rules"]')
+        b3.wait_for_timeout(150)
+        assert_no_visible_en_cjk(b3, "batch3-rules-fallback")
+
+        b3.click('.nav-tab[data-page="activity"]')
+        b3.wait_for_timeout(200)
+        b3.locator('.conn-row[data-conn-id="1"] .conn-main').click()
+        b3.locator("#conn-drawer").wait_for()
+        drawer_txt = b3.locator("#conn-drawer").inner_text()
+        assert "api.openai.com" in drawer_txt
+        assert "127.0.0.1:53120" in drawer_txt
+        assert "Mixed" in drawer_txt
+        assert "chrome.exe" in drawer_txt
+        assert b3.locator("#conn-drawer-chains .conn-chain-pill.exit").is_visible()
+        assert b3.locator("#conn-drawer-trace .rt-trace .rt-step.matched").count() >= 1
+        assert b3.locator("#btn-cd-bypass-app").is_visible()
+        assert_no_visible_en_cjk(b3, "batch3-conn-drawer-en")
+        b3.keyboard.press("Escape")
+        b3.wait_for_timeout(150)
+        assert not b3.locator("#conn-drawer").is_visible(), "Escape did not close Connection Detail Drawer"
+
+        # MCP banner approve clears initial ticket, then real-time netd://mcp-pending brings banner & badge back
+        assert b3.locator("#mcp-approval-banner").is_visible()
+        b3.click("#btn-mcp-banner-approve")
+        b3.wait_for_timeout(150)
+        assert not b3.locator("#mcp-approval-banner").is_visible(), "Approving via global banner did not hide banner"
+        assert not b3.locator("#btn-top-mcp").is_visible(), "Approving via global banner did not hide top MCP badge"
+        b3.evaluate("window.mockTrayEvent['netd://mcp-pending']({payload:[{id:'apr-live01',tool:'netd_set_mode',summary:'live pending check',expires_at_secs:9999999999}]})")
+        b3.wait_for_timeout(100)
+        assert b3.locator("#mcp-approval-banner").is_visible()
+        assert "live pending check" in b3.locator("#mcp-banner-summary").inner_text()
+        b3.click("#btn-top-mcp")
+        b3.wait_for_timeout(150)
+        assert b3.locator("#card-mcp").is_visible(), "Clicking #btn-top-mcp did not navigate to #card-mcp"
 
         browser.close()
         assert not errors, f"Runtime JS/console errors: {errors}"

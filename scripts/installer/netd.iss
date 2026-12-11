@@ -57,7 +57,7 @@ Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\Netd"; Filename: "{app}\netd-desktop.exe"
+Name: "{group}\Netd"; Filename: "{app}\netd-desktop.exe"; AppUserModelID: "dev.netd.desktop"
 Name: "{autodesktop}\Netd"; Filename: "{app}\netd-desktop.exe"; Tasks: desktopicon
 
 [Registry]

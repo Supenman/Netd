@@ -52,10 +52,13 @@ fn make_window_icon() -> Image<'static> {
     Image::new_owned(RAW48.to_vec(), 48, 48)
 }
 
+struct McpWatcherWake(std::sync::Mutex<std::sync::mpsc::Sender<()>>);
+
 #[cfg(windows)]
 struct TrayMenuHandles {
     status_hdr: MenuItem<tauri::Wry>,
     take_toggle: MenuItem<tauri::Wry>,
+    mcp_pending: MenuItem<tauri::Wry>,
     takeover_submenu: Submenu<tauri::Wry>,
     routing_submenu: Submenu<tauri::Wry>,
     take_sysproxy: CheckMenuItem<tauri::Wry>,
@@ -202,10 +205,25 @@ fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
         })
         .unwrap_or_default();
 
+    let mcp_pending_count = netd_profiles::default_data_dir()
+        .ok()
+        .and_then(|dir| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            netd_profiles::list_pending_approvals(&dir, now).ok()
+        })
+        .map_or(0, |v| v.len());
+    let mcp_part = if mcp_pending_count > 0 {
+        format!(" · {mcp_pending_count} MCP")
+    } else {
+        String::new()
+    };
+
     if let Some(tray) = app.tray_by_id("main-tray") {
         let _ = tray.set_icon(Some(make_tray_rgba(visual)));
         let _ = tray.set_tooltip(Some(truncate_chars(
-            &format!("Netd · {take_lbl} · {mode_lbl}{node_part}"),
+            &format!("Netd · {take_lbl} · {mode_lbl}{node_part}{mcp_part}"),
             120,
         )));
     }
@@ -221,6 +239,17 @@ fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
             format!("连接（{preferred_label}）")
         };
         let _ = h.take_toggle.set_text(toggle_label);
+        let mcp_lbl = if mcp_pending_count > 0 {
+            if backend::ui_is_en() {
+                format!("MCP Pending ({mcp_pending_count})")
+            } else {
+                format!("MCP 待审批 ({mcp_pending_count})")
+            }
+        } else {
+            backend::bi("MCP 待审批：无", "MCP Approvals: None").to_owned()
+        };
+        let _ = h.mcp_pending.set_text(mcp_lbl);
+        let _ = h.mcp_pending.set_enabled(mcp_pending_count > 0);
         let _ = h.takeover_submenu.set_text(backend::bi("接管方式", "Takeover Mode"));
         let _ = h.take_sysproxy.set_text(backend::bi("系统代理", "System Proxy"));
         let _ = h.take_port.set_text(backend::bi("仅本地端口", "Local Ports Only"));
@@ -763,8 +792,27 @@ async fn set_mcp_policy(policy: String) -> Result<backend::McpDesktopState, Stri
 }
 
 #[tauri::command]
-async fn decide_mcp_approval(id: String, approve: bool) -> Result<backend::McpDesktopState, String> {
-    tokio::task::spawn_blocking(move || backend::decide_mcp_approval_sync(id, approve))
+async fn decide_mcp_approval(
+    app: AppHandle,
+    id: String,
+    approve: bool,
+) -> Result<backend::McpDesktopState, String> {
+    let state = tokio::task::spawn_blocking(move || backend::decide_mcp_approval_sync(id, approve))
+        .await
+        .map_err(|e| e.to_string())??;
+    if let Some(wake) = app.try_state::<McpWatcherWake>()
+        && let Ok(tx) = wake.0.lock()
+    {
+        let _ = tx.send(());
+    }
+    let _ = app.emit("netd://mcp-pending", &state.pending_approvals);
+    let _ = app.emit("netd://tray-sync", ());
+    Ok(state)
+}
+
+#[tauri::command]
+async fn send_test_notification() -> Result<(), String> {
+    tokio::task::spawn_blocking(backend::send_test_notification_sync)
         .await
         .map_err(|e| e.to_string())?
 }
@@ -869,6 +917,24 @@ fn main() {
                 .unwrap_or_else(|| "light".to_owned());
             backend::set_ui_language(&startup_lang);
             let handle = app.handle().clone();
+            #[cfg(windows)]
+            {
+                let _ = netd_sysproxy::register_windows_app_user_model_id();
+                let h_click = handle.clone();
+                netd_sysproxy::set_notification_click_handler(std::sync::Arc::new(move |tag| {
+                    show_main_window(&h_click);
+                    if tag.starts_with("mcp:") {
+                        let _ = h_click.emit("netd://open-mcp", ());
+                    } else if tag == "settings" {
+                        let _ = h_click.emit("netd://open-settings", ());
+                    } else if tag == "nodes" {
+                        let _ = h_click.emit("netd://open-nodes", ());
+                    }
+                }));
+            }
+            let (mcp_wake_tx, mcp_wake_rx) = std::sync::mpsc::channel::<()>();
+            app.manage(McpWatcherWake(std::sync::Mutex::new(mcp_wake_tx.clone())));
+            backend::spawn_mcp_approval_watcher(handle.clone(), mcp_wake_rx);
             backend::spawn_background_subscription_updater(handle.clone());
             backend::spawn_background_auto_failover(handle.clone());
             if let Some(w) = app.get_webview_window("main") {
@@ -920,6 +986,9 @@ fn main() {
                             show_main_window(&h_si);
                             let _ = h_si.emit("netd://deep-link", dl);
                         }
+                        backend::TrayAction::McpApprovalPending => {
+                            let _ = mcp_wake_tx.send(());
+                        }
                         _ => {}
                     }
                 }
@@ -941,6 +1010,7 @@ fn main() {
             {
             let status_hdr = MenuItem::with_id(app, "status_hdr", backend::bi("待机", "Standby"), false, None::<&str>)?;
             let take_toggle = MenuItem::with_id(app, "take_toggle", backend::bi("连接", "Connect"), true, None::<&str>)?;
+            let mcp_pending = MenuItem::with_id(app, "mcp_pending", backend::bi("MCP 待审批：无", "MCP Approvals: None"), false, None::<&str>)?;
             let take_sysproxy = CheckMenuItem::with_id(app, "take_sysproxy", backend::bi("系统代理", "System Proxy"), true, false, None::<&str>)?;
             let take_port = CheckMenuItem::with_id(app, "take_port", backend::bi("仅本地端口", "Local Ports Only"), true, false, None::<&str>)?;
             let take_tun = CheckMenuItem::with_id(app, "take_tun", backend::bi("TUN 网卡", "TUN Adapter"), true, false, None::<&str>)?;
@@ -966,7 +1036,7 @@ fn main() {
             let menu = Menu::with_items(
                 app,
                 &[
-                    &status_hdr, &take_toggle, &PredefinedMenuItem::separator(app)?,
+                    &status_hdr, &take_toggle, &mcp_pending, &PredefinedMenuItem::separator(app)?,
                     &nodes_submenu, &takeover_submenu, &routing_submenu, &PredefinedMenuItem::separator(app)?,
                     &copy_proxy, &network_rescue, &PredefinedMenuItem::separator(app)?,
                     &show, &open_settings, &PredefinedMenuItem::separator(app)?, &quit,
@@ -975,6 +1045,7 @@ fn main() {
             app.manage(TrayMenuHandles {
                 status_hdr,
                 take_toggle,
+                mcp_pending,
                 takeover_submenu,
                 routing_submenu,
                 take_sysproxy,
@@ -998,6 +1069,10 @@ fn main() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, ev| match ev.id().as_ref() {
                     "show" => show_main_window(app),
+                    "mcp_pending" => {
+                        show_main_window(app);
+                        let _ = app.emit("netd://open-mcp", ());
+                    }
                     "open_settings" => {
                         show_main_window(app);
                         let _ = app.emit("netd://open-settings", ());
@@ -1040,7 +1115,13 @@ fn main() {
                                 action.strip_prefix("take_").unwrap_or("off")
                             };
                             let error = backend::apply_takeover_mode(target).await.err();
-                            if error.is_some() {
+                            if let Some(ref err) = error {
+                                backend::notify_windows_if_enabled(
+                                    backend::bi("流量接管失败", "Takeover Failed"),
+                                    err,
+                                    "home",
+                                    backend::DesktopNotificationLevel::Error,
+                                );
                                 show_main_window(&h);
                             }
                             let _ = h.emit("netd://takeover-result", (target, error));
@@ -1238,6 +1319,7 @@ fn main() {
             get_mcp_state,
             set_mcp_policy,
             decide_mcp_approval,
+            send_test_notification,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Netd desktop");

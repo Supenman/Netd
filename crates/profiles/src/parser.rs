@@ -1770,23 +1770,29 @@ fn decode_base64_utf8(input: &str) -> io::Result<String> {
 }
 
 
+pub(crate) fn parse_clash_proxy_maps_with_report(
+    maps: &[std::collections::HashMap<String, String>],
+) -> (Vec<NodeProfile>, Vec<String>) {
+    let mut nodes = Vec::new();
+    let mut skipped = Vec::new();
+    for map in maps {
+        if let Some(node) = map_to_node(map) {
+            nodes.push(node);
+        } else if let Some(t) = map.get("type") {
+            let tl = t.to_ascii_lowercase();
+            if !tl.is_empty() && !skipped.iter().any(|x| x == &tl) {
+                skipped.push(tl);
+            }
+        }
+    }
+    (nodes, skipped)
+}
+
 /// Lightweight parser for standard Clash / mihomo YAML `proxies:` blocks
 /// (supports both flow-style `- {name: ..., type: ss, ...}` and block-style items).
 fn parse_clash_yaml_proxies_with_report(text: &str) -> (Vec<NodeProfile>, Vec<String>) {
     if let Some(maps) = crate::clash_yaml::extract_yaml_proxy_maps(text) {
-        let mut nodes = Vec::new();
-        let mut skipped = Vec::new();
-        for map in maps {
-            if let Some(node) = map_to_node(&map) {
-                nodes.push(node);
-            } else if let Some(t) = map.get("type") {
-                let tl = t.to_ascii_lowercase();
-                if !tl.is_empty() && !skipped.iter().any(|x| x == &tl) {
-                    skipped.push(tl);
-                }
-            }
-        }
-        return (nodes, skipped);
+        return parse_clash_proxy_maps_with_report(&maps);
     }
     let mut in_proxies = false;
     let mut nodes = Vec::new();
@@ -2365,7 +2371,7 @@ rule-providers:
         assert_eq!(report.source_groups.len(), 2);
         assert_eq!(report.groups.len(), 1);
         let group = &report.groups[0];
-        assert_eq!(group.action, crate::GroupAction::AutoFastest);
+        assert_eq!(group.action, crate::GroupAction::Fallback);
         assert_eq!(group.domains, ["full:example.test"]);
         assert_eq!(group.ips, ["192.0.2.0/24"]);
         assert_eq!(group.apps, ["git.exe"]);
@@ -2630,6 +2636,20 @@ pub struct ClashProxyGroup {
     pub proxies: Vec<String>,
     pub url: Option<String>,
     pub interval: Option<u32>,
+    #[serde(default)]
+    pub use_providers: Vec<String>,
+    #[serde(default)]
+    pub filter: Option<String>,
+    #[serde(default)]
+    pub exclude_filter: Option<String>,
+    #[serde(default)]
+    pub include_all: bool,
+    #[serde(default)]
+    pub include_all_proxies: bool,
+    #[serde(default)]
+    pub include_all_providers: bool,
+    #[serde(default)]
+    pub tolerance: Option<u32>,
 }
 
 /// Parses a Clash / mihomo YAML `proxy-groups:` section (supports both block-style
@@ -2641,7 +2661,7 @@ pub fn extract_clash_proxy_groups(text: &str) -> Vec<ClashProxyGroup> {
     let mut groups: Vec<ClashProxyGroup> = Vec::new();
     let mut in_section = false;
     let mut current: Option<ClashProxyGroup> = None;
-    let mut in_proxies_list = false;
+    let mut active_list: Option<&'static str> = None;
     let mut item_indent: Option<usize> = None;
 
     let flush = |cur: &mut Option<ClashProxyGroup>, out: &mut Vec<ClashProxyGroup>| {
@@ -2660,7 +2680,7 @@ pub fn extract_clash_proxy_groups(text: &str) -> Vec<ClashProxyGroup> {
         let indent = raw_line.len() - raw_line.trim_start().len();
         if indent == 0 {
             flush(&mut current, &mut groups);
-            in_proxies_list = false;
+            active_list = None;
             item_indent = None;
             in_section = trimmed == "proxy-groups:"
                 || trimmed.starts_with("proxy-groups:#")
@@ -2679,7 +2699,7 @@ pub fn extract_clash_proxy_groups(text: &str) -> Vec<ClashProxyGroup> {
             };
             if is_top_item {
                 flush(&mut current, &mut groups);
-                in_proxies_list = false;
+                active_list = None;
                 item_indent = Some(indent);
                 let rest = after_dash.trim();
                 if rest.starts_with('{') && rest.ends_with('}') {
@@ -2694,20 +2714,31 @@ pub fn extract_clash_proxy_groups(text: &str) -> Vec<ClashProxyGroup> {
                     proxies: Vec::new(),
                     url: None,
                     interval: None,
+                    use_providers: Vec::new(),
+                    filter: None,
+                    exclude_filter: None,
+                    include_all: false,
+                    include_all_proxies: false,
+                    include_all_providers: false,
+                    tolerance: None,
                 };
                 if let Some((k, v)) = rest.split_once(':') {
-                    apply_group_kv(&mut g, k.trim(), v.trim(), &mut in_proxies_list);
+                    apply_group_kv(&mut g, k.trim(), v.trim(), &mut active_list);
                 }
                 current = Some(g);
                 continue;
             }
-            if in_proxies_list {
+            if let Some(list_kind) = active_list {
                 if let Some(g) = current.as_mut() {
                     let val = strip_unquoted_inline_comment(after_dash.trim())
                         .trim()
                         .trim_matches(|c| c == '\'' || c == '"');
                     if !val.is_empty() {
-                        g.proxies.push(val.to_owned());
+                        if list_kind == "use" {
+                            g.use_providers.push(val.to_owned());
+                        } else {
+                            g.proxies.push(val.to_owned());
+                        }
                     }
                 }
                 continue;
@@ -2716,8 +2747,8 @@ pub fn extract_clash_proxy_groups(text: &str) -> Vec<ClashProxyGroup> {
 
         if let Some(g) = current.as_mut() {
             if let Some((k, v)) = trimmed.split_once(':') {
-                in_proxies_list = false;
-                apply_group_kv(g, k.trim(), v.trim(), &mut in_proxies_list);
+                active_list = None;
+                apply_group_kv(g, k.trim(), v.trim(), &mut active_list);
             }
         }
     }
@@ -2725,7 +2756,31 @@ pub fn extract_clash_proxy_groups(text: &str) -> Vec<ClashProxyGroup> {
     groups
 }
 
-fn apply_group_kv(g: &mut ClashProxyGroup, key: &str, raw_val: &str, in_proxies_list: &mut bool) {
+fn parse_inline_or_flag_list(
+    raw_val: &str,
+    dst: &mut Vec<String>,
+    active_list: &mut Option<&'static str>,
+    tag: &'static str,
+) {
+    let v = raw_val.trim();
+    if v.starts_with('[') && v.ends_with(']') {
+        for item in v[1..v.len() - 1].split(',') {
+            let p = item.trim().trim_matches(|c| c == '\'' || c == '"');
+            if !p.is_empty() {
+                dst.push(p.to_owned());
+            }
+        }
+    } else {
+        *active_list = Some(tag);
+    }
+}
+
+fn apply_group_kv(
+    g: &mut ClashProxyGroup,
+    key: &str,
+    raw_val: &str,
+    active_list: &mut Option<&'static str>,
+) {
     let val = strip_unquoted_inline_comment(raw_val)
         .trim()
         .trim_matches(|c| c == '\'' || c == '"');
@@ -2738,19 +2793,22 @@ fn apply_group_kv(g: &mut ClashProxyGroup, key: &str, raw_val: &str, in_proxies_
             }
         }
         "interval" => g.interval = val.parse::<u32>().ok(),
-        "proxies" => {
-            let v = raw_val.trim();
-            if v.starts_with('[') && v.ends_with(']') {
-                for item in v[1..v.len() - 1].split(',') {
-                    let p = item.trim().trim_matches(|c| c == '\'' || c == '"');
-                    if !p.is_empty() {
-                        g.proxies.push(p.to_owned());
-                    }
-                }
-            } else {
-                *in_proxies_list = true;
+        "tolerance" => g.tolerance = val.parse::<u32>().ok(),
+        "filter" => {
+            if !val.is_empty() {
+                g.filter = Some(val.to_owned());
             }
         }
+        "exclude-filter" => {
+            if !val.is_empty() {
+                g.exclude_filter = Some(val.to_owned());
+            }
+        }
+        "include-all" => g.include_all = val.eq_ignore_ascii_case("true"),
+        "include-all-proxies" => g.include_all_proxies = val.eq_ignore_ascii_case("true"),
+        "include-all-providers" => g.include_all_providers = val.eq_ignore_ascii_case("true"),
+        "proxies" => parse_inline_or_flag_list(raw_val, &mut g.proxies, active_list, "proxies"),
+        "use" => parse_inline_or_flag_list(raw_val, &mut g.use_providers, active_list, "use"),
         _ => {}
     }
 }
@@ -2763,6 +2821,13 @@ fn parse_inline_clash_group(raw: &str) -> Option<ClashProxyGroup> {
         proxies: Vec::new(),
         url: None,
         interval: None,
+        use_providers: Vec::new(),
+        filter: None,
+        exclude_filter: None,
+        include_all: false,
+        include_all_proxies: false,
+        include_all_providers: false,
+        tolerance: None,
     };
     let mut parts = Vec::new();
     let mut start = 0usize;
@@ -2787,7 +2852,7 @@ fn parse_inline_clash_group(raw: &str) -> Option<ClashProxyGroup> {
         }
     }
     parts.push(&inner[start..]);
-    let mut dummy = false;
+    let mut dummy = None;
     for part in parts {
         if let Some((k, v)) = part.split_once(':') {
             apply_group_kv(&mut g, k.trim(), v.trim(), &mut dummy);
@@ -2796,11 +2861,110 @@ fn parse_inline_clash_group(raw: &str) -> Option<ClashProxyGroup> {
     if g.name.is_empty() { None } else { Some(g) }
 }
 
+fn resolve_group_candidates(
+    pg: &ClashProxyGroup,
+    group_map: &std::collections::HashMap<String, &ClashProxyGroup>,
+    nodes: &[NodeProfile],
+    provider_node_names: &std::collections::HashMap<String, Vec<String>>,
+    visiting: &mut std::collections::HashSet<String>,
+) -> Vec<String> {
+    let self_key = pg.name.to_ascii_lowercase();
+    if !visiting.insert(self_key.clone()) {
+        return Vec::new();
+    }
+
+    let mut out_ids = Vec::new();
+    fn push_unique_id(out_ids: &mut Vec<String>, id: &str) {
+        if !out_ids.iter().any(|existing| existing == id) {
+            out_ids.push(id.to_owned());
+        }
+    }
+
+    let passes_filters = |name: &str| -> bool {
+        if let Some(pat) = pg.filter.as_deref()
+            && !crate::clash_yaml::clash_filter_matches(pat, name)
+        {
+            return false;
+        }
+        if let Some(ex) = pg.exclude_filter.as_deref()
+            && crate::clash_yaml::clash_filter_matches(ex, name)
+        {
+            return false;
+        }
+        true
+    };
+
+    let push_node_by_name = |out: &mut Vec<String>, name: &str, apply_filter: bool| {
+        if let Some(node) = nodes.iter().find(|n| n.name.eq_ignore_ascii_case(name))
+            && (!apply_filter || passes_filters(&node.name))
+        {
+            push_unique_id(out, &node.id);
+        }
+    };
+
+    for member in &pg.proxies {
+        let lower = member.to_ascii_lowercase();
+        if matches!(lower.as_str(), "direct" | "reject" | "reject-drop" | "block") {
+            continue;
+        }
+        if let Some(sub_group) = group_map.get(&lower) {
+            for cid in
+                resolve_group_candidates(sub_group, group_map, nodes, provider_node_names, visiting)
+            {
+                if let Some(node) = nodes.iter().find(|n| n.id == cid)
+                    && passes_filters(&node.name)
+                {
+                    push_unique_id(&mut out_ids, &cid);
+                }
+            }
+        } else {
+            push_node_by_name(&mut out_ids, member, true);
+        }
+    }
+
+    for prov in &pg.use_providers {
+        if let Some(names) = provider_node_names.get(&prov.to_ascii_lowercase()) {
+            for name in names {
+                push_node_by_name(&mut out_ids, name, true);
+            }
+        }
+    }
+
+    if pg.include_all || pg.include_all_proxies {
+        for node in nodes {
+            if passes_filters(&node.name) {
+                push_unique_id(&mut out_ids, &node.id);
+            }
+        }
+    }
+
+    if pg.include_all || pg.include_all_providers {
+        for names in provider_node_names.values() {
+            for name in names {
+                push_node_by_name(&mut out_ids, name, true);
+            }
+        }
+    }
+
+    visiting.remove(&self_key);
+    out_ids
+}
+
 /// Converts Clash `proxy-groups:` + `rules:` targeting those groups into Netd
-/// purpose-based [`crate::RouteGroup`]s, mapping `url-test`/`fallback`/`load-balance`
-/// to `GroupAction::AutoFastest` and matching node names to `GroupAction::Node`.
+/// purpose-based [`crate::RouteGroup`]s, mapping `url-test`/`load-balance`
+/// to `GroupAction::AutoFastest`, `fallback` to `GroupAction::Fallback`,
+/// and matching node names/providers to scoped `candidate_node_ids`.
 pub fn extract_clash_route_groups(text: &str, nodes: &[NodeProfile]) -> Vec<crate::RouteGroup> {
     inspect_clash_routes(text, nodes).groups
+}
+
+/// Converts Clash `proxy-groups:` + `rules:` using optional expanded `proxy-providers:` names.
+pub fn extract_clash_route_groups_with_providers(
+    text: &str,
+    nodes: &[NodeProfile],
+    provider_node_names: &std::collections::HashMap<String, Vec<String>>,
+) -> Vec<crate::RouteGroup> {
+    inspect_clash_routes_with_providers(text, nodes, provider_node_names).groups
 }
 
 pub struct ClashRouteImport {
@@ -2812,16 +2976,24 @@ pub struct ClashRouteImport {
 
 /// Returns the converted rules and the original entries that cannot be converted.
 pub fn inspect_clash_routes(text: &str, nodes: &[NodeProfile]) -> ClashRouteImport {
+    inspect_clash_routes_with_providers(text, nodes, &std::collections::HashMap::new())
+}
+
+/// Returns converted rules while resolving `use:` proxy-providers and group candidate scopes.
+pub fn inspect_clash_routes_with_providers(
+    text: &str,
+    nodes: &[NodeProfile],
+    provider_node_names: &std::collections::HashMap<String, Vec<String>>,
+) -> ClashRouteImport {
     let proxy_groups = extract_clash_proxy_groups(text);
     let group_names: std::collections::HashSet<String> =
         proxy_groups.iter().map(|g| g.name.to_ascii_lowercase()).collect();
+    let group_map: std::collections::HashMap<String, &ClashProxyGroup> = proxy_groups
+        .iter()
+        .map(|g| (g.name.to_ascii_lowercase(), g))
+        .collect();
     let mut skipped_rules = Vec::new();
     let mut has_rule_providers = false;
-    let auto_group_names: std::collections::HashSet<String> = proxy_groups
-        .iter()
-        .filter(|g| matches!(g.group_type.as_str(), "url-test" | "fallback" | "load-balance"))
-        .map(|g| g.name.to_ascii_lowercase())
-        .collect();
 
     #[derive(Default)]
     struct Selectors {
@@ -2907,22 +3079,83 @@ pub fn inspect_clash_routes(text: &str, nodes: &[NodeProfile]) -> ClashRouteImpo
         if domains.is_empty() && ips.is_empty() && apps.is_empty() && ports.is_empty() {
             continue;
         }
-        let action = if matches!(pg.group_type.as_str(), "url-test" | "fallback" | "load-balance") {
-            crate::GroupAction::AutoFastest
-        } else {
-            let first = pg.proxies.first().map(String::as_str).unwrap_or("");
-            if first.eq_ignore_ascii_case("DIRECT") {
-                crate::GroupAction::Direct
-            } else if first.eq_ignore_ascii_case("REJECT") || first.eq_ignore_ascii_case("BLOCK") {
-                crate::GroupAction::Block
-            } else if auto_group_names.contains(&first.to_ascii_lowercase()) {
-                crate::GroupAction::AutoFastest
-            } else if let Some(node) = nodes.iter().find(|n| n.name.eq_ignore_ascii_case(first)) {
-                crate::GroupAction::Node(node.id.clone())
-            } else {
-                crate::GroupAction::DefaultProxy
+        let mut visiting = std::collections::HashSet::new();
+        let mut candidate_node_ids =
+            resolve_group_candidates(pg, &group_map, nodes, provider_node_names, &mut visiting);
+        let first_proxy = pg.proxies.first().map(String::as_str).unwrap_or("");
+        let first_nested = group_map.get(&first_proxy.to_ascii_lowercase()).copied();
+
+        let action = match pg.group_type.as_str() {
+            "fallback" => crate::GroupAction::Fallback,
+            "url-test" | "load-balance" => crate::GroupAction::AutoFastest,
+            _ => {
+                if first_proxy.eq_ignore_ascii_case("DIRECT") {
+                    crate::GroupAction::Direct
+                } else if first_proxy.eq_ignore_ascii_case("REJECT")
+                    || first_proxy.eq_ignore_ascii_case("BLOCK")
+                {
+                    crate::GroupAction::Block
+                } else if let Some(sub) = first_nested {
+                    if sub.group_type == "fallback" {
+                        crate::GroupAction::Fallback
+                    } else if matches!(sub.group_type.as_str(), "url-test" | "load-balance") {
+                        crate::GroupAction::AutoFastest
+                    } else if let Some(first_cand) = candidate_node_ids.first() {
+                        crate::GroupAction::Node(first_cand.clone())
+                    } else {
+                        crate::GroupAction::DefaultProxy
+                    }
+                } else if let Some(node) =
+                    nodes.iter().find(|n| n.name.eq_ignore_ascii_case(first_proxy))
+                {
+                    crate::GroupAction::Node(node.id.clone())
+                } else if !pg.use_providers.is_empty() || pg.include_all || pg.include_all_providers
+                {
+                    if let Some(first_cand) = candidate_node_ids.first() {
+                        crate::GroupAction::Node(first_cand.clone())
+                    } else {
+                        crate::GroupAction::DefaultProxy
+                    }
+                } else {
+                    crate::GroupAction::DefaultProxy
+                }
             }
         };
+
+        // Preserve first nested subgroup probe URL if parent select group omitted its own.
+        let raw_probe = pg
+            .url
+            .as_deref()
+            .or_else(|| first_nested.and_then(|sub| sub.url.as_deref()))
+            .map(str::trim)
+            .filter(|u| {
+                let lower = u.to_ascii_lowercase();
+                (lower.starts_with("https://") || lower.starts_with("http://"))
+                    && u.len() <= 2048
+                    && !u.chars().any(|c| c.is_whitespace() || c.is_control())
+            })
+            .map(str::to_owned);
+        let tolerance_ms = pg
+            .tolerance
+            .or_else(|| first_nested.and_then(|sub| sub.tolerance));
+        let node_filter = pg
+            .filter
+            .as_deref()
+            .or_else(|| first_nested.and_then(|sub| sub.filter.as_deref()))
+            .map(str::to_owned);
+        if candidate_node_ids.is_empty()
+            && let Some(sub) = first_nested
+        {
+            let mut sub_visiting = std::collections::HashSet::new();
+            candidate_node_ids = resolve_group_candidates(
+                sub,
+                &group_map,
+                nodes,
+                provider_node_names,
+                &mut sub_visiting,
+            );
+        }
+
         let slug: String = pg
             .name
             .chars()
@@ -2945,6 +3178,10 @@ pub fn inspect_clash_routes(text: &str, nodes: &[NodeProfile]) -> ClashRouteImpo
             action,
             enabled: true,
             exit_lock: false,
+            candidate_node_ids,
+            node_filter,
+            probe_url: raw_probe,
+            tolerance_ms,
         });
     }
     ClashRouteImport {

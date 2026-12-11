@@ -80,6 +80,7 @@
         App.closeNodeEditor();
         App.closeShortcutsModal();
         App.closeOobeModal?.(false);
+        App.closeConnectionDrawer?.();
         return;
       }
       const openMenu = document.querySelector("details.row-actions[open]");
@@ -986,6 +987,54 @@
     }
   });
 
+  $("sw-desktop-notify")?.addEventListener("click", () => {
+    const enabled = !(state.store.routing?.desktop_notifications !== false);
+    App.doSaveRouting(
+      { desktop_notifications: enabled },
+      enabled
+        ? (isEn() ? "Windows notifications enabled" : "已开启 Windows 原生桌面通知")
+        : (isEn() ? "Windows notifications muted" : "已关闭 Windows 原生桌面通知"),
+    );
+  });
+  $("btn-test-notify")?.addEventListener("click", async () => {
+    try {
+      await invoke("send_test_notification");
+      App.toast(isEn() ? "Test notification sent" : "已发送测试通知，请留意右下角提示");
+    } catch (e) { App.toast(String(e), true); }
+  });
+
+  const openMcpReviewSection = () => {
+    App.switchPage("settings");
+    App.switchSettingsTab("devsync");
+    App.refreshMcpState?.();
+    setTimeout(() => $("card-mcp")?.scrollIntoView({ behavior: "smooth", block: "nearest" }), 60);
+  };
+  $("btn-top-mcp")?.addEventListener("click", openMcpReviewSection);
+  $("btn-mcp-banner-open")?.addEventListener("click", openMcpReviewSection);
+  $("btn-mcp-banner-approve")?.addEventListener("click", async () => {
+    const id = $("mcp-approval-banner")?.dataset?.mcpBannerId;
+    if (!id || !invoke) return;
+    try {
+      state.mcpState = await invoke("decide_mcp_approval", { id, approve: true });
+      App.renderMcpPanel?.();
+      App.toast(isEn() ? "MCP write request approved" : "已批准 MCP 写请求");
+    } catch (e) { App.toast(String(e), true); }
+  });
+  $("btn-mcp-banner-deny")?.addEventListener("click", async () => {
+    const id = $("mcp-approval-banner")?.dataset?.mcpBannerId;
+    if (!id || !invoke) return;
+    try {
+      state.mcpState = await invoke("decide_mcp_approval", { id, approve: false });
+      App.renderMcpPanel?.();
+      App.toast(isEn() ? "MCP write request denied" : "已拒绝 MCP 写请求");
+    } catch (e) { App.toast(String(e), true); }
+  });
+
+  $("btn-conn-drawer-close")?.addEventListener("click", () => App.closeConnectionDrawer?.());
+  $("conn-drawer-backdrop")?.addEventListener("click", (e) => {
+    if (e.target === $("conn-drawer-backdrop")) App.closeConnectionDrawer?.();
+  });
+
   window.__TAURI__?.event?.listen?.("netd://update-progress", (e) => {
     App.handleUpdateProgress?.(e?.payload);
   });
@@ -999,6 +1048,15 @@
     App.switchPage("settings");
     App.switchSettingsTab("maint");
     setTimeout(() => $("btn-network-rescue")?.focus(), 40);
+  });
+  window.__TAURI__?.event?.listen?.("netd://mcp-pending", (e) => {
+    const list = Array.isArray(e?.payload) ? e.payload : [];
+    state.mcpState = { ...(state.mcpState || {}), pending_approvals: list };
+    App.renderMcpPanel?.();
+  });
+  window.__TAURI__?.event?.listen?.("netd://open-mcp", openMcpReviewSection);
+  window.__TAURI__?.event?.listen?.("netd://open-nodes", () => {
+    App.switchPage("nodes");
   });
 
   window.NetdI18n?.applyI18n(window.NetdI18n?.getLang());

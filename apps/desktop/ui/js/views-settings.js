@@ -37,6 +37,7 @@
     App.setSwitch($("sw-failover"), !!r.auto_failover);
     $("failover-interval-row")?.classList.toggle("mode-inactive", !r.auto_failover);
     App.setSwitch($("sw-close-tray"), !!state.closeToTray);
+    App.setSwitch($("sw-desktop-notify"), r.desktop_notifications !== false);
     App.setSwitch($("sw-set-dns"), !!r.strict_dns);
     App.setSwitch($("sw-set-lock"), !!r.exit_lock);
     App.setSwitch($("sw-set-lan"), !!r.auto_bypass_lan);
@@ -158,7 +159,7 @@
   }
 
   function anyModalOpen() {
-    return ["cmd-backdrop", "sub-modal-backdrop", "node-modal-backdrop", "shortcuts-modal-backdrop", "oobe-modal-backdrop"]
+    return ["cmd-backdrop", "sub-modal-backdrop", "node-modal-backdrop", "shortcuts-modal-backdrop", "oobe-modal-backdrop", "conn-drawer-backdrop"]
       .some((id) => {
         const el = $(id);
         return !!el && !el.classList.contains("hidden");
@@ -315,15 +316,57 @@
     $("settings-search-empty")?.classList.toggle("hidden", totalMatched > 0);
   }
 
+  function getUnexpiredMcpPending() {
+    const raw = Array.isArray(state.mcpState?.pending_approvals) ? state.mcpState.pending_approvals : [];
+    const now = Math.floor(Date.now() / 1000);
+    return raw.filter((t) => typeof t.expires_at_secs !== "number" || t.expires_at_secs > now);
+  }
+
+  function renderMcpGlobalAlert() {
+    const pending = getUnexpiredMcpPending();
+    if (Array.isArray(state.mcpState?.pending_approvals)
+      && pending.length !== state.mcpState.pending_approvals.length) {
+      state.mcpState.pending_approvals = pending;
+    }
+    const count = pending.length;
+    const badge = $("btn-top-mcp");
+    if (badge) {
+      badge.classList.toggle("hidden", count === 0);
+      if ($("btn-top-mcp-count")) $("btn-top-mcp-count").textContent = String(count);
+    }
+    const banner = $("mcp-approval-banner");
+    if (banner) {
+      banner.classList.toggle("hidden", count === 0);
+      if (count > 0) {
+        const ticket = pending[0];
+        const now = Math.floor(Date.now() / 1000);
+        const rem = typeof ticket.expires_at_secs === "number" ? Math.max(0, ticket.expires_at_secs - now) : 0;
+        banner.dataset.mcpBannerId = ticket.id || "";
+        if ($("mcp-banner-count")) $("mcp-banner-count").textContent = String(count);
+        if ($("mcp-banner-ttl")) {
+          const en = isEn();
+          $("mcp-banner-ttl").textContent = rem > 0 ? `${rem}s` : (en ? "active" : "待处理");
+        }
+        if ($("mcp-banner-summary")) {
+          const summary = ticket.summary ? `${ticket.tool || ""}: ${ticket.summary}` : String(ticket.tool || "");
+          $("mcp-banner-summary").textContent = summary;
+        }
+      } else {
+        delete banner.dataset.mcpBannerId;
+      }
+    }
+  }
+
   function renderMcpPanel() {
     const pol = state.mcpState?.policy || state.store?.routing?.mcp_write_policy || "deny";
     $("mcp-policy-seg")?.querySelectorAll("[data-mcp-pol]").forEach((b) => {
       b.classList.toggle("active", b.dataset.mcpPol === pol);
     });
+    renderMcpGlobalAlert();
     const en = isEn();
     const pendingBox = $("mcp-pending-list");
     if (pendingBox) {
-      const pending = Array.isArray(state.mcpState?.pending_approvals) ? state.mcpState.pending_approvals : [];
+      const pending = getUnexpiredMcpPending();
       if (!pending.length) {
         pendingBox.innerHTML = `<div class="hw-desc">${en ? "No pending agent write requests" : "当前暂无待审批的 Agent 写请求"}</div>`;
       } else {
@@ -334,7 +377,7 @@
           return `<div class="mcp-pending-item">
             <div class="mcp-pending-meta">
               <div><strong class="mono">${App.escapeHtml(t.tool)}</strong> <span class="conn-proc mono">${App.escapeHtml(t.id)}</span> <span class="hw-desc mono">${App.escapeHtml(ttlTxt)}</span></div>
-              <div class="hw-desc">${App.escapeHtml(t.summary || "")}</div>
+              <div class="hw-desc user-data">${App.escapeHtml(t.summary || "")}</div>
             </div>
             <div class="pill-group">
               <button type="button" class="btn-jade sm" data-mcp-approve="${App.escapeHtml(t.id)}">${en ? "Approve" : "批准"}</button>
@@ -377,12 +420,21 @@
             <span class="log-ts mono">${App.escapeHtml(ts)}</span>
             <span class="${cls} mono">${App.escapeHtml(out)}</span>
             <strong class="mono">${App.escapeHtml(entry.tool || "")}</strong>
-            <span class="mcp-audit-detail mono">${App.escapeHtml(entry.detail || "")}</span>
+            <span class="mcp-audit-detail mono user-data">${App.escapeHtml(entry.detail || "")}</span>
           </div>`;
         }).join("");
       }
     }
   }
+
+  setInterval(() => {
+    if (Array.isArray(state.mcpState?.pending_approvals) && state.mcpState.pending_approvals.length > 0) {
+      renderMcpGlobalAlert();
+      if (state.page === "settings" && state.sTab === "devsync") {
+        renderMcpPanel();
+      }
+    }
+  }, 1000);
 
   async function refreshMcpState() {
     if (!invoke) return;
@@ -638,5 +690,5 @@
     box.classList.remove("hidden");
   }
 
-  Object.assign(App, { anyModalOpen, applySettingsFilter, applyThemeUi, closeCmd, closeOobeModal, closeShortcutsModal, cmdEntries, doCheckUpdates, doInstallUpdate, doNetworkRescue, handleGeodataProgress, handleUpdateProgress, highlightCmdSelection, openCmd, openNetworkRecovery, openOobeModal, openShortcutsModal, refreshMcpState, renderCmdList, renderMcpPanel, renderOobeModal, renderSettings, renderSupportBundleResult, renderUpdateUI, resolveTheme, restoreModalFocus, switchPage, switchSettingsTab, updateDevCmdPreview });
+  Object.assign(App, { anyModalOpen, applySettingsFilter, applyThemeUi, closeCmd, closeOobeModal, closeShortcutsModal, cmdEntries, doCheckUpdates, doInstallUpdate, doNetworkRescue, handleGeodataProgress, handleUpdateProgress, highlightCmdSelection, openCmd, openNetworkRecovery, openOobeModal, openShortcutsModal, refreshMcpState, renderCmdList, renderMcpGlobalAlert, renderMcpPanel, renderOobeModal, renderSettings, renderSupportBundleResult, renderUpdateUI, resolveTheme, restoreModalFocus, switchPage, switchSettingsTab, updateDevCmdPreview });
 })();

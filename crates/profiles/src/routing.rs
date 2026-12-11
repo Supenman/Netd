@@ -39,6 +39,8 @@ pub enum GroupAction {
     DefaultProxy,
     /// Automatically pick the lowest-latency compatible node from measured latencies.
     AutoFastest,
+    /// Automatically use the first healthy compatible candidate node in priority order.
+    Fallback,
     /// Route through a specific node ID from `ProfileStore.nodes`.
     Node(String),
     /// Send directly via the physical underlay.
@@ -92,6 +94,18 @@ pub struct RouteGroup {
     /// assigned node is unavailable it fails closed to `block`.
     #[serde(default)]
     pub exit_lock: bool,
+    /// Optional ordered list of candidate node IDs (e.g., from Clash `proxies:` / `use:` providers).
+    #[serde(default)]
+    pub candidate_node_ids: Vec<String>,
+    /// Optional Clash-style regex/keyword filter applied when selecting candidates.
+    #[serde(default)]
+    pub node_filter: Option<String>,
+    /// Optional HTTP(S) probe URL specific to this group.
+    #[serde(default)]
+    pub probe_url: Option<String>,
+    /// Optional latency hysteresis tolerance in milliseconds (e.g. from Clash `tolerance`).
+    #[serde(default)]
+    pub tolerance_ms: Option<u32>,
 }
 
 impl RouteGroup {
@@ -103,6 +117,81 @@ impl RouteGroup {
         !self.domains.is_empty() || !self.ips.is_empty() || !self.ports.is_empty()
             || (include_apps && !self.apps.is_empty())
     }
+
+    pub fn candidate_nodes<'a>(&self, all_nodes: &'a [NodeProfile]) -> Vec<&'a NodeProfile> {
+        let filter = self
+            .node_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if !self.candidate_node_ids.is_empty() {
+            let mut scoped = Vec::new();
+            for cid in &self.candidate_node_ids {
+                if let Some(node) = all_nodes.iter().find(|n| n.id == *cid)
+                    && !scoped.iter().any(|existing: &&NodeProfile| existing.id == node.id)
+                {
+                    scoped.push(node);
+                }
+            }
+            if let Some(pat) = filter {
+                let filtered: Vec<&'a NodeProfile> = scoped
+                    .into_iter()
+                    .filter(|n| crate::clash_yaml::clash_filter_matches(pat, &n.name))
+                    .collect();
+                if !filtered.is_empty() {
+                    return filtered;
+                }
+                return all_nodes
+                    .iter()
+                    .filter(|n| crate::clash_yaml::clash_filter_matches(pat, &n.name))
+                    .collect();
+            }
+            return scoped;
+        }
+        if let Some(pat) = filter {
+            return all_nodes
+                .iter()
+                .filter(|n| crate::clash_yaml::clash_filter_matches(pat, &n.name))
+                .collect();
+        }
+        all_nodes.iter().collect()
+    }
+
+    pub fn resolve_auto_fastest<'a>(
+        &self,
+        all_nodes: &'a [NodeProfile],
+        latencies: &std::collections::HashMap<String, u64>,
+        xray_only: bool,
+    ) -> Option<&'a NodeProfile> {
+        self.candidate_nodes(all_nodes)
+            .into_iter()
+            .filter(|n| {
+                !matches!(n.kind, crate::NodeKind::Masque { .. })
+                    && (!xray_only || !n.kind.requires_singbox())
+            })
+            .min_by_key(|n| latencies.get(&n.id).copied().unwrap_or(u64::MAX))
+    }
+
+    pub fn resolve_fallback<'a>(
+        &self,
+        all_nodes: &'a [NodeProfile],
+        latencies: &std::collections::HashMap<String, u64>,
+        xray_only: bool,
+    ) -> Option<&'a NodeProfile> {
+        let compatible: Vec<&'a NodeProfile> = self
+            .candidate_nodes(all_nodes)
+            .into_iter()
+            .filter(|n| {
+                !matches!(n.kind, crate::NodeKind::Masque { .. })
+                    && (!xray_only || !n.kind.requires_singbox())
+            })
+            .collect();
+        compatible
+            .iter()
+            .copied()
+            .find(|n| latencies.contains_key(&n.id))
+            .or_else(|| compatible.into_iter().next())
+    }
 }
 
 pub(crate) fn parse_port_rule(rule: &str) -> Option<(u16, u16)> {
@@ -111,6 +200,17 @@ pub(crate) fn parse_port_rule(rule: &str) -> Option<(u16, u16)> {
     let first: u16 = first.trim().parse().ok()?;
     let last: u16 = last.trim().parse().ok()?;
     (first != 0 && first <= last).then_some((first, last))
+}
+
+fn valid_probe_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    (lower.starts_with("https://") || lower.starts_with("http://"))
+        && trimmed.len() <= 2048
+        && !trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 /// Validates selectors before storing or rendering a routing profile.
@@ -126,6 +226,12 @@ pub fn validate_route_groups(groups: &[RouteGroup]) -> std::io::Result<()> {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!("路由组「{}」的应用规则须填写文件名或 Windows 绝对路径", group.name),
+            ));
+        }
+        if group.probe_url.as_deref().is_some_and(|u| !valid_probe_url(u)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("路由组「{}」的测速 URL 须以 http:// 或 https:// 开头且不含空白字符", group.name),
             ));
         }
     }
@@ -176,6 +282,10 @@ pub fn default_route_groups() -> Vec<RouteGroup> {
             ports: Vec::new(),
             action: GroupAction::DefaultProxy,
             exit_lock: false,
+            candidate_node_ids: Vec::new(),
+            node_filter: None,
+            probe_url: None,
+            tolerance_ms: None,
         },
         RouteGroup {
             id: "streaming".to_owned(),
@@ -199,6 +309,10 @@ pub fn default_route_groups() -> Vec<RouteGroup> {
             ports: Vec::new(),
             action: GroupAction::DefaultProxy,
             exit_lock: false,
+            candidate_node_ids: Vec::new(),
+            node_filter: None,
+            probe_url: None,
+            tolerance_ms: None,
         },
         RouteGroup {
             id: "dev".to_owned(),
@@ -224,6 +338,10 @@ pub fn default_route_groups() -> Vec<RouteGroup> {
             ports: Vec::new(),
             action: GroupAction::DefaultProxy,
             exit_lock: false,
+            candidate_node_ids: Vec::new(),
+            node_filter: None,
+            probe_url: None,
+            tolerance_ms: None,
         },
         RouteGroup {
             id: "social".to_owned(),
@@ -247,6 +365,10 @@ pub fn default_route_groups() -> Vec<RouteGroup> {
             ports: Vec::new(),
             action: GroupAction::DefaultProxy,
             exit_lock: false,
+            candidate_node_ids: Vec::new(),
+            node_filter: None,
+            probe_url: None,
+            tolerance_ms: None,
         },
     ]
 }
@@ -604,7 +726,18 @@ pub fn test_route_target_with_app(
     }) || routing.route_groups.iter().any(|g| {
         g.applies_in(route_mode)
             && g.has_rules(true)
-            && matches!(&g.action, GroupAction::Node(nid) if nodes.iter().any(|n| n.id == *nid && n.kind.requires_singbox()))
+            && match &g.action {
+                GroupAction::Node(nid) => {
+                    nodes.iter().any(|n| n.id == *nid && n.kind.requires_singbox())
+                }
+                GroupAction::AutoFastest => g
+                    .resolve_auto_fastest(nodes, &routing.node_latencies, false)
+                    .is_some_and(|n| n.kind.requires_singbox()),
+                GroupAction::Fallback => g
+                    .resolve_fallback(nodes, &routing.node_latencies, false)
+                    .is_some_and(|n| n.kind.requires_singbox()),
+                _ => false,
+            }
     });
 
     let eval_group = |g: &RouteGroup, matched_rule: String| -> GroupEval {
@@ -637,23 +770,35 @@ pub fn test_route_target_with_app(
                 }
             }
             GroupAction::AutoFastest => {
-                let fastest_node = if use_singbox {
-                    nodes
-                        .iter()
-                        .filter(|n| !matches!(n.kind, crate::NodeKind::Masque { .. }))
-                        .min_by_key(|n| routing.node_latencies.get(&n.id).copied().unwrap_or(u64::MAX))
-                } else {
-                    pick_fastest_xray_node(nodes, &routing.node_latencies)
-                };
-                let fastest = fastest_node
+                let picked = g.resolve_auto_fastest(nodes, &routing.node_latencies, !use_singbox);
+                let has_explicit_scope = !g.candidate_node_ids.is_empty()
+                    || g.node_filter.as_deref().is_some_and(|s| !s.trim().is_empty());
+                let resolved = picked
                     .map(|n| n.name.clone())
-                    .or_else(|| default_node_name.clone());
-                let fail_closed = g.exit_lock && fastest.is_none();
+                    .or_else(|| (!has_explicit_scope).then(|| default_node_name.clone()).flatten());
+                let fail_closed = g.exit_lock && resolved.is_none();
                 GroupEval {
                     action: if fail_closed { "block" } else { "proxy" }.to_owned(),
                     matched_by: format!("路由组 · {}（自动最快）", g.name),
                     matched_rule,
-                    node_name: fastest,
+                    node_name: resolved.or_else(|| default_node_name.clone()),
+                    exit_locked: g.exit_lock,
+                    note: fail_closed.then(|| "no compatible node; exit_lock fails closed to block".to_owned()),
+                }
+            }
+            GroupAction::Fallback => {
+                let picked = g.resolve_fallback(nodes, &routing.node_latencies, !use_singbox);
+                let has_explicit_scope = !g.candidate_node_ids.is_empty()
+                    || g.node_filter.as_deref().is_some_and(|s| !s.trim().is_empty());
+                let resolved = picked
+                    .map(|n| n.name.clone())
+                    .or_else(|| (!has_explicit_scope).then(|| default_node_name.clone()).flatten());
+                let fail_closed = g.exit_lock && resolved.is_none();
+                GroupEval {
+                    action: if fail_closed { "block" } else { "proxy" }.to_owned(),
+                    matched_by: format!("路由组 · {}（故障转移）", g.name),
+                    matched_rule,
+                    node_name: resolved.or_else(|| default_node_name.clone()),
                     exit_locked: g.exit_lock,
                     note: fail_closed.then(|| "no compatible node; exit_lock fails closed to block".to_owned()),
                 }
@@ -1105,6 +1250,21 @@ pub fn detect_rule_shadows(
                     },
                 });
             }
+        } else if matches!(g.action, GroupAction::AutoFastest | GroupAction::Fallback)
+            && (!g.candidate_node_ids.is_empty()
+                || g.node_filter.as_deref().is_some_and(|s| !s.trim().is_empty()))
+            && g.candidate_nodes(nodes).is_empty()
+        {
+            warnings.push(RuleShadowWarning {
+                severity: if g.exit_lock { "error" } else { "warning" }.to_owned(),
+                affected: format!("路由组 · {}", g.name),
+                shadowed_by: "无匹配候选节点".to_owned(),
+                message: if g.exit_lock {
+                    format!("路由组「{}」候选节点或过滤条件未匹配任何可用节点，出口锁生效时将阻断流量", g.name)
+                } else {
+                    format!("路由组「{}」候选节点或过滤条件未匹配任何可用节点，将回退到默认主节点", g.name)
+                },
+            });
         }
 
         for d in &g.domains {

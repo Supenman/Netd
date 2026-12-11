@@ -1,3 +1,4 @@
+pub mod notify;
 pub mod uwp;
 mod windows;
 
@@ -9,6 +10,11 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+pub use notify::{
+    NETD_AUMID, NotificationClickHandler, NotificationLevel, encode_utf16_fixed,
+    register_windows_app_user_model_id, sanitize_notification_text,
+    set_notification_click_handler, show_windows_notification,
+};
 pub use windows::{
     WindowsSysProxy, apply_win11_window_chrome, clear_user_proxy_env_vars, command_matches_exe,
     default_journal_path, force_disable_wininet_proxy, is_url_protocol_registered,

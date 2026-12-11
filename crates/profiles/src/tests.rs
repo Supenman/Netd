@@ -480,6 +480,10 @@ fn renders_multi_outbound_route_groups_bypass_ips_and_exit_lock() {
             ports: Vec::new(),
             action: GroupAction::Node(ai_node.id.clone()),
             exit_lock: true,
+            candidate_node_ids: Vec::new(),
+            node_filter: None,
+            probe_url: None,
+            tolerance_ms: None,
         },
         RouteGroup {
             id: "broken-lock".to_owned(),
@@ -491,6 +495,10 @@ fn renders_multi_outbound_route_groups_bypass_ips_and_exit_lock() {
             ports: Vec::new(),
             action: GroupAction::Node("missing-node-id".to_owned()),
             exit_lock: true,
+            candidate_node_ids: Vec::new(),
+            node_filter: None,
+            probe_url: None,
+            tolerance_ms: None,
         },
     ];
 
@@ -565,6 +573,10 @@ fn emits_devnet_rules_in_global_mode_auto_fastest_and_hy2_acl() {
         ports: Vec::new(),
         action: GroupAction::AutoFastest,
         exit_lock: false,
+        candidate_node_ids: Vec::new(),
+        node_filter: None,
+        probe_url: None,
+        tolerance_ms: None,
     }];
     let rendered = render_node_configs_with_nodes(&slow, &[slow.clone(), fast.clone()], &opts).unwrap();
     let v: serde_json::Value = serde_json::from_str(&rendered.xray_json.unwrap()).unwrap();
@@ -754,10 +766,13 @@ rules:
     assert!(openai.domains.contains(&"domain:openai.com".to_owned()));
     assert!(matches!(openai.action, GroupAction::Node(_)));
     let media = groups.iter().find(|g| g.name == "Media").unwrap();
-    assert!(matches!(media.action, GroupAction::AutoFastest));
+    assert!(matches!(media.action, GroupAction::Fallback));
+    assert_eq!(media.candidate_node_ids.len(), 2);
     let auto = groups.iter().find(|g| g.name == "AutoFast").unwrap();
     assert!(auto.ips.contains(&"198.51.100.0/24".to_owned()));
     assert!(matches!(auto.action, GroupAction::AutoFastest));
+    assert_eq!(auto.probe_url.as_deref(), Some("http://www.gstatic.com/generate_204"));
+    assert_eq!(auto.candidate_node_ids.len(), 2);
 }
 
 #[test]
@@ -977,6 +992,10 @@ fn masque_with_singbox_route_group_fails_closed_instead_of_leaking_direct() {
             ports: Vec::new(),
             action: GroupAction::Node(anytls.id.clone()),
             exit_lock: false,
+            candidate_node_ids: Vec::new(),
+            node_filter: None,
+            probe_url: None,
+            tolerance_ms: None,
         }],
         ..RenderOptions::default()
     };
@@ -1046,4 +1065,175 @@ fn extracts_cloudflare_trace_timestamp_and_computes_clock_skew() {
     assert_eq!(crate::probe::compute_clock_skew_secs(1_733_840_120, remote), 120);
     assert_eq!(crate::probe::compute_clock_skew_secs(1_733_839_900, remote), -100);
     assert_eq!(crate::probe::parse_cloudflare_trace_ts("ip=1.1.1.1\n"), None);
+}
+
+#[test]
+fn clash_filter_matches_keywords_regex_and_negative_lookahead() {
+    assert!(clash_filter_matches("(?i)🇭🇰|HK|香港", "香港 IEPL 01"));
+    assert!(clash_filter_matches("(?i)hk.*iplc", "HK-01 IPLC BGP"));
+    assert!(!clash_filter_matches("(?i)hk.*iplc", "JP-01 IPLC"));
+    assert!(!clash_filter_matches("^(?!.*(官网|到期|剩余)).*$", "剩余流量 20GB"));
+    assert!(clash_filter_matches("^(?!.*(官网|到期|剩余)).*$", "日本 东京 01"));
+    assert!(clash_filter_matches("(?-i)US-AI", "Node US-AI 01"));
+    assert!(!clash_filter_matches("(?-i)US-AI", "Node us-ai 01"));
+}
+
+#[test]
+fn expands_clash_proxy_providers_and_resolves_scoped_fallback_groups() {
+    let yaml = r#"
+proxy-providers:
+  Airport-Remote:
+    type: http
+    url: https://provider.example.test/nodes.yaml
+    filter: "(?i)HK|US|JP"
+    exclude-filter: "到期|官网"
+    override:
+      additional-prefix: "[AP] "
+  Inline-Pool:
+    type: inline
+    payload:
+      - {name: SG-Backup, type: ss, server: 203.0.113.80, port: 443, cipher: aes-256-gcm, password: pw}
+  Broken-Prov:
+    type: http
+    url: https://provider.example.test/broken.yaml
+
+proxy-groups:
+  - name: AI
+    type: url-test
+    url: https://chatgpt.com/robots.txt
+    tolerance: 45
+    use:
+      - Airport-Remote
+    filter: "US"
+  - name: Media-Failover
+    type: fallback
+    use:
+      - Airport-Remote
+      - Inline-Pool
+    filter: "HK|SG"
+
+rules:
+  - DOMAIN-SUFFIX,openai.com,AI
+  - DOMAIN-SUFFIX,netflix.com,Media-Failover
+"#;
+
+    let report = expand_clash_proxy_providers_with(yaml, |url| {
+        if url.ends_with("nodes.yaml") {
+            Ok(r#"
+proxies:
+  - {name: 官网地址, type: trojan, server: 203.0.113.1, port: 443, password: p0}
+  - {name: HK-01, type: trojan, server: 203.0.113.11, port: 443, password: p1}
+  - {name: US-01, type: trojan, server: 203.0.113.12, port: 443, password: p2}
+  - {name: JP-01, type: trojan, server: 203.0.113.13, port: 443, password: p3}
+"#
+            .to_owned())
+        } else {
+            Err(io::Error::other("timeout"))
+        }
+    });
+
+    assert_eq!(report.provider_names.len(), 3);
+    assert_eq!(report.fetched_providers, 2);
+    assert_eq!(report.failed_providers, vec!["Broken-Prov".to_owned()]);
+    assert_eq!(report.imported_nodes.len(), 4);
+    assert!(report.imported_nodes.iter().any(|n| n.name == "[AP] US-01"));
+    assert!(report.imported_nodes.iter().any(|n| n.name == "SG-Backup"));
+    assert!(!report.imported_nodes.iter().any(|n| n.name.contains("官网")));
+
+    let import = inspect_clash_routes_with_providers(
+        yaml,
+        &report.imported_nodes,
+        &report.provider_node_names,
+    );
+    let ai = import.groups.iter().find(|g| g.name == "AI").unwrap();
+    assert_eq!(ai.action, GroupAction::AutoFastest);
+    assert_eq!(ai.probe_url.as_deref(), Some("https://chatgpt.com/robots.txt"));
+    assert_eq!(ai.tolerance_ms, Some(45));
+    assert_eq!(ai.candidate_node_ids.len(), 1);
+    let us_id = report
+        .imported_nodes
+        .iter()
+        .find(|n| n.name == "[AP] US-01")
+        .unwrap()
+        .id
+        .clone();
+    assert_eq!(ai.candidate_node_ids[0], us_id);
+
+    let media = import.groups.iter().find(|g| g.name == "Media-Failover").unwrap();
+    assert_eq!(media.action, GroupAction::Fallback);
+    assert_eq!(media.candidate_node_ids.len(), 2);
+
+    let mut routing = RoutingPreferences::default();
+    let hk_id = report
+        .imported_nodes
+        .iter()
+        .find(|n| n.name == "[AP] HK-01")
+        .unwrap()
+        .id
+        .clone();
+    let sg_id = report
+        .imported_nodes
+        .iter()
+        .find(|n| n.name == "SG-Backup")
+        .unwrap()
+        .id
+        .clone();
+    routing.node_latencies.insert(sg_id.clone(), 120);
+    routing.node_latencies.insert(hk_id.clone(), 450);
+    routing.route_groups = import.groups;
+
+    // Fallback prioritizes first candidate with measured latency even if slower.
+    let res1 = test_route_target("netflix.com", &routing, &report.imported_nodes, None);
+    assert_eq!(res1.node_name.as_deref(), Some("[AP] HK-01"));
+
+    // When HK-01 loses reachability (absent latency), Fallback promotes SG-Backup.
+    routing.node_latencies.remove(&hk_id);
+    let res2 = test_route_target("netflix.com", &routing, &report.imported_nodes, None);
+    assert_eq!(res2.node_name.as_deref(), Some("SG-Backup"));
+
+    // Xray render honors Fallback promotion and scoped AutoFastest.
+    let mut opts = RenderOptions::default();
+    opts.route_mode = RouteMode::BypassCn;
+    opts.route_groups = routing.route_groups.clone();
+    opts.node_latencies = routing.node_latencies.clone();
+    let rendered = render_node_configs_with_nodes(
+        &report.imported_nodes[0],
+        &report.imported_nodes,
+        &opts,
+    )
+    .unwrap();
+    let xv: serde_json::Value = serde_json::from_str(&rendered.xray_json.unwrap()).unwrap();
+    let sg_tag = format!("node-{}", sanitize_outbound_tag(&sg_id));
+    assert!(
+        xv["routing"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["domain"] == json!(["domain:netflix.com"]) && r["outboundTag"] == sg_tag)
+    );
+
+    // AutoFastest scoped to AI stays on US-01 even when JP-01 is faster.
+    let jp_id = report
+        .imported_nodes
+        .iter()
+        .find(|n| n.name == "[AP] JP-01")
+        .unwrap()
+        .id
+        .clone();
+    routing.node_latencies.insert(jp_id, 5);
+    let res3 = test_route_target("api.openai.com", &routing, &report.imported_nodes, None);
+    assert_eq!(res3.node_name.as_deref(), Some("[AP] US-01"));
+
+    // Pruning a node cleans candidate_node_ids.
+    let mut store = ProfileStore::default();
+    store.nodes = report.imported_nodes.clone();
+    store.routing = routing;
+    assert!(store.remove_node(&sg_id));
+    let pruned_media = store
+        .routing
+        .route_groups
+        .iter()
+        .find(|g| g.name == "Media-Failover")
+        .unwrap();
+    assert!(!pruned_media.candidate_node_ids.contains(&sg_id));
 }

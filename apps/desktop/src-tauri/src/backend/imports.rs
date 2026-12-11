@@ -70,7 +70,7 @@ pub(crate) fn upsert_nodes_into(store: &mut ProfileStore, nodes: Vec<NodeProfile
     }
 }
 
-fn merge_clash_route_groups(store: &mut ProfileStore, groups: Vec<RouteGroup>) -> usize {
+pub(crate) fn merge_clash_route_groups(store: &mut ProfileStore, groups: Vec<RouteGroup>) -> usize {
     let count = groups.len();
     for g in groups {
         if let Some(existing) = store.routing.route_groups.iter_mut().find(|x| x.id == g.id) {
@@ -79,11 +79,59 @@ fn merge_clash_route_groups(store: &mut ProfileStore, groups: Vec<RouteGroup>) -
             existing.apps = g.apps;
             existing.ports = g.ports;
             existing.name = g.name;
+            existing.candidate_node_ids = g.candidate_node_ids;
+            existing.node_filter = g.node_filter;
+            existing.probe_url = g.probe_url;
+            existing.tolerance_ms = g.tolerance_ms;
         } else {
             store.routing.route_groups.push(g);
         }
     }
     count
+}
+
+pub(crate) fn parse_clash_and_providers(
+    body: &str,
+    proxy: Option<&str>,
+) -> Result<
+    (
+        Vec<NodeProfile>,
+        Vec<String>,
+        std::collections::HashMap<String, Vec<String>>,
+        usize,
+        Vec<String>,
+    ),
+    String,
+> {
+    let provider_report = if body.contains("proxy-providers:") {
+        netd_profiles::expand_clash_proxy_providers(body, proxy)
+    } else {
+        netd_profiles::ClashProxyProviderReport::default()
+    };
+    let (mut nodes, mut skipped) = match parse_subscription_with_report(body) {
+        Ok(res) => res,
+        Err(_) if !provider_report.imported_nodes.is_empty() => (Vec::new(), Vec::new()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut seen_ids: std::collections::HashSet<String> =
+        nodes.iter().map(|n| n.id.clone()).collect();
+    for pnode in provider_report.imported_nodes {
+        if seen_ids.insert(pnode.id.clone()) {
+            nodes.push(pnode);
+        }
+    }
+    for skip in provider_report.skipped_protocols {
+        if !skipped.contains(&skip) {
+            skipped.push(skip);
+        }
+    }
+    Ok((
+        nodes,
+        skipped,
+        provider_report.provider_node_names,
+        provider_report.provider_names.len(),
+        provider_report.failed_providers,
+    ))
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -99,6 +147,9 @@ struct PreparedImport {
     nodes: Vec<NodeProfile>,
     skipped_protocols: Vec<String>,
     subscription: Option<(String, Option<SubscriptionTraffic>)>,
+    provider_node_names: std::collections::HashMap<String, Vec<String>>,
+    provider_count: usize,
+    provider_failed: Vec<String>,
 }
 
 #[derive(PartialEq, serde::Serialize)]
@@ -122,6 +173,8 @@ pub struct ImportPreview {
     node_count: usize,
     skipped_protocols: Vec<String>,
     routes: Option<ImportRoutes>,
+    provider_count: usize,
+    provider_failed: Vec<String>,
 }
 
 static PENDING_IMPORT: Mutex<Option<(ImportPreview, PreparedImport)>> = Mutex::new(None);
@@ -152,7 +205,11 @@ impl PreparedImport {
     }
 
     fn routes(&self, store: &ProfileStore) -> Option<ImportRoutes> {
-        let report = inspect_clash_routes(&self.text, &store.nodes);
+        let report = netd_profiles::inspect_clash_routes_with_providers(
+            &self.text,
+            &store.nodes,
+            &self.provider_node_names,
+        );
         if report.source_groups.is_empty() && report.skipped_rules.is_empty()
             && !report.has_rule_providers
         {
@@ -190,12 +247,16 @@ pub fn prepare_import(input: String, is_url: bool) -> Result<serde_json::Value, 
     } else {
         body
     };
-    let (nodes, skipped_protocols) = parse_subscription_with_report(&body).map_err(|e| e.to_string())?;
+    let (nodes, skipped_protocols, provider_node_names, provider_count, provider_failed) =
+        parse_clash_and_providers(&body, proxy.as_deref())?;
     let prepared = PreparedImport {
         text: body,
         nodes,
         skipped_protocols,
         subscription,
+        provider_node_names,
+        provider_count,
+        provider_failed,
     };
     let path = default_store_path().map_err(|e| e.to_string())?;
     let mut store = ProfileStore::load(&path).map_err(|e| e.to_string())?;
@@ -206,6 +267,8 @@ pub fn prepare_import(input: String, is_url: bool) -> Result<serde_json::Value, 
         node_count: prepared.nodes.len(),
         skipped_protocols: prepared.skipped_protocols.clone(),
         routes: prepared.routes(&store),
+        provider_count: prepared.provider_count,
+        provider_failed: prepared.provider_failed.clone(),
     };
     let response = serde_json::to_value(&preview).map_err(|e| e.to_string())?;
     *PENDING_IMPORT.lock().map_err(|e| e.to_string())? = Some((preview, prepared));
@@ -231,7 +294,11 @@ pub fn finish_import(ticket: u32, include_routes: Option<bool>) -> Result<Option
                     "Configuration changed after preview; please re-preview",
                 )));
             }
-            let groups = routes.map(|r| r.groups.into_iter().map(|r| r.group).collect()).unwrap_or_default();
+            let groups = netd_profiles::extract_clash_route_groups_with_providers(
+                &prepared.text,
+                &store.nodes,
+                &prepared.provider_node_names,
+            );
             merge_clash_route_groups(store, groups)
         } else {
             0
@@ -263,6 +330,7 @@ pub(crate) struct SubscriptionRefresh {
     pub(crate) skipped: Vec<String>,
     pub(crate) rules: Option<String>,
     pub(crate) traffic: Option<SubscriptionTraffic>,
+    pub(crate) provider_node_names: std::collections::HashMap<String, Vec<String>>,
 }
 
 pub(crate) fn prepare_subscription_refresh(
@@ -276,13 +344,21 @@ pub(crate) fn prepare_subscription_refresh(
             format!("刷新 {} 失败: {error}", source.name)
         })
     })?;
-    let (nodes, skipped) = parse_subscription_with_report(&fetched.body)?;
+    let (nodes, skipped, provider_node_names, _, _) =
+        parse_clash_and_providers(&fetched.body, proxy).map_err(std::io::Error::other)?;
     let rules = if source.import_route_groups {
         netd_profiles::expand_clash_rule_providers_for_refresh(&fetched.body, proxy)
     } else {
         None
     };
-    Ok(SubscriptionRefresh { source, nodes, skipped, rules, traffic: fetched.traffic })
+    Ok(SubscriptionRefresh {
+        source,
+        nodes,
+        skipped,
+        rules,
+        traffic: fetched.traffic,
+        provider_node_names,
+    })
 }
 
 pub(crate) fn apply_subscription_refresh(
@@ -323,6 +399,9 @@ pub(crate) fn apply_subscription_refresh(
         store.nodes.iter().map(|node| node.name.trim().to_ascii_lowercase()).collect();
     store.pinned_ids.retain(|id| live_ids.contains(id));
     store.routing.node_latencies.retain(|id, _| live_ids.contains(id));
+    for group in &mut store.routing.route_groups {
+        group.candidate_node_ids.retain(|id| live_ids.contains(id));
+    }
     for node in &mut store.nodes {
         if let Some(dp) = node.dialer_proxy_id.as_deref() {
             if !live_ids.contains(dp) && !live_names_lower.contains(&dp.trim().to_ascii_lowercase()) {
@@ -334,7 +413,11 @@ pub(crate) fn apply_subscription_refresh(
         store.active_id = store.nodes.first().map(|node| node.id.clone());
     }
     let imported_groups = if let Some(rules) = update.rules.filter(|_| import_routes) {
-        let groups = extract_clash_route_groups(&rules, &store.nodes);
+        let groups = netd_profiles::extract_clash_route_groups_with_providers(
+            &rules,
+            &store.nodes,
+            &update.provider_node_names,
+        );
         merge_clash_route_groups(store, groups)
     } else {
         0

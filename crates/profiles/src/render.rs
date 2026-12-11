@@ -264,19 +264,20 @@ pub fn needs_singbox(
                     stack.push(target);
                 }
             }
-            GroupAction::AutoFastest => {
-                if let Some(fastest) = all_nodes
-                    .iter()
-                    .filter(|n| !matches!(n.kind, NodeKind::Masque { .. }))
-                    .min_by_key(|n| opts.node_latencies.get(&n.id).copied().unwrap_or(u64::MAX))
+            GroupAction::AutoFastest | GroupAction::Fallback => {
+                let picked = if matches!(&g.action, GroupAction::Fallback) {
+                    g.resolve_fallback(all_nodes, &opts.node_latencies, false)
+                } else {
+                    g.resolve_auto_fastest(all_nodes, &opts.node_latencies, false)
+                };
+                if let Some(target) = picked
+                    && target.id != node.id
                 {
-                    if fastest.id != node.id {
-                        has_secondary_node = true;
-                        if fastest.kind.is_unpinned_insecure_hy2() {
-                            secondary_has_legacy_hy2 = true;
-                        }
-                        stack.push(fastest);
+                    has_secondary_node = true;
+                    if target.kind.is_unpinned_insecure_hy2() {
+                        secondary_has_legacy_hy2 = true;
                     }
+                    stack.push(target);
                 }
             }
             _ => {}

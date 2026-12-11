@@ -17,7 +17,7 @@
     diagLoaded: false,
     localCoreRunning: false,
     env: { wintun_ready: true, xray_ready: true, singbox_ready: false, config_ready: true },
-    store: { nodes: [], subscriptions: [], pinned_ids: [], active_id: null, routing: { bypass_cn: true, strict_dns: false, exit_lock: false, auto_bypass_lan: true, allow_lan: false, local_socks_port: 10808, local_http_port: 10809, auto_connect: false, auto_failover: false, sub_auto_update_hours: 0, dns_server: "1.1.1.1", direct_domains: [], proxy_domains: [], block_domains: [], direct_ips: [], proxy_ips: [], block_ips: [], theme: "light" } },
+    store: { nodes: [], subscriptions: [], pinned_ids: [], active_id: null, routing: { bypass_cn: true, strict_dns: false, exit_lock: false, auto_bypass_lan: true, allow_lan: false, desktop_notifications: true, local_socks_port: 10808, local_http_port: 10809, auto_connect: false, auto_failover: false, sub_auto_update_hours: 0, dns_server: "1.1.1.1", direct_domains: [], proxy_domains: [], block_domains: [], direct_ips: [], proxy_ips: [], block_ips: [], theme: "light" } },
     autostart: false,
     sysproxy: null,
     uwpText: "",
@@ -74,6 +74,10 @@
     editingNode: null,
     createMode: false,
     editingGroupId: null,
+    expandedGroupCandId: null,
+    selectedConnId: null,
+    connDrawerTrace: null,
+    connDrawerTraceKey: "",
     groupProbeLatency: {},
     cmdMatches: [],
     cmdIndex: 0,
@@ -463,5 +467,59 @@
     return s;
   }
 
-  Object.assign(App, { state, $, invoke, tr, isEn, NODE_METRICS_KEY, OOBE_DONE_KEY, SINGBOX_PROTOS, TRAFFIC_HIST_KEY, themeMediaQuery, buildCurvePath, buildSigBarsHTML, connectionContext, deriveSocksAddr, detectRegion, escapeHtml, fmtBytes, fmtBytesParts, fmtRelativeTime, fmtUptime, formatImportToast, formatRouteLabel, formatTraceNote, formatUwpText, generateLanPassword, isEditableTarget, isPhaseActive, latencyTooltip, loadNodeMetrics, loadTrafficHistory, localPorts, nodeAvailability, protoInfo, recordDailyTraffic, recordLatency, regionLabel, saveNodeMetrics, setSwitch, sortedNodes, toast, todayKey, withButtonBusy });
+  function resolveRouteGroupPreview(g) {
+    if (!g || typeof g !== "object") return { node: null, latencyMs: null, candidates: [] };
+    const nodes = state.store?.nodes || [];
+    const latMap = state.latencies || {};
+    const storedLat = state.store?.routing?.node_latencies || {};
+    const latencyOf = (id) => {
+      if (typeof latMap[id] === "number") return latMap[id];
+      if (typeof storedLat[id] === "number") return storedLat[id];
+      return null;
+    };
+    const candIds = Array.isArray(g.candidate_node_ids) ? g.candidate_node_ids : [];
+    let cands = candIds.length
+      ? candIds.map((id) => nodes.find((n) => n.id === id)).filter(Boolean)
+      : [...nodes];
+    const rawFilter = String(g.node_filter || "").trim();
+    if (rawFilter) {
+      const patStr = rawFilter.replace(/^\(\?[ims-]+\)/i, "");
+      let re = null;
+      try {
+        re = new RegExp(patStr, rawFilter.startsWith("(?-i)") ? "" : "i");
+      } catch {
+        re = null;
+      }
+      const matchFn = (n) => (re ? re.test(n.name) : n.name.toLowerCase().includes(patStr.toLowerCase()));
+      const matched = cands.filter(matchFn);
+      cands = candIds.length && !matched.length ? nodes.filter(matchFn) : matched;
+    }
+    const usable = cands.filter((n) => protoInfo(n.kind).key !== "masque");
+    const kind = g.action?.kind || "default_proxy";
+    let picked = null;
+    if (kind === "auto_fastest") {
+      let bestMs = Infinity;
+      for (const n of usable) {
+        const ms = latencyOf(n.id);
+        const score = typeof ms === "number" ? ms : Number.MAX_SAFE_INTEGER;
+        if (!picked || score < bestMs) {
+          picked = n;
+          bestMs = score;
+        }
+      }
+    } else if (kind === "fallback") {
+      picked = usable.find((n) => typeof latencyOf(n.id) === "number") || usable[0] || null;
+    } else if (kind === "node" && g.action?.value) {
+      picked = nodes.find((n) => n.id === g.action.value) || null;
+    } else if (kind === "default_proxy") {
+      picked = nodes.find((n) => n.id === state.store?.active_id) || null;
+    }
+    return {
+      node: picked,
+      latencyMs: picked ? latencyOf(picked.id) : null,
+      candidates: cands,
+    };
+  }
+
+  Object.assign(App, { state, $, invoke, tr, isEn, NODE_METRICS_KEY, OOBE_DONE_KEY, SINGBOX_PROTOS, TRAFFIC_HIST_KEY, themeMediaQuery, buildCurvePath, buildSigBarsHTML, connectionContext, deriveSocksAddr, detectRegion, escapeHtml, fmtBytes, fmtBytesParts, fmtRelativeTime, fmtUptime, formatImportToast, formatRouteLabel, formatTraceNote, formatUwpText, generateLanPassword, isEditableTarget, isPhaseActive, latencyTooltip, loadNodeMetrics, loadTrafficHistory, localPorts, nodeAvailability, protoInfo, recordDailyTraffic, recordLatency, regionLabel, resolveRouteGroupPreview, saveNodeMetrics, setSwitch, sortedNodes, toast, todayKey, withButtonBusy });
 })();

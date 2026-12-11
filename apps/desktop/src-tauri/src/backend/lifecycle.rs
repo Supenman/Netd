@@ -37,6 +37,7 @@ pub struct WindowGeometry {
 pub enum TrayAction {
     ShowWindow,
     DeepLink(DeepLinkImport),
+    McpApprovalPending,
     ToggleTunnel,
     ModeBypassCn,
     ModeGlobal,
@@ -324,6 +325,7 @@ pub fn try_acquire_single_instance(deep_link: Option<&str>) -> Option<SingleInst
 pub fn spawn_single_instance_listener(handle: SingleInstanceHandle, tx: mpsc::Sender<TrayAction>) {
     std::thread::spawn(move || {
         let expected_show = format!("SHOW {}", handle.token);
+        let expected_mcp = format!("MCP_PENDING {}", handle.token);
         let expected_open_prefix = format!("OPEN {} ", handle.token);
         for mut stream in handle.listener.incoming().flatten() {
             let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
@@ -348,6 +350,10 @@ pub fn spawn_single_instance_listener(handle: SingleInstanceHandle, tx: mpsc::Se
                     let _ = stream.write_all(b"OK\n");
                     let _ = stream.flush();
                     let _ = tx.send(TrayAction::ShowWindow);
+                } else if line == expected_mcp {
+                    let _ = stream.write_all(b"OK\n");
+                    let _ = stream.flush();
+                    let _ = tx.send(TrayAction::McpApprovalPending);
                 } else if let Some(arg) = line.strip_prefix(&expected_open_prefix)
                     && let Some(dl) = parse_deep_link_arg(arg)
                 {
@@ -358,6 +364,125 @@ pub fn spawn_single_instance_listener(handle: SingleInstanceHandle, tx: mpsc::Se
             }
         }
         drop(handle);
+    });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopNotificationLevel {
+    Info,
+    Warning,
+    Error,
+}
+
+pub fn notify_windows_if_enabled(
+    title: &str,
+    body: &str,
+    tag: &str,
+    level: DesktopNotificationLevel,
+) -> bool {
+    #[cfg(windows)]
+    {
+        let enabled = load_profiles()
+            .map(|s| s.routing.desktop_notifications)
+            .unwrap_or(true);
+        if !enabled {
+            return false;
+        }
+        let win_level = match level {
+            DesktopNotificationLevel::Info => netd_sysproxy::NotificationLevel::Info,
+            DesktopNotificationLevel::Warning => netd_sysproxy::NotificationLevel::Warning,
+            DesktopNotificationLevel::Error => netd_sysproxy::NotificationLevel::Error,
+        };
+        netd_sysproxy::show_windows_notification(title, body, tag, win_level).is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (title, body, tag, level);
+        false
+    }
+}
+
+pub fn send_test_notification_sync() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        netd_sysproxy::show_windows_notification(
+            bi("Netd 通知测试", "Netd Notification Test"),
+            bi(
+                "Windows 原生通知已就绪，点击通知可回到 Netd 窗口。",
+                "Windows native notifications are active. Click to focus Netd.",
+            ),
+            "settings",
+            netd_sysproxy::NotificationLevel::Info,
+        )
+        .map_err(|e| e.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
+}
+
+fn approvals_file_stamp(data_dir: &std::path::Path) -> Option<(u64, u128)> {
+    let meta = fs::metadata(data_dir.join("mcp-approvals.json")).ok()?;
+    let modified_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some((meta.len(), modified_ns))
+}
+
+pub fn spawn_mcp_approval_watcher(app: tauri::AppHandle, wake_rx: mpsc::Receiver<()>) {
+    std::thread::spawn(move || {
+        let mut last_ids: Vec<String> = Vec::new();
+        let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut last_stamp: Option<(u64, u128)> = None;
+        let mut initialized = false;
+        let mut woke = false;
+
+        loop {
+            if let Ok(data_dir) = default_data_dir() {
+                let stamp = approvals_file_stamp(&data_dir);
+                if !initialized || woke || !last_ids.is_empty() || stamp != last_stamp {
+                    initialized = true;
+                    last_stamp = stamp;
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    let pending = list_pending_approvals(&data_dir, now).unwrap_or_default();
+                    let current_ids: Vec<String> = pending.iter().map(|t| t.id.clone()).collect();
+                    if current_ids != last_ids {
+                        let _ = app.emit("netd://mcp-pending", &pending);
+                        let _ = app.emit("netd://tray-sync", ());
+                        for ticket in &pending {
+                            if seen_ids.insert(ticket.id.clone()) {
+                                let body = format!("{}: {}", ticket.tool, ticket.summary);
+                                notify_windows_if_enabled(
+                                    bi("MCP 写操作待审批", "MCP Write Approval Needed"),
+                                    &body,
+                                    &format!("mcp:{}", ticket.id),
+                                    DesktopNotificationLevel::Warning,
+                                );
+                            }
+                        }
+                        seen_ids.retain(|id| current_ids.contains(id));
+                        last_ids = current_ids;
+                    } else if woke && !pending.is_empty() {
+                        let _ = app.emit("netd://mcp-pending", &pending);
+                    }
+                }
+            }
+            match wake_rx.recv_timeout(Duration::from_secs(3)) {
+                Ok(()) => {
+                    while wake_rx.try_recv().is_ok() {}
+                    woke = true;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    woke = false;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
     });
 }
 
@@ -381,19 +506,39 @@ pub fn spawn_background_subscription_updater(app: tauri::AppHandle) {
                 .map_or(0, |d| d.as_secs());
             let interval = u64::from(hours) * 3600;
             let proxy = active_http_proxy();
-            let mut any_updated = false;
+            let mut updated_names: Vec<String> = Vec::new();
             for sub in store.subscriptions.into_iter()
                 .filter(|sub| now.saturating_sub(sub.last_updated_secs) >= interval)
             {
+                let sub_name = sub.name.clone();
                 if let Ok(update) = prepare_subscription_refresh(sub, proxy.as_deref()) {
                     if ProfileStore::edit(&path, |s| apply_subscription_refresh(s, update)).is_ok() {
-                        any_updated = true;
+                        updated_names.push(sub_name);
                     }
                 }
             }
-            if !any_updated {
+            if updated_names.is_empty() {
                 continue;
             }
+            let summary_body = if ui_is_en() {
+                format!(
+                    "Refreshed {} subscription(s): {}.",
+                    updated_names.len(),
+                    updated_names.join(", ")
+                )
+            } else {
+                format!(
+                    "已自动刷新 {} 个订阅源：{}",
+                    updated_names.len(),
+                    updated_names.join("、")
+                )
+            };
+            notify_windows_if_enabled(
+                bi("订阅已自动更新", "Subscriptions Updated"),
+                &summary_body,
+                "nodes",
+                DesktopNotificationLevel::Info,
+            );
             let _ = app.emit("netd://sync", ());
             let Ok(fresh) = ProfileStore::load(&path) else { continue; };
             let after_active = fresh
@@ -473,12 +618,87 @@ pub(crate) fn should_reload_auto_fastest(
     }
 }
 
+fn group_resolved_outbound(
+    group: &RouteGroup,
+    nodes: &[NodeProfile],
+    latencies: &std::collections::HashMap<String, u64>,
+    xray_only: bool,
+) -> Option<String> {
+    match &group.action {
+        GroupAction::AutoFastest => group
+            .resolve_auto_fastest(nodes, latencies, xray_only)
+            .map(|n| n.id.clone()),
+        GroupAction::Fallback => group
+            .resolve_fallback(nodes, latencies, xray_only)
+            .map(|n| n.id.clone()),
+        _ => None,
+    }
+}
+
+fn should_reload_policy_groups(store_before: &ProfileStore, results: &[PingResult]) -> bool {
+    let xray_only = false;
+    let mut after_lat = store_before.routing.node_latencies.clone();
+    for r in results {
+        match r.latency_ms {
+            Some(ms) => {
+                after_lat.insert(r.id.clone(), ms);
+            }
+            None => {
+                after_lat.remove(&r.id);
+            }
+        }
+    }
+    for group in store_before.routing.route_groups.iter().filter(|g| g.enabled) {
+        match group.action {
+            GroupAction::Fallback => {
+                let before_id = group_resolved_outbound(
+                    group,
+                    &store_before.nodes,
+                    &store_before.routing.node_latencies,
+                    xray_only,
+                );
+                let after_id =
+                    group_resolved_outbound(group, &store_before.nodes, &after_lat, xray_only);
+                if before_id != after_id {
+                    return true;
+                }
+            }
+            GroupAction::AutoFastest => {
+                let before_id = group_resolved_outbound(
+                    group,
+                    &store_before.nodes,
+                    &store_before.routing.node_latencies,
+                    xray_only,
+                );
+                let after_id =
+                    group_resolved_outbound(group, &store_before.nodes, &after_lat, xray_only);
+                if before_id != after_id {
+                    let tol = u64::from(group.tolerance_ms.unwrap_or(30));
+                    match (before_id.as_deref(), after_id.as_deref()) {
+                        (None, Some(_)) => return true,
+                        (Some(bid), Some(aid)) => {
+                            let bms = after_lat.get(bid).copied();
+                            let ams = after_lat.get(aid).copied().unwrap_or(u64::MAX);
+                            if bms.is_none_or(|b| b > ams.saturating_add(tol)) {
+                                return true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Periodic background health-check & automatic failover loop.
 /// When `routing.auto_failover` is enabled and proxy is active, probes the live
 /// active proxy/TUN route (`generate_204`) on `failover_interval_secs` (default 300s).
 /// On 2 consecutive failures, cools down the failed node, probes peers, and switches
 /// to the fastest reachable non-cooled-down node; also reloads when an enabled
-/// `AutoFastest` group's fastest node shifts by > 30ms.
+/// `AutoFastest` or `Fallback` policy group's effective exit shifts.
 pub fn spawn_background_auto_failover(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -544,7 +764,7 @@ pub fn spawn_background_auto_failover(app: tauri::AppHandle) {
                 .routing
                 .route_groups
                 .iter()
-                .any(|g| g.enabled && matches!(g.action, GroupAction::AutoFastest));
+                .any(|g| g.enabled && matches!(g.action, GroupAction::AutoFastest | GroupAction::Fallback));
 
             if active_ms.is_some() && !has_auto_group {
                 continue;
@@ -575,12 +795,34 @@ pub fn spawn_background_auto_failover(app: tauri::AppHandle) {
                 if let Some(best) =
                     select_failover_peer(&results, &active_id, &failed_cooldowns, now, FAILOVER_COOLDOWN)
                 {
+                    let node_name = fresh
+                        .nodes
+                        .iter()
+                        .find(|n| n.id == best.id)
+                        .map_or(best.id.as_str(), |n| n.name.as_str())
+                        .to_owned();
+                    let ms_suffix = best
+                        .latency_ms
+                        .map_or_else(String::new, |ms| format!(" ({ms} ms)"));
                     let routing = fresh.routing.clone();
                     let _ = rt.block_on(switch_node_now(best.id.clone(), routing));
+                    notify_windows_if_enabled(
+                        bi("已自动切换至备用节点", "Switched to Backup Node"),
+                        &if ui_is_en() {
+                            format!("Primary node timed out; switched to {node_name}{ms_suffix}.")
+                        } else {
+                            format!("当前主节点超时，已切换至 {node_name}{ms_suffix}。")
+                        },
+                        "home",
+                        DesktopNotificationLevel::Warning,
+                    );
                     let _ = app.emit("netd://sync", ());
                     let _ = app.emit("netd://tray-sync", ());
                 }
-            } else if has_auto_group && should_reload_auto_fastest(before_best.as_ref(), &results) {
+            } else if has_auto_group
+                && (should_reload_policy_groups(&store, &results)
+                    || should_reload_auto_fastest(before_best.as_ref(), &results))
+            {
                 let routing = fresh.routing.clone();
                 let _ = rt.block_on(switch_node_now(active_id, routing));
                 let _ = app.emit("netd://sync", ());

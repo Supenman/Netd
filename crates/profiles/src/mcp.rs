@@ -253,6 +253,33 @@ pub fn request_or_consume_approval(
     })
 }
 
+/// Best-effort instant wake-up signal to a running Netd Desktop instance when an
+/// MCP approval ticket is waiting in `mcp-approvals.json`.
+pub fn notify_desktop_mcp_pending(data_dir: &Path) -> bool {
+    let Ok(existing) = fs::read_to_string(data_dir.join("instance.lock")) else {
+        return false;
+    };
+    let mut parts = existing.split_whitespace();
+    let Some(port) = parts.next().and_then(|p| p.parse::<u16>().ok()).filter(|&p| p > 0) else {
+        return false;
+    };
+    let Some(token) = parts.next().map(str::trim).filter(|t| !t.is_empty()) else {
+        return false;
+    };
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(200)));
+    let cmd = format!("MCP_PENDING {token}\n");
+    if stream.write_all(cmd.as_bytes()).is_err() || stream.flush().is_err() {
+        return false;
+    }
+    let mut reply = [0u8; 16];
+    matches!(std::io::Read::read(&mut stream, &mut reply), Ok(n) if n > 0 && reply[..n].starts_with(b"OK"))
+}
+
 /// Approves or denies a pending MCP approval ticket.
 pub fn decide_approval(
     data_dir: &Path,

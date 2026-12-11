@@ -126,9 +126,13 @@ pub fn build_singbox_config_with_nodes(
             GroupAction::DefaultProxy => GroupRouteTarget::Outbound("proxy".to_owned()),
             GroupAction::Direct => GroupRouteTarget::Outbound("direct".to_owned()),
             GroupAction::Block => GroupRouteTarget::Reject,
-            GroupAction::AutoFastest => {
-                let best = pick_fastest_any_node(all_nodes, &opts.node_latencies);
-                match best {
+            GroupAction::AutoFastest | GroupAction::Fallback => {
+                let picked = if matches!(&g.action, GroupAction::Fallback) {
+                    g.resolve_fallback(all_nodes, &opts.node_latencies, false)
+                } else {
+                    g.resolve_auto_fastest(all_nodes, &opts.node_latencies, false)
+                };
+                match picked {
                     Some(target) if target.id == node.id => {
                         GroupRouteTarget::Outbound("proxy".to_owned())
                     }
@@ -152,6 +156,7 @@ pub fn build_singbox_config_with_nodes(
                             GroupRouteTarget::Outbound("proxy".to_owned())
                         }
                     }
+                    None if g.exit_lock => GroupRouteTarget::Reject,
                     None => GroupRouteTarget::Outbound("proxy".to_owned()),
                 }
             }
@@ -602,16 +607,6 @@ fn build_singbox_dns(opts: &RenderOptions, split_cn: bool) -> Value {
 enum GroupRouteTarget {
     Outbound(String),
     Reject,
-}
-
-fn pick_fastest_any_node<'a>(
-    nodes: &'a [NodeProfile],
-    latencies: &std::collections::HashMap<String, u64>,
-) -> Option<&'a NodeProfile> {
-    nodes
-        .iter()
-        .filter(|n| !matches!(n.kind, NodeKind::Masque { .. }))
-        .min_by_key(|n| latencies.get(&n.id).copied().unwrap_or(u64::MAX))
 }
 
 fn find_relay_node<'a>(relay_ref: &str, all_nodes: &'a [NodeProfile]) -> Option<&'a NodeProfile> {
@@ -1472,6 +1467,10 @@ mod tests {
                 ports: Vec::new(),
                 action: GroupAction::Node(tuic.id.clone()),
                 exit_lock: true,
+                candidate_node_ids: Vec::new(),
+                node_filter: None,
+                probe_url: None,
+                tolerance_ms: None,
             }],
             block_domains: vec!["full:ads.example.com".to_owned()],
             ..RenderOptions::default()
@@ -1523,6 +1522,10 @@ mod tests {
                 ports: Vec::new(),
                 action: GroupAction::Node("missing-node".to_owned()),
                 exit_lock: true,
+                candidate_node_ids: Vec::new(),
+                node_filter: None,
+                probe_url: None,
+                tolerance_ms: None,
             }],
             ..RenderOptions::default()
         };
@@ -1579,6 +1582,10 @@ mod tests {
                 ports: Vec::new(),
                 action: GroupAction::Node(wg.id.clone()),
                 exit_lock: false,
+                candidate_node_ids: Vec::new(),
+                node_filter: None,
+                probe_url: None,
+                tolerance_ms: None,
             }],
             ..RenderOptions::default()
         };
@@ -1648,6 +1655,10 @@ mod tests {
             ports: Vec::new(),
             action: GroupAction::Node(wg.id.clone()),
             exit_lock: false,
+            candidate_node_ids: Vec::new(),
+            node_filter: None,
+            probe_url: None,
+            tolerance_ms: None,
         }];
         let (cfg, _) = build_singbox_config_with_nodes(&hy2, &[hy2.clone(), wg.clone()], &opts, &[]).unwrap();
         // No `experimental` when both singbox_cache_file and singbox_clash_api are None
@@ -1868,6 +1879,10 @@ mod tests {
                 ports: Vec::new(),
                 action: GroupAction::Block,
                 exit_lock: true,
+                candidate_node_ids: Vec::new(),
+                node_filter: None,
+                probe_url: None,
+                tolerance_ms: None,
             }],
             ..RenderOptions::default()
         };

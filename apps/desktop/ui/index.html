@@ -39,6 +39,7 @@
         </nav>
       </div>
       <div class="nav-drag-spacer" id="nav-drag" data-tauri-drag-region></div>
+      <button class="mcp-top-badge hidden" id="btn-top-mcp" type="button" title="查看待审批的 MCP Agent 写操作" data-i18n-title="nav.mcp_title"><span data-i18n="nav.mcp_pending">MCP 待审批</span> <strong class="mono" id="btn-top-mcp-count">0</strong></button>
       <button class="upd-badge hidden" id="btn-top-update" title="发现新版本，点击前往应用内更新" data-i18n-title="nav.update_title" data-i18n="nav.update">新版本</button>
       <button class="search-pill" id="btn-cmd-open" title="全局快捷指令 (Ctrl+K)" data-i18n-title="nav.search_title">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7.5"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
@@ -48,6 +49,21 @@
 
     <!-- Main Scrollable Viewport -->
     <main class="viewport">
+      <div class="mcp-banner hidden" id="mcp-approval-banner" role="alert">
+        <div class="mcp-banner-info">
+          <div class="mcp-banner-head">
+            <strong data-i18n="mcp.banner_title">MCP 写操作待审批</strong>
+            <span class="mcp-banner-count mono" id="mcp-banner-count">1</span>
+            <span class="mcp-banner-ttl mono" id="mcp-banner-ttl"></span>
+          </div>
+          <div class="hw-desc mono user-data" id="mcp-banner-summary"></div>
+        </div>
+        <div class="pill-group mcp-banner-acts">
+          <button class="btn-jade sm" id="btn-mcp-banner-approve" type="button" data-i18n="mcp.approve">批准</button>
+          <button class="btn-danger sm" id="btn-mcp-banner-deny" type="button" data-i18n="mcp.deny">拒绝</button>
+          <button class="btn-soft sm" id="btn-mcp-banner-open" type="button" data-i18n="mcp.view_all">查看详情</button>
+        </div>
+      </div>
       <!-- PAGE 1: 总览 -->
       <section class="page active" id="page-home">
         <div class="crash-banner hidden" id="crash-notice-banner" role="alert">
@@ -527,6 +543,16 @@
                     <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
                   </button>
                 </div>
+                <div data-windows class="hairline"></div>
+                <div data-windows class="hw-row" data-keywords="notification toast windows alert 通知 提醒 弹窗">
+                  <span class="hw-label" data-i18n="set.desktop_notify">Windows 原生桌面通知</span>
+                  <div class="pill-group">
+                    <button type="button" class="btn-soft sm" id="btn-test-notify" data-i18n="set.desktop_notify_test">发送测试通知</button>
+                    <button class="hw-switch sm" id="sw-desktop-notify" role="switch" aria-checked="true">
+                      <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
+                    </button>
+                  </div>
+                </div>
               </div>
 
               <div class="card settings-card compact" data-keywords="theme appearance dark light system language shortcuts 主题 外观 语言 快捷键">
@@ -922,6 +948,7 @@
           <p id="import-preview-protocols"></p>
           <div id="import-preview-groups"></div>
           <details id="import-preview-skipped"><summary></summary><ul></ul></details>
+          <p id="import-preview-proxy-providers" hidden></p>
           <p id="import-preview-providers" data-i18n="imp.providers_note" hidden>此配置的 rule-providers 不会导入。</p>
         </div>
         <div class="modal-foot">
@@ -1116,6 +1143,46 @@
           </div>
         </div>
       </div>
+    </div>
+
+    <!-- Connection Detail Slide-Over Drawer -->
+    <div class="drawer-backdrop hidden" id="conn-drawer-backdrop">
+      <aside class="conn-drawer" id="conn-drawer" role="dialog" aria-modal="true" aria-labelledby="conn-drawer-title">
+        <div class="conn-drawer-head">
+          <div class="conn-drawer-title-wrap">
+            <h3 class="mono user-data" id="conn-drawer-title" data-i18n="cd.title">连接详情</h3>
+            <span class="tag-proxy" id="conn-drawer-status"></span>
+          </div>
+          <button type="button" class="btn-soft sm" id="btn-conn-drawer-close" data-i18n="cd.close">关闭</button>
+        </div>
+        <div class="conn-drawer-body">
+          <div>
+            <div class="conn-drawer-sec-title" data-i18n="cd.traffic">流量传输</div>
+            <div id="conn-drawer-traffic"></div>
+          </div>
+          <div>
+            <div class="conn-drawer-sec-title" data-i18n="cd.meta">会话元数据</div>
+            <div class="conn-meta-grid" id="conn-drawer-meta"></div>
+          </div>
+          <div>
+            <div class="conn-drawer-sec-title" data-i18n="cd.chains">出站链路</div>
+            <div class="conn-chain-list" id="conn-drawer-chains"></div>
+          </div>
+          <div>
+            <div class="conn-drawer-sec-title" data-i18n="cd.trace">规则匹配路径</div>
+            <div class="route-test-res" id="conn-drawer-trace"></div>
+          </div>
+        </div>
+        <div class="conn-drawer-foot">
+          <button type="button" class="btn-soft sm" id="btn-cd-proxy" data-i18n="cd.proxy">设为代理</button>
+          <button type="button" class="btn-soft sm" id="btn-cd-direct" data-i18n="cd.direct">设为直连</button>
+          <button type="button" class="btn-danger sm" id="btn-cd-block" data-i18n="cd.block">设为拦截</button>
+          <button type="button" class="btn-soft sm" id="btn-cd-bypass-app" data-windows data-i18n="cd.bypass_app">WFP 绕过此应用</button>
+          <button type="button" class="btn-soft sm" id="btn-cd-trace" data-i18n="cd.trace_rules">在规则页溯源</button>
+          <button type="button" class="btn-soft sm" id="btn-cd-copy-json" data-i18n="cd.copy_json">复制 JSON</button>
+          <button type="button" class="btn-danger sm hidden" id="btn-cd-kill" data-i18n="cd.kill">断开连接</button>
+        </div>
+      </aside>
     </div>
 
     <!-- Raycast-Style Ctrl+K Command Palette -->

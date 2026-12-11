@@ -17,19 +17,22 @@ pub mod xray;
 mod tests;
 
 pub use clash_yaml::{
-    ClashRuleProvider, expand_clash_rule_providers, expand_clash_rule_providers_with,
-    expand_clash_rule_providers_for_refresh, extract_rule_providers,
+    ClashProxyProvider, ClashProxyProviderReport, ClashRuleProvider, clash_filter_matches,
+    expand_clash_proxy_providers, expand_clash_proxy_providers_with, expand_clash_rule_providers,
+    expand_clash_rule_providers_for_refresh, extract_proxy_providers, extract_rule_providers,
+    expand_clash_rule_providers_with,
 };
 pub use mcp::{
     MCP_APPROVAL_TTL_SECS, McpApprovalDecision, McpApprovalStatus, McpApprovalTicket,
     McpAuditEntry, append_mcp_audit_in, canonical_args_hash, decide_approval,
-    list_pending_approvals, normalize_mcp_policy, read_recent_mcp_audit_in,
-    request_or_consume_approval, sanitize_audit_field,
+    list_pending_approvals, normalize_mcp_policy, notify_desktop_mcp_pending,
+    read_recent_mcp_audit_in, request_or_consume_approval, sanitize_audit_field,
 };
 pub use parser::{
     ClashImportedRules, ClashProxyGroup, ClashRouteImport, NodeKind, NodeProfile,
-    extract_clash_proxy_groups, extract_clash_route_groups, extract_clash_rules,
-    inspect_clash_routes, parse_node_uri, parse_subscription_text,
+    extract_clash_proxy_groups, extract_clash_route_groups,
+    extract_clash_route_groups_with_providers, extract_clash_rules, inspect_clash_routes,
+    inspect_clash_routes_with_providers, parse_node_uri, parse_subscription_text,
     parse_subscription_with_report,
 };
 pub use probe::*;

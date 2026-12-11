@@ -115,11 +115,15 @@ pub use support::*;
 pub use system::*;
 
 pub(crate) use daemon_ops::strip_ansi_codes;
+#[cfg(test)]
+pub(crate) use daemon_ops::resolve_connection_node_name;
 #[cfg(windows)]
 pub(crate) use daemon_ops::{WINDOWS_PROXY_OPERATION, tun_render_options};
 pub(crate) use imports::{
     SubscriptionRefresh, apply_subscription_refresh, prepare_subscription_refresh, upsert_nodes_into,
 };
+#[cfg(test)]
+pub(crate) use imports::{merge_clash_route_groups, parse_clash_and_providers};
 pub(crate) use lifecycle::generate_instance_token;
 #[cfg(test)]
 pub(crate) use lifecycle::{FAILOVER_COOLDOWN, select_failover_peer, should_reload_auto_fastest};

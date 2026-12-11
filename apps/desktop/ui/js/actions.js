@@ -8,6 +8,7 @@
     App.renderActivity();
     App.renderSettings();
     App.renderRuleControls();
+    App.renderMcpGlobalAlert?.();
   }
   async function refreshQuickState() {
     if (!invoke) return;
@@ -196,6 +197,7 @@
       switch (action.kind) {
         case "node": return exit || (en ? "Node unavailable" : "节点已不可用");
         case "auto_fastest": return en ? "Auto fastest" : "自动选最快节点";
+        case "fallback": return en ? "Failover" : "顺序故障转移";
         case "direct": return en ? "Direct" : "直连";
         case "block": return en ? "Block" : "拦截";
         default: return en ? "Primary node" : "当前主节点";
@@ -207,6 +209,23 @@
       : `可导入 ${preview.node_count} 个节点、转换 ${routes.groups.length} 个路由组。`;
     $("import-preview-protocols").textContent = preview.skipped_protocols.length
       ? `${en ? "Skipped unsupported protocols: " : "跳过的节点协议："}${preview.skipped_protocols.join(en ? ", " : "、")}` : "";
+    const ppEl = $("import-preview-proxy-providers");
+    if (ppEl) {
+      const pCount = Number(preview.provider_count || 0);
+      const pFailed = Array.isArray(preview.provider_failed) ? preview.provider_failed : [];
+      if (pCount > 0 || pFailed.length > 0) {
+        const failTxt = pFailed.length
+          ? (en ? ` (failed: ${pFailed.join(", ")})` : `（拉取失败：${pFailed.join("、")}）`)
+          : "";
+        ppEl.textContent = en
+          ? `Expanded ${pCount} proxy-providers group(s)${failTxt}.`
+          : `已展开 ${pCount} 个 proxy-providers 节点集${failTxt}。`;
+        ppEl.hidden = false;
+      } else {
+        ppEl.textContent = "";
+        ppEl.hidden = true;
+      }
+    }
     $("import-preview-groups").innerHTML = routes.source_groups.map((source) => {
       const converted = routes.groups.find((item) => item.group.name === source.name);
       const name = escape(source.name);
@@ -525,6 +544,7 @@
       const wdPassphrase = $("wd-passphrase");
       if (wdPassphrase && document.activeElement !== wdPassphrase) wdPassphrase.value = state.webdav.passphrase || "";
       renderAll();
+      App.refreshMcpState?.();
       if (b.pending_deep_link) {
         openDeepLinkModal(b.pending_deep_link);
       } else if (!state.linux && validIds.length === 0 && !localStorage.getItem(App.OOBE_DONE_KEY)) {

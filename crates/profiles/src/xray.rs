@@ -5,7 +5,7 @@ use serde_json::json;
 
 use crate::parser::{NodeKind, NodeProfile};
 use crate::render::{DnsUpstream, RenderOptions, RouteMode, parse_dns_upstream, resolve_host_bypass_ips};
-use crate::routing::{self, DEV_NET_CIDRS, DEV_NET_DOMAINS, GroupAction, pick_fastest_xray_node};
+use crate::routing::{self, DEV_NET_CIDRS, DEV_NET_DOMAINS, GroupAction};
 
 #[allow(clippy::too_many_arguments)]
 fn build_stream_settings(
@@ -589,8 +589,19 @@ pub(crate) fn build_xray_config_with_nodes(
             GroupAction::Direct => "direct".to_owned(),
             GroupAction::Block => "block".to_owned(),
             GroupAction::AutoFastest => {
-                if let Some(fastest) = pick_fastest_xray_node(all_nodes, &opts.node_latencies) {
+                if let Some(fastest) = g.resolve_auto_fastest(all_nodes, &opts.node_latencies, true) {
                     resolve_node_tag(fastest, g.exit_lock)
+                } else if g.exit_lock {
+                    "block".to_owned()
+                } else {
+                    "proxy".to_owned()
+                }
+            }
+            GroupAction::Fallback => {
+                if let Some(chosen) = g.resolve_fallback(all_nodes, &opts.node_latencies, true) {
+                    resolve_node_tag(chosen, g.exit_lock)
+                } else if g.exit_lock {
+                    "block".to_owned()
                 } else {
                     "proxy".to_owned()
                 }

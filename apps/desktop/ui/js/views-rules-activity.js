@@ -152,8 +152,9 @@
         const traceTarget = c.host && portMatch ? `${c.host}:${portMatch}` : (c.host || destination);
         const traceApp = c.process_name && !c.from_access_log ? c.process_name : "";
         const isSelected = !!ruleTarget && state.selectedConnTargets.has(ruleTarget);
+        const isDrawerActive = state.selectedConnId !== null && Number(state.selectedConnId) === Number(c.id);
 
-        const procBadge = c.process_name && !c.from_access_log ? `<span class="conn-proc" title="${App.escapeHtml(c.process_name)}">${App.escapeHtml(c.process_name)}</span>` : "";
+        const procBadge = c.process_name && !c.from_access_log ? `<span class="conn-proc user-data" title="${App.escapeHtml(c.process_name)}">${App.escapeHtml(c.process_name)}</span>` : "";
         const groupIngress = c.route?.startsWith("app-group:") ? c.route.slice("app-group:".length) : null;
         const routeBadge = c.route === "direct-app"
           ? `<span class="tag-direct">${en ? "App Direct" : "应用直连"}</span>`
@@ -169,13 +170,16 @@
           ? `<span class="conn-proc" title="${ruleLabel}">${ruleLabel} · <span class="user-data" title="${App.escapeHtml(rule)}">${App.escapeHtml(rule)}</span></span>`
           : "";
         const outboundBadge = c.outbound
-          ? `<span class="conn-proc" title="${en ? "Outbound: " : "内核报告的出口标签："}${App.escapeHtml(c.outbound)}">${en ? "Out" : "出口"} · ${App.escapeHtml(c.outbound)}</span>`
+          ? `<span class="conn-proc" title="${en ? "Outbound: " : "内核报告的出口标签："}${App.escapeHtml(c.outbound)}">${en ? "Out" : "出口"} · <span class="user-data">${App.escapeHtml(c.outbound)}</span></span>`
+          : "";
+        const nodeBadge = c.resolved_node
+          ? `<span class="conn-proc user-data" title="${App.escapeHtml(c.resolved_node)}">↳ ${App.escapeHtml(c.resolved_node)}</span>`
           : "";
         const killBtn = c.active ? `<button class="conn-act-btn blk" data-kill="${c.id}" title="${en ? "Close connection" : "断开此连接"}">${en ? "Kill" : "断开"}</button>` : "";
         const destHtml = c.host
-          ? `<span class="conn-dest mono">${App.escapeHtml(c.host)}<span class="conn-host-sub">${App.escapeHtml(c.destination)}</span></span>`
-          : `<span class="conn-dest mono">${App.escapeHtml(c.destination)}</span>`;
-        return `<div class="conn-row${isSelected ? " selected" : ""}">
+          ? `<span class="conn-dest mono user-data">${App.escapeHtml(c.host)}<span class="conn-host-sub">${App.escapeHtml(c.destination)}</span></span>`
+          : `<span class="conn-dest mono user-data">${App.escapeHtml(c.destination)}</span>`;
+        return `<div class="conn-row${isSelected ? " selected" : ""}${isDrawerActive ? " drawer-active" : ""}" data-conn-id="${c.id}">
           <div class="conn-main">
             <input type="checkbox" class="conn-select-cb" data-conntarget="${App.escapeHtml(ruleTarget)}" aria-label="${App.escapeHtml(ruleTarget)}" ${isSelected ? "checked" : ""} />
             ${procBadge}
@@ -190,6 +194,7 @@
               ${routeBadge}
               ${ruleBadge}
               ${outboundBadge}
+              ${nodeBadge}
             </div>
             <div class="conn-acts">
               <button class="conn-act-btn" data-trace-host="${App.escapeHtml(traceTarget)}" data-trace-app="${App.escapeHtml(traceApp)}" title="${en ? "Inspect route rule match & trace" : "跳转规则页检测命中链路"}">${en ? "Trace" : "溯源"}</button>
@@ -206,6 +211,10 @@
           </div>
         </div>`;
       }).join("");
+      box.querySelectorAll(".conn-row[data-conn-id]").forEach((row) => row.addEventListener("click", (e) => {
+        if (e.target.closest("button, input, summary, details, a, label")) return;
+        openConnectionDrawer(Number(row.dataset.connId));
+      }));
       box.querySelectorAll(".conn-select-cb").forEach((cb) => cb.addEventListener("change", () => {
         const tgt = cb.dataset.conntarget;
         if (!tgt) return;
@@ -233,6 +242,9 @@
           renderActivity();
         } catch (err) { App.toast(String(err), true); }
       }));
+      if (state.selectedConnId !== null && !$("conn-drawer-backdrop")?.classList.contains("hidden")) {
+        renderConnectionDrawer();
+      }
     } else {
       updateBatchBar();
       sf.innerHTML = [["all", en ? "All Levels" : "全部级别"], ["info", "INFO"], ["warn", "WARN"], ["error", "ERROR"]]
@@ -396,6 +408,7 @@
   function groupActionToKey(action) {
     if (!action || typeof action !== "object") return "default_proxy";
     if (action.kind === "auto_fastest") return "auto_fastest";
+    if (action.kind === "fallback") return "fallback";
     if (action.kind === "node" && action.value) return `node:${action.value}`;
     if (action.kind === "direct") return "direct";
     if (action.kind === "block") return "block";
@@ -404,6 +417,7 @@
 
   function keyToGroupAction(key) {
     if (key === "auto_fastest") return { kind: "auto_fastest" };
+    if (key === "fallback") return { kind: "fallback" };
     if (key === "direct") return { kind: "direct" };
     if (key === "block") return { kind: "block" };
     if (key && key.startsWith("node:")) return { kind: "node", value: key.slice(5) };
@@ -464,6 +478,7 @@
       const ips = Array.isArray(g.ips) ? g.ips : [];
       const apps = g.apps || [];
       const ports = g.ports || [];
+      const candIds = Array.isArray(g.candidate_node_ids) ? g.candidate_node_ids : [];
       const selectors = [
         ...apps.map((app) => `${en ? "App" : "应用"}: ${app}`),
         ...ports.map((port) => `${en ? "Port" : "端口"}: ${port}`),
@@ -479,6 +494,16 @@
           : lat === "fail"
             ? `<span class="chip-warn">${en ? "Unreachable" : "不可达"}</span>`
             : "";
+      const previewInfo = App.resolveRouteGroupPreview(g);
+      let resolvedBadgeHtml = "";
+      if (curKey === "auto_fastest" || curKey === "fallback") {
+        const pNode = previewInfo.node;
+        const pMs = typeof previewInfo.latencyMs === "number" ? ` · ${previewInfo.latencyMs} ms` : "";
+        const candCnt = previewInfo.candidates.length;
+        const candNote = en ? `${candCnt} cand.` : `${candCnt} 候选`;
+        const outTxt = pNode ? `${pNode.name}${pMs}` : (en ? "No match" : "无匹配节点");
+        resolvedBadgeHtml = `<span class="rg-resolved-badge" title="${App.escapeHtml(outTxt)}"><span class="user-data">${App.escapeHtml(outTxt)}</span> · ${App.escapeHtml(candNote)}</span>`;
+      }
       const missingNode = curKey.startsWith("node:") && !nodes.some((n) => `node:${n.id}` === curKey);
       const missingOpt = missingNode
         ? `<option value="${App.escapeHtml(curKey)}" selected>⚠ ${en ? "Missing Node" : "节点已失效"}</option>`
@@ -487,6 +512,7 @@
         missingOpt,
         `<option value="default_proxy"${curKey === "default_proxy" ? " selected" : ""}>${en ? "Follow Primary" : "跟随主节点"}</option>`,
         `<option value="auto_fastest"${curKey === "auto_fastest" ? " selected" : ""}>⚡ ${en ? "Auto Fastest" : "自动最快节点"}</option>`,
+        `<option value="fallback"${curKey === "fallback" ? " selected" : ""}>🔁 ${tr("rg.act_fallback", "顺序故障转移")}</option>`,
         `<option value="direct"${curKey === "direct" ? " selected" : ""}>${en ? "Direct" : "直连（Direct）"}</option>`,
         `<option value="block"${curKey === "block" ? " selected" : ""}>${en ? "Block" : "拦截（Block）"}</option>`,
         ...nodes.map((n) => {
@@ -495,12 +521,37 @@
         }),
       ].join("");
       const isEditing = state.editingGroupId === g.id;
+      const showCandPicker = state.expandedGroupCandId === g.id;
+      const isPolicyGroup = curKey === "auto_fastest" || curKey === "fallback";
+      const advBarHtml = (isPolicyGroup || candIds.length || g.node_filter || g.probe_url)
+        ? `<div class="rg-adv-bar">
+            <button type="button" class="pill-chip${showCandPicker ? " active" : ""}" data-rgcand-toggle="${App.escapeHtml(g.id)}">${App.escapeHtml(tr("rg.candidates", "候选节点"))} (${candIds.length || nodes.length})</button>
+            ${g.node_filter ? `<span class="conn-proc mono user-data">${App.escapeHtml(g.node_filter)}</span>` : ""}
+            ${g.probe_url ? `<span class="conn-proc mono user-data" title="${App.escapeHtml(g.probe_url)}">${App.escapeHtml(g.probe_url)}</span>` : ""}
+          </div>`
+        : "";
+      const candPickerHtml = showCandPicker
+        ? `<div class="rg-cand-picker">
+            ${nodes.length
+              ? nodes.map((n) => {
+                  const pos = candIds.indexOf(n.id);
+                  const on = pos >= 0;
+                  return `<button type="button" class="rg-cand-chip${on ? " active" : ""}" data-rgcand-gid="${App.escapeHtml(g.id)}" data-rgcand-nid="${App.escapeHtml(n.id)}">${on ? `<span class="mono">#${pos + 1}</span>` : ""}<span class="user-data">${App.escapeHtml(n.name)}</span></button>`;
+                }).join("")
+              : `<span class="hw-desc">${en ? "No nodes imported" : "暂无可用节点"}</span>`}
+          </div>`
+        : "";
       const editHtml = isEditing
         ? `<div class="rg-edit-box">
             <label>${en ? "Domains" : "域名"}<input type="text" class="mono" data-rgdomains value="${App.escapeHtml(domains.join(", "))}" placeholder="domain:example.com" /></label>
             <label>IP / CIDR<input type="text" class="mono" data-rgips value="${App.escapeHtml(ips.join(", "))}" placeholder="192.0.2.0/24" /></label>
             <label>${en ? "Apps (TUN)" : "应用（TUN）"}<textarea class="mono" data-rgapps rows="2" placeholder="${en ? "One filename or absolute path per line" : "每行一个文件名或绝对路径"}">${App.escapeHtml(apps.join("\n"))}</textarea></label>
             <label>${en ? "Target Ports" : "目标端口"}<input type="text" class="mono" data-rgports value="${App.escapeHtml(ports.join(", "))}" placeholder="443, 8000-8100" /></label>
+            <div class="rg-edit-grid2">
+              <label>${App.escapeHtml(tr("rg.node_filter", "节点正则筛选"))}<input type="text" class="mono" data-rgfilter value="${App.escapeHtml(g.node_filter || "")}" placeholder="(?i)HK|SG|JP" /></label>
+              <label>${App.escapeHtml(tr("rg.probe_url", "测速 URL"))}<input type="text" class="mono" data-rgprobeurl value="${App.escapeHtml(g.probe_url || "")}" placeholder="https://www.gstatic.com/generate_204" /></label>
+              <label>${App.escapeHtml(tr("rg.tolerance", "切换容差 (ms)"))}<input type="number" min="0" max="5000" step="10" class="mono" data-rgtol value="${g.tolerance_ms ?? ""}" placeholder="30" /></label>
+            </div>
             <button class="btn-jade sm" data-rgsave="${App.escapeHtml(g.id)}">${en ? "Save" : "保存"}</button>
             <button class="btn-soft sm" data-rgcancel="${App.escapeHtml(g.id)}">${en ? "Cancel" : "取消"}</button>
           </div>`
@@ -512,8 +563,8 @@
             <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
           </button>
           <div class="rg-info">
-            <div class="rg-title">${App.escapeHtml(g.name)} <span class="rg-count">${countText}</span> ${missingNode ? `<span class="chip-warn">${en ? "Missing Node" : "节点已失效"}</span>` : ""} ${latHtml} ${g.exit_lock ? `<span class="chip-warn">${en ? "Exit lock" : "出口已锁定"}</span>` : ""}</div>
-            <div class="rg-preview mono" title="${App.escapeHtml(selectors.join(", "))}">${App.escapeHtml(preview || (en ? "No rules" : "暂无规则"))}</div>
+            <div class="rg-title">${App.escapeHtml(g.name)} <span class="rg-count">${countText}</span> ${missingNode ? `<span class="chip-warn">${en ? "Missing Node" : "节点已失效"}</span>` : ""} ${resolvedBadgeHtml} ${latHtml} ${g.exit_lock ? `<span class="chip-warn">${en ? "Exit lock" : "出口已锁定"}</span>` : ""}</div>
+            <div class="rg-preview mono user-data" title="${App.escapeHtml(selectors.join(", "))}">${App.escapeHtml(preview || (en ? "No rules" : "暂无规则"))}</div>
           </div>
           <select class="rg-select" data-rgaction="${App.escapeHtml(g.id)}">${optsHtml}</select>
           <button class="btn-soft sm" data-rgedit="${App.escapeHtml(g.id)}">${en ? "Edit" : "编辑"}</button>
@@ -530,6 +581,8 @@
             </div>
           </details>
         </div>
+        ${advBarHtml}
+        ${candPickerHtml}
         ${editHtml}
       </div>`;
     }).join("");
@@ -541,11 +594,33 @@
         ips: [...(x.ips || [])],
         apps: [...(x.apps || [])],
         ports: [...(x.ports || [])],
+        candidate_node_ids: [...(x.candidate_node_ids || [])],
+        node_filter: x.node_filter ?? null,
+        probe_url: x.probe_url ?? null,
+        tolerance_ms: x.tolerance_ms ?? null,
         action: x.action ? { ...x.action } : { kind: "default_proxy" },
       }));
       const res = mutator(next);
       App.doApplyRouting({ route_groups: Array.isArray(res) ? res : next });
     };
+
+    box.querySelectorAll("[data-rgcand-toggle]").forEach((btn) => btn.addEventListener("click", () => {
+      const id = btn.dataset.rgcandToggle;
+      state.expandedGroupCandId = state.expandedGroupCandId === id ? null : id;
+      renderRouteGroups();
+    }));
+
+    box.querySelectorAll("[data-rgcand-nid]").forEach((btn) => btn.addEventListener("click", () => {
+      const gid = btn.dataset.rgcandGid;
+      const nid = btn.dataset.rgcandNid;
+      updateGroups((list) => {
+        const g = list.find((x) => x.id === gid);
+        if (!g) return;
+        const idx = g.candidate_node_ids.indexOf(nid);
+        if (idx >= 0) g.candidate_node_ids.splice(idx, 1);
+        else g.candidate_node_ids.push(nid);
+      });
+    }));
 
     box.querySelectorAll("[data-rgmove]").forEach((btn) => btn.addEventListener("click", () => {
       const id = btn.dataset.rgid;
@@ -619,16 +694,34 @@
         editor.querySelector("[data-rgports]").value,
       );
       if (!rules) return;
+      const filterVal = (editor.querySelector("[data-rgfilter]")?.value || "").trim();
+      const probeVal = (editor.querySelector("[data-rgprobeurl]")?.value || "").trim();
+      if (probeVal && !/^https?:\/\/\S+$/i.test(probeVal)) {
+        App.toast(isEn() ? "Probe URL must start with http:// or https://" : "测速 URL 须以 http:// 或 https:// 开头", true);
+        return;
+      }
+      const tolRaw = (editor.querySelector("[data-rgtol]")?.value || "").trim();
+      const tolNum = tolRaw === "" ? null : Math.max(0, Math.min(5000, Math.round(Number(tolRaw))));
+      if (tolRaw !== "" && !Number.isFinite(tolNum)) {
+        App.toast(isEn() ? "Tolerance must be a valid integer" : "切换容差须为有效整数", true);
+        return;
+      }
       state.editingGroupId = null;
       updateGroups((list) => {
         const g = list.find((x) => x.id === id);
-        if (g) Object.assign(g, rules);
+        if (g) {
+          Object.assign(g, rules);
+          g.node_filter = filterVal || null;
+          g.probe_url = probeVal || null;
+          g.tolerance_ms = tolNum;
+        }
       });
     }));
 
     box.querySelectorAll("[data-rgdel]").forEach((btn) => btn.addEventListener("click", () => {
       const id = btn.dataset.rgdel;
       if (state.editingGroupId === id) state.editingGroupId = null;
+      if (state.expandedGroupCandId === id) state.expandedGroupCandId = null;
       updateGroups((list) => list.filter((x) => x.id !== id));
     }));
   }
@@ -701,5 +794,257 @@
     }
   }
 
-  Object.assign(App, { classifyConnOutcome, groupActionToKey, keyToGroupAction, quickRouteHost, quickRouteHosts, readGroupRules, refreshRuleShadows, renderActivity, renderBypassAppsList, renderRouteGroups, renderRuleControls, runRouteTest, syncRuleInput, togglePreset, updateBatchBar });
+  function findConnSnapshot(id) {
+    if (id === null || id === undefined) return null;
+    const live = (state.conns || []).find((c) => Number(c.id) === Number(id));
+    if (live) {
+      state.selectedConnSnapshot = { ...live };
+      return live;
+    }
+    if (state.selectedConnSnapshot && Number(state.selectedConnSnapshot.id) === Number(id)) {
+      return state.selectedConnSnapshot;
+    }
+    return null;
+  }
+
+  function renderConnectionDrawerTrace() {
+    const box = $("conn-drawer-trace");
+    if (!box) return;
+    const en = isEn();
+    const res = state.connDrawerTrace;
+    if (res === "loading") {
+      box.innerHTML = `<div class="hw-desc">${en ? "Tracing route match…" : "正在追踪规则匹配链路…"}</div>`;
+      return;
+    }
+    if (!res || typeof res !== "object") {
+      box.innerHTML = `<div class="hw-desc">${en ? "No route trace available" : "暂无规则匹配明细"}</div>`;
+      return;
+    }
+    const actTag = res.action === "proxy"
+      ? `<span class="tag-proxy">${en ? "Proxy" : "代理 Proxy"}</span>`
+      : res.action === "block"
+        ? `<span class="chip-warn">${en ? "Block" : "拦截 Block"}</span>`
+        : `<span class="tag-direct">${en ? "Direct" : "直连 Direct"}</span>`;
+    const matchedBy = App.formatRouteLabel(res.matched_by, en);
+    const matchedRule = App.formatRouteLabel(res.matched_rule, en);
+    const outcomeLabels = {
+      matched: en ? "Matched" : "命中",
+      shadowed: en ? "Shadowed" : "被遮蔽",
+      skipped: en ? "Skipped" : "跳过",
+      unmatched: en ? "Miss" : "未命中",
+    };
+    const steps = Array.isArray(res.trace) ? res.trace : [];
+    const traceHtml = steps.length
+      ? `<ol class="rt-trace">${steps.map((step) => {
+          const o = step.outcome || "unmatched";
+          const label = App.formatRouteLabel(step.label, en);
+          const ruleHtml = step.rule ? `<code class="mono user-data">${App.escapeHtml(App.formatRouteLabel(step.rule, en))}</code>` : "";
+          const actHtml = step.action ? `<span class="mono">→ ${App.escapeHtml(step.action)}</span>` : "";
+          const noteStr = App.formatTraceNote(step.note, en);
+          const noteHtml = noteStr ? `<span class="rt-step-note">(${App.escapeHtml(noteStr)})</span>` : "";
+          return `<li class="rt-step ${App.escapeHtml(o)}">
+            <span class="rt-dot ${App.escapeHtml(o)}" aria-hidden="true"></span>
+            <span class="rt-outcome ${App.escapeHtml(o)}">${App.escapeHtml(outcomeLabels[o] || o)}</span>
+            <span class="rt-step-label user-data">${App.escapeHtml(label)}</span>
+            ${ruleHtml}
+            ${actHtml}
+            ${noteHtml}
+          </li>`;
+        }).join("")}</ol>`
+      : "";
+    box.innerHTML = `<div class="rt-summary">
+      <div class="rt-summary-main">
+        ${actTag}
+        <span class="rt-meta"><span class="user-data">${App.escapeHtml(matchedBy)}</span> (<code class="mono user-data">${App.escapeHtml(matchedRule)}</code>)</span>
+        ${res.node_name ? `<span>${en ? "Node: " : "节点："}<strong class="mono user-data">${App.escapeHtml(res.node_name)}</strong></span>` : ""}
+      </div>
+    </div>${traceHtml}`;
+  }
+
+  function renderConnectionDrawer() {
+    const backdrop = $("conn-drawer-backdrop");
+    if (!backdrop || backdrop.classList.contains("hidden") || state.selectedConnId === null) return;
+    const conn = findConnSnapshot(state.selectedConnId);
+    if (!conn) {
+      closeConnectionDrawer();
+      return;
+    }
+    const en = isEn();
+    const destination = String(conn.destination || "");
+    const bracketedHost = destination.match(/^\[([^\]]+)\](?::\d+)?$/)?.[1];
+    const ruleTarget = conn.host || bracketedHost || destination.replace(/^([^:]+):\d+$/, "$1");
+    const portMatch = destination.match(/:(\d+)$/)?.[1];
+    const traceTarget = conn.host && portMatch ? `${conn.host}:${portMatch}` : (conn.host || destination);
+    const traceApp = conn.process_name && !conn.from_access_log ? conn.process_name : "";
+
+    if ($("conn-drawer-title")) {
+      $("conn-drawer-title").textContent = conn.host || conn.destination || tr("cd.title", "连接详情");
+    }
+    const stEl = $("conn-drawer-status");
+    if (stEl) {
+      stEl.className = conn.active ? "tag-proxy" : "tag-direct";
+      stEl.textContent = conn.from_access_log
+        ? (en ? "Logged" : "已记录")
+        : conn.active
+          ? (en ? "Active" : "活跃")
+          : (en ? "Closed" : "已关闭");
+    }
+
+    const tx = Number(conn.tx_bytes || 0);
+    const rx = Number(conn.rx_bytes || 0);
+    const total = tx + rx;
+    const txPct = total > 0 ? Math.max(2, Math.min(98, Math.round((tx / total) * 100))) : 50;
+    const rxPct = 100 - txPct;
+    if ($("conn-drawer-traffic")) {
+      $("conn-drawer-traffic").innerHTML = `<div class="conn-ratio-nums mono">
+        <span>↑ ${App.escapeHtml(App.fmtBytes(tx))}</span>
+        <span>${en ? "Total" : "总计"} ${App.escapeHtml(App.fmtBytes(total))}</span>
+        <span>↓ ${App.escapeHtml(App.fmtBytes(rx))}</span>
+      </div>
+      <div class="conn-ratio-track" aria-hidden="true">
+        <div class="conn-ratio-tx" style="width:${txPct}%"></div>
+        <div class="conn-ratio-rx" style="width:${rxPct}%"></div>
+      </div>`;
+    }
+
+    const metaBox = $("conn-drawer-meta");
+    if (metaBox) {
+      const ruleDisplay = App.formatRouteLabel(conn.rule || conn.estimated_rule || "-", en);
+      const protoDisplay = [String(conn.protocol || "").toUpperCase(), conn.inbound_type].filter(Boolean).join(" · ") || "-";
+      const fields = [
+        [en ? "Host" : "主机域名", conn.host || "-", false],
+        [en ? "Destination" : "目标地址", conn.destination || "-", false],
+        [en ? "Source" : "来源地址", conn.source || "-", false],
+        [en ? "Protocol / Inbound" : "协议 / 入站", protoDisplay, false],
+        [en ? "Process" : "进程名称", conn.process_name || "-", false],
+        [en ? "Started" : "建立时间", conn.start_time || "-", false],
+        [en ? "Process Path" : "进程路径", conn.process_path || "-", true],
+        [en ? "Matched Rule" : "命中规则", ruleDisplay, true],
+      ];
+      metaBox.innerHTML = fields.map(([lbl, val, wide]) => `<div class="conn-meta-item${wide ? " wide" : ""}">
+        <div class="conn-meta-lbl">${App.escapeHtml(lbl)}</div>
+        <div class="conn-meta-val mono user-data" data-copy-val="${App.escapeHtml(val)}" title="${en ? "Click to copy" : "点击复制"}">${App.escapeHtml(val)}</div>
+      </div>`).join("");
+      metaBox.querySelectorAll("[data-copy-val]").forEach((el) => el.addEventListener("click", async () => {
+        const val = el.dataset.copyVal;
+        if (!val || val === "-") return;
+        try {
+          await navigator.clipboard.writeText(val);
+          App.toast(isEn() ? "Copied to clipboard" : "已复制到剪贴板");
+        } catch {}
+      }));
+    }
+
+    const chainsBox = $("conn-drawer-chains");
+    if (chainsBox) {
+      const rawChains = Array.isArray(conn.chains) && conn.chains.length
+        ? conn.chains
+        : (conn.outbound || conn.route ? [conn.outbound || conn.route] : []);
+      const pills = rawChains.map((cName) => `<span class="conn-chain-pill mono user-data">${App.escapeHtml(cName)}</span>`);
+      if (conn.resolved_node && !rawChains.includes(conn.resolved_node)) {
+        pills.push(`<span class="conn-chain-pill exit mono user-data">${App.escapeHtml(conn.resolved_node)}</span>`);
+      }
+      chainsBox.innerHTML = pills.length
+        ? pills.join('<span class="hw-desc" aria-hidden="true">→</span>')
+        : '<span class="hw-desc">-</span>';
+    }
+
+    renderConnectionDrawerTrace();
+
+    if ($("btn-cd-proxy")) $("btn-cd-proxy").onclick = () => quickRouteHost(ruleTarget, "proxy");
+    if ($("btn-cd-direct")) $("btn-cd-direct").onclick = () => quickRouteHost(ruleTarget, "direct");
+    if ($("btn-cd-block")) $("btn-cd-block").onclick = () => quickRouteHost(ruleTarget, "block");
+    const bypassBtn = $("btn-cd-bypass-app");
+    if (bypassBtn) {
+      bypassBtn.disabled = !traceApp;
+      bypassBtn.onclick = () => {
+        if (!traceApp) return;
+        const cur = [...(state.store.routing?.bypass_apps || [])];
+        if (cur.includes(traceApp)) {
+          App.toast(isEn() ? "App already in WFP bypass list" : "该应用已在 WFP 绕过列表中");
+          return;
+        }
+        App.doApplyRouting({ bypass_apps: [...cur, traceApp] });
+      };
+    }
+    if ($("btn-cd-trace")) {
+      $("btn-cd-trace").onclick = () => {
+        if ($("input-route-test")) $("input-route-test").value = traceTarget;
+        if ($("input-route-test-app")) $("input-route-test-app").value = traceApp;
+        closeConnectionDrawer();
+        App.switchPage("rules");
+        runRouteTest();
+      };
+    }
+    if ($("btn-cd-copy-json")) {
+      $("btn-cd-copy-json").onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(JSON.stringify(conn, null, 2));
+          App.toast(isEn() ? "Connection JSON copied" : "已复制连接详情 JSON");
+        } catch (e) { App.toast(String(e), true); }
+      };
+    }
+    const killBtn = $("btn-cd-kill");
+    if (killBtn) {
+      killBtn.classList.toggle("hidden", !conn.active);
+      killBtn.onclick = async () => {
+        try {
+          const n = await invoke("kill_connections", { id: Number(conn.id) });
+          App.toast(n > 0 ? (isEn() ? "Connection closed" : "已断开该连接") : (isEn() ? "Already closed" : "该连接已关闭"));
+          state.conns = await invoke("get_connections");
+          renderActivity();
+        } catch (e) { App.toast(String(e), true); }
+      };
+    }
+  }
+
+  async function openConnectionDrawer(id) {
+    const conn = findConnSnapshot(id);
+    if (!conn) return;
+    state.lastModalTrigger = document.activeElement;
+    state.selectedConnId = conn.id;
+    $("conn-drawer-backdrop")?.classList.remove("hidden");
+    document.querySelectorAll(".conn-row[data-conn-id]").forEach((row) => {
+      row.classList.toggle("drawer-active", Number(row.dataset.connId) === Number(conn.id));
+    });
+
+    const destination = String(conn.destination || "");
+    const portMatch = destination.match(/:(\d+)$/)?.[1];
+    const traceTarget = conn.host && portMatch ? `${conn.host}:${portMatch}` : (conn.host || destination);
+    const traceApp = conn.process_name && !conn.from_access_log ? conn.process_name : "";
+    const traceKey = `${conn.id}|${traceTarget}|${traceApp}`;
+
+    if (traceKey !== state.connDrawerTraceKey) {
+      state.connDrawerTraceKey = traceKey;
+      state.connDrawerTrace = invoke && traceTarget ? "loading" : null;
+    }
+    renderConnectionDrawer();
+    setTimeout(() => $("btn-conn-drawer-close")?.focus(), 20);
+
+    if (state.connDrawerTrace === "loading" && invoke && traceTarget) {
+      try {
+        const res = await invoke("test_route", { target: traceTarget, app: traceApp || null });
+        if (state.selectedConnId === conn.id && state.connDrawerTraceKey === traceKey) {
+          state.connDrawerTrace = res;
+          renderConnectionDrawerTrace();
+        }
+      } catch {
+        if (state.selectedConnId === conn.id && state.connDrawerTraceKey === traceKey) {
+          state.connDrawerTrace = null;
+          renderConnectionDrawerTrace();
+        }
+      }
+    }
+  }
+
+  function closeConnectionDrawer() {
+    const backdrop = $("conn-drawer-backdrop");
+    if (!backdrop || backdrop.classList.contains("hidden")) return;
+    backdrop.classList.add("hidden");
+    state.selectedConnId = null;
+    document.querySelectorAll(".conn-row.drawer-active").forEach((row) => row.classList.remove("drawer-active"));
+    App.restoreModalFocus?.();
+  }
+
+  Object.assign(App, { classifyConnOutcome, closeConnectionDrawer, groupActionToKey, keyToGroupAction, openConnectionDrawer, quickRouteHost, quickRouteHosts, readGroupRules, refreshRuleShadows, renderActivity, renderBypassAppsList, renderConnectionDrawer, renderRouteGroups, renderRuleControls, runRouteTest, syncRuleInput, togglePreset, updateBatchBar });
 })();

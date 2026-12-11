@@ -169,7 +169,17 @@ mod connection_tests {
     }
 }
 
-fn parse_xray_access_log_connections(path: &std::path::Path) -> Vec<ConnectionEntry> {
+#[derive(Debug, Clone)]
+pub struct LocalCoreConnection {
+    pub entry: ConnectionEntry,
+    pub source: Option<String>,
+    pub process_path: Option<String>,
+    pub chains: Vec<String>,
+    pub start_time: Option<String>,
+    pub inbound_type: Option<String>,
+}
+
+fn parse_xray_access_log_connections(path: &std::path::Path) -> Vec<LocalCoreConnection> {
     let Ok(mut file) = fs::File::open(path) else {
         return Vec::new();
     };
@@ -184,12 +194,12 @@ fn parse_xray_access_log_connections(path: &std::path::Path) -> Vec<ConnectionEn
         return Vec::new();
     }
     let text = String::from_utf8_lossy(&bytes);
-    let mut out: Vec<ConnectionEntry> = Vec::new();
+    let mut out: Vec<LocalCoreConnection> = Vec::new();
     for (idx, line) in text.lines().rev().enumerate() {
         if out.len() >= 64 {
             break;
         }
-        let Some((_, after_acc)) = line.split_once(" accepted ") else {
+        let Some((before_acc, after_acc)) = line.split_once(" accepted ") else {
             continue;
         };
         let mut tokens = after_acc.split_whitespace();
@@ -218,24 +228,52 @@ fn parse_xray_access_log_connections(path: &std::path::Path) -> Vec<ConnectionEn
         } else {
             None
         };
-        out.push(ConnectionEntry {
-            id: 900_000 + (idx as u64),
-            protocol: proto.to_owned(),
-            destination: address,
-            active: false,
-            tx_bytes: 0,
-            rx_bytes: 0,
-            process_name: Some("local-proxy".to_owned()),
-            host,
-            route,
-            rule: None,
+        let before_tokens: Vec<&str> = before_acc.split_whitespace().collect();
+        let start_time = if before_tokens.len() >= 3
+            && (before_tokens[0].contains('/') || before_tokens[0].contains('-'))
+            && before_tokens[1].contains(':')
+        {
+            Some(format!("{} {}", before_tokens[0], before_tokens[1]))
+        } else {
+            None
+        };
+        let source = before_tokens
+            .last()
+            .copied()
+            .filter(|tok| *tok != "from")
+            .map(|tok| {
+                tok.strip_prefix("tcp:")
+                    .or_else(|| tok.strip_prefix("udp:"))
+                    .unwrap_or(tok)
+                    .to_owned()
+            })
+            .filter(|s| !s.is_empty());
+        let chains = route.clone().into_iter().collect();
+        out.push(LocalCoreConnection {
+            entry: ConnectionEntry {
+                id: 900_000 + (idx as u64),
+                protocol: proto.to_owned(),
+                destination: address,
+                active: false,
+                tx_bytes: 0,
+                rx_bytes: 0,
+                process_name: Some("local-proxy".to_owned()),
+                host,
+                route,
+                rule: None,
+            },
+            source,
+            process_path: None,
+            chains,
+            start_time,
+            inbound_type: Some("xray-access-log".to_owned()),
         });
     }
     out.reverse();
     out
 }
 
-fn fetch_clash_api_connections(addr: &str, secret: Option<&str>) -> Vec<ConnectionEntry> {
+fn fetch_clash_api_connections(addr: &str, secret: Option<&str>) -> Vec<LocalCoreConnection> {
     let Some(body) = http_loopback_request(addr, "GET", "/connections", secret) else {
         return Vec::new();
     };
@@ -284,13 +322,34 @@ fn fetch_clash_api_connections(addr: &str, secret: Option<&str>) -> Vec<Connecti
         } else {
             format!("{dest_host}:{dst_port}")
         };
-        let route = item
+        let src_ip = meta
+            .and_then(|m| m.get("sourceIP"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let src_port = meta
+            .and_then(|m| m.get("sourcePort"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let source = src_ip.map(|ip| match src_port {
+            Some(port) if ip.parse::<std::net::Ipv6Addr>().is_ok() => format!("[{ip}]:{port}"),
+            Some(port) => format!("{ip}:{port}"),
+            None => ip.to_owned(),
+        });
+        let chains: Vec<String> = item
             .get("chains")
             .and_then(serde_json::Value::as_array)
-            .and_then(|a| a.first())
-            .and_then(serde_json::Value::as_str)
-            .filter(|tag| !tag.is_empty())
-            .map(str::to_owned);
+            .map(|a| {
+                a.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let route = chains.first().cloned();
         let rule = item
             .get("rule")
             .and_then(serde_json::Value::as_str)
@@ -306,23 +365,46 @@ fn fetch_clash_api_connections(addr: &str, secret: Option<&str>) -> Vec<Connecti
                     format!("{r} ({payload})")
                 }
             });
-        let proc_name = meta
+        let process_path = meta
             .and_then(|m| m.get("processPath"))
             .and_then(serde_json::Value::as_str)
+            .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let proc_name = process_path
+            .as_deref()
             .and_then(|p| std::path::Path::new(p).file_name())
             .map(|f| f.to_string_lossy().into_owned());
-        out.push(ConnectionEntry {
-            id,
-            protocol: proto,
-            destination,
-            active: true,
-            tx_bytes: item.get("upload").and_then(serde_json::Value::as_u64).unwrap_or(0),
-            rx_bytes: item.get("download").and_then(serde_json::Value::as_u64).unwrap_or(0),
-            process_name: proc_name,
-            host,
-            route,
-            rule,
+        let start_time = item
+            .get("start")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let inbound_type = meta
+            .and_then(|m| m.get("type"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        out.push(LocalCoreConnection {
+            entry: ConnectionEntry {
+                id,
+                protocol: proto,
+                destination,
+                active: true,
+                tx_bytes: item.get("upload").and_then(serde_json::Value::as_u64).unwrap_or(0),
+                rx_bytes: item.get("download").and_then(serde_json::Value::as_u64).unwrap_or(0),
+                process_name: proc_name,
+                host,
+                route,
+                rule,
+            },
+            source,
+            process_path,
+            chains,
+            start_time,
+            inbound_type,
         });
     }
     if let Ok(mut guard) = clash_conn_ids_slot().lock() {
@@ -331,7 +413,7 @@ fn fetch_clash_api_connections(addr: &str, secret: Option<&str>) -> Vec<Connecti
     out
 }
 
-pub fn local_core_connections() -> Vec<ConnectionEntry> {
+pub fn local_core_connections() -> Vec<LocalCoreConnection> {
     let (clash_api, clash_secret, access_log) = {
         let Ok(guard) = local_core_slot().lock() else {
             return Vec::new();

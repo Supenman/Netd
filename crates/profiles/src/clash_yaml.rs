@@ -1,9 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 
+use serde::{Deserialize, Serialize};
 use serde_yaml_ng::{Mapping, Value};
 
-use crate::parser::ClashProxyGroup;
+use crate::parser::{ClashProxyGroup, NodeProfile};
 
 const MAX_PROVIDER_RULES: usize = 2000;
 
@@ -13,6 +14,397 @@ pub struct ClashRuleProvider {
     pub url: String,
     pub behavior: String,
     pub format: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClashProxyProvider {
+    pub name: String,
+    pub provider_type: String,
+    pub url: Option<String>,
+    pub interval: Option<u32>,
+    pub filter: Option<String>,
+    pub exclude_filter: Option<String>,
+    pub prefix: Option<String>,
+    pub suffix: Option<String>,
+    #[serde(skip)]
+    pub inline_proxies: Vec<HashMap<String, String>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ClashProxyProviderReport {
+    pub provider_names: Vec<String>,
+    pub fetched_providers: usize,
+    pub failed_providers: Vec<String>,
+    pub imported_nodes: Vec<NodeProfile>,
+    pub skipped_protocols: Vec<String>,
+    pub provider_node_names: HashMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone)]
+enum FilterAtom {
+    AnyChar,
+    CharClass { negated: bool, ranges: Vec<(char, char)> },
+    Literal(char),
+    Whitespace,
+    Digit,
+    Word,
+    Group(Vec<Vec<FilterItem>>),
+}
+
+#[derive(Debug, Clone)]
+enum FilterItem {
+    StartAnchor,
+    EndAnchor,
+    Atom(FilterAtom, FilterQuant),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilterQuant {
+    One,
+    ZeroOrOne,
+    ZeroOrMore,
+    OneOrMore,
+}
+
+fn find_matching_paren(chars: &[char], open_idx: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            i += 2;
+            continue;
+        }
+        match chars[i] {
+            '[' => {
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == '\\' && i + 1 < chars.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if chars[i] == ']' {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_filter_branches(chars: &[char]) -> Vec<Vec<FilterItem>> {
+    let mut branches = Vec::new();
+    let mut cur = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '|' => {
+                branches.push(std::mem::take(&mut cur));
+                i += 1;
+                continue;
+            }
+            '^' => {
+                cur.push(FilterItem::StartAnchor);
+                i += 1;
+                continue;
+            }
+            '$' => {
+                cur.push(FilterItem::EndAnchor);
+                i += 1;
+                continue;
+            }
+            '(' => {
+                if let Some(close) = find_matching_paren(chars, i) {
+                    let mut inner_start = i + 1;
+                    if chars.get(inner_start..inner_start + 2) == Some(&['?', ':']) {
+                        inner_start += 2;
+                    } else if chars.get(inner_start..inner_start + 4) == Some(&['?', 'i', ')']) {
+                        // unreachable guard
+                    }
+                    let sub = parse_filter_branches(&chars[inner_start..close]);
+                    i = close + 1;
+                    let quant = match chars.get(i) {
+                        Some('*') => { i += 1; FilterQuant::ZeroOrMore }
+                        Some('+') => { i += 1; FilterQuant::OneOrMore }
+                        Some('?') => { i += 1; FilterQuant::ZeroOrOne }
+                        _ => FilterQuant::One,
+                    };
+                    cur.push(FilterItem::Atom(FilterAtom::Group(sub), quant));
+                    continue;
+                }
+            }
+            '[' => {
+                let mut j = i + 1;
+                let negated = chars.get(j) == Some(&'^');
+                if negated {
+                    j += 1;
+                }
+                let mut ranges = Vec::new();
+                while j < chars.len() && chars[j] != ']' {
+                    let c1 = if chars[j] == '\\' && j + 1 < chars.len() {
+                        j += 1;
+                        chars[j]
+                    } else {
+                        chars[j]
+                    };
+                    if chars.get(j + 1) == Some(&'-') && chars.get(j + 2).is_some_and(|&c| c != ']') {
+                        let c2 = if chars[j + 2] == '\\' && j + 3 < chars.len() {
+                            j += 1;
+                            chars[j + 2]
+                        } else {
+                            chars[j + 2]
+                        };
+                        ranges.push((c1.min(c2), c1.max(c2)));
+                        j += 3;
+                    } else {
+                        ranges.push((c1, c1));
+                        j += 1;
+                    }
+                }
+                if j < chars.len() && chars[j] == ']' {
+                    i = j + 1;
+                    let quant = match chars.get(i) {
+                        Some('*') => { i += 1; FilterQuant::ZeroOrMore }
+                        Some('+') => { i += 1; FilterQuant::OneOrMore }
+                        Some('?') => { i += 1; FilterQuant::ZeroOrOne }
+                        _ => FilterQuant::One,
+                    };
+                    cur.push(FilterItem::Atom(FilterAtom::CharClass { negated, ranges }, quant));
+                    continue;
+                }
+            }
+            _ => {}
+        }
+
+        let atom = if chars[i] == '\\' && i + 1 < chars.len() {
+            let esc = chars[i + 1];
+            i += 2;
+            match esc {
+                's' => FilterAtom::Whitespace,
+                'd' => FilterAtom::Digit,
+                'w' => FilterAtom::Word,
+                other => FilterAtom::Literal(other),
+            }
+        } else if chars[i] == '.' {
+            i += 1;
+            FilterAtom::AnyChar
+        } else {
+            let ch = chars[i];
+            i += 1;
+            FilterAtom::Literal(ch)
+        };
+        let quant = match chars.get(i) {
+            Some('*') => { i += 1; FilterQuant::ZeroOrMore }
+            Some('+') => { i += 1; FilterQuant::OneOrMore }
+            Some('?') => { i += 1; FilterQuant::ZeroOrOne }
+            _ => FilterQuant::One,
+        };
+        cur.push(FilterItem::Atom(atom, quant));
+    }
+    branches.push(cur);
+    branches
+}
+
+fn match_char_atom(atom: &FilterAtom, ch: char, case_insensitive: bool) -> bool {
+    match atom {
+        FilterAtom::AnyChar => true,
+        FilterAtom::Whitespace => ch.is_whitespace(),
+        FilterAtom::Digit => ch.is_ascii_digit(),
+        FilterAtom::Word => ch.is_ascii_alphanumeric() || ch == '_',
+        FilterAtom::Literal(expected) => {
+            if case_insensitive {
+                expected.to_lowercase().eq(ch.to_lowercase())
+            } else {
+                *expected == ch
+            }
+        }
+        FilterAtom::CharClass { negated, ranges } => {
+            let hit = ranges.iter().any(|&(lo, hi)| {
+                if case_insensitive {
+                    let lc = ch.to_ascii_lowercase();
+                    lc >= lo.to_ascii_lowercase() && lc <= hi.to_ascii_lowercase()
+                } else {
+                    ch >= lo && ch <= hi
+                }
+            });
+            if *negated { !hit } else { hit }
+        }
+        FilterAtom::Group(_) => false,
+    }
+}
+
+fn match_seq<'a>(
+    seq: &[FilterItem],
+    text: &[char],
+    pos: usize,
+    ci: bool,
+    steps: &mut usize,
+) -> Vec<usize> {
+    if *steps > 4096 {
+        return Vec::new();
+    }
+    *steps += 1;
+    let Some((first, rest)) = seq.split_first() else {
+        return vec![pos];
+    };
+    match first {
+        FilterItem::StartAnchor => {
+            if pos == 0 {
+                match_seq(rest, text, pos, ci, steps)
+            } else {
+                Vec::new()
+            }
+        }
+        FilterItem::EndAnchor => {
+            if pos == text.len() {
+                match_seq(rest, text, pos, ci, steps)
+            } else {
+                Vec::new()
+            }
+        }
+        FilterItem::Atom(atom, quant) => {
+            let match_once = |p: usize, steps: &mut usize| -> Vec<usize> {
+                match atom {
+                    FilterAtom::Group(branches) => {
+                        let mut outs = Vec::new();
+                        for br in branches {
+                            for end in match_seq(br, text, p, ci, steps) {
+                                if !outs.contains(&end) {
+                                    outs.push(end);
+                                }
+                            }
+                        }
+                        outs
+                    }
+                    _ => {
+                        if p < text.len() && match_char_atom(atom, text[p], ci) {
+                            vec![p + 1]
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                }
+            };
+
+            let mut results = Vec::new();
+            let mut push_rest = |next_pos: usize, steps: &mut usize| {
+                for final_pos in match_seq(rest, text, next_pos, ci, steps) {
+                    if !results.contains(&final_pos) {
+                        results.push(final_pos);
+                    }
+                }
+            };
+
+            match quant {
+                FilterQuant::One => {
+                    for p1 in match_once(pos, steps) {
+                        push_rest(p1, steps);
+                    }
+                }
+                FilterQuant::ZeroOrOne => {
+                    for p1 in match_once(pos, steps) {
+                        push_rest(p1, steps);
+                    }
+                    push_rest(pos, steps);
+                }
+                FilterQuant::ZeroOrMore | FilterQuant::OneOrMore => {
+                    let mut frontier = Vec::new();
+                    let mut seen = HashSet::new();
+                    if *quant == FilterQuant::ZeroOrMore {
+                        frontier.push(pos);
+                        seen.insert(pos);
+                    }
+                    let mut stack = match_once(pos, steps);
+                    while let Some(p) = stack.pop() {
+                        if seen.insert(p) {
+                            frontier.push(p);
+                            if p > pos || matches!(atom, FilterAtom::Group(_)) {
+                                for np in match_once(p, steps) {
+                                    if !seen.contains(&np) && *steps <= 4096 {
+                                        stack.push(np);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    frontier.sort_unstable_by(|a, b| b.cmp(a));
+                    for p in frontier {
+                        push_rest(p, steps);
+                    }
+                }
+            }
+            results
+        }
+    }
+}
+
+fn eval_positive_filter(pattern: &str, text_chars: &[char], ci: bool) -> bool {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() || trimmed == ".*" || trimmed == "^.*$" {
+        return true;
+    }
+    let pat_chars: Vec<char> = trimmed.chars().collect();
+    let branches = parse_filter_branches(&pat_chars);
+    for br in branches {
+        let mut steps = 0usize;
+        let anchored_start = matches!(br.first(), Some(FilterItem::StartAnchor));
+        let start_range = if anchored_start { 0..=0 } else { 0..=text_chars.len() };
+        for start in start_range {
+            if !match_seq(&br, text_chars, start, ci, &mut steps).is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Evaluates Clash / Mihomo `filter` and `exclude-filter` regex expressions cleanly
+/// without adding external regex dependencies.
+pub fn clash_filter_matches(pattern: &str, text: &str) -> bool {
+    let mut pat = pattern.trim();
+    if pat.is_empty() {
+        return true;
+    }
+    let mut case_insensitive = true;
+    if let Some(rest) = pat.strip_prefix("(?i)") {
+        case_insensitive = true;
+        pat = rest;
+    } else if let Some(rest) = pat.strip_prefix("(?-i)") {
+        case_insensitive = false;
+        pat = rest;
+    }
+    let text_chars: Vec<char> = text.chars().collect();
+    let pat_chars: Vec<char> = pat.chars().collect();
+    let mut positive = String::with_capacity(pat.len());
+    let mut i = 0usize;
+    while i < pat_chars.len() {
+        if pat_chars.get(i..i + 3) == Some(&['(', '?', '!']) {
+            if let Some(close) = find_matching_paren(&pat_chars, i) {
+                let mut neg_inner: String = pat_chars[i + 3..close].iter().collect();
+                if let Some(stripped) = neg_inner.strip_prefix(".*") {
+                    neg_inner = stripped.to_owned();
+                }
+                if !neg_inner.is_empty() && eval_positive_filter(&neg_inner, &text_chars, case_insensitive) {
+                    return false;
+                }
+                i = close + 1;
+                continue;
+            }
+        }
+        positive.push(pat_chars[i]);
+        i += 1;
+    }
+    eval_positive_filter(&positive, &text_chars, case_insensitive)
 }
 
 /// Parses a Clash YAML document with full YAML 1.2 + anchor/alias/merge (`&`/`*`/`<<:`) support.
@@ -139,6 +531,26 @@ pub fn extract_yaml_proxy_maps(text: &str) -> Option<Vec<HashMap<String, String>
     Some(out)
 }
 
+fn scalar_list(val: Option<&Value>) -> Vec<String> {
+    val.and_then(Value::as_sequence)
+        .map(|seq| {
+            seq.iter()
+                .filter_map(value_to_scalar)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn value_is_true(val: Option<&Value>) -> bool {
+    val.is_some_and(|v| match v {
+        Value::Bool(b) => *b,
+        Value::String(s) => s.trim().eq_ignore_ascii_case("true"),
+        _ => false,
+    })
+}
+
 /// Extracts `proxy-groups:` entries using standard `serde_yaml_ng` (supporting YAML anchors/merges).
 pub fn extract_yaml_proxy_groups(text: &str) -> Option<Vec<ClashProxyGroup>> {
     let root = parse_yaml_root(text)?;
@@ -155,16 +567,22 @@ pub fn extract_yaml_proxy_groups(text: &str) -> Option<Vec<ClashProxyGroup>> {
             .and_then(value_to_scalar)
             .unwrap_or_else(|| "select".to_owned())
             .to_ascii_lowercase();
-        let proxies = mapping_get(map, "proxies")
-            .and_then(Value::as_sequence)
-            .map(|seq| {
-                seq.iter()
-                    .filter_map(value_to_scalar)
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let proxies = scalar_list(mapping_get(map, "proxies"));
+        let use_providers = scalar_list(mapping_get(map, "use"));
+        let filter = mapping_get(map, "filter")
+            .and_then(value_to_scalar)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let exclude_filter = mapping_get(map, "exclude-filter")
+            .and_then(value_to_scalar)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let include_all = value_is_true(mapping_get(map, "include-all"));
+        let include_all_proxies = value_is_true(mapping_get(map, "include-all-proxies"));
+        let include_all_providers = value_is_true(mapping_get(map, "include-all-providers"));
+        let tolerance = mapping_get(map, "tolerance")
+            .and_then(value_to_scalar)
+            .and_then(|s| s.parse::<u32>().ok());
         if !name.trim().is_empty() {
             let url = mapping_get(map, "url").and_then(value_to_scalar);
             let interval = mapping_get(map, "interval")
@@ -176,10 +594,166 @@ pub fn extract_yaml_proxy_groups(text: &str) -> Option<Vec<ClashProxyGroup>> {
                 proxies,
                 url,
                 interval,
+                use_providers,
+                filter,
+                exclude_filter,
+                include_all,
+                include_all_proxies,
+                include_all_providers,
+                tolerance,
             });
         }
     }
     Some(out)
+}
+
+/// Extracts Clash `proxy-providers:` definitions from YAML.
+pub fn extract_proxy_providers(text: &str) -> Vec<ClashProxyProvider> {
+    let Some(root) = parse_yaml_root(text) else {
+        return Vec::new();
+    };
+    let Some(providers) = mapping_get(&root, "proxy-providers").and_then(Value::as_mapping) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (k, v) in providers {
+        let Some(name) = value_to_scalar(k) else {
+            continue;
+        };
+        let trimmed_name = name.trim().to_owned();
+        if trimmed_name.is_empty() {
+            continue;
+        }
+        let Some(map) = v.as_mapping() else {
+            continue;
+        };
+        let inline_proxies: Vec<HashMap<String, String>> = mapping_get(map, "payload")
+            .and_then(Value::as_sequence)
+            .map(|seq| {
+                seq.iter()
+                    .filter_map(Value::as_mapping)
+                    .map(flatten_proxy_mapping)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let raw_url = mapping_get(map, "url")
+            .and_then(value_to_scalar)
+            .map(|s| s.trim().to_owned())
+            .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
+        let provider_type = mapping_get(map, "type")
+            .and_then(value_to_scalar)
+            .unwrap_or_else(|| if !inline_proxies.is_empty() { "inline".to_owned() } else { "http".to_owned() })
+            .to_ascii_lowercase();
+        if raw_url.is_none() && inline_proxies.is_empty() {
+            continue;
+        }
+        let interval = mapping_get(map, "interval")
+            .and_then(value_to_scalar)
+            .and_then(|s| s.parse::<u32>().ok());
+        let filter = mapping_get(map, "filter")
+            .and_then(value_to_scalar)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let exclude_filter = mapping_get(map, "exclude-filter")
+            .and_then(value_to_scalar)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let override_map = mapping_get(map, "override").and_then(Value::as_mapping);
+        let prefix = override_map
+            .and_then(|om| mapping_get(om, "additional-prefix"))
+            .and_then(value_to_scalar);
+        let suffix = override_map
+            .and_then(|om| mapping_get(om, "additional-suffix"))
+            .and_then(value_to_scalar);
+        out.push(ClashProxyProvider {
+            name: trimmed_name,
+            provider_type,
+            url: raw_url,
+            interval,
+            filter,
+            exclude_filter,
+            prefix,
+            suffix,
+            inline_proxies,
+        });
+    }
+    out
+}
+
+/// Expands Clash `proxy-providers:` using the supplied fetcher closure.
+pub fn expand_clash_proxy_providers_with<F>(
+    text: &str,
+    mut fetch: F,
+) -> ClashProxyProviderReport
+where
+    F: FnMut(&str) -> io::Result<String>,
+{
+    let providers = extract_proxy_providers(text);
+    let mut report = ClashProxyProviderReport::default();
+    let mut seen_ids = HashSet::new();
+
+    for provider in providers {
+        report.provider_names.push(provider.name.clone());
+        let (mut parsed_nodes, skipped) = if !provider.inline_proxies.is_empty() {
+            report.fetched_providers += 1;
+            crate::parser::parse_clash_proxy_maps_with_report(&provider.inline_proxies)
+        } else if let Some(url) = provider.url.as_deref() {
+            match fetch(url) {
+                Ok(body) => match crate::parser::parse_subscription_with_report(&body) {
+                    Ok(res) => {
+                        report.fetched_providers += 1;
+                        res
+                    }
+                    Err(_) => {
+                        report.failed_providers.push(provider.name.clone());
+                        continue;
+                    }
+                },
+                Err(_) => {
+                    report.failed_providers.push(provider.name.clone());
+                    continue;
+                }
+            }
+        } else {
+            report.failed_providers.push(provider.name.clone());
+            continue;
+        };
+
+        for proto in skipped {
+            if !report.skipped_protocols.iter().any(|x| x == &proto) {
+                report.skipped_protocols.push(proto);
+            }
+        }
+
+        if let Some(pat) = provider.filter.as_deref() {
+            parsed_nodes.retain(|n| clash_filter_matches(pat, &n.name));
+        }
+        if let Some(ex) = provider.exclude_filter.as_deref() {
+            parsed_nodes.retain(|n| !clash_filter_matches(ex, &n.name));
+        }
+
+        let key = provider.name.to_ascii_lowercase();
+        let entry = report.provider_node_names.entry(key).or_default();
+        for mut node in parsed_nodes {
+            if let Some(prefix) = provider.prefix.as_deref() {
+                node.name = format!("{prefix}{}", node.name);
+            }
+            if let Some(suffix) = provider.suffix.as_deref() {
+                node.name = format!("{}{suffix}", node.name);
+            }
+            entry.push(node.name.clone());
+            if seen_ids.insert(node.id.clone()) {
+                report.imported_nodes.push(node);
+            }
+        }
+    }
+
+    report
+}
+
+/// Fetches and expands remote Clash `proxy-providers:` over HTTP(S).
+pub fn expand_clash_proxy_providers(text: &str, proxy: Option<&str>) -> ClashProxyProviderReport {
+    expand_clash_proxy_providers_with(text, |url| fetch_rule_provider_url(url, proxy))
 }
 
 /// Extracts Clash `rule-providers:` definitions from YAML.

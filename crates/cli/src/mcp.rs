@@ -206,6 +206,7 @@ fn authorize_write(
                         "ASK_PENDING",
                         &format!("{} {}", ticket.id, summary),
                     );
+                    let _ = netd_profiles::notify_desktop_mcp_pending(&data_dir);
                     Err(tool_err_json(
                         id.clone(),
                         &json!({

@@ -102,6 +102,8 @@ pub struct RoutingPreferences {
     pub language: Option<String>,
     #[serde(default = "default_update_channel")]
     pub update_channel: String,
+    #[serde(default = "default_true")]
+    pub desktop_notifications: bool,
 }
 
 const fn default_true() -> bool {
@@ -172,6 +174,7 @@ impl Default for RoutingPreferences {
             local_http_port: default_http_port(),
             language: None,
             update_channel: default_update_channel(),
+            desktop_notifications: true,
         }
     }
 }
@@ -357,6 +360,9 @@ impl ProfileStore {
         self.pinned_ids.retain(|p| !removed_ids.contains(p));
         for id in removed_ids {
             self.routing.node_latencies.remove(id);
+        }
+        for group in &mut self.routing.route_groups {
+            group.candidate_node_ids.retain(|cid| !removed_ids.contains(cid));
         }
         let surviving_names_lower: std::collections::HashSet<String> = self
             .nodes

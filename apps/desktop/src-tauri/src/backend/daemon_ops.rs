@@ -103,6 +103,65 @@ pub struct DesktopConnection {
     estimated_rule: Option<String>,
     outbound: Option<String>,
     from_access_log: bool,
+    source: Option<String>,
+    process_path: Option<String>,
+    chains: Vec<String>,
+    start_time: Option<String>,
+    inbound_type: Option<String>,
+    resolved_node: Option<String>,
+}
+
+pub(crate) fn resolve_connection_node_name(route: Option<&str>, store: &ProfileStore) -> Option<String> {
+    let raw = route?.trim();
+    if raw.is_empty() || matches!(raw, "direct" | "direct-app" | "block" | "dns-out") {
+        return None;
+    }
+    let active_node = || {
+        store
+            .active_id
+            .as_deref()
+            .and_then(|id| store.nodes.iter().find(|n| n.id == id))
+    };
+    if raw == "proxy" {
+        return active_node().map(|n| n.name.clone());
+    }
+    if let Some(gid) = raw
+        .strip_prefix("group:")
+        .or_else(|| raw.strip_prefix("app-group:"))
+    {
+        if let Some(group) = store.routing.route_groups.iter().find(|g| g.id == gid) {
+            return match &group.action {
+                GroupAction::Direct | GroupAction::Block => None,
+                GroupAction::DefaultProxy => active_node().map(|n| n.name.clone()),
+                GroupAction::Node(nid) => store
+                    .nodes
+                    .iter()
+                    .find(|n| &n.id == nid)
+                    .map(|n| n.name.clone()),
+                GroupAction::AutoFastest => group
+                    .resolve_auto_fastest(&store.nodes, &store.routing.node_latencies, false)
+                    .or_else(|| active_node())
+                    .map(|n| n.name.clone()),
+                GroupAction::Fallback => group
+                    .resolve_fallback(&store.nodes, &store.routing.node_latencies, false)
+                    .or_else(|| active_node())
+                    .map(|n| n.name.clone()),
+            };
+        }
+        return None;
+    }
+    if let Some(nid) = raw.strip_prefix("node:") {
+        return store
+            .nodes
+            .iter()
+            .find(|n| n.id == nid)
+            .map(|n| n.name.clone());
+    }
+    store
+        .nodes
+        .iter()
+        .find(|n| n.id == raw || n.name == raw)
+        .map(|n| n.name.clone())
 }
 
 fn estimated_connection_rule(connection: &ConnectionEntry, store: &ProfileStore) -> Option<String> {
@@ -132,24 +191,71 @@ fn estimated_connection_rule(connection: &ConnectionEntry, store: &ProfileStore)
 }
 
 pub async fn fetch_connections() -> Result<Vec<DesktopConnection>, String> {
-    let mut connections = match send_command(Command::Connections).await {
+    let daemon_connections = match send_command(Command::Connections).await {
         Ok(Response::Connections { connections }) => connections,
         Ok(Response::Error { message }) if !is_local_core_running() => return Err(message),
         _ => Vec::new(),
     };
-    let use_local_core = connections.is_empty() && is_local_core_running();
-    if use_local_core {
-        connections = tokio::task::spawn_blocking(local_core_connections)
+    let use_local_core = daemon_connections.is_empty() && is_local_core_running();
+    let local_connections = if use_local_core {
+        tokio::task::spawn_blocking(local_core_connections)
             .await
-            .unwrap_or_default();
-    }
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let store = load_profiles().ok();
-    Ok(connections.into_iter().map(|connection| {
-        let outbound = if use_local_core { connection.route.clone() } else { None };
-        let estimated_rule = store.as_ref().and_then(|store| estimated_connection_rule(&connection, store));
-        let from_access_log = use_local_core && connection.process_name.as_deref() == Some("local-proxy");
-        DesktopConnection { connection, estimated_rule, outbound, from_access_log }
-    }).collect())
+    if use_local_core {
+        return Ok(local_connections
+            .into_iter()
+            .map(|lc| {
+                let outbound = lc.entry.route.clone();
+                let estimated_rule = store
+                    .as_ref()
+                    .and_then(|store| estimated_connection_rule(&lc.entry, store));
+                let from_access_log = lc.entry.process_name.as_deref() == Some("local-proxy");
+                let resolved_node = store
+                    .as_ref()
+                    .and_then(|store| resolve_connection_node_name(lc.entry.route.as_deref(), store));
+                DesktopConnection {
+                    connection: lc.entry,
+                    estimated_rule,
+                    outbound,
+                    from_access_log,
+                    source: lc.source,
+                    process_path: lc.process_path,
+                    chains: lc.chains,
+                    start_time: lc.start_time,
+                    inbound_type: lc.inbound_type,
+                    resolved_node,
+                }
+            })
+            .collect());
+    }
+    Ok(daemon_connections
+        .into_iter()
+        .map(|connection| {
+            let estimated_rule = store
+                .as_ref()
+                .and_then(|store| estimated_connection_rule(&connection, store));
+            let chains = connection.route.clone().into_iter().collect();
+            let resolved_node = store
+                .as_ref()
+                .and_then(|store| resolve_connection_node_name(connection.route.as_deref(), store));
+            DesktopConnection {
+                connection,
+                estimated_rule,
+                outbound: None,
+                from_access_log: false,
+                source: None,
+                process_path: None,
+                chains,
+                start_time: None,
+                inbound_type: None,
+                resolved_node,
+            }
+        })
+        .collect())
 }
 
 pub async fn kill_connections(id: Option<u64>) -> Result<usize, String> {

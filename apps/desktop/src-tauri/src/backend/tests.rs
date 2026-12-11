@@ -9,6 +9,7 @@ fn apply_fixture(store: &mut ProfileStore, body: &str) -> (usize, usize, Vec<Str
         skipped,
         rules: Some(body.to_owned()),
         traffic: None,
+        provider_node_names: Default::default(),
     };
     apply_subscription_refresh(store, update).unwrap()
 }
@@ -514,3 +515,192 @@ fn autostart_set_at_escapes_shell_metacharacters_and_rejects_controls() {
     assert!(content.contains(r#"Exec="/tmp/netd\$\`\"%%20/netd""#));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn parse_clash_and_providers_and_subscription_refresh_prune_candidates() {
+    let provider_yaml = "\
+proxy-providers:
+  airport:
+    type: file
+    override:
+      additional-prefix: \"[Air] \"
+    payload:
+      - { name: HK 01, type: ss, server: hk1.example.com, port: 443, cipher: aes-256-gcm, password: p1 }
+      - { name: US 01, type: ss, server: us1.example.com, port: 443, cipher: aes-256-gcm, password: p2 }
+proxy-groups:
+  - { name: Streaming, type: fallback, use: [airport], filter: \"(?i)HK\", url: https://cp.cloudflare.com/generate_204 }
+rules:
+  - DOMAIN-SUFFIX,netflix.com,Streaming
+";
+    let (nodes, _skipped, provider_names, count, failed) =
+        parse_clash_and_providers(provider_yaml, None).unwrap();
+    assert_eq!(count, 1);
+    assert!(failed.is_empty());
+    assert_eq!(nodes.len(), 2);
+    assert!(nodes.iter().any(|n| n.name == "[Air] HK 01"));
+
+    let mut store = ProfileStore::default();
+    let sub = store
+        .upsert_subscription_meta("Air", "https://sub.example.com/clash.yaml", None)
+        .unwrap();
+    let mut sub_nodes = nodes.clone();
+    for node in &mut sub_nodes {
+        node.source_id = Some(sub.id.clone());
+    }
+    store.nodes = sub_nodes;
+    let hk_id = store
+        .nodes
+        .iter()
+        .find(|n| n.name.contains("HK"))
+        .unwrap()
+        .id
+        .clone();
+
+    let groups = netd_profiles::extract_clash_route_groups_with_providers(
+        provider_yaml,
+        &store.nodes,
+        &provider_names,
+    );
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].action, GroupAction::Fallback);
+    assert_eq!(groups[0].candidate_node_ids, vec![hk_id.clone()]);
+    assert_eq!(
+        groups[0].probe_url.as_deref(),
+        Some("https://cp.cloudflare.com/generate_204")
+    );
+    merge_clash_route_groups(&mut store, groups);
+
+    // Add a stale candidate ID and refresh the subscription without HK -> HK pruned, US kept if present
+    store.routing.route_groups[0]
+        .candidate_node_ids
+        .push("stale-removed-node".to_owned());
+    let us_only: Vec<NodeProfile> = nodes
+        .into_iter()
+        .filter(|n| n.name.contains("US"))
+        .collect();
+    let refresh = SubscriptionRefresh {
+        source: sub,
+        nodes: us_only,
+        skipped: Vec::new(),
+        rules: None,
+        traffic: None,
+        provider_node_names: Default::default(),
+    };
+    let (imported, _groups, _skip) = apply_subscription_refresh(&mut store, refresh).unwrap();
+    assert_eq!(imported, 1);
+    assert!(
+        store.routing.route_groups[0]
+            .candidate_node_ids
+            .is_empty(),
+        "removed nodes should be pruned from group candidate_node_ids"
+    );
+}
+
+#[test]
+fn single_instance_listener_handles_mcp_pending_wake() {
+    let dir = std::env::temp_dir().join(format!("netd-test-{}-mcp-wake", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let handle = try_acquire_single_instance_at(dir.join("instance.lock"), None)
+        .expect("should bind single-instance listener");
+    let (tx, rx) = std::sync::mpsc::channel();
+    spawn_single_instance_listener(handle, tx);
+
+    assert!(netd_profiles::notify_desktop_mcp_pending(&dir));
+    let action = rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("listener should emit TrayAction::McpApprovalPending");
+    assert_eq!(action, TrayAction::McpApprovalPending);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resolve_connection_node_name_handles_proxy_groups_and_direct() {
+    let mut nodes = netd_profiles::parse_subscription_text(
+        "ss://YWVzLTI1Ni1nY206cDE@198.51.100.1:443#HK-01\nss://YWVzLTI1Ni1nY206cDI@198.51.100.2:443#JP-01\nss://YWVzLTI1Ni1nY206cDM@198.51.100.3:443#SG-01",
+    )
+    .unwrap();
+    nodes[0].id = "n-hk".to_owned();
+    nodes[1].id = "n-jp".to_owned();
+    nodes[2].id = "n-sg".to_owned();
+
+    let mut store = ProfileStore::default();
+    store.nodes = nodes;
+    store.active_id = Some("n-hk".to_owned());
+    store.routing.node_latencies.insert("n-jp".to_owned(), 85);
+    store.routing.node_latencies.insert("n-sg".to_owned(), 32);
+
+    store.routing.route_groups = vec![
+        RouteGroup {
+            id: "g_node".to_owned(),
+            name: "Pinned".to_owned(),
+            enabled: true,
+            domains: vec![],
+            ips: vec![],
+            apps: vec![],
+            ports: vec![],
+            action: GroupAction::Node("n-jp".to_owned()),
+            exit_lock: false,
+            candidate_node_ids: vec![],
+            node_filter: None,
+            probe_url: None,
+            tolerance_ms: None,
+        },
+        RouteGroup {
+            id: "g_fast".to_owned(),
+            name: "Fast".to_owned(),
+            enabled: true,
+            domains: vec![],
+            ips: vec![],
+            apps: vec![],
+            ports: vec![],
+            action: GroupAction::AutoFastest,
+            exit_lock: false,
+            candidate_node_ids: vec!["n-jp".to_owned(), "n-sg".to_owned()],
+            node_filter: None,
+            probe_url: None,
+            tolerance_ms: Some(30),
+        },
+        RouteGroup {
+            id: "g_fb".to_owned(),
+            name: "Fallback".to_owned(),
+            enabled: true,
+            domains: vec![],
+            ips: vec![],
+            apps: vec![],
+            ports: vec![],
+            action: GroupAction::Fallback,
+            exit_lock: false,
+            candidate_node_ids: vec!["n-hk".to_owned(), "n-jp".to_owned(), "n-sg".to_owned()],
+            node_filter: None,
+            probe_url: None,
+            tolerance_ms: None,
+        },
+    ];
+
+    assert_eq!(
+        resolve_connection_node_name(Some("proxy"), &store).as_deref(),
+        Some("HK-01")
+    );
+    assert_eq!(
+        resolve_connection_node_name(Some("group:g_node"), &store).as_deref(),
+        Some("JP-01")
+    );
+    assert_eq!(
+        resolve_connection_node_name(Some("group:g_fast"), &store).as_deref(),
+        Some("SG-01")
+    );
+    // HK has no measured latency yet; fallback picks first reachable measured candidate (JP)
+    assert_eq!(
+        resolve_connection_node_name(Some("app-group:g_fb"), &store).as_deref(),
+        Some("JP-01")
+    );
+    assert_eq!(
+        resolve_connection_node_name(Some("node:n-sg"), &store).as_deref(),
+        Some("SG-01")
+    );
+    assert_eq!(resolve_connection_node_name(Some("direct"), &store), None);
+    assert_eq!(resolve_connection_node_name(Some("direct-app"), &store), None);
+    assert_eq!(resolve_connection_node_name(Some("block"), &store), None);
+}
+
