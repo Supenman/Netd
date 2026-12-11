@@ -116,7 +116,61 @@ impl ForwarderConfig {
     }
 }
 
-const MAX_TRACKED_CONNECTIONS: usize = 128;
+const MAX_CLOSED_HISTORY: usize = 256;
+const MAX_REPORTED_CONNECTIONS: usize = 1024;
+const UDP_NAT_CHANNEL_CAPACITY: usize = 64;
+const UDP_RECV_BUF_SIZE: usize = 8192;
+const UDP_NAT_SWEEP_INTERVAL: Duration = Duration::from_secs(10);
+const UDP_NAT_EVICT_IDLE_AGE: Duration = Duration::from_secs(5);
+const MAX_REAL_TO_FAKE_PER_SESSION: usize = 256;
+
+pub(crate) struct TrackedConnection {
+    id: u64,
+    protocol: String,
+    destination: String,
+    process_name: Option<String>,
+    route: Option<String>,
+    host: StdMutex<Option<String>>,
+    tx_bytes: AtomicU64,
+    rx_bytes: AtomicU64,
+    active: AtomicBool,
+}
+
+impl TrackedConnection {
+    fn set_host_if_empty(&self, host: String) {
+        if let Ok(mut guard) = self.host.lock()
+            && guard.is_none()
+        {
+            *guard = Some(host);
+        }
+    }
+
+    fn record_tx(&self, stats: &ForwarderStats, bytes: u64) {
+        stats.record_tx(bytes);
+        self.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn record_rx(&self, stats: &ForwarderStats, bytes: u64) {
+        stats.record_rx(bytes);
+        self.rx_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self, active: bool) -> ConnectionEntry {
+        let host = self.host.lock().ok().and_then(|g| g.clone());
+        ConnectionEntry {
+            id: self.id,
+            protocol: self.protocol.clone(),
+            destination: self.destination.clone(),
+            active,
+            tx_bytes: self.tx_bytes.load(Ordering::Relaxed),
+            rx_bytes: self.rx_bytes.load(Ordering::Relaxed),
+            process_name: self.process_name.clone(),
+            host,
+            route: self.route.clone(),
+            rule: None,
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct ForwarderStats {
@@ -127,7 +181,8 @@ pub struct ForwarderStats {
     tx_bytes: AtomicU64,
     rx_bytes: AtomicU64,
     next_conn_id: AtomicU64,
-    connections: StdMutex<VecDeque<ConnectionEntry>>,
+    active_connections: StdMutex<HashMap<u64, Arc<TrackedConnection>>>,
+    closed_connections: StdMutex<VecDeque<ConnectionEntry>>,
     kill_switches: StdMutex<HashMap<u64, Arc<Notify>>>,
 }
 
@@ -171,10 +226,37 @@ impl ForwarderStats {
     }
 
     pub fn connections(&self) -> Vec<ConnectionEntry> {
-        self.connections
+        let mut active_list: Vec<ConnectionEntry> = self
+            .active_connections
             .lock()
-            .map(|q| q.iter().cloned().collect())
-            .unwrap_or_default()
+            .map(|map| {
+                map.values()
+                    .map(|conn| conn.snapshot(conn.active.load(Ordering::Relaxed)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        active_list.sort_by_key(|entry| entry.id);
+        if active_list.len() > MAX_REPORTED_CONNECTIONS {
+            let drop_count = active_list.len() - MAX_REPORTED_CONNECTIONS;
+            active_list.drain(..drop_count);
+            return active_list;
+        }
+        let closed_budget = MAX_REPORTED_CONNECTIONS - active_list.len();
+        let closed_tail: Vec<ConnectionEntry> = if closed_budget > 0 {
+            self.closed_connections
+                .lock()
+                .map(|q| {
+                    let skip = q.len().saturating_sub(closed_budget);
+                    q.iter().skip(skip).cloned().collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut out = Vec::with_capacity(closed_tail.len() + active_list.len());
+        out.extend(closed_tail);
+        out.extend(active_list);
+        out
     }
 
     /// Force-closes live connections. `None` closes every live connection.
@@ -193,80 +275,53 @@ impl ForwarderStats {
         n
     }
 
-    fn open_connection(
+    pub(crate) fn open_connection(
         &self,
         protocol: &str,
         destination: SocketAddr,
         process_name: Option<String>,
         route: Option<String>,
         host: Option<String>,
-    ) -> (u64, Arc<Notify>) {
+    ) -> (Arc<TrackedConnection>, Arc<Notify>) {
         let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed) + 1;
-        if let Ok(mut q) = self.connections.lock() {
-            if q.len() >= MAX_TRACKED_CONNECTIONS {
-                // Prefer evicting closed entries so live ones stay killable/visible.
-                if let Some(pos) = q.iter().position(|e| !e.active) {
-                    q.remove(pos);
-                } else {
-                    q.pop_front();
-                }
-            }
-            q.push_back(ConnectionEntry {
-                id,
-                protocol: protocol.to_owned(),
-                destination: destination.to_string(),
-                active: true,
-                tx_bytes: 0,
-                rx_bytes: 0,
-                process_name,
-                host,
-                route,
-                rule: None,
-            });
+        let conn = Arc::new(TrackedConnection {
+            id,
+            protocol: protocol.to_owned(),
+            destination: destination.to_string(),
+            process_name,
+            route,
+            host: StdMutex::new(host),
+            tx_bytes: AtomicU64::new(0),
+            rx_bytes: AtomicU64::new(0),
+            active: AtomicBool::new(true),
+        });
+        if let Ok(mut map) = self.active_connections.lock() {
+            map.insert(id, conn.clone());
         }
         let notify = Arc::new(Notify::new());
         if let Ok(mut map) = self.kill_switches.lock() {
             map.insert(id, notify.clone());
         }
-        (id, notify)
-    }
-
-    fn set_conn_host(&self, id: u64, host: String) {
-        if let Ok(mut q) = self.connections.lock() {
-            if let Some(entry) = q.iter_mut().rev().find(|e| e.id == id) {
-                if entry.host.is_none() {
-                    entry.host = Some(host);
-                }
-            }
-        }
-    }
-
-    fn record_conn_tx(&self, id: u64, bytes: u64) {
-        self.record_tx(bytes);
-        if let Ok(mut q) = self.connections.lock() {
-            if let Some(entry) = q.iter_mut().rev().find(|e| e.id == id) {
-                entry.tx_bytes = entry.tx_bytes.saturating_add(bytes);
-            }
-        }
-    }
-
-    fn record_conn_rx(&self, id: u64, bytes: u64) {
-        self.record_rx(bytes);
-        if let Ok(mut q) = self.connections.lock() {
-            if let Some(entry) = q.iter_mut().rev().find(|e| e.id == id) {
-                entry.rx_bytes = entry.rx_bytes.saturating_add(bytes);
-            }
-        }
+        (conn, notify)
     }
 
     fn close_connection(&self, id: u64) {
-        if let Ok(mut q) = self.connections.lock() {
-            if let Some(entry) = q.iter_mut().rev().find(|e| e.id == id) {
-                entry.active = false;
-            }
-        }
         if let Ok(mut map) = self.kill_switches.lock() {
             map.remove(&id);
+        }
+        let closed_entry = self.active_connections.lock().ok().and_then(|mut map| {
+            map.remove(&id).map(|conn| {
+                conn.active.store(false, Ordering::Relaxed);
+                conn.snapshot(false)
+            })
+        });
+        if let Some(entry) = closed_entry
+            && let Ok(mut q) = self.closed_connections.lock()
+        {
+            while q.len() >= MAX_CLOSED_HISTORY {
+                q.pop_front();
+            }
+            q.push_back(entry);
         }
     }
 }
@@ -361,6 +416,11 @@ pub fn start_forwarder(
     let (stack, runner, udp_socket, tcp_listener) = StackBuilder::default()
         .enable_tcp(true)
         .enable_udp(true)
+        .stack_buffer_size(2048)
+        .tcp_buffer_size(1024)
+        .udp_buffer_size(1024)
+        .tcp_recv_buffer_size(192 * 1024)
+        .tcp_send_buffer_size(192 * 1024)
         .mtu(usize::from(mtu))
         .build()?;
     let runner = runner.ok_or_else(|| io::Error::other("smoltcp runner unavailable"))?;
@@ -794,7 +854,7 @@ async fn handle_tcp(
     } else {
         Some("proxy".to_owned())
     };
-    let (conn_id, kill_notify) = stats.open_connection(
+    let (conn, kill_notify) = stats.open_connection(
         "tcp",
         target,
         owner.as_ref().map(|p| p.name.clone()),
@@ -803,7 +863,7 @@ async fn handle_tcp(
     );
     let _conn_guard = ConnCloseGuard {
         stats: stats.clone(),
-        conn_id,
+        conn_id: conn.id,
     };
     let remote = if bypass_direct {
         let connect_target = if let Some(host) = fake_domain.as_deref() {
@@ -834,7 +894,7 @@ async fn handle_tcp(
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 TCP connect timed out"))??
     };
-    pump_bidirectional_tracked(local, remote, stats, Some(conn_id), Some(kill_notify)).await
+    pump_bidirectional_tracked(local, remote, stats, Some(conn), Some(kill_notify)).await
 }
 
 /// Extracts the destination hostname from a TLS ClientHello SNI extension or an
@@ -946,7 +1006,7 @@ async fn pump_bidirectional_tracked<L, R>(
     local: L,
     remote: R,
     stats: Arc<ForwarderStats>,
-    conn_id: Option<u64>,
+    conn: Option<Arc<TrackedConnection>>,
     kill_notify: Option<Arc<Notify>>,
 ) -> io::Result<()>
 where
@@ -957,6 +1017,7 @@ where
     let (mut remote_rx, mut remote_tx) = tokio::io::split(remote);
 
     let tx_stats = stats.clone();
+    let conn_tx = conn.clone();
     let client_to_remote = async move {
         let mut buf = vec![0u8; 16 * 1024];
         let mut sniffed = false;
@@ -968,19 +1029,20 @@ where
             }
             if !sniffed {
                 sniffed = true;
-                if let (Some(id), Some(host)) = (conn_id, sniff_client_host(&buf[..n])) {
-                    tx_stats.set_conn_host(id, host);
+                if let (Some(c), Some(host)) = (conn_tx.as_ref(), sniff_client_host(&buf[..n])) {
+                    c.set_host_if_empty(host);
                 }
             }
             remote_tx.write_all(&buf[..n]).await?;
-            match conn_id {
-                Some(id) => tx_stats.record_conn_tx(id, n as u64),
+            match conn_tx.as_ref() {
+                Some(c) => c.record_tx(&tx_stats, n as u64),
                 None => tx_stats.record_tx(n as u64),
             }
         }
     };
 
     let rx_stats = stats;
+    let conn_rx = conn;
     let remote_to_client = async move {
         let mut buf = vec![0u8; 16 * 1024];
         loop {
@@ -990,8 +1052,8 @@ where
                 return Ok::<(), io::Error>(());
             }
             local_tx.write_all(&buf[..n]).await?;
-            match conn_id {
-                Some(id) => rx_stats.record_conn_rx(id, n as u64),
+            match conn_rx.as_ref() {
+                Some(c) => c.record_rx(&rx_stats, n as u64),
                 None => rx_stats.record_rx(n as u64),
             }
         }
@@ -1053,6 +1115,92 @@ impl UdpNatKey {
     }
 }
 
+struct UdpNatEntry {
+    tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
+    last_seen: tokio::time::Instant,
+}
+
+#[derive(Default)]
+struct UdpNatTable {
+    map: HashMap<UdpNatKey, UdpNatEntry>,
+}
+
+enum UdpForwardOutcome {
+    Forwarded,
+    DroppedBackpressure,
+    MissingOrClosed(Vec<u8>),
+}
+
+impl UdpNatTable {
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn try_forward(
+        &mut self,
+        key: UdpNatKey,
+        dst: SocketAddr,
+        payload: Vec<u8>,
+        now: tokio::time::Instant,
+    ) -> UdpForwardOutcome {
+        let Some(entry) = self.map.get_mut(&key) else {
+            return UdpForwardOutcome::MissingOrClosed(payload);
+        };
+        match entry.tx.try_send((dst, payload)) {
+            Ok(()) => {
+                entry.last_seen = now;
+                UdpForwardOutcome::Forwarded
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                entry.last_seen = now;
+                UdpForwardOutcome::DroppedBackpressure
+            }
+            Err(mpsc::error::TrySendError::Closed((_, p))) => {
+                self.map.remove(&key);
+                UdpForwardOutcome::MissingOrClosed(p)
+            }
+        }
+    }
+
+    fn sweep(&mut self) {
+        self.map.retain(|_, entry| !entry.tx.is_closed());
+        if self.map.capacity() > 256 && self.map.len() * 4 < self.map.capacity() {
+            self.map.shrink_to(self.map.len().max(64));
+        }
+    }
+
+    fn ensure_capacity(&mut self, max_udp_nat: usize, now: tokio::time::Instant) -> bool {
+        if self.map.len() < max_udp_nat {
+            return true;
+        }
+        self.sweep();
+        if self.map.len() < max_udp_nat {
+            return true;
+        }
+        let oldest_idle = self
+            .map
+            .iter()
+            .filter(|(_, entry)| now.saturating_duration_since(entry.last_seen) >= UDP_NAT_EVICT_IDLE_AGE)
+            .min_by_key(|(_, entry)| entry.last_seen)
+            .map(|(&key, _)| key);
+        if let Some(key) = oldest_idle {
+            self.map.remove(&key);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn insert(
+        &mut self,
+        key: UdpNatKey,
+        tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
+        now: tokio::time::Instant,
+    ) {
+        self.map.insert(key, UdpNatEntry { tx, last_seen: now });
+    }
+}
+
 async fn run_udp_loop(
     udp_socket: UdpSocket,
     config: Arc<ForwarderConfig>,
@@ -1064,8 +1212,10 @@ async fn run_udp_loop(
     let udp_tx = Arc::new(Mutex::new(udp_tx));
     let max_sessions = config.effective_max_sessions();
     let max_udp_nat = max_sessions / 2;
-    let mut nat: HashMap<UdpNatKey, mpsc::Sender<(SocketAddr, Vec<u8>)>> = HashMap::new();
+    let mut nat = UdpNatTable::default();
     let mut tasks = JoinSet::new();
+    let mut sweep_tick = tokio::time::interval(UDP_NAT_SWEEP_INTERVAL);
+    sweep_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
@@ -1076,6 +1226,9 @@ async fn run_udp_loop(
                 }
             }
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            _ = sweep_tick.tick() => {
+                nat.sweep();
+            }
             item = udp_rx.next() => {
                 let Some((payload, local_addr, remote_addr)) = item else {
                     break;
@@ -1114,31 +1267,20 @@ async fn run_udp_loop(
                     continue;
                 }
 
-                nat.retain(|_, sender| !sender.is_closed());
+                let now = tokio::time::Instant::now();
                 let nat_key = UdpNatKey::for_flow(local_addr, remote_addr);
-                let payload = if let Some(sender) = nat.get(&nat_key) {
-                    match sender.try_send((remote_addr, payload)) {
-                        Ok(()) => continue,
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            // Backpressure: drop only this datagram and keep the live NAT association intact.
-                            continue;
-                        }
-                        Err(mpsc::error::TrySendError::Closed((_, p))) => {
-                            nat.remove(&nat_key);
-                            p
-                        }
-                    }
-                } else {
-                    payload
+                let payload = match nat.try_forward(nat_key, remote_addr, payload, now) {
+                    UdpForwardOutcome::Forwarded | UdpForwardOutcome::DroppedBackpressure => continue,
+                    UdpForwardOutcome::MissingOrClosed(p) => p,
                 };
-                if nat.len() >= max_udp_nat || tasks.len() >= max_sessions {
+                if !nat.ensure_capacity(max_udp_nat, now) || tasks.len() >= max_sessions {
                     stats.record_dropped();
                     continue;
                 }
 
-                let (pkt_tx, pkt_rx) = mpsc::channel(256);
+                let (pkt_tx, pkt_rx) = mpsc::channel(UDP_NAT_CHANNEL_CAPACITY);
                 let _ = pkt_tx.try_send((remote_addr, payload));
-                nat.insert(nat_key, pkt_tx);
+                nat.insert(nat_key, pkt_tx, now);
 
                 let cfg = config.clone();
                 let st = stats.clone();
@@ -1195,7 +1337,7 @@ async fn handle_udp_nat(
         Some("proxy".to_owned())
     };
     let pinned_fake_dst = first_fake_host.is_some();
-    let (conn_id, kill_notify) = stats.open_connection(
+    let (conn, kill_notify) = stats.open_connection(
         "udp",
         first_remote,
         owner.as_ref().map(|p| p.name.clone()),
@@ -1204,14 +1346,14 @@ async fn handle_udp_nat(
     );
     let _conn_guard = ConnCloseGuard {
         stats: stats.clone(),
-        conn_id,
+        conn_id: conn.id,
     };
 
     if bypass_direct {
         let is_v6 = first_remote.is_ipv6();
         let std_sock = netd_netctl::bind_udp_direct_on_interface(is_v6, live_if_idx)?;
         let socket = TokioUdpSocket::from_std(std_sock)?;
-        let mut remote_buf = vec![0u8; 65535];
+        let mut remote_buf = vec![0u8; UDP_RECV_BUF_SIZE];
         let mut real_to_fake: HashMap<SocketAddr, SocketAddr> = HashMap::new();
         loop {
             tokio::select! {
@@ -1233,6 +1375,13 @@ async fn handle_udp_nat(
                         Some(Some(host)) => match resolve_real_ipv4(&host, &config).await {
                             Ok(real_ip) => {
                                 let real = SocketAddr::new(IpAddr::V4(real_ip), dst.port());
+                                if real_to_fake.len() >= MAX_REAL_TO_FAKE_PER_SESSION
+                                    && !real_to_fake.contains_key(&real)
+                                {
+                                    if let Some(evict) = real_to_fake.keys().next().copied() {
+                                        real_to_fake.remove(&evict);
+                                    }
+                                }
                                 real_to_fake.insert(real, dst);
                                 real
                             }
@@ -1245,12 +1394,12 @@ async fn handle_udp_nat(
                         continue;
                     }
                     socket.send_to(&payload, send_dst).await?;
-                    stats.record_conn_tx(conn_id, payload.len() as u64);
+                    conn.record_tx(&stats, payload.len() as u64);
                 }
                 recv_res = socket.recv_from(&mut remote_buf) => {
                     let (n, src_addr) = match recv_res {
                         Ok(v) => v,
-                        Err(error) if error.raw_os_error() == Some(10054) => continue,
+                        Err(error) if matches!(error.raw_os_error(), Some(10040 | 10054)) => continue,
                         Err(error) => return Err(error),
                     };
                     let mapped_src = real_to_fake.get(&src_addr).copied().unwrap_or(src_addr);
@@ -1258,7 +1407,7 @@ async fn handle_udp_nat(
                     if udp_tx.lock().await.send(msg).await.is_err() {
                         break;
                     }
-                    stats.record_conn_rx(conn_id, n as u64);
+                    conn.record_rx(&stats, n as u64);
                 }
             }
         }
@@ -1280,7 +1429,7 @@ async fn handle_udp_nat(
     let socket = TokioUdpSocket::bind(bind_addr).await?;
     socket.connect(relay).await?;
 
-    let mut remote_buf = vec![0u8; 65535];
+    let mut remote_buf = vec![0u8; UDP_RECV_BUF_SIZE];
     let mut control_buf = [0u8; 16];
 
     loop {
@@ -1316,13 +1465,13 @@ async fn handle_udp_nat(
                     None => socks5::encode_udp_datagram(dst, &payload),
                 };
                 socket.send(&framed).await?;
-                stats.record_conn_tx(conn_id, payload.len() as u64);
+                conn.record_tx(&stats, payload.len() as u64);
             }
             recv_res = socket.recv(&mut remote_buf) => {
                 let n = match recv_res {
                     Ok(n) => n,
-                    // Windows surfaces ICMP Port Unreachable on connected UDP sockets as WSAECONNRESET (10054).
-                    Err(error) if error.raw_os_error() == Some(10054) => continue,
+                    // Windows surfaces ICMP Port Unreachable (10054) or oversized datagram (10040) on connected UDP sockets.
+                    Err(error) if matches!(error.raw_os_error(), Some(10040 | 10054)) => continue,
                     Err(error) => return Err(error),
                 };
                 if let Ok((src, payload)) = socks5::decode_udp_datagram_any(&remote_buf[..n]) {
@@ -1347,7 +1496,7 @@ async fn handle_udp_nat(
                     let msg: UdpMsg = (payload.to_vec(), src_addr, local_addr);
                     let mut sink = udp_tx.lock().await;
                     sink.send(msg).await?;
-                    stats.record_conn_rx(conn_id, payload.len() as u64);
+                    conn.record_rx(&stats, payload.len() as u64);
                 }
             }
         }
@@ -1740,5 +1889,104 @@ mod tests {
         assert_eq!(icmpv6_checksum(TUN_GATEWAY_V6, src, icmp_hl), 0);
         assert_eq!(&icmp_hl[4..8], &[0, 0, 0, 0]);
         assert_eq!(&icmp_hl[8..], &req_hl1[..]);
+    }
+
+    #[tokio::test]
+    async fn tracks_over_128_concurrent_connections_without_eviction_and_bounds_closed_history() {
+        let stats = Arc::new(ForwarderStats::with_max_sessions(2048));
+        let mut live = Vec::with_capacity(500);
+
+        for idx in 1..=500u64 {
+            let dst: SocketAddr = format!("203.0.113.{}:443", (idx % 200) + 1)
+                .parse()
+                .unwrap();
+            let (conn, notify) = stats.open_connection(
+                "tcp",
+                dst,
+                Some("app.exe".to_owned()),
+                Some("proxy".to_owned()),
+                Some(format!("host-{idx}.example.com")),
+            );
+            conn.record_tx(&stats, idx * 10);
+            conn.record_rx(&stats, idx * 20);
+            live.push((conn, notify));
+        }
+
+        let listed = stats.connections();
+        assert_eq!(listed.len(), 500, "all 500 concurrent connections must remain visible");
+        assert!(listed.iter().all(|c| c.active));
+
+        // Kill a specific high-ID connection (> 128) and verify signal arrives only there.
+        assert_eq!(stats.kill_connections(Some(350)), 1);
+        tokio::time::timeout(Duration::from_millis(200), live[349].1.notified())
+            .await
+            .expect("connection 350 notify must fire");
+
+        // Close all 500 and verify closed_connections is capped at MAX_CLOSED_HISTORY (256).
+        for (conn, _) in &live {
+            stats.close_connection(conn.id);
+        }
+        assert!(stats.kill_switches.lock().unwrap().is_empty());
+        assert!(stats.active_connections.lock().unwrap().is_empty());
+
+        let after = stats.connections();
+        assert_eq!(after.len(), MAX_CLOSED_HISTORY);
+        assert!(after.iter().all(|c| !c.active));
+        assert_eq!(after.first().unwrap().id, 500 - (MAX_CLOSED_HISTORY as u64) + 1);
+        assert_eq!(after.last().unwrap().id, 500);
+    }
+
+    #[test]
+    fn udp_nat_table_sweeps_closed_shrinks_capacity_and_evicts_oldest_idle_on_saturation() {
+        let mut table = UdpNatTable::default();
+        let t0 = tokio::time::Instant::now();
+        let dst: SocketAddr = "1.1.1.1:443".parse().unwrap();
+
+        // Fill table above 256 slots to trigger shrink after closing most entries.
+        let mut live_keepers = Vec::new();
+        for port in 1000..1320u16 {
+            let local: SocketAddr = format!("198.18.0.1:{port}").parse().unwrap();
+            let key = UdpNatKey::for_flow(local, dst);
+            let (tx, rx) = mpsc::channel(UDP_NAT_CHANNEL_CAPACITY);
+            table.insert(key, tx, t0);
+            if port < 1010 {
+                live_keepers.push(rx);
+            } else {
+                drop(rx);
+            }
+        }
+        let cap_before = table.map.capacity();
+        assert!(cap_before > 256);
+        table.sweep();
+        assert_eq!(table.len(), 10);
+        assert!(table.map.capacity() < cap_before, "table capacity should shrink after bulk cleanup");
+
+        // Saturate at max_udp_nat = 3 and test O(1) forwarding + LRU eviction after idle threshold.
+        let mut capped = UdpNatTable::default();
+        let mut rxs = Vec::new();
+        for (idx, port) in [2000u16, 2001, 2002].into_iter().enumerate() {
+            let local: SocketAddr = format!("198.18.0.1:{port}").parse().unwrap();
+            let key = UdpNatKey::for_flow(local, dst);
+            let (tx, rx) = mpsc::channel(UDP_NAT_CHANNEL_CAPACITY);
+            let ts = t0 + Duration::from_secs(idx as u64);
+            capped.insert(key, tx, ts);
+            rxs.push((key, rx));
+        }
+        // Still within idle threshold -> saturated and refuses new entry.
+        let fresh_t = t0 + Duration::from_secs(3);
+        assert!(!capped.ensure_capacity(3, fresh_t));
+
+        // Refresh key 0 so key 1 becomes the oldest idle >= 5s.
+        let refresh_t = t0 + Duration::from_secs(6);
+        assert!(matches!(
+            capped.try_forward(rxs[0].0, dst, b"ping".to_vec(), refresh_t),
+            UdpForwardOutcome::Forwarded
+        ));
+        assert!(capped.ensure_capacity(3, refresh_t));
+        assert_eq!(capped.len(), 2);
+        assert!(capped.map.contains_key(&rxs[0].0));
+        assert!(!capped.map.contains_key(&rxs[1].0));
+        assert!(capped.map.contains_key(&rxs[2].0));
+        let _ = &live_keepers;
     }
 }
