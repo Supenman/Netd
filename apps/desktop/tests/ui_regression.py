@@ -76,7 +76,7 @@ MOCK_INIT_JS = r"""
       invoke: async (cmd, args) => {
         if (cmd === "get_bootstrap") return {
           platform: "windows",
-          version: "1.7.0",
+          version: "1.8.0",
           env: { wintun_ready: true, xray_ready: true, singbox_ready: false, config_ready: true },
           store, local_core_running: false, uwp_text: "UWP 已豁免", lan_ip: "192.168.1.42",
           crash_notice: window.mockCrashDismissed ? null : {
@@ -119,9 +119,9 @@ MOCK_INIT_JS = r"""
         }
         if (cmd === "check_updates") {
           const isPre = store.routing.update_channel === "prerelease";
-          const ver = isPre ? "1.8.0-rc.1" : "1.8.0";
+          const ver = isPre ? "1.9.0-rc.1" : "1.9.0";
           return {
-            current_version: "1.7.0",
+            current_version: "1.8.0",
             latest_version: ver,
             update_available: true,
             prerelease: isPre,
@@ -509,7 +509,7 @@ def run_browser(url):
         page.wait_for_timeout(200)
         badges_text = page.locator("#env-badges").inner_text()
         assert "服务：运行中" in badges_text and "配置：缺失" not in badges_text, f"Unexpected env badges: {badges_text}"
-        assert "v1.7.0" in page.locator("#maint-version-badge").inner_text(), "Maintenance version badge missing v1.7.0"
+        assert "v1.8.0" in page.locator("#maint-version-badge").inner_text(), "Maintenance version badge missing v1.8.0"
 
         page.click("#btn-check-upd")
         page.wait_for_timeout(150)
@@ -528,7 +528,7 @@ def run_browser(url):
         page.click('#upd-channel-seg [data-uchan="prerelease"]')
         page.wait_for_timeout(200)
         assert page.locator("#upd-prerelease-pill").is_visible(), "Prerelease pill did not appear after switching channel"
-        assert "1.8.0-rc.1" in page.locator("#upd-title").inner_text()
+        assert "1.9.0-rc.1" in page.locator("#upd-title").inner_text()
         page.evaluate("window.mockTrayEvent['netd://update-progress']({payload:{stage:'downloading',downloaded_bytes:8388608,total_bytes:20971520,percent:40}})")
         page.wait_for_timeout(100)
         assert page.locator("#upd-progress-wrap").is_visible(), "Update progress bar did not appear"

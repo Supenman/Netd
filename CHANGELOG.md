@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## v1.8.0 (2026-12-11)
+
+- **Clash `proxy-providers` & Policy Group Enhancements**: Added inline and remote HTTP `proxy-providers` expansion (`filter` / `exclude-filter` / `override` prefixes & suffixes, including provider-only Clash configs without top-level `proxies:`), `GroupAction::Fallback` sequential failover, scoped `candidate_node_ids`, regex `node_filter`, per-group `probe_url`, `tolerance_ms` hysteresis, subscription-refresh pruning of stale candidates, and inline UI candidate pickers/preview badges.
+- **MCP Real-Time Approvals & Windows Native Notifications**: Added instant `instance.lock` `MCP_PENDING` wake-up, background `mcp-approvals.json` watcher, cross-tab global MCP approval banner (`#mcp-approval-banner`) + top-bar badge + tray pending count + live TTL countdown, and zero-new-crate Win32 `Shell_NotifyIconW` notifications (`dev.netd.desktop` AUMID, click-to-focus routing, and Settings toggle/test button) for MCP approvals, failover switches, background subscription refreshes, and tray takeover errors.
+- **Connection Detail Slide-Over Drawer**: Preserved wire `ConnectionEntry` compatibility while enriching `DesktopConnection` (`source`, `process_path`, `inbound_type`, `start_time`, `chains`, `resolved_node`) and adding a right-hand Connection Detail Drawer (`#conn-drawer`) with ↑/↓ traffic ratio bar, clickable-to-copy metadata, outbound chain graph, embedded live route trace, WFP app bypass, quick rules, JSON copy, and connection kill.
 - **Daemon, Netctl & IPC Hardening**: Hardened Windows Named Pipe / ACL / WFP / DNS / forwarder bounds and RAII `LocalFreeGuard` cleanup in `crates/protocol/src/pipe_client.rs`.
 - **Profiles, Secrets & WebDAV Security**: Encrypted cloud WebDAV backups with `AES-256-GCM` (`600,000`-round PBKDF2), enforced HTTPS-only transport, added MCP file locking, and hardened Clash YAML / URI renderers and parsers.
 - **SysProxy & Desktop Hardening**: Hardened Win32 clipboard, URL protocol registration (`--deep-link`), WinINet & journal rollback; added per-instance Clash API Bearer auth, pinned Xray zip SHA-256 verification, restrictive `0600`/`0700` private file writes, XDG autostart control-character/metacharacter escaping, redacted support-bundle authority scoping, and UI WebDAV/confirm-timer guards.
