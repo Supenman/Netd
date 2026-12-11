@@ -92,6 +92,7 @@ fn build_daemon_render_options(r: &netd_profiles::RoutingPreferences) -> RenderO
         dns_proxy_port: Some(10553),
         singbox_ruleset_dir: Some(r"C:\ProgramData\Netd\sidecars".to_owned()),
         singbox_managed_rulesets: true,
+        config_override_patch: r.config_override_patch.clone(),
         ..RenderOptions::default()
     }
 }

@@ -104,6 +104,10 @@ pub struct RoutingPreferences {
     pub update_channel: String,
     #[serde(default = "default_true")]
     pub desktop_notifications: bool,
+    #[serde(default)]
+    pub ui_advanced_mode: bool,
+    #[serde(default)]
+    pub config_override_patch: Option<String>,
 }
 
 const fn default_true() -> bool {
@@ -161,7 +165,7 @@ impl Default for RoutingPreferences {
             bypass_apps: Vec::new(),
             bypass_cidrs: Vec::new(),
             routing_mode: "rule".to_owned(),
-            takeover_mode: "tun".to_owned(),
+            takeover_mode: "sysproxy".to_owned(),
             route_groups: default_route_groups(),
             node_latencies: std::collections::HashMap::new(),
             mcp_write_policy: default_mcp_policy(),
@@ -175,6 +179,8 @@ impl Default for RoutingPreferences {
             language: None,
             update_channel: default_update_channel(),
             desktop_notifications: true,
+            ui_advanced_mode: false,
+            config_override_patch: None,
         }
     }
 }

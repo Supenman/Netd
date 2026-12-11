@@ -70,6 +70,9 @@ pub struct RenderOptions {
     /// The caller provisions the rule files before launch. The runtime may
     /// read this directory even when the process rendering the config cannot.
     pub singbox_managed_rulesets: bool,
+    /// Optional controlled RFC 7396 Merge Patch or RFC 6902 JSON Patch applied
+    /// to generated core JSON (after validation against protected paths).
+    pub config_override_patch: Option<String>,
 }
 
 impl Default for RenderOptions {
@@ -108,6 +111,7 @@ impl Default for RenderOptions {
             singbox_cache_file: None,
             singbox_ruleset_dir: None,
             singbox_managed_rulesets: false,
+            config_override_patch: None,
         }
     }
 }
@@ -571,7 +575,10 @@ pub fn render_node_configs_with_nodes(
     let dns_str = dns_upstream.fallback_ip().to_string();
 
     if needs_singbox(node, all_nodes, opts) || (node.kind.is_unpinned_insecure_hy2() && has_extended_rules) {
-        let (sb_val, bypass_ips) = singbox::build_singbox_config_with_nodes(node, all_nodes, opts, &app_ports)?;
+        let (mut sb_val, bypass_ips) = singbox::build_singbox_config_with_nodes(node, all_nodes, opts, &app_ports)?;
+        if let Some(patch) = opts.config_override_patch.as_deref() {
+            let _ = apply_config_override_patch(EngineKind::SingBox, &mut sb_val, patch)?;
+        }
         let sb_json = serde_json::to_string_pretty(&sb_val).map_err(io::Error::other)?;
         let mut toml = format!(
             "upstream = \"127.0.0.1:{}\"\ndns_server = \"{}\"\nstrict_dns = {}\nexit_lock = {}\nauto_bypass_lan = {}\n",
@@ -614,7 +621,11 @@ pub fn render_node_configs_with_nodes(
             group.applies_in(opts.route_mode) && group.has_rules(opts.enable_app_routes)
         })
         || (opts.dns_proxy_port.is_some_and(|port| port != 0)
-            && !matches!(dns_upstream, DnsUpstream::Plain(_)));
+            && !matches!(dns_upstream, DnsUpstream::Plain(_)))
+        || opts
+            .config_override_patch
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
 
     match &node.kind {
         NodeKind::Socks5 {
@@ -710,6 +721,9 @@ pub fn render_node_configs_with_nodes(
             if !acl_inline.is_empty() {
                 hy["acl"] = json!({ "inline": acl_inline });
             }
+            if let Some(patch) = opts.config_override_patch.as_deref() {
+                let _ = apply_config_override_patch(EngineKind::Hysteria2, &mut hy, patch)?;
+            }
             let hy_json = serde_json::to_string_pretty(&hy).map_err(io::Error::other)?;
             let mut toml = format!(
                 "upstream = \"127.0.0.1:{}\"\ndns_server = \"{}\"\nstrict_dns = {}\nexit_lock = {}\nauto_bypass_lan = {}\n",
@@ -749,7 +763,10 @@ pub fn render_node_configs_with_nodes(
             })
         }
         _ => {
-            let (xray_val, bypass_ips) = build_xray_config_with_nodes(node, all_nodes, opts, &app_ports)?;
+            let (mut xray_val, bypass_ips) = build_xray_config_with_nodes(node, all_nodes, opts, &app_ports)?;
+            if let Some(patch) = opts.config_override_patch.as_deref() {
+                let _ = apply_config_override_patch(EngineKind::Xray, &mut xray_val, patch)?;
+            }
             let xray_json = serde_json::to_string_pretty(&xray_val).map_err(io::Error::other)?;
             let mut toml = format!(
                 "upstream = \"127.0.0.1:{}\"\ndns_server = \"{}\"\nstrict_dns = {}\nexit_lock = {}\nauto_bypass_lan = {}\n",
@@ -977,4 +994,330 @@ pub(crate) fn escape_toml(s: &str) -> String {
         }
     }
     out
+}
+
+pub const CONFIG_PATCH_MAX_BYTES: usize = 32 * 1024;
+
+pub fn protected_config_paths(engine: EngineKind) -> &'static [&'static str] {
+    match engine {
+        EngineKind::Xray | EngineKind::DirectSocks5 => &["/inbounds", "/api"],
+        EngineKind::SingBox => &["/inbounds", "/experimental/clash_api"],
+        EngineKind::Hysteria2 => &["/socks5", "/http"],
+    }
+}
+
+fn unescape_json_pointer(raw: &str) -> io::Result<Vec<String>> {
+    if raw.is_empty() || !raw.starts_with('/') {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("RFC 6902 patch path must start with '/': `{raw}`"),
+        ));
+    }
+    let mut out = Vec::new();
+    for seg in raw[1..].split('/') {
+        let mut decoded = String::with_capacity(seg.len());
+        let mut chars = seg.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '~' {
+                match chars.next() {
+                    Some('1') => decoded.push('/'),
+                    Some('0') => decoded.push('~'),
+                    _ => {
+                        return Err(io::Error::new(
+                            ErrorKind::InvalidInput,
+                            format!("invalid JSON Pointer escape in `{raw}`"),
+                        ));
+                    }
+                }
+            } else {
+                decoded.push(ch);
+            }
+        }
+        out.push(decoded);
+    }
+    Ok(out)
+}
+
+pub fn validate_config_override_patch(raw: &str) -> io::Result<Option<serde_json::Value>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > CONFIG_PATCH_MAX_BYTES {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("config_override_patch exceeds {CONFIG_PATCH_MAX_BYTES} bytes limit"),
+        ));
+    }
+    let val: serde_json::Value = serde_json::from_str(trimmed)
+        .map_err(|e| io::Error::new(ErrorKind::InvalidInput, format!("invalid JSON patch: {e}")))?;
+    match &val {
+        serde_json::Value::Object(_) => Ok(Some(val)),
+        serde_json::Value::Array(ops) => {
+            for (idx, item) in ops.iter().enumerate() {
+                let obj = item.as_object().ok_or_else(|| {
+                    io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!("RFC 6902 patch op #{idx} must be an object"),
+                    )
+                })?;
+                let op = obj.get("op").and_then(|v| v.as_str()).ok_or_else(|| {
+                    io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!("RFC 6902 patch op #{idx} missing string `op`"),
+                    )
+                })?;
+                if !matches!(op, "add" | "replace" | "remove") {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!("unsupported RFC 6902 op `{op}` (allowed: add, replace, remove)"),
+                    ));
+                }
+                let path = obj.get("path").and_then(|v| v.as_str()).ok_or_else(|| {
+                    io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!("RFC 6902 patch op #{idx} missing string `path`"),
+                    )
+                })?;
+                let _ = unescape_json_pointer(path)?;
+                if matches!(op, "add" | "replace") && !obj.contains_key("value") {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!("RFC 6902 `{op}` op at `{path}` missing `value`"),
+                    ));
+                }
+            }
+            Ok(Some(val))
+        }
+        _ => Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "config override patch must be a JSON object (Merge Patch) or array (RFC 6902)",
+        )),
+    }
+}
+
+fn check_merge_patch_protected(
+    map: &serde_json::Map<String, serde_json::Value>,
+    segments: &[&str],
+    full_path: &str,
+) -> io::Result<()> {
+    let Some((&head, tail)) = segments.split_first() else {
+        return Ok(());
+    };
+    let Some(val) = map.get(head) else {
+        return Ok(());
+    };
+    if tail.is_empty() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("protected path `{full_path}` cannot be overridden"),
+        ));
+    }
+    match val {
+        serde_json::Value::Object(child) => check_merge_patch_protected(child, tail, full_path),
+        _ => Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("protected path `{full_path}` cannot be removed or replaced via parent override"),
+        )),
+    }
+}
+
+fn check_patch_protected_paths(engine: EngineKind, patch: &serde_json::Value) -> io::Result<()> {
+    let protected = protected_config_paths(engine);
+    match patch {
+        serde_json::Value::Object(map) => {
+            for &prot in protected {
+                let segs: Vec<&str> = prot.trim_start_matches('/').split('/').collect();
+                check_merge_patch_protected(map, &segs, prot)?;
+            }
+        }
+        serde_json::Value::Array(ops) => {
+            for item in ops {
+                let path = item.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                let segs = unescape_json_pointer(path)?;
+                let norm = format!("/{}", segs.join("/"));
+                for &prot in protected {
+                    if norm == prot
+                        || norm.starts_with(&format!("{prot}/"))
+                        || (norm != "/" && prot.starts_with(&format!("{norm}/")))
+                    {
+                        return Err(io::Error::new(
+                            ErrorKind::InvalidInput,
+                            format!("protected path `{prot}` cannot be modified (`{path}`)"),
+                        ));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn apply_merge_patch(target: &mut serde_json::Value, patch: serde_json::Value) {
+    match patch {
+        serde_json::Value::Object(patch_map) => {
+            if !target.is_object() {
+                *target = serde_json::Value::Object(serde_json::Map::new());
+            }
+            if let Some(target_map) = target.as_object_mut() {
+                for (k, v) in patch_map {
+                    if v.is_null() {
+                        target_map.remove(&k);
+                    } else if let Some(existing) = target_map.get_mut(&k) {
+                        apply_merge_patch(existing, v);
+                    } else {
+                        let mut fresh = serde_json::Value::Object(serde_json::Map::new());
+                        if v.is_object() {
+                            apply_merge_patch(&mut fresh, v);
+                            target_map.insert(k, fresh);
+                        } else {
+                            target_map.insert(k, v);
+                        }
+                    }
+                }
+            }
+        }
+        other => *target = other,
+    }
+}
+
+fn apply_rfc6902_op(
+    root: &mut serde_json::Value,
+    op: &str,
+    path: &str,
+    value: Option<serde_json::Value>,
+) -> io::Result<()> {
+    let segs = unescape_json_pointer(path)?;
+    let Some((last, parents)) = segs.split_last() else {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "empty patch path"));
+    };
+    let mut cur = root;
+    for seg in parents {
+        cur = match cur {
+            serde_json::Value::Object(map) => map.get_mut(seg).ok_or_else(|| {
+                io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("patch parent segment `{seg}` not found for `{path}`"),
+                )
+            })?,
+            serde_json::Value::Array(arr) => {
+                let idx = seg.parse::<usize>().map_err(|_| {
+                    io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!("invalid array index `{seg}` in `{path}`"),
+                    )
+                })?;
+                arr.get_mut(idx).ok_or_else(|| {
+                    io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!("array index {idx} out of bounds in `{path}`"),
+                    )
+                })?
+            }
+            _ => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("cannot traverse scalar at `{seg}` for `{path}`"),
+                ));
+            }
+        };
+    }
+
+    match cur {
+        serde_json::Value::Object(map) => match op {
+            "add" => {
+                map.insert(last.clone(), value.unwrap_or(serde_json::Value::Null));
+                Ok(())
+            }
+            "replace" => {
+                if !map.contains_key(last) {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!("replace target `{path}` does not exist"),
+                    ));
+                }
+                map.insert(last.clone(), value.unwrap_or(serde_json::Value::Null));
+                Ok(())
+            }
+            "remove" => {
+                if map.remove(last).is_none() {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!("remove target `{path}` does not exist"),
+                    ));
+                }
+                Ok(())
+            }
+            _ => unreachable!(),
+        },
+        serde_json::Value::Array(arr) => match op {
+            "add" => {
+                let val = value.unwrap_or(serde_json::Value::Null);
+                if last == "-" {
+                    arr.push(val);
+                    Ok(())
+                } else {
+                    let idx = last.parse::<usize>().map_err(|_| {
+                        io::Error::new(ErrorKind::InvalidInput, format!("invalid index `{last}` in `{path}`"))
+                    })?;
+                    if idx > arr.len() {
+                        return Err(io::Error::new(ErrorKind::InvalidInput, format!("index {idx} > len in `{path}`")));
+                    }
+                    arr.insert(idx, val);
+                    Ok(())
+                }
+            }
+            "replace" => {
+                let idx = last.parse::<usize>().map_err(|_| {
+                    io::Error::new(ErrorKind::InvalidInput, format!("invalid index `{last}` in `{path}`"))
+                })?;
+                if idx >= arr.len() {
+                    return Err(io::Error::new(ErrorKind::InvalidInput, format!("index {idx} out of bounds in `{path}`")));
+                }
+                arr[idx] = value.unwrap_or(serde_json::Value::Null);
+                Ok(())
+            }
+            "remove" => {
+                let idx = last.parse::<usize>().map_err(|_| {
+                    io::Error::new(ErrorKind::InvalidInput, format!("invalid index `{last}` in `{path}`"))
+                })?;
+                if idx >= arr.len() {
+                    return Err(io::Error::new(ErrorKind::InvalidInput, format!("index {idx} out of bounds in `{path}`")));
+                }
+                arr.remove(idx);
+                Ok(())
+            }
+            _ => unreachable!(),
+        },
+        _ => Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("patch parent of `{path}` is not an object or array"),
+        )),
+    }
+}
+
+pub fn apply_config_override_patch(
+    engine: EngineKind,
+    base: &mut serde_json::Value,
+    raw_patch: &str,
+) -> io::Result<bool> {
+    let Some(parsed) = validate_config_override_patch(raw_patch)? else {
+        return Ok(false);
+    };
+    check_patch_protected_paths(engine, &parsed)?;
+    match parsed {
+        serde_json::Value::Object(_) => apply_merge_patch(base, parsed),
+        serde_json::Value::Array(ops) => {
+            for item in ops {
+                let mut obj = item.as_object().cloned().unwrap_or_default();
+                let op = obj.get("op").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                let path = obj.get("path").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                let val = obj.remove("value");
+                apply_rfc6902_op(base, &op, &path, val)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(true)
 }

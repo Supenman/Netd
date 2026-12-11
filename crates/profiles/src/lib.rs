@@ -37,8 +37,9 @@ pub use parser::{
 };
 pub use probe::*;
 pub use render::{
-    EngineKind, GeneratedConfigs, RenderOptions, RouteMode, needs_singbox, render_node_configs,
-    render_node_configs_with_nodes,
+    CONFIG_PATCH_MAX_BYTES, EngineKind, GeneratedConfigs, RenderOptions, RouteMode,
+    apply_config_override_patch, needs_singbox, protected_config_paths, render_node_configs,
+    render_node_configs_with_nodes, validate_config_override_patch,
 };
 #[allow(unused_imports)]
 pub(crate) use render::{

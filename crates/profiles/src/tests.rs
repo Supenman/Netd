@@ -1283,3 +1283,102 @@ fn renders_bypass_cidrs_in_xray_singbox_and_hysteria2_acl_and_leaves_empty_uncha
     assert!(hy_acl.iter().any(|l| l == "direct(10.20.0.1/32)"));
     assert!(!hy_acl.iter().any(|l| l.contains("invalid-not-cidr")));
 }
+
+#[test]
+fn routing_defaults_favor_simple_sysproxy_and_config_patch_respects_guardrails() {
+    let prefs = RoutingPreferences::default();
+    assert!(!prefs.ui_advanced_mode);
+    assert_eq!(prefs.takeover_mode, "sysproxy");
+    assert_eq!(prefs.config_override_patch, None);
+
+    let vless = parse_node_uri(
+        "vless://11111111-2222-3333-4444-555555555555@edge.example.com:443?type=tcp&security=tls#HK",
+    )
+    .unwrap();
+    let anytls = parse_node_uri("anytls://pw@edge.example.com:443?sni=edge.example.com#SB").unwrap();
+    let hy2 = parse_node_uri(
+        "hy2://secret123@hy.example.com:8443?sni=hy.example.com&insecure=1#HY",
+    )
+    .unwrap();
+
+    // Blank patch leaves Xray render identical.
+    let base = render_node_configs(&vless, &RenderOptions::default()).unwrap();
+    let mut blank_opts = RenderOptions::default();
+    blank_opts.config_override_patch = Some("   \n ".to_owned());
+    let blank = render_node_configs(&vless, &blank_opts).unwrap();
+    assert_eq!(base.xray_json, blank.xray_json);
+
+    // RFC 7396 Merge Patch updates Xray loglevel, SingBox loglevel, and Hysteria2 bandwidth/lazy.
+    let mut merge_opts = RenderOptions::default();
+    merge_opts.config_override_patch = Some(r#"{"log":{"loglevel":"debug"}}"#.to_owned());
+    let patched_xray = render_node_configs(&vless, &merge_opts).unwrap();
+    let xj: serde_json::Value = serde_json::from_str(patched_xray.xray_json.as_deref().unwrap()).unwrap();
+    assert_eq!(xj["log"]["loglevel"], "debug");
+
+    let patched_sb = render_node_configs(&anytls, &merge_opts).unwrap();
+    let sj: serde_json::Value = serde_json::from_str(patched_sb.xray_json.as_deref().unwrap()).unwrap();
+    assert_eq!(sj["log"]["loglevel"], "debug");
+
+    let mut hy_opts = RenderOptions::default();
+    hy_opts.config_override_patch = Some(r#"{"lazy":true,"bandwidth":{"up":"50 mbps"}}"#.to_owned());
+    let patched_hy = render_node_configs(&hy2, &hy_opts).unwrap();
+    let hj: serde_json::Value = serde_json::from_str(patched_hy.xray_json.as_deref().unwrap()).unwrap();
+    assert_eq!(hj["lazy"], true);
+    assert_eq!(hj["bandwidth"]["up"], "50 mbps");
+
+    // RFC 6902 JSON Patch supports add (including array "-"), replace, and remove, and permits non-protected experimental keys.
+    let mut patch_opts = RenderOptions::default();
+    patch_opts.singbox_clash_api = Some("127.0.0.1:19090".to_owned());
+    patch_opts.config_override_patch = Some(
+        r#"[
+            {"op":"replace","path":"/log/level","value":"info"},
+            {"op":"add","path":"/experimental/cache_file","value":{"enabled":true,"temp":1}},
+            {"op":"remove","path":"/experimental/cache_file/temp"},
+            {"op":"add","path":"/route/rules/-","value":{"domain":["custom.internal"],"outbound":"direct"}}
+        ]"#
+        .to_owned(),
+    );
+    let sb_6902 = render_node_configs(&anytls, &patch_opts).unwrap();
+    let s69: serde_json::Value = serde_json::from_str(sb_6902.xray_json.as_deref().unwrap()).unwrap();
+    assert_eq!(s69["log"]["level"], "info");
+    assert!(s69["experimental"]["cache_file"].get("temp").is_none());
+    assert_eq!(s69["experimental"]["cache_file"]["enabled"], true);
+    assert!(s69["route"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["domain"] == json!(["custom.internal"])));
+
+    // Guardrail rejections.
+    assert!(validate_config_override_patch("{bad json").is_err());
+    assert!(validate_config_override_patch("123").is_err());
+    assert!(validate_config_override_patch(&"a".repeat(CONFIG_PATCH_MAX_BYTES + 10)).is_err());
+    assert!(validate_config_override_patch(r#"[{"op":"copy","path":"/log","from":"/log"}]"#).is_err());
+
+    for bad_xray in [
+        r#"{"inbounds":[]}"#,
+        r#"{"api":{"tag":"x"}}"#,
+        r#"[{"op":"replace","path":"/inbounds/0/port","value":9999}]"#,
+    ] {
+        let mut o = RenderOptions::default();
+        o.config_override_patch = Some(bad_xray.to_owned());
+        assert!(render_node_configs(&vless, &o).is_err(), "expected xray guardrail on {bad_xray}");
+    }
+
+    for bad_sb in [
+        r#"{"experimental":{"clash_api":{"external_controller":"0.0.0.0:9090"}}}"#,
+        r#"{"experimental":null}"#,
+        r#"[{"op":"remove","path":"/experimental"}]"#,
+        r#"[{"op":"replace","path":"/experimental/clash_api/secret","value":"oops"}]"#,
+    ] {
+        let mut o = RenderOptions::default();
+        o.config_override_patch = Some(bad_sb.to_owned());
+        assert!(render_node_configs(&anytls, &o).is_err(), "expected sing-box guardrail on {bad_sb}");
+    }
+
+    for bad_hy in [r#"{"socks5":{"listen":"0.0.0.0:1"}}"#, r#"[{"op":"remove","path":"/http"}]"#] {
+        let mut o = RenderOptions::default();
+        o.config_override_patch = Some(bad_hy.to_owned());
+        assert!(render_node_configs(&hy2, &o).is_err(), "expected hy2 guardrail on {bad_hy}");
+    }
+}
