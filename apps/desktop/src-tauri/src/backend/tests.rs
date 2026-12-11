@@ -755,3 +755,81 @@ fn network_change_tracker_detects_switch_offline_recovery_sleep_and_crash_budget
     assert!(tr.record_unexpected_exit(t0 + Duration::from_secs(62)));
 }
 
+#[test]
+fn dev_env_detection_identifies_all_presets_wsl_mirrored_applied_ids_and_en_notes() {
+    let adapters = vec![
+        AdapterSnapshot {
+            friendly_name: "vEthernet (WSL (Hyper-V firewall))".to_owned(),
+            description: "Hyper-V Virtual Ethernet Adapter".to_owned(),
+            dns_suffix: "mshome.net".to_owned(),
+            cidrs: vec!["172.24.160.1/20".to_owned()],
+            oper_up: true,
+        },
+        AdapterSnapshot {
+            friendly_name: "Tailscale".to_owned(),
+            description: "Tailscale Tunnel".to_owned(),
+            dns_suffix: "ts.net".to_owned(),
+            cidrs: vec!["100.88.1.2/32".to_owned()],
+            oper_up: true,
+        },
+        AdapterSnapshot {
+            friendly_name: "Ethernet".to_owned(),
+            description: "Intel(R) Ethernet".to_owned(),
+            dns_suffix: "corp.example.internal".to_owned(),
+            cidrs: vec!["10.10.0.25/16".to_owned()],
+            oper_up: true,
+        },
+    ];
+    let procs = vec![
+        "com.docker.backend.exe".to_owned(),
+        "vmwp.exe".to_owned(),
+    ];
+    let wslconfig = "[wsl2]\nnetworkingMode=mirrored\n";
+    let mut routing = RoutingPreferences::default();
+    netd_profiles::apply_coexistence_preset(&mut routing, "wsl2", true).unwrap();
+
+    set_ui_language("zh-CN");
+    let res_zh = detect_dev_environments_from(&adapters, &procs, &[], Some(wslconfig), &routing);
+    assert_eq!(res_zh.presets.len(), 5);
+    assert_eq!(res_zh.wsl_networking_mode.as_deref(), Some("mirrored"));
+    assert_eq!(res_zh.applied_ids, vec!["wsl2".to_owned()]);
+    for expected in ["wsl2", "docker", "hyperv", "tailscale_warp", "corp_lan"] {
+        assert!(res_zh.detected_ids.contains(&expected.to_owned()), "missing {expected}");
+    }
+
+    set_ui_language("en-US");
+    let res_en = detect_dev_environments_from(&adapters, &procs, &[], Some(wslconfig), &routing);
+    assert!(!res_en.detected_notes.is_empty());
+    for note in &res_en.detected_notes {
+        assert!(note.is_ascii(), "EN note contains non-ASCII/CJK characters: {note}");
+    }
+    set_ui_language("zh-CN");
+}
+
+#[test]
+fn local_kill_outcome_messages_cover_clash_api_and_non_clash_engines() {
+    set_ui_language("zh-CN");
+    let clash_single = build_local_kill_outcome(Some("sing-box"), Some(42), true, 1, false);
+    assert!(clash_single.supported);
+    assert_eq!(clash_single.count, 1);
+    assert!(!clash_single.restarted_core);
+
+    let clash_all = build_local_kill_outcome(Some("sing-box"), None, true, 7, false);
+    assert!(clash_all.supported);
+    assert_eq!(clash_all.count, 7);
+
+    let xray_single = build_local_kill_outcome(Some("xray"), Some(99), false, 0, false);
+    assert!(!xray_single.supported);
+    assert_eq!(xray_single.count, 0);
+    assert!(!xray_single.restarted_core);
+    assert!(xray_single.message.contains("xray"));
+
+    set_ui_language("en-US");
+    let hy2_reset = build_local_kill_outcome(Some("hysteria2"), None, false, 1, true);
+    assert!(hy2_reset.supported);
+    assert!(hy2_reset.restarted_core);
+    assert_eq!(hy2_reset.engine.as_deref(), Some("hysteria2"));
+    assert!(hy2_reset.message.is_ascii());
+    set_ui_language("zh-CN");
+}
+

@@ -141,7 +141,10 @@
     });
     document.querySelectorAll(".page").forEach((p) => p.classList.toggle("active", p.id === `page-${page}`));
     if (page === "activity") App.pollActivity();
-    if (page === "rules") App.refreshRuleShadows();
+    if (page === "rules") {
+      App.refreshRuleShadows();
+      if (state.devEnv === null) App.scanDevEnvironments?.(true);
+    }
     if (page === "settings" && state.sTab === "devsync") refreshMcpState();
     App.renderAll();
   }

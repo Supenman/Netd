@@ -285,10 +285,8 @@
   });
   $("btn-kill-all-conns")?.addEventListener("click", async () => {
     try {
-      const n = await invoke("kill_connections", { id: null });
-      App.toast(n > 0 ? (isEn() ? `Closed ${n} active connections` : `已断开 ${n} 条活跃连接`) : (isEn() ? "No active connections to close" : "当前无活跃连接需要断开"));
-      state.conns = await invoke("get_connections");
-      App.renderActivity();
+      const res = await invoke("kill_connections", { id: null });
+      await App.handleKillOutcome(res, false);
     } catch (err) { App.toast(String(err), true); }
   });
 
@@ -820,6 +818,8 @@
       App.toast(isEn() ? `Detected ${apps.length} installed apps — click any to add bypass` : `已探测到 ${apps.length} 个本机应用，点击即可一键加入直连绕过`);
     } catch (e) { App.toast(String(e), true); }
   });
+
+  $("btn-scan-dev-env")?.addEventListener("click", () => App.scanDevEnvironments?.(false));
 
   // Wave 4 + P1: Purpose-based Route Groups, AutoFastest, HTTP 204 Group Probe & Rule Shadows
 

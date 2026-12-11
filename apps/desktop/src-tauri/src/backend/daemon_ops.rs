@@ -33,7 +33,7 @@ pub async fn fetch_diagnostics() -> Result<Diagnostics, String> {
         Ok(Response::Error { message }) => return Err(message),
         Ok(_) => return Err(bi("意外的响应类型", "Unexpected daemon response type").to_owned()),
         Err(err) => {
-            if let Some((engine, uptime_secs, tx_bytes, rx_bytes)) = local_core_metrics() {
+            if let Some((engine, uptime_secs, tx_bytes, rx_bytes, active_sessions)) = local_core_metrics() {
                 let env = environment_status();
                 return Ok(Diagnostics {
                     phase: Phase::Idle,
@@ -45,7 +45,7 @@ pub async fn fetch_diagnostics() -> Result<Diagnostics, String> {
                     exit_lock: false,
                     sidecar_restarts: 0,
                     engine: Some(engine),
-                    active_sessions: 0,
+                    active_sessions,
                     max_sessions: 0,
                     dropped_sessions: 0,
                     tx_bytes,
@@ -59,11 +59,12 @@ pub async fn fetch_diagnostics() -> Result<Diagnostics, String> {
         }
     };
     if diag.phase != Phase::Active {
-        if let Some((engine, uptime_secs, tx_bytes, rx_bytes)) = local_core_metrics() {
+        if let Some((engine, uptime_secs, tx_bytes, rx_bytes, active_sessions)) = local_core_metrics() {
             diag.engine = Some(engine);
             diag.uptime_secs = uptime_secs;
             diag.tx_bytes = tx_bytes;
             diag.rx_bytes = rx_bytes;
+            diag.active_sessions = active_sessions;
         }
     }
     Ok(diag)
@@ -109,6 +110,7 @@ pub struct DesktopConnection {
     start_time: Option<String>,
     inbound_type: Option<String>,
     resolved_node: Option<String>,
+    can_kill_single: bool,
 }
 
 pub(crate) fn resolve_connection_node_name(route: Option<&str>, store: &ProfileStore) -> Option<String> {
@@ -206,6 +208,7 @@ pub async fn fetch_connections() -> Result<Vec<DesktopConnection>, String> {
     };
     let store = load_profiles().ok();
     if use_local_core {
+        let single_kill_supported = local_core_supports_single_kill();
         return Ok(local_connections
             .into_iter()
             .map(|lc| {
@@ -217,6 +220,7 @@ pub async fn fetch_connections() -> Result<Vec<DesktopConnection>, String> {
                 let resolved_node = store
                     .as_ref()
                     .and_then(|store| resolve_connection_node_name(lc.entry.route.as_deref(), store));
+                let can_kill_single = lc.entry.active && !from_access_log && single_kill_supported;
                 DesktopConnection {
                     connection: lc.entry,
                     estimated_rule,
@@ -228,6 +232,7 @@ pub async fn fetch_connections() -> Result<Vec<DesktopConnection>, String> {
                     start_time: lc.start_time,
                     inbound_type: lc.inbound_type,
                     resolved_node,
+                    can_kill_single,
                 }
             })
             .collect());
@@ -242,6 +247,7 @@ pub async fn fetch_connections() -> Result<Vec<DesktopConnection>, String> {
             let resolved_node = store
                 .as_ref()
                 .and_then(|store| resolve_connection_node_name(connection.route.as_deref(), store));
+            let can_kill_single = connection.active;
             DesktopConnection {
                 connection,
                 estimated_rule,
@@ -253,17 +259,39 @@ pub async fn fetch_connections() -> Result<Vec<DesktopConnection>, String> {
                 start_time: None,
                 inbound_type: None,
                 resolved_node,
+                can_kill_single,
             }
         })
         .collect())
 }
 
-pub async fn kill_connections(id: Option<u64>) -> Result<usize, String> {
+pub async fn kill_connections(id: Option<u64>) -> Result<KillConnectionsOutcome, String> {
     if let Ok(Response::ConnectionsKilled { count }) =
         send_command(Command::KillConnections { id }).await
     {
         if count > 0 || !is_local_core_running() {
-            return Ok(count);
+            let message = if id.is_some() {
+                if count > 0 {
+                    bi("已断开该连接", "Connection closed").to_owned()
+                } else {
+                    bi("该连接已关闭", "Already closed").to_owned()
+                }
+            } else if count > 0 {
+                if ui_is_en() {
+                    format!("Closed {count} active connections")
+                } else {
+                    format!("已断开 {count} 条活跃连接")
+                }
+            } else {
+                bi("当前无活跃连接需要断开", "No active connections to close").to_owned()
+            };
+            return Ok(KillConnectionsOutcome {
+                count,
+                supported: true,
+                restarted_core: false,
+                engine: Some("tun".to_owned()),
+                message,
+            });
         }
     }
     if is_local_core_running() {
@@ -271,7 +299,13 @@ pub async fn kill_connections(id: Option<u64>) -> Result<usize, String> {
             .await
             .map_err(|e| e.to_string())?;
     }
-    Ok(0)
+    Ok(KillConnectionsOutcome {
+        count: 0,
+        supported: true,
+        restarted_core: false,
+        engine: None,
+        message: bi("当前无活跃连接需要断开", "No active connections to close").to_owned(),
+    })
 }
 
 pub(crate) fn strip_ansi_codes(s: &str) -> String {

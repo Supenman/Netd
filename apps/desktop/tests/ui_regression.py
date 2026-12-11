@@ -78,7 +78,7 @@ MOCK_INIT_JS = r"""
           platform: "windows",
           version: "1.8.0",
           env: { wintun_ready: true, xray_ready: true, singbox_ready: false, config_ready: true },
-          store, local_core_running: false, uwp_text: "UWP 已豁免", lan_ip: "192.168.1.42",
+          store, local_core_running: !!window.mockLocalEngine, uwp_text: "UWP 已豁免", lan_ip: "192.168.1.42",
           crash_notice: window.mockCrashDismissed ? null : {
             timestamp: 1765140000,
             summary: "[1765140000] thread=main panic at src/main.rs:42: simulated panic",
@@ -152,26 +152,81 @@ MOCK_INIT_JS = r"""
         ];
         if (cmd === "get_quick_state") return {
           sysproxy: { enabled: false, journal_active: false, server: null },
-          local_core_running: false
+          local_core_running: !!window.mockLocalEngine
         };
         if (cmd === "get_diagnostics") {
           tick += 1;
           return {
             phase: window.mockPhase || "Active", pending_journal_changes: window.mockPhase === "restoring" ? 1 : 0,
-            uptime_secs: 3842 + tick * 2, engine: "xray-core",
+            uptime_secs: 3842 + tick * 2, engine: window.mockLocalEngine || "xray-core",
             wintun_ready: true, xray_ready: true, config_ready: true,
             rx_bytes: 120000000 + tick * 6400000, tx_bytes: 14000000 + tick * 920000,
             sidecar_restarts: 0, last_error: window.mockPhase === "restoring" ? "Adapter: " + "X".repeat(240) : null
           };
         }
         if (cmd === "get_connections" && window.mockAccessLog) return [
-          { id: 3, active: false, from_access_log: true, protocol: "tcp", destination: "192.0.2.10:443", tx_bytes: 0, rx_bytes: 0 }
+          { id: 3, active: false, from_access_log: true, can_kill_single: false, protocol: "tcp", destination: "192.0.2.10:443", tx_bytes: 0, rx_bytes: 0 }
         ];
         if (cmd === "get_connections") return [
-          { id: 1, active: true, protocol: "tcp", host: "api.openai.com", destination: "104.18.7.192:443", process_name: "chrome.exe", process_path: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", source: "127.0.0.1:53120", inbound_type: "Mixed", start_time: "2026-12-10T10:00:00Z", chains: ["grp-ai", "node-us-1"], resolved_node: "美国 洛杉矶 AI 专线", route: "fakeip", rule: "AI 服务", outbound: "grp-ai", tx_bytes: 184200, rx_bytes: 2941200 },
-          { id: 2, active: true, protocol: "udp", host: "rr2---sn-oguesnzz.googlevideo.com", destination: "142.250.196.78:443", process_name: "msedge.exe", process_path: "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe", source: "127.0.0.1:53122", inbound_type: "Mixed", start_time: "2026-12-10T10:01:00Z", chains: ["grp-media", "node-hk-1"], resolved_node: "香港 专线 BGP 02", route: "fakeip", rule: "流媒体", outbound: "grp-media", tx_bytes: 512000, rx_bytes: 48200000 },
-          { id: 3, active: false, protocol: "tcp", host: "cn.example.cn", destination: "223.5.5.5:443", process_name: "curl.exe", process_path: "C:\\Windows\\System32\\curl.exe", source: "127.0.0.1:53124", inbound_type: "SOCKS5", start_time: "2026-12-10T10:02:00Z", chains: ["direct"], resolved_node: null, route: "direct", rule: "geosite:cn", outbound: "direct", tx_bytes: 1200, rx_bytes: 8400 }
+          { id: 1, active: true, can_kill_single: true, protocol: "tcp", host: "api.openai.com", destination: "104.18.7.192:443", process_name: "chrome.exe", process_path: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", source: "127.0.0.1:53120", inbound_type: "Mixed", start_time: "2026-12-10T10:00:00Z", chains: ["grp-ai", "node-us-1"], resolved_node: "美国 洛杉矶 AI 专线", route: "fakeip", rule: "AI 服务", outbound: "grp-ai", tx_bytes: 184200, rx_bytes: 2941200 },
+          { id: 2, active: true, can_kill_single: true, protocol: "udp", host: "rr2---sn-oguesnzz.googlevideo.com", destination: "142.250.196.78:443", process_name: "msedge.exe", process_path: "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe", source: "127.0.0.1:53122", inbound_type: "Mixed", start_time: "2026-12-10T10:01:00Z", chains: ["grp-media", "node-hk-1"], resolved_node: "香港 专线 BGP 02", route: "fakeip", rule: "流媒体", outbound: "grp-media", tx_bytes: 512000, rx_bytes: 48200000 },
+          { id: 3, active: false, can_kill_single: false, protocol: "tcp", host: "cn.example.cn", destination: "223.5.5.5:443", process_name: "curl.exe", process_path: "C:\\Windows\\System32\\curl.exe", source: "127.0.0.1:53124", inbound_type: "SOCKS5", start_time: "2026-12-10T10:02:00Z", chains: ["direct"], resolved_node: null, route: "direct", rule: "geosite:cn", outbound: "direct", tx_bytes: 1200, rx_bytes: 8400 }
         ];
+        if (cmd === "kill_connections") {
+          window.mockKillCalls = (window.mockKillCalls || 0) + 1;
+          const en = (document.documentElement.lang || "").startsWith("en");
+          if (args?.id == null && (window.mockLocalEngine === "xray" || window.mockLocalEngine === "hysteria2")) {
+            return {
+              count: 1, supported: true, restarted_core: true, engine: window.mockLocalEngine,
+              message: en ? ("Reset local " + window.mockLocalEngine + " core; all connections were closed.") : ("已重启本地 " + window.mockLocalEngine + " 内核并重置全部连接")
+            };
+          }
+          return {
+            count: args?.id != null ? 1 : 2, supported: true, restarted_core: false, engine: window.mockLocalEngine || "tun",
+            message: en ? "Closed active connections" : "已断开活跃连接"
+          };
+        }
+        if (cmd === "detect_dev_environments") {
+          const en = (document.documentElement.lang || "").startsWith("en");
+          const presets = [
+            { id: "wsl2", name_zh: "WSL2 兼容", name_en: "WSL2 Coexistence", summary_zh: "放行 WSL2 虚拟网段与 DNS", summary_en: "Bypass WSL2 subnets & DNS", cidrs: ["172.16.0.0/12"], domains: ["domain:mshome.net", "domain:wsl.internal"], apps: ["wsl.exe", "wslhost.exe", "wslservice.exe", "vmmemwsl.exe"] },
+            { id: "docker", name_zh: "Docker 容器", name_en: "Docker Desktop", summary_zh: "放行 Docker 网桥", summary_en: "Bypass Docker bridges", cidrs: ["172.17.0.0/16", "172.18.0.0/15", "172.20.0.0/14", "192.168.65.0/24"], domains: ["domain:docker.internal", "full:host.docker.internal", "full:gateway.docker.internal"], apps: ["docker.exe", "com.docker.backend.exe", "com.docker.build.exe", "dockerd.exe"] },
+            { id: "hyperv", name_zh: "虚拟机 / Hyper-V", name_en: "Hyper-V & VMs", summary_zh: "放行 Hyper-V 与本地虚拟机", summary_en: "Bypass Hyper-V & VMs", cidrs: ["172.16.0.0/12", "192.168.56.0/24", "192.168.122.0/24"], domains: ["domain:mshome.net"], apps: ["vmwp.exe", "vmcompute.exe", "vmware-vmx.exe", "VirtualBoxVM.exe"] },
+            { id: "corp_lan", name_zh: "公司内网 / RFC1918", name_en: "Corporate Intranet", summary_zh: "显式放行私有网段", summary_en: "Bypass RFC1918 subnets", cidrs: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"], domains: ["domain:corp", "domain:intranet", "domain:internal", "domain:lan", "domain:home.arpa"], apps: [] },
+            { id: "tailscale_warp", name_zh: "Tailscale / WARP / ZeroTier", name_en: "Tailscale / WARP / Overlay VPN", summary_zh: "放行 CGNAT 100.64/10", summary_en: "Bypass 100.64.0.0/10 CGNAT", cidrs: ["100.64.0.0/10", "fd7a:115c:a1e0::/48"], domains: ["domain:ts.net", "domain:beta.tailscale.net"], apps: ["tailscaled.exe", "tailscale-ipn.exe", "warp-svc.exe", "zerotier-one_x64.exe"] }
+          ];
+          const applied_ids = presets.filter((p) => p.cidrs.every((c) => (store.routing.bypass_cidrs || []).includes(c))).map((p) => p.id);
+          return {
+            presets,
+            detected_ids: ["wsl2", "docker"],
+            applied_ids,
+            wsl_networking_mode: "mirrored",
+            detected_notes: [
+              en ? "Detected WSL2 (networkingMode=mirrored); enable WSL2 Coexistence preset" : "检测到 WSL2 (networkingMode=mirrored 镜像网络)，建议启用「WSL2 兼容」预设"
+            ]
+          };
+        }
+        if (cmd === "apply_coexistence_preset") {
+          const map = {
+            wsl2: { cidrs: ["172.16.0.0/12"], domains: ["domain:mshome.net", "domain:wsl.internal"], apps: ["wsl.exe", "wslhost.exe", "wslservice.exe", "vmmemwsl.exe"] },
+            docker: { cidrs: ["172.17.0.0/16", "172.18.0.0/15", "172.20.0.0/14", "192.168.65.0/24"], domains: ["domain:docker.internal", "full:host.docker.internal", "full:gateway.docker.internal"], apps: ["docker.exe", "com.docker.backend.exe", "com.docker.build.exe", "dockerd.exe"] },
+            hyperv: { cidrs: ["172.16.0.0/12", "192.168.56.0/24", "192.168.122.0/24"], domains: ["domain:mshome.net"], apps: ["vmwp.exe", "vmcompute.exe", "vmware-vmx.exe", "VirtualBoxVM.exe"] },
+            corp_lan: { cidrs: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"], domains: ["domain:corp", "domain:intranet", "domain:internal", "domain:lan", "domain:home.arpa"], apps: [] },
+            tailscale_warp: { cidrs: ["100.64.0.0/10", "fd7a:115c:a1e0::/48"], domains: ["domain:ts.net", "domain:beta.tailscale.net"], apps: ["tailscaled.exe", "tailscale-ipn.exe", "warp-svc.exe", "zerotier-one_x64.exe"] }
+          };
+          const p = map[args?.presetId] || { cidrs: [], domains: [], apps: [] };
+          const uniq = (arr) => Array.from(new Set(arr));
+          if (args?.enable) {
+            store.routing.bypass_cidrs = uniq([...(store.routing.bypass_cidrs || []), ...p.cidrs]);
+            store.routing.direct_domains = uniq([...(store.routing.direct_domains || []), ...p.domains]);
+            store.routing.bypass_apps = uniq([...(store.routing.bypass_apps || []), ...p.apps]);
+          } else {
+            store.routing.bypass_cidrs = (store.routing.bypass_cidrs || []).filter((x) => !p.cidrs.includes(x));
+            store.routing.direct_domains = (store.routing.direct_domains || []).filter((x) => !p.domains.includes(x));
+            store.routing.bypass_apps = (store.routing.bypass_apps || []).filter((x) => !p.apps.includes(x));
+          }
+          return store;
+        }
         if (cmd === "get_logs") return [
           { timestamp_secs: 1765140000, level: "INFO", message: "NetdService active" },
           { timestamp_secs: 1765140012, level: "WARN", message: "DNS fallback check" }
@@ -847,6 +902,20 @@ def run_browser(url):
         assert "youtube.com/generate_204" in b3.locator('[data-rgprobeurl]').input_value()
         assert b3.locator('[data-rgtol]').input_value() == "40"
 
+        # Block 2: Dev & overlay coexistence scan + one-click preset toggle syncing bypass_cidrs
+        b3.click("#btn-scan-dev-env")
+        b3.wait_for_timeout(150)
+        wsl_pill = b3.locator('#dev-coexist-pills [data-coexist="wsl2"]')
+        assert wsl_pill.is_visible() and "已检测到" in wsl_pill.inner_text(), f"WSL2 detected pill missing: {wsl_pill.inner_text()}"
+        assert "mirrored" in b3.locator("#dev-coexist-notes").inner_text(), "WSL2 mirrored note missing"
+        wsl_pill.click()
+        b3.wait_for_timeout(150)
+        assert "172.16.0.0/12" in b3.locator("#input-bypass-cidrs").input_value(), "Applying WSL2 preset did not sync bypass CIDRs input"
+        assert "active" in (wsl_pill.get_attribute("class") or ""), "WSL2 preset pill did not activate"
+        wsl_pill.click()
+        b3.wait_for_timeout(150)
+        assert "172.16.0.0/12" not in b3.locator("#input-bypass-cidrs").input_value(), "Disabling WSL2 preset did not clean bypass CIDRs input"
+
         # Connection Detail Drawer (metadata, chains, embedded trace, Escape close) + EN zero-CJK verification
         b3.click('.nav-tab[data-page="settings"]')
         b3.click("#btn-lang-en")
@@ -855,6 +924,7 @@ def run_browser(url):
 
         b3.click('.nav-tab[data-page="rules"]')
         b3.wait_for_timeout(150)
+        assert "WSL2 Coexistence" in b3.locator("#dev-coexist-pills").inner_text()
         assert_no_visible_en_cjk(b3, "batch3-rules-fallback")
 
         b3.click('.nav-tab[data-page="activity"]')
@@ -887,6 +957,26 @@ def run_browser(url):
         b3.click("#btn-top-mcp")
         b3.wait_for_timeout(150)
         assert b3.locator("#card-mcp").is_visible(), "Clicking #btn-top-mcp did not navigate to #card-mcp"
+
+        # Block 2: Local Xray System Proxy banner, Reset All Connections label/action, and zero EN CJK leak
+        b3.click('.nav-tab[data-page="activity"]')
+        b3.evaluate("window.mockPhase = 'Idle'; window.mockLocalEngine = 'xray'; window.mockAccessLog = true;")
+        b3.evaluate("window.NetdApp.pollDiag().then(() => window.NetdApp.pollActivity())")
+        b3.wait_for_function("document.getElementById('btn-kill-all-conns')?.textContent === 'Reset All Connections'")
+        assert "Xray" in b3.locator("#act-tun-hint-title").inner_text()
+        assert b3.locator("#act-tun-hint").is_visible()
+        b3.click("#btn-kill-all-conns")
+        b3.wait_for_timeout(150)
+        assert b3.evaluate("window.mockKillCalls === 1"), "Reset All Connections did not invoke kill_connections"
+        assert "Reset local xray core" in b3.locator("#toast-msg").inner_text()
+        assert_no_visible_en_cjk(b3, "batch3-local-xray-en")
+
+        b3.click('.nav-tab[data-page="settings"]')
+        b3.click('#settings-tabs [data-stab="general"]')
+        b3.click("#btn-lang-zh")
+        b3.click('.nav-tab[data-page="activity"]')
+        b3.wait_for_function("document.getElementById('btn-kill-all-conns')?.textContent === '重置全部连接'")
+        assert "Xray" in b3.locator("#act-tun-hint-title").inner_text()
 
         browser.close()
         assert not errors, f"Runtime JS/console errors: {errors}"

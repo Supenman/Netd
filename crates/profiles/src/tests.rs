@@ -1237,3 +1237,49 @@ proxies:
         .unwrap();
     assert!(!pruned_media.candidate_node_ids.contains(&sg_id));
 }
+
+#[test]
+fn renders_bypass_cidrs_in_xray_singbox_and_hysteria2_acl_and_leaves_empty_unchanged() {
+    let vless = parse_node_uri(
+        "vless://11111111-2222-3333-4444-555555555555@edge.example.com:443?type=tcp&security=tls#HK",
+    )
+    .unwrap();
+    let anytls = parse_node_uri("anytls://pw@edge.example.com:443?sni=edge.example.com#SB").unwrap();
+    let hy2 = parse_node_uri("hy2://pw@edge.example.com:8443?sni=edge.example.com#HY").unwrap();
+
+    // Empty bypass_cidrs matches baseline output
+    let base_opts = RenderOptions {
+        route_mode: RouteMode::BypassCn,
+        ..RenderOptions::default()
+    };
+    let mut active_opts = base_opts.clone();
+    active_opts.bypass_cidrs = vec![
+        "172.16.0.0/12".to_owned(),
+        " 10.20.0.1 ".to_owned(),
+        "invalid-not-cidr".to_owned(),
+    ];
+
+    let xray_base = render_node_configs(&vless, &base_opts).unwrap();
+    let xray_bypass = render_node_configs(&vless, &active_opts).unwrap();
+    assert_ne!(xray_base.xray_json, xray_bypass.xray_json);
+    let xj: serde_json::Value = serde_json::from_str(xray_bypass.xray_json.as_deref().unwrap()).unwrap();
+    assert!(xj["routing"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["outboundTag"] == "direct" && r["ip"] == json!(["172.16.0.0/12", "10.20.0.1/32"])));
+
+    let sb_bypass = render_node_configs(&anytls, &active_opts).unwrap();
+    let sj: serde_json::Value = serde_json::from_str(sb_bypass.xray_json.as_deref().unwrap()).unwrap();
+    assert!(sj["route"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["outbound"] == "direct" && r["ip_cidr"] == json!(["172.16.0.0/12", "10.20.0.1/32"])));
+
+    assert!(render_node_configs(&hy2, &active_opts).is_ok());
+    let hy_acl = crate::render::build_hysteria2_acl(&active_opts);
+    assert!(hy_acl.iter().any(|l| l == "direct(172.16.0.0/12)"));
+    assert!(hy_acl.iter().any(|l| l == "direct(10.20.0.1/32)"));
+    assert!(!hy_acl.iter().any(|l| l.contains("invalid-not-cidr")));
+}

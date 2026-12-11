@@ -420,6 +420,15 @@
               <input type="text" id="input-bypass-cidrs" data-i18n-ph="rules.bypass_cidrs_ph" placeholder="Wintun 底层直连 CIDR 网段（逗号分隔，如 10.20.0.0/16, 172.30.0.0/16）" />
               <button class="btn-soft sm" id="btn-save-bypass-cidrs" data-i18n="rules.save_cidrs">保存网段</button>
             </div>
+            <div class="card-head-row" style="margin-top:14px">
+              <div>
+                <h4 class="card-heading no-mb" data-i18n="rules.coexist_title">开发环境与内网共存预设</h4>
+                <div class="hw-desc" id="dev-coexist-summary" data-i18n="rules.coexist_hint">自动检测本机 WSL2 / Docker / Hyper-V / 内网 / Tailscale，一键写入绕过网段、域名与进程</div>
+              </div>
+              <button class="btn-soft sm" id="btn-scan-dev-env" data-i18n="rules.scan_dev_env">扫描开发环境</button>
+            </div>
+            <div class="pill-group" id="dev-coexist-pills"></div>
+            <div class="hw-desc hidden" id="dev-coexist-notes" style="margin-top:6px"></div>
           </div>
       </section>
 
@@ -459,8 +468,8 @@
 
         <div class="upd-banner hidden" id="act-tun-hint" style="margin-bottom:10px">
           <div class="flex-1">
-            <strong data-i18n="act.tun_hint_title">当前为代理端口模式（已展示内核连接记录）</strong>
-            <div class="hw-desc" data-i18n="act.tun_hint_desc">如需按 Windows 进程名追踪、逐连接实时流量统计或 FakeIP，可切换到 TUN 网卡模式</div>
+            <strong id="act-tun-hint-title" data-i18n="act.tun_hint_title">当前为代理端口模式（已展示内核连接记录）</strong>
+            <div class="hw-desc" id="act-tun-hint-desc" data-i18n="act.tun_hint_desc">如需按 Windows 进程名追踪、逐连接实时流量统计或 FakeIP，可切换到 TUN 网卡模式</div>
           </div>
           <button class="btn-jade sm" id="btn-act-switch-tun" data-i18n="act.switch_tun">切换到 TUN 模式</button>
         </div>

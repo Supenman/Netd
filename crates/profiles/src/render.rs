@@ -846,6 +846,9 @@ pub(crate) fn build_hysteria2_acl(opts: &RenderOptions) -> Vec<String> {
             lines.push(format!("proxy({m})"));
         }
     }
+    for cidr in crate::routing::valid_bypass_cidrs(&opts.bypass_cidrs) {
+        lines.push(format!("direct({})", cidr));
+    }
     for ip in &opts.direct_ips {
         if !ip.trim().is_empty() {
             lines.push(format!("direct({})", ip.trim()));

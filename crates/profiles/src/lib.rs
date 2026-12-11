@@ -46,10 +46,11 @@ pub(crate) use render::{
     resolve_host_bypass_ips,
 };
 pub use routing::{
-    DEV_NET_CIDRS, DEV_NET_DOMAINS, GroupAction, RouteGroup, RouteTestResult, RouteTestStep,
-    RuleShadowWarning, apply_custom_rule, default_route_groups, detect_rule_shadows,
-    group_probe_url, pick_fastest_xray_node, test_route_target, test_route_target_with_app,
-    validate_route_groups,
+    DEV_NET_CIDRS, DEV_NET_DOMAINS, DevCoexistencePreset, GroupAction, RouteGroup, RouteTestResult,
+    RouteTestStep, RuleShadowWarning, apply_coexistence_preset, apply_custom_rule,
+    default_route_groups, detect_rule_shadows, dev_coexistence_presets, group_probe_url,
+    is_coexistence_preset_applied, parse_wslconfig_networking_mode, pick_fastest_xray_node,
+    test_route_target, test_route_target_with_app, validate_route_groups,
 };
 pub use secrets::{decrypt_backup_payload, encrypt_backup_payload, is_encrypted_backup};
 #[allow(unused_imports)]

@@ -261,6 +261,14 @@ pub fn build_singbox_config_with_nodes(
                 &mut referenced_rule_sets,
             ));
         }
+        let bypass_cidrs = crate::routing::valid_bypass_cidrs(&opts.bypass_cidrs);
+        if !bypass_cidrs.is_empty() {
+            rules.extend(build_ip_rule(
+                &bypass_cidrs,
+                &GroupRouteTarget::Outbound("direct".to_owned()),
+                &mut referenced_rule_sets,
+            ));
+        }
         if !opts.direct_ips.is_empty() {
             rules.extend(build_ip_rule(
                 &opts.direct_ips,

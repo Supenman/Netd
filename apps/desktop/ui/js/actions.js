@@ -578,6 +578,8 @@
     });
     window.NetdI18n?.applyI18n(lang);
     invoke?.("set_language", { lang }).catch(() => {});
+    state.devEnv = null;
+    if (state.page === "rules") App.scanDevEnvironments?.(true);
     renderAll();
     App.renderTrafficHistory();
     App.renderUpdateUI();

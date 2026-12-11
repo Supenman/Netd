@@ -87,6 +87,8 @@
     subAlertDismissed: false,
     updateProgress: null,
     pollDiagBusy: false,
+    devEnv: null,
+    busyDevScan: false,
   };
 
   function toast(msg, isErr = false) {

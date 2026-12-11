@@ -432,7 +432,7 @@ async fn get_connections() -> Result<Vec<backend::DesktopConnection>, String> {
 }
 
 #[tauri::command]
-async fn kill_connections(id: Option<u64>) -> Result<usize, String> {
+async fn kill_connections(id: Option<u64>) -> Result<backend::KillConnectionsOutcome, String> {
     backend::kill_connections(id).await
 }
 
@@ -700,6 +700,31 @@ async fn restore_backup() -> Result<ProfileStore, String> {
 #[tauri::command]
 fn detect_installed_apps() -> Vec<backend::DetectedApp> {
     backend::detect_installed_apps()
+}
+
+#[tauri::command]
+async fn detect_dev_environments() -> Result<backend::DevEnvDetection, String> {
+    tokio::task::spawn_blocking(backend::detect_dev_environments)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn apply_coexistence_preset(
+    _app: AppHandle,
+    preset_id: String,
+    enable: bool,
+) -> Result<ProfileStore, String> {
+    let mut store = backend::load_profiles()?;
+    netd_profiles::apply_coexistence_preset(&mut store.routing, &preset_id, enable)
+        .map_err(|e| e.to_string())?;
+    let res = backend::apply_routing_now(store.routing).await?;
+    #[cfg(windows)]
+    {
+        let diag = backend::fetch_diagnostics().await.ok();
+        sync_tray_state(&_app, diag.as_ref());
+    }
+    Ok(res)
 }
 
 #[tauri::command]
@@ -1279,6 +1304,8 @@ fn main() {
             backup_profiles,
             restore_backup,
             detect_installed_apps,
+            detect_dev_environments,
+            apply_coexistence_preset,
             open_data_dir,
             check_updates,
             open_release_url,

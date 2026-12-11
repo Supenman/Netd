@@ -616,6 +616,308 @@ pub fn apply_custom_rule(
     Ok(canonical_domain)
 }
 
+pub(crate) fn valid_bypass_cidrs(cidrs: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in cidrs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((canonical, _)) = parse_ip_or_cidr(trimmed) {
+            if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&canonical)) {
+                out.push(canonical);
+            }
+        }
+    }
+    out
+}
+
+/// Built-in Windows 11 developer/overlay network coexistence preset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevCoexistencePreset {
+    pub id: String,
+    pub name_zh: String,
+    pub name_en: String,
+    pub summary_zh: String,
+    pub summary_en: String,
+    pub cidrs: Vec<String>,
+    pub domains: Vec<String>,
+    pub apps: Vec<String>,
+}
+
+/// Returns built-in coexistence presets for WSL2, Docker, Hyper-V/VMs, corporate LANs, and overlay VPNs.
+pub fn dev_coexistence_presets() -> Vec<DevCoexistencePreset> {
+    vec![
+        DevCoexistencePreset {
+            id: "wsl2".to_owned(),
+            name_zh: "WSL2 兼容".to_owned(),
+            name_en: "WSL2 Coexistence".to_owned(),
+            summary_zh: "放行 WSL2 虚拟网段与镜像/NAT DNS，避免拉库与内网解析断连".to_owned(),
+            summary_en: "Bypass WSL2 virtual subnets and .mshome.net/.wsl.internal domains".to_owned(),
+            cidrs: vec!["172.16.0.0/12".to_owned()],
+            domains: vec!["domain:mshome.net".to_owned(), "domain:wsl.internal".to_owned()],
+            apps: vec![
+                "wsl.exe".to_owned(),
+                "wslhost.exe".to_owned(),
+                "wslservice.exe".to_owned(),
+                "vmmemwsl.exe".to_owned(),
+            ],
+        },
+        DevCoexistencePreset {
+            id: "docker".to_owned(),
+            name_zh: "Docker 容器".to_owned(),
+            name_en: "Docker Desktop".to_owned(),
+            summary_zh: "放行 Docker 默认网桥与宿主机域名，避免容器拉取与互访异常".to_owned(),
+            summary_en: "Bypass Docker bridge subnets, host.docker.internal, and Docker helper processes".to_owned(),
+            cidrs: vec![
+                "172.17.0.0/16".to_owned(),
+                "172.18.0.0/15".to_owned(),
+                "172.20.0.0/14".to_owned(),
+                "192.168.65.0/24".to_owned(),
+            ],
+            domains: vec![
+                "domain:docker.internal".to_owned(),
+                "full:host.docker.internal".to_owned(),
+                "full:gateway.docker.internal".to_owned(),
+            ],
+            apps: vec![
+                "docker.exe".to_owned(),
+                "com.docker.backend.exe".to_owned(),
+                "com.docker.build.exe".to_owned(),
+                "dockerd.exe".to_owned(),
+            ],
+        },
+        DevCoexistencePreset {
+            id: "hyperv".to_owned(),
+            name_zh: "虚拟机 / Hyper-V".to_owned(),
+            name_en: "Hyper-V & VMs".to_owned(),
+            summary_zh: "放行 Hyper-V Default Switch 与常见本地虚拟机网段及宿主机进程".to_owned(),
+            summary_en: "Bypass Hyper-V Default Switch, VirtualBox/libvirt subnets, and VM hypervisors".to_owned(),
+            cidrs: vec![
+                "172.16.0.0/12".to_owned(),
+                "192.168.56.0/24".to_owned(),
+                "192.168.122.0/24".to_owned(),
+            ],
+            domains: vec!["domain:mshome.net".to_owned()],
+            apps: vec![
+                "vmwp.exe".to_owned(),
+                "vmcompute.exe".to_owned(),
+                "vmware-vmx.exe".to_owned(),
+                "VirtualBoxVM.exe".to_owned(),
+            ],
+        },
+        DevCoexistencePreset {
+            id: "corp_lan".to_owned(),
+            name_zh: "公司内网 / RFC1918".to_owned(),
+            name_en: "Corporate Intranet".to_owned(),
+            summary_zh: "显式放行私有网段与常见内网后缀，确保系统代理与 Wintun 均不误劫持".to_owned(),
+            summary_en: "Explicitly bypass RFC1918 networks and internal suffixes across Wintun and System Proxy".to_owned(),
+            cidrs: vec![
+                "10.0.0.0/8".to_owned(),
+                "172.16.0.0/12".to_owned(),
+                "192.168.0.0/16".to_owned(),
+            ],
+            domains: vec![
+                "domain:corp".to_owned(),
+                "domain:intranet".to_owned(),
+                "domain:internal".to_owned(),
+                "domain:lan".to_owned(),
+                "domain:home.arpa".to_owned(),
+            ],
+            apps: Vec::new(),
+        },
+        DevCoexistencePreset {
+            id: "tailscale_warp".to_owned(),
+            name_zh: "Tailscale / WARP / ZeroTier".to_owned(),
+            name_en: "Tailscale / WARP / Overlay VPN".to_owned(),
+            summary_zh: "放行 CGNAT 100.64/10、ts.net 与共存客户端进程，避免与 TUN 争抢路由".to_owned(),
+            summary_en: "Bypass 100.64.0.0/10 CGNAT, Tailscale IPv6/ts.net, and overlay VPN daemons".to_owned(),
+            cidrs: vec!["100.64.0.0/10".to_owned(), "fd7a:115c:a1e0::/48".to_owned()],
+            domains: vec![
+                "domain:ts.net".to_owned(),
+                "domain:beta.tailscale.net".to_owned(),
+            ],
+            apps: vec![
+                "tailscaled.exe".to_owned(),
+                "tailscale-ipn.exe".to_owned(),
+                "warp-svc.exe".to_owned(),
+                "zerotier-one_x64.exe".to_owned(),
+            ],
+        },
+    ]
+}
+
+/// Extracts `networkingMode` from the `[wsl2]` section of a `.wslconfig` file.
+pub fn parse_wslconfig_networking_mode(contents: &str) -> Option<String> {
+    let mut in_wsl2_section = false;
+    for raw_line in contents.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            if let Some(end) = trimmed.find(']') {
+                let sec = trimmed[1..end].trim();
+                in_wsl2_section = sec.eq_ignore_ascii_case("wsl2");
+            } else {
+                in_wsl2_section = false;
+            }
+            continue;
+        }
+        if !in_wsl2_section {
+            continue;
+        }
+        let Some((key, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("networkingMode") {
+            let cleaned = val
+                .split(['#', ';'])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_ascii_lowercase();
+            if !cleaned.is_empty() {
+                return Some(cleaned);
+            }
+        }
+    }
+    None
+}
+
+fn cidr_list_contains(list: &[String], target: &str) -> bool {
+    let target_norm = parse_ip_or_cidr(target.trim())
+        .map(|(c, _)| c)
+        .unwrap_or_else(|| target.trim().to_owned());
+    list.iter().any(|existing| {
+        let existing_norm = parse_ip_or_cidr(existing.trim())
+            .map(|(c, _)| c)
+            .unwrap_or_else(|| existing.trim().to_owned());
+        existing_norm.eq_ignore_ascii_case(&target_norm)
+    })
+}
+
+fn domain_list_contains(list: &[String], canonical: &str) -> bool {
+    let bare = canonical.strip_prefix("domain:").unwrap_or("");
+    list.iter().any(|existing| {
+        let t = existing.trim();
+        t.eq_ignore_ascii_case(canonical) || (!bare.is_empty() && t.eq_ignore_ascii_case(bare))
+    })
+}
+
+fn app_list_contains(list: &[String], app: &str) -> bool {
+    list.iter()
+        .any(|existing| app_matches_selector(existing, app) && app_matches_selector(app, existing))
+        || list.iter().any(|existing| existing.trim().eq_ignore_ascii_case(app.trim()))
+}
+
+/// Returns true if every CIDR, domain, and app in `preset_id` is currently active in `routing`.
+pub fn is_coexistence_preset_applied(routing: &RoutingPreferences, preset_id: &str) -> bool {
+    let target_id = preset_id.trim();
+    let Some(preset) = dev_coexistence_presets()
+        .into_iter()
+        .find(|p| p.id.eq_ignore_ascii_case(target_id))
+    else {
+        return false;
+    };
+    preset
+        .cidrs
+        .iter()
+        .all(|c| cidr_list_contains(&routing.bypass_cidrs, c))
+        && preset
+            .domains
+            .iter()
+            .all(|d| domain_list_contains(&routing.direct_domains, d))
+        && preset
+            .apps
+            .iter()
+            .all(|a| app_list_contains(&routing.bypass_apps, a))
+}
+
+/// Applies or removes a built-in coexistence preset in `routing`, idempotently.
+pub fn apply_coexistence_preset(
+    routing: &mut RoutingPreferences,
+    preset_id: &str,
+    enable: bool,
+) -> std::io::Result<DevCoexistencePreset> {
+    let target_id = preset_id.trim();
+    let all = dev_coexistence_presets();
+    let Some(preset) = all
+        .iter()
+        .find(|p| p.id.eq_ignore_ascii_case(target_id))
+        .cloned()
+    else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("unknown coexistence preset: {preset_id}"),
+        ));
+    };
+
+    if enable {
+        for cidr in &preset.cidrs {
+            if !cidr_list_contains(&routing.bypass_cidrs, cidr) {
+                routing.bypass_cidrs.push(cidr.clone());
+            }
+        }
+        for domain in &preset.domains {
+            let _ = apply_custom_rule(routing, domain, "direct")?;
+        }
+        for app in &preset.apps {
+            if !app_list_contains(&routing.bypass_apps, app) {
+                routing.bypass_apps.push(app.clone());
+            }
+        }
+    } else {
+        let other_active: Vec<&DevCoexistencePreset> = all
+            .iter()
+            .filter(|other| other.id != preset.id && is_coexistence_preset_applied(routing, &other.id))
+            .collect();
+
+        routing.bypass_cidrs.retain(|item| {
+            let matches_target = preset
+                .cidrs
+                .iter()
+                .any(|c| cidr_list_contains(std::slice::from_ref(item), c));
+            if !matches_target {
+                return true;
+            }
+            other_active
+                .iter()
+                .any(|other| other.cidrs.iter().any(|c| cidr_list_contains(std::slice::from_ref(item), c)))
+        });
+
+        routing.direct_domains.retain(|item| {
+            let matches_target = preset
+                .domains
+                .iter()
+                .any(|d| domain_list_contains(std::slice::from_ref(item), d));
+            if !matches_target {
+                return true;
+            }
+            other_active
+                .iter()
+                .any(|other| other.domains.iter().any(|d| domain_list_contains(std::slice::from_ref(item), d)))
+        });
+
+        routing.bypass_apps.retain(|item| {
+            let matches_target = preset
+                .apps
+                .iter()
+                .any(|a| item.trim().eq_ignore_ascii_case(a));
+            if !matches_target {
+                return true;
+            }
+            other_active
+                .iter()
+                .any(|other| other.apps.iter().any(|a| item.trim().eq_ignore_ascii_case(a)))
+        });
+    }
+
+    Ok(preset)
+}
+
 fn is_private_or_dev_target(target: &str, parsed_ip: Option<IpAddr>) -> Option<&'static str> {
     if let Some(ip) = parsed_ip {
         let is_priv = match ip {
@@ -910,6 +1212,42 @@ pub fn test_route_target_with_app(
                 trace.push(RouteTestStep {
                     stage: "app_bypass".to_owned(),
                     label: "应用进程直连绕过 (WFP)".to_owned(),
+                    outcome: "unmatched".to_owned(),
+                    rule: None,
+                    action: None,
+                    note: None,
+                });
+            }
+        }
+    }
+
+    if let Some(ip) = parsed_ip {
+        if !routing.bypass_cidrs.is_empty() {
+            if let Some(cidr) = routing
+                .bypass_cidrs
+                .iter()
+                .find(|rule| ip_matches_cidr(rule, ip))
+            {
+                let trimmed = cidr.trim().to_owned();
+                let outcome = claim_or_shadow(
+                    "direct".to_owned(),
+                    "底层直连网段绕过 (Wintun / 共存)".to_owned(),
+                    trimmed.clone(),
+                    None,
+                    false,
+                );
+                trace.push(RouteTestStep {
+                    stage: "cidr_bypass".to_owned(),
+                    label: "底层直连网段绕过 (Wintun / 共存)".to_owned(),
+                    outcome,
+                    rule: Some(trimmed),
+                    action: Some("direct".to_owned()),
+                    note: None,
+                });
+            } else {
+                trace.push(RouteTestStep {
+                    stage: "cidr_bypass".to_owned(),
+                    label: "底层直连网段绕过 (Wintun / 共存)".to_owned(),
                     outcome: "unmatched".to_owned(),
                     rule: None,
                     action: None,
@@ -1516,6 +1854,58 @@ mod tests {
             Some(&vless.id),
         );
         assert_eq!(sb_res.node_name.as_deref(), Some("AnyFastest"));
+    }
+
+    #[test]
+    fn coexistence_presets_apply_remove_overlap_preserve_and_wslconfig_parse() {
+        let presets = dev_coexistence_presets();
+        assert_eq!(presets.len(), 5);
+        assert!(presets.iter().all(|p| !p.id.is_empty() && !p.cidrs.is_empty()));
+
+        assert_eq!(
+            parse_wslconfig_networking_mode("[wsl2]\n# networkingMode=nat\nnetworkingMode = Mirrored # win11\n"),
+            Some("mirrored".to_owned())
+        );
+        assert_eq!(
+            parse_wslconfig_networking_mode("[experimental]\nnetworkingMode=mirrored\n[wsl2]\nmemory=8GB\n"),
+            None
+        );
+
+        let mut routing = RoutingPreferences::default();
+        assert!(!is_coexistence_preset_applied(&routing, "wsl2"));
+
+        // Apply WSL2 idempotently
+        apply_coexistence_preset(&mut routing, "wsl2", true).unwrap();
+        let cidr_count = routing.bypass_cidrs.len();
+        apply_coexistence_preset(&mut routing, "wsl2", true).unwrap();
+        assert_eq!(routing.bypass_cidrs.len(), cidr_count);
+        assert!(is_coexistence_preset_applied(&routing, "wsl2"));
+
+        // Also apply Hyper-V (shares 172.16.0.0/12 & domain:mshome.net with WSL2)
+        apply_coexistence_preset(&mut routing, "hyperv", true).unwrap();
+        assert!(is_coexistence_preset_applied(&routing, "hyperv"));
+
+        // Removing Hyper-V leaves shared rules needed by active WSL2 intact
+        apply_coexistence_preset(&mut routing, "hyperv", false).unwrap();
+        assert!(!is_coexistence_preset_applied(&routing, "hyperv"));
+        assert!(is_coexistence_preset_applied(&routing, "wsl2"));
+
+        // Removing WSL2 cleans up remaining WSL2 rules
+        apply_coexistence_preset(&mut routing, "wsl2", false).unwrap();
+        assert!(!is_coexistence_preset_applied(&routing, "wsl2"));
+        assert!(routing.bypass_cidrs.is_empty());
+        assert!(routing.direct_domains.is_empty());
+        assert!(routing.bypass_apps.is_empty());
+
+        // bypass_cidrs matches target in test_route_target_with_app before custom rules
+        routing.proxy_ips.push("172.20.0.0/16".to_owned());
+        routing.bypass_cidrs.push("172.16.0.0/12".to_owned());
+        let hit = test_route_target_with_app("172.20.5.8", None, &routing, &[], None);
+        assert_eq!(hit.action, "direct");
+        assert_eq!(hit.matched_rule, "172.16.0.0/12");
+        assert!(hit.trace.iter().any(|s| s.stage == "cidr_bypass" && s.outcome == "matched"));
+
+        assert!(apply_coexistence_preset(&mut routing, "nonexistent", true).is_err());
     }
 }
 

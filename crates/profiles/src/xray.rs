@@ -683,6 +683,14 @@ pub(crate) fn build_xray_config_with_nodes(
                 "outboundTag": "proxy"
             }));
         }
+        let bypass_cidrs = routing::valid_bypass_cidrs(&opts.bypass_cidrs);
+        if !bypass_cidrs.is_empty() {
+            rules.push(json!({
+                "type": "field",
+                "ip": bypass_cidrs,
+                "outboundTag": "direct"
+            }));
+        }
         if !opts.direct_ips.is_empty() {
             rules.push(json!({
                 "type": "field",

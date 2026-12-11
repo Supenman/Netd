@@ -828,3 +828,182 @@ pub fn detect_installed_apps() -> Vec<DetectedApp> {
     }
     found
 }
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DevEnvDetection {
+    pub presets: Vec<DevCoexistencePreset>,
+    pub detected_ids: Vec<String>,
+    pub applied_ids: Vec<String>,
+    pub wsl_networking_mode: Option<String>,
+    pub detected_notes: Vec<String>,
+}
+
+fn is_rfc1918_cidr(cidr: &str) -> bool {
+    let trimmed = cidr.trim();
+    let ip_part = trimmed.split('/').next().unwrap_or(trimmed);
+    let Ok(ip) = ip_part.parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let oct = ip.octets();
+    oct[0] == 10
+        || (oct[0] == 172 && (16..=31).contains(&oct[1]))
+        || (oct[0] == 192 && oct[1] == 168)
+}
+
+pub fn detect_dev_environments_from(
+    adapters: &[AdapterSnapshot],
+    process_names: &[String],
+    installed_apps: &[DetectedApp],
+    wslconfig_contents: Option<&str>,
+    routing: &RoutingPreferences,
+) -> DevEnvDetection {
+    let presets = dev_coexistence_presets();
+    let proc_lower: Vec<String> = process_names.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let app_labels: Vec<String> = installed_apps
+        .iter()
+        .map(|a| format!("{} {}", a.label, a.path).to_ascii_lowercase())
+        .collect();
+
+    let adapter_matches = |needles: &[&str]| -> bool {
+        adapters.iter().any(|a| {
+            let hay = format!("{} {} {}", a.friendly_name, a.description, a.dns_suffix).to_ascii_lowercase();
+            needles.iter().any(|n| hay.contains(n))
+        })
+    };
+    let proc_matches = |needles: &[&str]| -> bool {
+        proc_lower.iter().any(|p| needles.iter().any(|n| p == n))
+    };
+    let app_matches = |needles: &[&str]| -> bool {
+        app_labels.iter().any(|l| needles.iter().any(|n| l.contains(n)))
+    };
+
+    let mut detected_ids: Vec<String> = Vec::new();
+    let mut detected_notes: Vec<String> = Vec::new();
+
+    let wsl_networking_mode = wslconfig_contents.and_then(parse_wslconfig_networking_mode);
+    let has_wsl = adapter_matches(&["wsl", "vethernet (wsl"])
+        || proc_matches(&["wsl.exe", "wslhost.exe", "wslservice.exe", "vmmemwsl.exe"])
+        || wslconfig_contents.is_some();
+    if has_wsl {
+        detected_ids.push("wsl2".to_owned());
+        match wsl_networking_mode.as_deref() {
+            Some("mirrored") => detected_notes.push(
+                bi(
+                    "检测到 WSL2 (networkingMode=mirrored 镜像网络)，建议启用「WSL2 兼容」预设以放行虚拟解析与进程",
+                    "Detected WSL2 (networkingMode=mirrored); enable the WSL2 Coexistence preset to bypass WSL domains and processes",
+                )
+                .to_owned(),
+            ),
+            Some(mode) => detected_notes.push(if ui_is_en() {
+                format!("Detected WSL2 (networkingMode={mode}); enable the WSL2 Coexistence preset to avoid 172.16/12 & DNS conflicts")
+            } else {
+                format!("检测到 WSL2 (networkingMode={mode})，建议启用「WSL2 兼容」预设以免 172.16/12 与内网解析冲突")
+            }),
+            None => detected_notes.push(
+                bi(
+                    "检测到 WSL2 虚拟网卡/进程，建议启用「WSL2 兼容」预设",
+                    "Detected WSL2 virtual adapter/process; enable the WSL2 Coexistence preset",
+                )
+                .to_owned(),
+            ),
+        }
+    }
+
+    if adapter_matches(&["docker"])
+        || proc_matches(&["docker.exe", "dockerd.exe", "com.docker.backend.exe", "docker desktop.exe"])
+        || app_matches(&["docker"])
+    {
+        detected_ids.push("docker".to_owned());
+        detected_notes.push(
+            bi(
+                "检测到 Docker 环境，建议放行默认网桥 172.17/16 及 host.docker.internal",
+                "Detected Docker environment; bypass bridge 172.17/16 and host.docker.internal",
+            )
+            .to_owned(),
+        );
+    }
+
+    if adapter_matches(&["hyper-v", "default switch", "virtualbox", "vmware"])
+        || proc_matches(&["vmwp.exe", "vmcompute.exe", "vmware-vmx.exe", "virtualboxvm.exe"])
+    {
+        detected_ids.push("hyperv".to_owned());
+        detected_notes.push(
+            bi(
+                "检测到 Hyper-V / 本地虚拟机，建议启用「虚拟机 / Hyper-V」绕过预设",
+                "Detected Hyper-V or local VM hypervisor; enable the Hyper-V & VMs preset",
+            )
+            .to_owned(),
+        );
+    }
+
+    let has_cgnat = adapters
+        .iter()
+        .any(|a| a.cidrs.iter().any(|c| c.trim().starts_with("100.")));
+    if adapter_matches(&["tailscale", "cloudflare", "warp", "zerotier", "wireguard"])
+        || has_cgnat
+        || proc_matches(&["tailscaled.exe", "tailscale-ipn.exe", "warp-svc.exe", "zerotier-one_x64.exe"])
+        || app_matches(&["tailscale", "cloudflare warp"])
+    {
+        detected_ids.push("tailscale_warp".to_owned());
+        detected_notes.push(
+            bi(
+                "检测到 Tailscale / WARP / Overlay VPN 共存，建议放行 100.64.0.0/10 与 ts.net",
+                "Detected Tailscale / WARP / overlay VPN; bypass 100.64.0.0/10 and ts.net",
+            )
+            .to_owned(),
+        );
+    }
+
+    let up_adapters: Vec<&AdapterSnapshot> = adapters.iter().filter(|a| a.oper_up).collect();
+    let has_corp_suffix = up_adapters.iter().any(|a| {
+        let suf = a.dns_suffix.trim().trim_end_matches('.').to_ascii_lowercase();
+        !suf.is_empty()
+            && !matches!(suf.as_str(), "local" | "lan" | "home" | "mshome.net" | "home.arpa" | "localdomain")
+            && a.cidrs.iter().any(|c| is_rfc1918_cidr(c))
+    });
+    let mut distinct_rfc1918 = std::collections::BTreeSet::new();
+    for a in &up_adapters {
+        for c in &a.cidrs {
+            if is_rfc1918_cidr(c) {
+                distinct_rfc1918.insert(c.trim().to_owned());
+            }
+        }
+    }
+    if has_corp_suffix || distinct_rfc1918.len() >= 2 {
+        detected_ids.push("corp_lan".to_owned());
+        detected_notes.push(
+            bi(
+                "检测到多私网段或企业 DNS 后缀，建议开启「公司内网 / RFC1918」保障系统代理与 TUN 直连",
+                "Detected multiple RFC1918 subnets or corporate DNS suffix; enable Corporate Intranet bypass",
+            )
+            .to_owned(),
+        );
+    }
+
+    let applied_ids = presets
+        .iter()
+        .filter(|p| is_coexistence_preset_applied(routing, &p.id))
+        .map(|p| p.id.clone())
+        .collect();
+
+    DevEnvDetection {
+        presets,
+        detected_ids,
+        applied_ids,
+        wsl_networking_mode,
+        detected_notes,
+    }
+}
+
+#[cfg(windows)]
+pub fn detect_dev_environments() -> DevEnvDetection {
+    let adapters = list_network_adapters().unwrap_or_default();
+    let procs = list_running_process_names().unwrap_or_default();
+    let installed = detect_installed_apps();
+    let wslconfig = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .map(|p| p.join(".wslconfig"))
+        .and_then(|p| fs::read_to_string(p).ok());
+    let routing = load_profiles().map(|s| s.routing).unwrap_or_default();
+    detect_dev_environments_from(&adapters, &procs, &installed, wslconfig.as_deref(), &routing)
+}
