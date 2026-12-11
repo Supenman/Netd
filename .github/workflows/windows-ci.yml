@@ -55,11 +55,23 @@ jobs:
           $deskVer = ([regex]::Match((Get-Content apps/desktop/src-tauri/Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
           $tauriVer = (Get-Content apps/desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
           $issVer = ([regex]::Match((Get-Content scripts/installer/netd.iss -Raw), '#define MyAppVersion "([^"]+)"')).Groups[1].Value
-          if (-not $rootVer -or $rootVer -ne $deskVer -or $rootVer -ne $tauriVer -or $rootVer -ne $issVer) {
-            Write-Error "Version mismatch! workspace=$rootVer desktop=$deskVer tauri=$tauriVer iss=$issVer"
+          $wingetVer = ([regex]::Match((Get-Content packaging/winget/Supenman.Netd.yaml -Raw), '(?m)^PackageVersion:\s*([^\s#]+)')).Groups[1].Value
+          $scoopVer = (Get-Content packaging/scoop/netd.json -Raw | ConvertFrom-Json).version
+          if (-not $rootVer -or $rootVer -ne $deskVer -or $rootVer -ne $tauriVer -or $rootVer -ne $issVer -or $rootVer -ne $wingetVer -or $rootVer -ne $scoopVer) {
+            Write-Error "Version mismatch! workspace=$rootVer desktop=$deskVer tauri=$tauriVer iss=$issVer winget=$wingetVer scoop=$scoopVer"
             exit 1
           }
           Write-Host "Version sync gate passed: all manifests at v$rootVer"
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
+      - name: Security audit (cargo-audit)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          cargo audit --file Cargo.lock
+          cargo audit --file apps/desktop/src-tauri/Cargo.lock
 
       - name: Run workspace unit & integration tests
         run: cargo test --workspace --target x86_64-pc-windows-msvc --locked
@@ -115,6 +127,10 @@ jobs:
 
           $installDir = "C:\Program Files\Netd"
           $runKeyPs = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+          $protoKeyPs = "HKCU:\Software\Classes\netd"
+          $userDataDir = Join-Path $env:APPDATA "Netd"
+          $userProfilePath = Join-Path $userDataDir "profiles.json"
+          $profilePreexisted = Test-Path $userProfilePath
           $instLog = Join-Path $env:RUNNER_TEMP "inno-install.log"
           $upgLog = Join-Path $env:RUNNER_TEMP "inno-upgrade.log"
           $uninstLog = Join-Path $env:RUNNER_TEMP "inno-uninst.log"
@@ -133,9 +149,16 @@ jobs:
               throw "NetdService did not answer 'idle' after fresh install (got: $phase1)"
             }
 
-            # 2. Seed HKCU autostart key to verify uninstaller cleanup
+            # 2. Seed HKCU autostart & URL protocol keys plus user profile marker
             New-Item -Path $runKeyPs -Force | Out-Null
             Set-ItemProperty -Path $runKeyPs -Name "NetdDesktop" -Value "`"$installDir\netd-desktop.exe`" --minimized"
+            New-Item -Path "$protoKeyPs\shell\open\command" -Force | Out-Null
+            Set-ItemProperty -Path $protoKeyPs -Name "(default)" -Value "URL:Netd Protocol"
+            Set-ItemProperty -Path "$protoKeyPs\shell\open\command" -Name "(default)" -Value "`"$installDir\netd-desktop.exe`" --deep-link `"%1`""
+            if (-not $profilePreexisted) {
+              New-Item -ItemType Directory -Path $userDataDir -Force | Out-Null
+              '{"ci_marker":"keep-user-profiles"}' | Set-Content -Path $userProfilePath -Encoding UTF8
+            }
 
             # 3. Silent in-place upgrade over running service
             $p2 = Start-Process $installer.FullName -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$installDir`" /LOG=`"$upgLog`"" -Wait -PassThru
@@ -168,6 +191,15 @@ jobs:
             if (Get-ItemProperty -Path $runKeyPs -Name "NetdDesktop" -ErrorAction SilentlyContinue) {
               throw "Uninstaller left behind HKCU Run NetdDesktop autostart value"
             }
+            if (Test-Path $protoKeyPs) {
+              throw "Uninstaller left behind HKCU\Software\Classes\netd URL protocol key"
+            }
+            if (-not (Test-Path $userProfilePath)) {
+              throw "Uninstaller removed user profile data at $userProfilePath"
+            }
+            if (-not $profilePreexisted -and -not ((Get-Content $userProfilePath -Raw) -match 'keep-user-profiles')) {
+              throw "Uninstaller corrupted seeded user profile marker at $userProfilePath"
+            }
             Write-Host "Windows Inno Setup install -> in-place upgrade -> uninstall rehearsal passed."
           } catch {
             foreach ($logFile in @($instLog, $upgLog, $uninstLog)) {
@@ -187,6 +219,10 @@ jobs:
             Stop-Service -Name NetdService -Force -ErrorAction SilentlyContinue
             Get-Process -Name "netd" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
             Remove-ItemProperty -Path $runKeyPs -Name "NetdDesktop" -ErrorAction SilentlyContinue
+            Remove-Item -Path $protoKeyPs -Recurse -Force -ErrorAction SilentlyContinue
+            if (-not $profilePreexisted) {
+              Remove-Item -Path $userProfilePath -Force -ErrorAction SilentlyContinue
+            }
             if (Get-Service -Name NetdService -ErrorAction SilentlyContinue) {
               & sc.exe delete NetdService 2>$null | Out-Null
             }
