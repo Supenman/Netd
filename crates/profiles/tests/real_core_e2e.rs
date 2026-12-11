@@ -24,11 +24,19 @@ fn read_until_http_header_end(stream: &mut TcpStream) -> Vec<u8> {
     buf
 }
 
+static NEXT_PORT_OFFSET: AtomicUsize = AtomicUsize::new(0);
+
 fn pick_adjacent_free_ports() -> (u16, u16) {
-    for _ in 0..32 {
-        let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
-        let p1 = l1.local_addr().unwrap().port();
-        if p1 < u16::MAX - 1
+    // Stay strictly outside both Windows (49152..65535) and Linux (32768..60999)
+    // OS ephemeral ranges so parallel `TcpListener::bind("127.0.0.1:0")` calls
+    // cannot grab `p1 + 1` in the window before Xray starts listening.
+    const BASE: usize = 24_100;
+    const SPAN: usize = 7_798;
+    let seed = (std::process::id() as usize * 37) % SPAN;
+    let offset = NEXT_PORT_OFFSET.fetch_add(4, Ordering::Relaxed);
+    for step in 0..(SPAN / 2) {
+        let p1 = (BASE + ((seed + offset + step * 2) % SPAN)) as u16;
+        if let Ok(l1) = TcpListener::bind(("127.0.0.1", p1))
             && let Ok(l2) = TcpListener::bind(("127.0.0.1", p1 + 1))
         {
             drop(l2);
@@ -36,7 +44,7 @@ fn pick_adjacent_free_ports() -> (u16, u16) {
             return (p1, p1 + 1);
         }
     }
-    panic!("failed to allocate adjacent free ports");
+    panic!("failed to allocate adjacent free ports in 24100..31900");
 }
 
 #[test]
@@ -343,6 +351,17 @@ fn real_xray_binary_routes_traffic_and_blocks_blackhole_domains() {
 
     // 4. Launch real xray binary wrapped in RAII Drop guard.
     struct XrayChild(std::process::Child);
+    impl XrayChild {
+        fn stop_and_read_stderr(&mut self) -> String {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+            let mut err = String::new();
+            if let Some(mut pipe) = self.0.stderr.take() {
+                let _ = pipe.read_to_string(&mut err);
+            }
+            err
+        }
+    }
     impl Drop for XrayChild {
         fn drop(&mut self) {
             let _ = self.0.kill();
@@ -363,7 +382,8 @@ fn real_xray_binary_routes_traffic_and_blocks_blackhole_domains() {
     let mut ready = false;
     while Instant::now() < deadline {
         if let Ok(Some(exit)) = guard.0.try_wait() {
-            panic!("xray exited prematurely with {exit}");
+            let stderr = guard.stop_and_read_stderr();
+            panic!("xray exited prematurely with {exit}; stderr: {stderr}");
         }
         if TcpStream::connect_timeout(&http_addr, Duration::from_millis(120)).is_ok() {
             ready = true;
@@ -371,7 +391,10 @@ fn real_xray_binary_routes_traffic_and_blocks_blackhole_domains() {
         }
         thread::sleep(Duration::from_millis(50));
     }
-    assert!(ready, "xray local HTTP inbound :{local_http_port} never became ready");
+    if !ready {
+        let stderr = guard.stop_and_read_stderr();
+        panic!("xray local HTTP inbound :{local_http_port} never became ready; stderr: {stderr}");
+    }
 
     // 6. Allowed HTTP request routes through xray -> SOCKS5 upstream -> echo server.
     let mut allowed = TcpStream::connect(http_addr).unwrap();
@@ -382,7 +405,10 @@ fn real_xray_binary_routes_traffic_and_blocks_blackhole_domains() {
     let mut resp_bytes = Vec::new();
     let _ = allowed.read_to_end(&mut resp_bytes);
     let resp_text = String::from_utf8_lossy(&resp_bytes);
-    assert!(resp_text.contains("NETD_ECHO_PASS"), "unexpected response via xray: {resp_text}");
+    if !resp_text.contains("NETD_ECHO_PASS") {
+        let stderr = guard.stop_and_read_stderr();
+        panic!("unexpected response via xray: {resp_text}; stderr: {stderr}");
+    }
     let hits_after_allowed = socks_hits.load(Ordering::SeqCst);
     assert!(hits_after_allowed >= 1, "expected SOCKS5 upstream hit >= 1");
 
@@ -421,19 +447,32 @@ fn webdav_http_put_and_get_roundtrip_with_basic_auth() {
     let auth_srv = seen_put_auth.clone();
 
     let server = thread::spawn(move || {
-        for _ in 0..2 {
+        let mut handled = 0usize;
+        for _ in 0..8 {
+            if handled >= 2 {
+                break;
+            }
             let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_nonblocking(false);
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
             let mut raw = Vec::new();
             let mut buf = [0u8; 2048];
+            let mut zero_byte_probe = false;
             let hdr_end = loop {
                 let n = stream.read(&mut buf).unwrap();
+                if n == 0 && raw.is_empty() {
+                    zero_byte_probe = true;
+                    break 0;
+                }
                 assert!(n > 0, "unexpected EOF reading WebDAV request headers");
                 raw.extend_from_slice(&buf[..n]);
                 if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
                     break pos + 4;
                 }
             };
+            if zero_byte_probe {
+                continue;
+            }
             let hdr_text = String::from_utf8_lossy(&raw[..hdr_end]).into_owned();
             let first_line = hdr_text.lines().next().unwrap_or("");
             let content_len = hdr_text
@@ -479,7 +518,9 @@ fn webdav_http_put_and_get_roundtrip_with_basic_auth() {
                 panic!("unexpected HTTP method line: {first_line}");
             }
             let _ = stream.flush();
+            handled += 1;
         }
+        assert_eq!(handled, 2, "expected 2 WebDAV HTTP requests (PUT + GET)");
     });
 
     let cfg = WebDavConfig {
