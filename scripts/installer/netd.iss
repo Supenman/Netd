@@ -120,12 +120,13 @@ begin
   begin
     Exec('taskkill.exe', '/F /IM netd-desktop.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     SysProxyPath := ExpandConstant('{app}\netd-sysproxy.exe');
+    { Inno Setup forbids ExecAsOriginalUser inside unins000.exe; call Exec directly during uninstall. }
     if FileExists(SysProxyPath) then
     begin
-      RunForUserOrFallback(SysProxyPath, 'disable');
-      RunForUserOrFallback(SysProxyPath, 'uwp restore');
+      Exec(SysProxyPath, 'disable', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      Exec(SysProxyPath, 'uwp restore', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     end;
-    RunForUserOrFallback('reg.exe', 'delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v NetdDesktop /f');
-    RunForUserOrFallback('reg.exe', 'delete "HKCU\Software\Classes\netd" /f');
+    Exec('reg.exe', 'delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v NetdDesktop /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec('reg.exe', 'delete "HKCU\Software\Classes\netd" /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end;
 end;

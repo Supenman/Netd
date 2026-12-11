@@ -10,7 +10,7 @@ Configure the following Repository Secrets in GitHub Settings (`Settings → Sec
 | :--- | :---: | :--- |
 | `WINDOWS_SIGN_PFX_BASE64` | Yes | Base64-encoded `.pfx` / `.p12` Authenticode certificate |
 | `WINDOWS_SIGN_PASSWORD` | Yes | Export password for the `.pfx` file |
-| `WINDOWS_SIGN_TIMESTAMP_URL` | No | RFC 3161 timestamp authority URL (defaults to `http://timestamp.digicert.com`) |
+| `WINDOWS_SIGN_TIMESTAMP_URL` | No | RFC 3161 timestamp authority URL (defaults to `https://timestamp.digicert.com`) |
 
 Exporting `.pfx` to clipboard / file on Windows PowerShell:
 
