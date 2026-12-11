@@ -241,13 +241,17 @@
   bindEnter("input-sub-url", doFetchUrl);
   bindEnter("input-sub-text", doImportText);
 
+  let confirmClearTimer = null;
   $("btn-clear-nodes").addEventListener("click", async () => {
     if (!state.confirmClear) {
       state.confirmClear = true;
       $("btn-clear-nodes").textContent = isEn() ? "Confirm Clear?" : "确认清空?";
-      setTimeout(() => { state.confirmClear = false; $("btn-clear-nodes").textContent = tr("nodes.btn_clear", "清空节点"); }, 4000);
+      clearTimeout(confirmClearTimer);
+      confirmClearTimer = setTimeout(() => { state.confirmClear = false; $("btn-clear-nodes").textContent = tr("nodes.btn_clear", "清空节点"); }, 4000);
       return;
     }
+    clearTimeout(confirmClearTimer);
+    confirmClearTimer = null;
     state.confirmClear = false;
     $("btn-clear-nodes").textContent = tr("nodes.btn_clear", "清空节点");
     try { state.store = await invoke("clear_nodes"); App.toast(isEn() ? "All nodes cleared" : "已清空全部节点"); App.renderAll(); } catch (e) { App.toast(String(e), true); }
@@ -543,13 +547,17 @@
       await invoke("open_data_dir", { sidecars: false });
     } catch (e) { App.toast(String(e), true); }
   });
+  let confirmRecoverTimer = null;
   $("btn-recover").addEventListener("click", async () => {
     if (!state.confirmRecover) {
       state.confirmRecover = true;
       $("btn-recover").textContent = isEn() ? "Confirm TUN recovery?" : "确认恢复 TUN？";
-      setTimeout(() => { state.confirmRecover = false; $("btn-recover").textContent = tr("set.maint_recover_btn", "恢复 TUN 网络"); }, 4500);
+      clearTimeout(confirmRecoverTimer);
+      confirmRecoverTimer = setTimeout(() => { state.confirmRecover = false; $("btn-recover").textContent = tr("set.maint_recover_btn", "恢复 TUN 网络"); }, 4500);
       return;
     }
+    clearTimeout(confirmRecoverTimer);
+    confirmRecoverTimer = null;
     state.confirmRecover = false;
     await App.withButtonBusy($("btn-recover"), isEn() ? "Recovering…" : "恢复中…", async () => {
       try {

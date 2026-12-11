@@ -420,9 +420,9 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
     }
 
     if let Some(dir) = path.parent() {
-        let _ = fs::write(dir.join("netd.draft.toml"), &rendered.netd_toml);
+        let _ = write_private_file(&dir.join("netd.draft.toml"), rendered.netd_toml.as_bytes());
         if let Some(ref xray_json) = rendered.xray_json {
-            let _ = fs::write(dir.join("xray.draft.json"), xray_json);
+            let _ = write_private_file(&dir.join("xray.draft.json"), xray_json.as_bytes());
         }
     }
     match send_command(Command::ApplyConfig {

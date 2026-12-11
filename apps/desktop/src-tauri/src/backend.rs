@@ -7,11 +7,54 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 static UI_LANG_EN: AtomicBool = AtomicBool::new(false);
+static PRIVATE_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+        }
+        #[cfg(not(unix))]
+        fs::create_dir_all(parent)?;
+    }
+    let seq = PRIVATE_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("netd-private");
+    let tmp = path.with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), seq));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res
+}
 
 pub fn set_ui_language(lang: &str) {
     let trimmed = lang.trim();
@@ -38,7 +81,8 @@ use netd_profiles::{
     fetch_subscription_with_meta_proxy, hidden_command, inspect_clash_routes,
     list_pending_approvals, normalize_mcp_policy, parse_subscription_with_report, ping_all_nodes,
     read_recent_mcp_audit_in, render_node_configs_with_nodes, tcp_ping_ms,
-    test_route_target_with_app, validate_route_groups, webdav_download_json, webdav_upload_json,
+    test_route_target_with_app, validate_route_groups, webdav_download_json,
+    webdav_download_json_with_proxy, webdav_upload_json, webdav_upload_json_with_proxy,
 };
 use netd_protocol::{
     Command, ConnectionEntry, Diagnostics, LogEntry, Phase, Response,
@@ -76,6 +120,7 @@ pub(crate) use daemon_ops::{WINDOWS_PROXY_OPERATION, tun_render_options};
 pub(crate) use imports::{
     SubscriptionRefresh, apply_subscription_refresh, prepare_subscription_refresh, upsert_nodes_into,
 };
+pub(crate) use lifecycle::generate_instance_token;
 #[cfg(test)]
 pub(crate) use lifecycle::{FAILOVER_COOLDOWN, select_failover_peer, should_reload_auto_fastest};
 pub(crate) use local_core::{find_port_owner, find_sidecar_exe, local_core_ports};

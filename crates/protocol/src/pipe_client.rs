@@ -27,6 +27,17 @@ use crate::{Command, PIPE_PATH, Request, Response, read_frame, write_frame};
 pub const PIPE_CLIENT_ACCESS: u32 =
     FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
 
+struct LocalFreeGuard(*mut core::ffi::c_void);
+
+impl Drop for LocalFreeGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: descriptor was allocated by GetSecurityInfo.
+            unsafe { LocalFree(self.0) };
+        }
+    }
+}
+
 fn verify_privileged_pipe_owner(handle: *mut core::ffi::c_void) -> io::Result<()> {
     let mut owner_sid = null_mut();
     let mut security_descriptor = null_mut();
@@ -46,15 +57,12 @@ fn verify_privileged_pipe_owner(handle: *mut core::ffi::c_void) -> io::Result<()
     if status != 0 {
         return Err(io::Error::from_raw_os_error(status as i32));
     }
+    let _sd_guard = LocalFreeGuard(security_descriptor);
     let trusted = !owner_sid.is_null()
         && unsafe {
             IsWellKnownSid(owner_sid, WinLocalSystemSid) != 0
                 || IsWellKnownSid(owner_sid, WinBuiltinAdministratorsSid) != 0
         };
-    if !security_descriptor.is_null() {
-        // SAFETY: descriptor was allocated by GetSecurityInfo.
-        unsafe { LocalFree(security_descriptor) };
-    }
     if !trusted {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,

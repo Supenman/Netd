@@ -20,9 +20,15 @@ pub fn redact_support_text(raw: &str) -> String {
         "obfs_password",
         "obfs-password",
         "private_key",
+        "private-key",
         "public_key",
+        "passphrase",
+        "secret_key",
+        "authorization",
+        "x-api-key",
         "password",
         "passwd",
+        "cookie",
         "secret",
         "token",
         "auth",
@@ -136,7 +142,8 @@ pub fn redact_support_text(raw: &str) -> String {
         let tok = &pass1[start..end];
         if let Some(sp) = tok.find("://") {
             let rest = &tok[sp + 3..];
-            if let Some(at) = rest.find('@') {
+            let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            if let Some(at) = rest[..auth_end].rfind('@') {
                 out.push_str(&format!("{}://[REDACTED]@{}", &tok[..sp], &rest[at + 1..]));
                 continue;
             }
@@ -417,7 +424,7 @@ pub async fn export_support_bundle() -> Result<SupportBundleResult, String> {
     let out = dir.join("netd-support-bundle.json");
     let text = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
     let size_bytes = text.len() as u64;
-    fs::write(&out, text).map_err(|e| e.to_string())?;
+    write_private_file(&out, text.as_bytes()).map_err(|e| e.to_string())?;
     Ok(SupportBundleResult {
         path: out.to_string_lossy().into_owned(),
         size_bytes,

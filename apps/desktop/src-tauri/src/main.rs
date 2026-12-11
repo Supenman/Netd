@@ -824,9 +824,20 @@ fn main() {
 
     let mut raw_deep_link: Option<String> = None;
     let mut parsed_deep_link: Option<backend::DeepLinkImport> = None;
-    for arg in std::env::args().skip(1) {
-        if let Some(dl) = backend::parse_deep_link_arg(&arg) {
-            raw_deep_link = Some(arg);
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let candidate = if arg == "--deep-link" {
+            let Some(next_arg) = args.next() else {
+                break;
+            };
+            next_arg
+        } else if let Some(val) = arg.strip_prefix("--deep-link=") {
+            val.to_owned()
+        } else {
+            arg
+        };
+        if let Some(dl) = backend::parse_deep_link_arg(&candidate) {
+            raw_deep_link = Some(candidate);
             parsed_deep_link = Some(dl);
             break;
         }
@@ -1077,7 +1088,7 @@ fn main() {
                         app.exit(0);
                     }
                     other if other.starts_with("node:") => {
-                        let node_id = other.trim_start_matches("node:").to_owned();
+                        let node_id = other.strip_prefix("node:").unwrap_or("").to_owned();
                         let h = app.clone();
                         tauri::async_runtime::spawn(async move {
                             if let Ok(store) = backend::load_profiles() {

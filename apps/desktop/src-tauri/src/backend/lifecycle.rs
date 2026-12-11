@@ -180,15 +180,7 @@ pub fn save_window_geometry(geom: &WindowGeometry) {
     let Ok(json) = serde_json::to_string_pretty(geom) else {
         return;
     };
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    if fs::write(&tmp, json.as_bytes()).is_ok() {
-        #[cfg(unix)]
-        let _ = fs::set_permissions(&tmp, PermissionsExt::from_mode(0o600));
-        if fs::rename(&tmp, &path).is_err() {
-            let _ = fs::remove_file(&tmp);
-            let _ = fs::write(&path, json.as_bytes());
-        }
-    }
+    let _ = write_private_file(&path, json.as_bytes());
 }
 
 pub fn install_panic_hook() {
@@ -206,12 +198,13 @@ pub fn install_panic_hook() {
         } else {
             "<non-string panic payload>".to_owned()
         };
+        let safe_payload = redact_support_text(&payload);
         let loc = info
             .location()
             .map_or_else(|| "<unknown>".to_owned(), |l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
         let bt = std::backtrace::Backtrace::force_capture();
-        let entry = format!("[{ts}] thread={thread_name} panic at {loc}: {payload}\n{bt}\n---\n");
-        eprintln!("[{ts}] PANIC in thread={thread_name} at {loc}: {payload}");
+        let entry = format!("[{ts}] thread={thread_name} panic at {loc}: {safe_payload}\n{bt}\n---\n");
+        eprintln!("[{ts}] PANIC in thread={thread_name} at {loc}: {safe_payload}");
         if let Ok(dir) = default_data_dir() {
             let _ = fs::create_dir_all(&dir);
             let crash_path = dir.join("crash.log");
@@ -222,7 +215,14 @@ pub fn install_panic_hook() {
                     let _ = fs::rename(&crash_path, &backup);
                 }
             }
-            if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&crash_path) {
+            let mut open_opts = fs::OpenOptions::new();
+            open_opts.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                open_opts.mode(0o600);
+            }
+            if let Ok(mut file) = open_opts.open(&crash_path) {
                 let _ = file.write_all(entry.as_bytes());
             }
         }
@@ -246,7 +246,7 @@ impl Drop for SingleInstanceHandle {
     }
 }
 
-fn generate_instance_token() -> String {
+pub(crate) fn generate_instance_token() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos()) as u64;
@@ -306,23 +306,8 @@ pub fn try_acquire_single_instance_at(
     let listener = TcpListener::bind("127.0.0.1:0").ok()?;
     let port = listener.local_addr().ok()?.port();
     let token = generate_instance_token();
-    if let Some(parent) = lock_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     let payload = format!("{port} {token}\n");
-    let tmp_path = lock_path.with_extension(format!("tmp.{}", std::process::id()));
-    if fs::write(&tmp_path, payload.as_bytes()).is_ok() {
-        #[cfg(unix)]
-        let _ = fs::set_permissions(&tmp_path, PermissionsExt::from_mode(0o600));
-        if fs::rename(&tmp_path, &lock_path).is_err() {
-            let _ = fs::remove_file(&tmp_path);
-            let _ = fs::write(&lock_path, payload.as_bytes());
-        }
-    } else {
-        let _ = fs::write(&lock_path, payload.as_bytes());
-    }
-    #[cfg(unix)]
-    let _ = fs::set_permissions(&lock_path, PermissionsExt::from_mode(0o600));
+    write_private_file(&lock_path, payload.as_bytes()).ok()?;
 
     Some(SingleInstanceHandle {
         listener,

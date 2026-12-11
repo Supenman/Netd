@@ -8,6 +8,7 @@ struct LocalCoreHandle {
     started_at: std::time::Instant,
     access_log_path: Option<PathBuf>,
     clash_api: Option<String>,
+    clash_secret: Option<String>,
     socks_port: u16,
     http_port: u16,
 }
@@ -118,15 +119,25 @@ fn fnv1a_u64(s: &str) -> u64 {
     if h == 0 { 1 } else { h }
 }
 
-fn http_loopback_request(addr: &str, method: &str, path: &str) -> Option<String> {
+fn http_loopback_request(
+    addr: &str,
+    method: &str,
+    path: &str,
+    bearer_secret: Option<&str>,
+) -> Option<String> {
     let sock_addr: std::net::SocketAddr = addr.parse().ok()?;
     let mut stream = TcpStream::connect_timeout(&sock_addr, Duration::from_millis(400)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
-    let req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    let auth_hdr = bearer_secret
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(String::new, |s| format!("Authorization: Bearer {s}\r\n"));
+    let req =
+        format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}Connection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).ok()?;
     let mut buf = Vec::new();
-    let _ = stream.read_to_end(&mut buf);
+    let _ = stream.take(2 * 1024 * 1024).read_to_end(&mut buf);
     let raw = String::from_utf8_lossy(&buf);
     let (_, body) = raw.split_once("\r\n\r\n")?;
     Some(body.to_owned())
@@ -224,8 +235,8 @@ fn parse_xray_access_log_connections(path: &std::path::Path) -> Vec<ConnectionEn
     out
 }
 
-fn fetch_clash_api_connections(addr: &str) -> Vec<ConnectionEntry> {
-    let Some(body) = http_loopback_request(addr, "GET", "/connections") else {
+fn fetch_clash_api_connections(addr: &str, secret: Option<&str>) -> Vec<ConnectionEntry> {
+    let Some(body) = http_loopback_request(addr, "GET", "/connections", secret) else {
         return Vec::new();
     };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) else {
@@ -321,17 +332,21 @@ fn fetch_clash_api_connections(addr: &str) -> Vec<ConnectionEntry> {
 }
 
 pub fn local_core_connections() -> Vec<ConnectionEntry> {
-    let (clash_api, access_log) = {
+    let (clash_api, clash_secret, access_log) = {
         let Ok(guard) = local_core_slot().lock() else {
             return Vec::new();
         };
         match guard.as_ref() {
-            Some(h) => (h.clash_api.clone(), h.access_log_path.clone()),
-            None => (None, None),
+            Some(h) => (
+                h.clash_api.clone(),
+                h.clash_secret.clone(),
+                h.access_log_path.clone(),
+            ),
+            None => (None, None, None),
         }
     };
     if let Some(addr) = clash_api {
-        let list = fetch_clash_api_connections(&addr);
+        let list = fetch_clash_api_connections(&addr, clash_secret.as_deref());
         if !list.is_empty() {
             return list;
         }
@@ -343,11 +358,13 @@ pub fn local_core_connections() -> Vec<ConnectionEntry> {
 }
 
 pub fn local_core_kill_connections(id: Option<u64>) -> Result<usize, String> {
-    let clash_api = {
+    let (clash_api, clash_secret) = {
         let guard = local_core_slot()
             .lock()
             .map_err(|_| bi("本地代理内核锁异常", "Local proxy core lock poisoned").to_owned())?;
-        guard.as_ref().and_then(|h| h.clash_api.clone())
+        guard
+            .as_ref()
+            .map_or((None, None), |h| (h.clash_api.clone(), h.clash_secret.clone()))
     };
     if let Some(addr) = clash_api {
         if let Some(cid) = id {
@@ -356,12 +373,17 @@ pub fn local_core_kill_connections(id: Option<u64>) -> Result<usize, String> {
                 .ok()
                 .and_then(|m| m.get(&cid).cloned());
             if let Some(u) = uuid {
-                let _ = http_loopback_request(&addr, "DELETE", &format!("/connections/{u}"));
+                let _ = http_loopback_request(
+                    &addr,
+                    "DELETE",
+                    &format!("/connections/{u}"),
+                    clash_secret.as_deref(),
+                );
                 return Ok(1);
             }
             return Ok(0);
         } else {
-            let _ = http_loopback_request(&addr, "DELETE", "/connections");
+            let _ = http_loopback_request(&addr, "DELETE", "/connections", clash_secret.as_deref());
             return Ok(1);
         }
     }
@@ -411,8 +433,8 @@ fn read_process_io_bytes(_child: &std::process::Child) -> (u64, u64) {
     (0, 0)
 }
 
-fn fetch_clash_api_totals(addr: &str) -> Option<(u64, u64)> {
-    let body = http_loopback_request(addr, "GET", "/connections")?;
+fn fetch_clash_api_totals(addr: &str, secret: Option<&str>) -> Option<(u64, u64)> {
+    let body = http_loopback_request(addr, "GET", "/connections", secret)?;
     let val: serde_json::Value = serde_json::from_str(&body).ok()?;
     let tx = val.get("uploadTotal").and_then(serde_json::Value::as_u64)?;
     let rx = val.get("downloadTotal").and_then(serde_json::Value::as_u64)?;
@@ -422,7 +444,7 @@ fn fetch_clash_api_totals(addr: &str) -> Option<(u64, u64)> {
 /// Returns `(engine_name, uptime_secs, tx_bytes, rx_bytes)` when the local
 /// System Proxy sidecar is alive.
 pub fn local_core_metrics() -> Option<(String, u64, u64, u64)> {
-    let (engine, uptime, mut tx, mut rx, clash_api) = {
+    let (engine, uptime, mut tx, mut rx, clash_api, clash_secret) = {
         let mut guard = local_core_slot().lock().ok()?;
         let handle = guard.as_mut()?;
         if !matches!(handle.child.try_wait(), Ok(None)) {
@@ -436,10 +458,11 @@ pub fn local_core_metrics() -> Option<(String, u64, u64, u64)> {
             tx,
             rx,
             handle.clash_api.clone(),
+            handle.clash_secret.clone(),
         )
     };
     if let Some(addr) = clash_api {
-        if let Some((api_tx, api_rx)) = fetch_clash_api_totals(&addr) {
+        if let Some((api_tx, api_rx)) = fetch_clash_api_totals(&addr, clash_secret.as_deref()) {
             tx = api_tx;
             rx = api_rx;
         }
@@ -533,6 +556,7 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         .and_then(|l| l.local_addr().ok())
         .map(|a| format!("127.0.0.1:{}", a.port()))
         .unwrap_or_else(|| "127.0.0.1:19090".to_owned());
+    let clash_secret = generate_instance_token();
     let singbox_cache_path = local_dir
         .join("sing-box.cache.db")
         .to_string_lossy()
@@ -576,6 +600,7 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         node_latencies: routing.node_latencies.clone(),
         xray_access_log: Some(access_log_path.to_string_lossy().into_owned()),
         singbox_clash_api: Some(clash_api_addr.clone()),
+        singbox_clash_secret: Some(clash_secret.clone()),
         singbox_cache_file: Some(singbox_cache_path),
         singbox_ruleset_dir: Some(user_sidecars.to_string_lossy().into_owned()),
         singbox_managed_rulesets: true,
@@ -639,12 +664,49 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
     };
 
     if generated.engine == EngineKind::SingBox {
-        let mut needed = Vec::new();
+        let mut needed: Vec<&'static str> = Vec::new();
+        let mut push_needed = |tag: &'static str| {
+            if !needed.contains(&tag) {
+                needed.push(tag);
+            }
+        };
         if opts.route_mode == RouteMode::BypassCn {
-            needed.extend(["geosite-cn", "geoip-cn"]);
+            push_needed("geosite-cn");
+            push_needed("geoip-cn");
         }
         if opts.block_ads && opts.route_mode != RouteMode::Direct {
-            needed.push("geosite-category-ads-all");
+            push_needed("geosite-category-ads-all");
+        }
+        let scan_domains = |list: &[String], push: &mut dyn FnMut(&'static str)| {
+            for raw in list {
+                let s = raw.trim();
+                if s.eq_ignore_ascii_case("geosite:cn") {
+                    push("geosite-cn");
+                } else if s.eq_ignore_ascii_case("geosite:category-ads-all") {
+                    push("geosite-category-ads-all");
+                }
+            }
+        };
+        let scan_ips = |list: &[String], push: &mut dyn FnMut(&'static str)| {
+            for raw in list {
+                if raw.trim().eq_ignore_ascii_case("geoip:cn") {
+                    push("geoip-cn");
+                }
+            }
+        };
+        if opts.route_mode != RouteMode::Direct {
+            scan_domains(&opts.block_domains, &mut push_needed);
+            scan_domains(&opts.proxy_domains, &mut push_needed);
+            scan_domains(&opts.direct_domains, &mut push_needed);
+            scan_ips(&opts.block_ips, &mut push_needed);
+            scan_ips(&opts.proxy_ips, &mut push_needed);
+            scan_ips(&opts.direct_ips, &mut push_needed);
+        }
+        for g in &opts.route_groups {
+            if g.enabled && (opts.route_mode != RouteMode::Direct || g.exit_lock) {
+                scan_domains(&g.domains, &mut push_needed);
+                scan_ips(&g.ips, &mut push_needed);
+            }
         }
         if needed.iter().any(|tag| !is_srs_file(&user_sidecars.join(format!("{tag}.srs")))) {
             let proxy = active_http_proxy();
@@ -709,14 +771,14 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
             }
         })?;
     }
-    fs::write(&cfg_path, cfg_json).map_err(|e| {
+    write_private_file(&cfg_path, cfg_json.as_bytes()).map_err(|e| {
         format!(
             "{}: {e}",
             bi("写入本地内核配置失败", "Failed to write local core config")
         )
     })?;
 
-    let mut cmd = hidden_command(&exe_path.to_string_lossy());
+    let mut cmd = hidden_command(&exe_path);
     cmd.args([subcmd, "-c", &cfg_path.to_string_lossy()]);
     if generated.engine == EngineKind::SingBox {
         // Keep sing-box CWD inside the writable user directory (never read-only Program Files).
@@ -857,6 +919,11 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         },
         clash_api: if generated.engine == EngineKind::SingBox {
             Some(clash_api_addr)
+        } else {
+            None
+        },
+        clash_secret: if generated.engine == EngineKind::SingBox {
+            Some(clash_secret)
         } else {
             None
         },

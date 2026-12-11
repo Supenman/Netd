@@ -516,10 +516,14 @@
       state.protocolStatus = b.protocol_status || { netd_registered: false, clash_registered: false };
       invoke("set_close_to_tray", { enabled: state.closeToTray }).catch(() => {});
       invoke("set_language", { lang: window.NetdI18n?.getLang?.() || "zh-CN" }).catch(() => {});
-      $("wd-url").value = state.webdav.url || "";
-      $("wd-user").value = state.webdav.username || "";
-      $("wd-pass").value = state.webdav.password || "";
-      if ($("wd-passphrase")) $("wd-passphrase").value = state.webdav.passphrase || "";
+      const wdUrl = $("wd-url");
+      if (wdUrl && document.activeElement !== wdUrl) wdUrl.value = state.webdav.url || "";
+      const wdUser = $("wd-user");
+      if (wdUser && document.activeElement !== wdUser) wdUser.value = state.webdav.username || "";
+      const wdPass = $("wd-pass");
+      if (wdPass && document.activeElement !== wdPass) wdPass.value = state.webdav.password || "";
+      const wdPassphrase = $("wd-passphrase");
+      if (wdPassphrase && document.activeElement !== wdPassphrase) wdPassphrase.value = state.webdav.passphrase || "";
       renderAll();
       if (b.pending_deep_link) {
         openDeepLinkModal(b.pending_deep_link);

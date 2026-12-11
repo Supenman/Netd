@@ -64,7 +64,7 @@ fn probe_udp_node_via_sidecar_sync(
     let tmp_dir = private_user_work_dir("tmp");
     let _ = fs::create_dir_all(&tmp_dir);
     let cfg_path = tmp_dir.join(format!("probe-{}-{socks_port}.json", std::process::id()));
-    fs::write(&cfg_path, cfg_json).ok()?;
+    write_private_file(&cfg_path, cfg_json.as_bytes()).ok()?;
 
     let mut cmd = std::process::Command::new(&exe_path);
     cmd.args([subcmd, "-c", &cfg_path.to_string_lossy()])

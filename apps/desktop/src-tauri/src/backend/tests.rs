@@ -437,3 +437,80 @@ fn classifies_conflicting_proxies_and_coexisting_vpns() {
     assert!(clean_p.is_empty());
     assert!(clean_v.is_empty());
 }
+
+#[test]
+fn redact_support_text_redacts_expanded_keys_and_limits_at_to_authority() {
+    let raw = concat!(
+        r#"{"passphrase":"p1","authorization":"Bearer tok-123","x-api-key":"ak-99","cookie":"sid=abc"}"#,
+        " private-key=myprivkey ",
+        "https://alice:s3cr3t@dav.example.com/user@corp.org?x=1 ",
+        "https://example.com/posts/@author/detail",
+    );
+    let redacted = redact_support_text(raw);
+    assert!(!redacted.contains("p1"));
+    assert!(!redacted.contains("tok-123"));
+    assert!(!redacted.contains("ak-99"));
+    assert!(!redacted.contains("sid=abc"));
+    assert!(!redacted.contains("myprivkey"));
+    assert!(!redacted.contains("s3cr3t"));
+    assert!(redacted.contains("https://[REDACTED]@dav.example.com/user@corp.org?x=1"));
+    assert!(redacted.contains("https://example.com/posts/@author/detail"));
+}
+
+#[test]
+fn write_private_file_writes_restrictive_permissions_and_overwrites() {
+    let dir = std::env::temp_dir().join(format!("netd-test-{}-private-file", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let target = dir.join("nested").join("secret.json");
+    write_private_file(&target, b"first").unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"first");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    write_private_file(&target, b"second").unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"second");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn git_proxy_set_rejects_invalid_schemes_whitespace_and_controls() {
+    for bad in [
+        "http://127.0.0.1:10809 foo",
+        "http://127.0.0.1:10809\n",
+        "javascript:alert(1)",
+        "ftp://127.0.0.1:21",
+    ] {
+        assert!(
+            git_proxy_set(Some(bad.to_owned())).is_err(),
+            "expected git_proxy_set to reject `{bad}`"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn autostart_set_at_escapes_shell_metacharacters_and_rejects_controls() {
+    let dir = std::env::temp_dir().join(format!("netd-test-{}-autostart", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let desktop_path = dir.join("autostart").join("netd.desktop");
+    assert!(super::linux::autostart_set_at(
+        &desktop_path,
+        std::path::Path::new("/tmp/netd\nexec"),
+        true
+    )
+    .is_err());
+
+    let ok = super::linux::autostart_set_at(
+        &desktop_path,
+        std::path::Path::new("/tmp/netd$`\"%20/netd"),
+        true,
+    )
+    .unwrap();
+    assert!(ok);
+    let content = std::fs::read_to_string(&desktop_path).unwrap();
+    assert!(content.contains(r#"Exec="/tmp/netd\$\`\"%%20/netd""#));
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -432,6 +432,8 @@ pub fn setup_all_elevated() -> Result<String, String> {
                 }
             }
         } else {
+            const XRAY_ZIP_SHA256: &str =
+                "1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d";
             let zip = stage.join("xray.zip");
             let extract_dir = stage.join("xray_ext");
             let _ = fs::create_dir_all(&extract_dir);
@@ -440,6 +442,15 @@ pub fn setup_all_elevated() -> Result<String, String> {
                 &zip,
                 active_proxy.as_deref(),
             )?;
+            let actual_sha = sha256_file(&zip)?;
+            if !actual_sha.eq_ignore_ascii_case(XRAY_ZIP_SHA256) {
+                let _ = fs::remove_file(&zip);
+                return Err(bi(
+                    "Xray-windows-64.zip SHA-256 校验失败，已终止解压",
+                    "Xray-windows-64.zip SHA-256 verification failed; aborting extraction",
+                )
+                .to_owned());
+            }
             let st = hidden_command("tar.exe")
                 .args(["-xf", &zip.to_string_lossy(), "-C", &extract_dir.to_string_lossy()])
                 .status()
@@ -743,7 +754,11 @@ pub fn install_singbox_sync(local_path: Option<String>) -> Result<String, String
         "& icacls.exe 'C:\\ProgramData\\Netd' /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null".to_owned(),
         "if ($LASTEXITCODE -ne 0) { throw \"icacls /grant failed ($LASTEXITCODE)\" }".to_owned(),
         format!("Copy-Item -LiteralPath '{exe_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\sing-box.exe' -Force"),
+        "& icacls.exe 'C:\\ProgramData\\Netd\\sidecars\\sing-box.exe' /reset | Out-Null".to_owned(),
+        "if ($LASTEXITCODE -ne 0) { throw \"icacls /reset sing-box.exe failed ($LASTEXITCODE)\" }".to_owned(),
         format!("Copy-Item -LiteralPath '{mf_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\sing-box.manifest.json' -Force"),
+        "& icacls.exe 'C:\\ProgramData\\Netd\\sidecars\\sing-box.manifest.json' /reset | Out-Null".to_owned(),
+        "if ($LASTEXITCODE -ne 0) { throw \"icacls /reset sing-box.manifest.json failed ($LASTEXITCODE)\" }".to_owned(),
     ];
     for srs in ["geosite-cn.srs", "geoip-cn.srs", "geosite-category-ads-all.srs"] {
         let src = user_sidecars.join(srs);

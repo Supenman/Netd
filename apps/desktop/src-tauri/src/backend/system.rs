@@ -351,7 +351,30 @@ pub fn git_proxy_status() -> Option<String> {
 }
 
 pub fn git_proxy_set(proxy: Option<String>) -> Result<Option<String>, String> {
+    if proxy
+        .as_deref()
+        .is_some_and(|raw| raw.chars().any(char::is_control))
+    {
+        return Err(bi(
+            "Git 代理地址须以 http://、https://、socks5:// 或 socks5h:// 开头，且不能包含空白或控制字符",
+            "Git proxy URL must start with http://, https://, socks5://, or socks5h:// without whitespace or control characters",
+        )
+        .to_owned());
+    }
     if let Some(url) = proxy.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        let lower = url.to_ascii_lowercase();
+        if url.chars().any(|c| c.is_whitespace() || c.is_control())
+            || !(lower.starts_with("http://")
+                || lower.starts_with("https://")
+                || lower.starts_with("socks5://")
+                || lower.starts_with("socks5h://"))
+        {
+            return Err(bi(
+                "Git 代理地址须以 http://、https://、socks5:// 或 socks5h:// 开头，且不能包含空白或控制字符",
+                "Git proxy URL must start with http://, https://, socks5://, or socks5h:// without whitespace or control characters",
+            )
+            .to_owned());
+        }
         for key in ["http.proxy", "https.proxy"] {
             let st = hidden_command("git")
                 .args(["config", "--global", key, &url])
@@ -390,7 +413,7 @@ pub fn export_backup() -> Result<String, String> {
         .parent()
         .ok_or_else(|| "missing parent dir".to_owned())?
         .join("netd-profiles-backup.json");
-    fs::write(&out, json).map_err(|e| e.to_string())?;
+    write_private_file(&out, json.as_bytes()).map_err(|e| e.to_string())?;
     Ok(out.to_string_lossy().into_owned())
 }
 
@@ -437,18 +460,7 @@ pub fn open_release_url(url: &str) -> Result<(), String> {
     return StdCommand::new("xdg-open").arg(trimmed).spawn().map(|_| ()).map_err(|e| e.to_string());
     #[cfg(windows)]
     {
-    let url_esc = trimmed.replace('\'', "''");
-    hidden_command("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            &format!("Start-Process -FilePath '{url_esc}'"),
-        ])
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    Ok(())
+        netd_sysproxy::open_external_url(trimmed).map_err(|e| e.to_string())
     }
 }
 
@@ -510,7 +522,7 @@ pub fn set_protocol_handler_sync(
                 }
             })?;
         } else {
-            netd_sysproxy::unregister_url_protocol(&normalized).map_err(|e| {
+            netd_sysproxy::unregister_url_protocol_for_exe(&normalized, &exe).map_err(|e| {
                 if ui_is_en() {
                     format!("Failed to unregister {normalized}:// handler: {e}")
                 } else {
@@ -652,6 +664,18 @@ fn format_webdav_error(err: &std::io::Error) -> String {
             "Encrypted cloud backup requires Windows",
         )
         .to_owned()
+    } else if msg.contains("WebDAV URL must use https://") {
+        bi(
+            "WebDAV 云同步仅允许 https:// 地址（本地回环 localhost / 127.0.0.1 / [::1] 除外）",
+            "WebDAV sync requires https:// (http:// is allowed for loopback only)",
+        )
+        .to_owned()
+    } else if msg.contains("remote cloud backup is not encrypted") {
+        bi(
+            "远端云备份未加密，而本地已配置加密口令；为防降级已拒绝恢复",
+            "Remote backup is not encrypted while a backup passphrase is set; downgrade rejected",
+        )
+        .to_owned()
     } else {
         msg
     }
@@ -663,13 +687,17 @@ pub fn webdav_sync_upload(cfg: WebDavConfig) -> Result<String, String> {
     let p_path = default_store_path().map_err(|e| e.to_string())?;
     let store = ProfileStore::load(&p_path).map_err(|e| e.to_string())?;
     let json = store.export_json_pretty().map_err(|e| e.to_string())?;
-    webdav_upload_json(&cfg, &json).map_err(|e| format_webdav_error(&e))
+    let proxy = active_http_proxy();
+    webdav_upload_json_with_proxy(&cfg, &json, proxy.as_deref())
+        .map_err(|e| format_webdav_error(&e))
 }
 
 pub fn webdav_sync_download(cfg: WebDavConfig) -> Result<ProfileStore, String> {
     let wd_path = default_webdav_config_path().map_err(|e| e.to_string())?;
     cfg.save(&wd_path).map_err(|e| e.to_string())?;
-    let text = webdav_download_json(&cfg).map_err(|e| format_webdav_error(&e))?;
+    let proxy = active_http_proxy();
+    let text = webdav_download_json_with_proxy(&cfg, proxy.as_deref())
+        .map_err(|e| format_webdav_error(&e))?;
     let p_path = default_store_path().map_err(|e| e.to_string())?;
     ProfileStore::edit(&p_path, |store| store.import_json_backup(&text))
         .map(|(store, _)| store)

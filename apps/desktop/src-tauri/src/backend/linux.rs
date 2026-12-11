@@ -263,7 +263,7 @@ fn autostart_status_at(path: &Path) -> bool {
     !hidden && gnome_enabled
 }
 
-fn autostart_set_at(path: &Path, exe: &Path, enabled: bool) -> Result<bool, String> {
+pub(crate) fn autostart_set_at(path: &Path, exe: &Path, enabled: bool) -> Result<bool, String> {
     if !enabled {
         match fs::remove_file(path) {
             Ok(()) => return Ok(false),
@@ -288,10 +288,20 @@ fn autostart_set_at(path: &Path, exe: &Path, enabled: bool) -> Result<bool, Stri
                 )
             })?;
     }
-    let escaped_exec = exe
-        .to_string_lossy()
+    let raw_exe = exe.to_string_lossy();
+    if raw_exe.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(bi(
+            "程序路径包含非法控制字符，无法写入自启配置",
+            "Executable path contains invalid control characters",
+        )
+        .to_owned());
+    }
+    let escaped_exec = raw_exe
         .replace('\\', "\\\\")
-        .replace('"', "\\\"");
+        .replace('"', "\\\"")
+        .replace('`', "\\`")
+        .replace('$', "\\$")
+        .replace('%', "%%");
     let desktop = format!(
         "[Desktop Entry]\n\
          Type=Application\n\
