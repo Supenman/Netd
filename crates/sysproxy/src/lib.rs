@@ -16,12 +16,39 @@ pub use notify::{
     set_notification_click_handler, show_windows_notification,
 };
 pub use windows::{
-    WindowsSysProxy, apply_win11_window_chrome, clear_user_proxy_env_vars, command_matches_exe,
-    default_journal_path, force_disable_wininet_proxy, is_url_protocol_registered,
-    is_valid_protocol_scheme, list_running_process_names, open_external_url,
-    protocol_command_for_exe, read_clipboard_text, register_url_protocol,
-    unregister_url_protocol, unregister_url_protocol_for_exe, write_clipboard_text,
+    AdapterSnapshot, WindowsSysProxy, apply_win11_window_chrome, clear_user_proxy_env_vars,
+    command_matches_exe, default_journal_path, force_disable_wininet_proxy,
+    is_url_protocol_registered, is_valid_protocol_scheme, list_network_adapters,
+    list_running_process_names, open_external_url, protocol_command_for_exe, read_clipboard_text,
+    register_url_protocol, unregister_url_protocol, unregister_url_protocol_for_exe,
+    write_clipboard_text,
 };
+
+pub fn network_fingerprint_from_adapters(adapters: &[AdapterSnapshot]) -> Option<String> {
+    let mut parts: Vec<String> = adapters
+        .iter()
+        .filter(|a| a.oper_up && !a.cidrs.is_empty())
+        .filter(|a| {
+            let name = a.friendly_name.to_ascii_lowercase();
+            let desc = a.description.to_ascii_lowercase();
+            !name.starts_with("netd-")
+                && !name.contains("loopback")
+                && !desc.contains("wintun")
+        })
+        .map(|a| {
+            let mut cidrs = a.cidrs.clone();
+            cidrs.sort();
+            cidrs.dedup();
+            format!("{}={}", a.friendly_name, cidrs.join(","))
+        })
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        parts.sort();
+        Some(parts.join(";"))
+    }
+}
 
 pub const DEFAULT_BYPASS: &str = "localhost;*.localhost;127.*;[::1];169.254.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;*.local;*.lan;*.internal;*.ts.net;*.home.arpa;<local>";
 
@@ -427,5 +454,46 @@ mod tests {
             RestoreOutcome::Restored
         );
         assert_eq!(backend.state, original);
+    }
+
+    #[test]
+    fn computes_deterministic_network_fingerprint_excluding_netd_and_down_nics() {
+        let a = AdapterSnapshot {
+            friendly_name: "Wi-Fi".to_owned(),
+            description: "Intel Wi-Fi 6E".to_owned(),
+            dns_suffix: "home.arpa".to_owned(),
+            cidrs: vec!["192.168.1.0/24".to_owned()],
+            oper_up: true,
+        };
+        let b = AdapterSnapshot {
+            friendly_name: "Ethernet".to_owned(),
+            description: "Realtek Gaming GbE".to_owned(),
+            dns_suffix: String::new(),
+            cidrs: vec!["10.0.0.0/24".to_owned()],
+            oper_up: true,
+        };
+        let netd = AdapterSnapshot {
+            friendly_name: "Netd-abcd".to_owned(),
+            description: "Wintun Userspace Tunnel".to_owned(),
+            dns_suffix: String::new(),
+            cidrs: vec!["198.18.0.1/32".to_owned()],
+            oper_up: true,
+        };
+        let down = AdapterSnapshot {
+            friendly_name: "Bluetooth Network Connection".to_owned(),
+            description: "Bluetooth PAN".to_owned(),
+            dns_suffix: String::new(),
+            cidrs: vec!["169.254.0.0/16".to_owned()],
+            oper_up: false,
+        };
+
+        let fp1 = network_fingerprint_from_adapters(&[a.clone(), netd.clone(), b.clone(), down.clone()]);
+        let fp2 = network_fingerprint_from_adapters(&[b, a]);
+        assert_eq!(fp1, fp2);
+        assert_eq!(
+            fp1.as_deref(),
+            Some("Ethernet=10.0.0.0/24;Wi-Fi=192.168.1.0/24")
+        );
+        assert_eq!(network_fingerprint_from_adapters(&[netd, down]), None);
     }
 }

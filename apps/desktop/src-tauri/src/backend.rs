@@ -110,7 +110,10 @@ pub(crate) use imports::{
 pub(crate) use imports::{merge_clash_route_groups, parse_clash_and_providers};
 pub(crate) use lifecycle::generate_instance_token;
 #[cfg(test)]
-pub(crate) use lifecycle::{FAILOVER_COOLDOWN, select_failover_peer, should_reload_auto_fastest};
+pub(crate) use lifecycle::{
+    FAILOVER_COOLDOWN, LocalNetworkAction, NetworkChangeTracker, select_failover_peer,
+    should_reload_auto_fastest,
+};
 pub(crate) use local_core::{find_port_owner, find_sidecar_exe, local_core_ports};
 #[cfg(test)]
 pub(crate) use local_core::{parse_tasklist_csv_name, parse_windows_netstat_pid};

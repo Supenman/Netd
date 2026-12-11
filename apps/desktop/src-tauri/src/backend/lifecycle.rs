@@ -824,3 +824,223 @@ pub fn restore_sysproxy_if_active() {
     }
 }
 
+const LOCAL_NET_DEBOUNCE: Duration = Duration::from_millis(1500);
+const LOCAL_CRASH_WINDOW: Duration = Duration::from_secs(60);
+const MAX_LOCAL_CRASH_RESTARTS: usize = 3;
+const SLEEP_WALL_DELTA_EXTRA_SECS: u64 = 12;
+const SLEEP_MONO_GAP_SECS: u64 = 15;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalNetworkAction {
+    None,
+    RestartForNetworkChange,
+    RestartForPowerResume,
+}
+
+pub(crate) struct NetworkChangeTracker {
+    last_wall_secs: u64,
+    last_mono: std::time::Instant,
+    last_fingerprint: Option<String>,
+    pending_reason: Option<(LocalNetworkAction, std::time::Instant)>,
+    crash_restarts: std::collections::VecDeque<std::time::Instant>,
+}
+
+impl NetworkChangeTracker {
+    pub(crate) fn new(
+        now_wall_secs: u64,
+        now_mono: std::time::Instant,
+        initial_fingerprint: Option<String>,
+    ) -> Self {
+        Self {
+            last_wall_secs: now_wall_secs,
+            last_mono: now_mono,
+            last_fingerprint: initial_fingerprint,
+            pending_reason: None,
+            crash_restarts: std::collections::VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        now_wall_secs: u64,
+        now_mono: std::time::Instant,
+        fingerprint: Option<String>,
+    ) -> LocalNetworkAction {
+        let mono_delta = now_mono.saturating_duration_since(self.last_mono);
+        let wall_delta = now_wall_secs.saturating_sub(self.last_wall_secs);
+        self.last_mono = now_mono;
+        self.last_wall_secs = now_wall_secs;
+
+        let woke_from_sleep = wall_delta
+            > mono_delta
+                .as_secs()
+                .saturating_add(SLEEP_WALL_DELTA_EXTRA_SECS)
+            || mono_delta >= Duration::from_secs(SLEEP_MONO_GAP_SECS);
+        let fp_changed = fingerprint.is_some() && fingerprint != self.last_fingerprint;
+        if woke_from_sleep || fp_changed || fingerprint.is_none() {
+            self.last_fingerprint = fingerprint.clone();
+        }
+
+        if woke_from_sleep {
+            self.pending_reason = Some((LocalNetworkAction::RestartForPowerResume, now_mono));
+        } else if fp_changed && self.pending_reason.is_none() {
+            self.pending_reason = Some((LocalNetworkAction::RestartForNetworkChange, now_mono));
+        }
+
+        let Some((action, since)) = self.pending_reason else {
+            return LocalNetworkAction::None;
+        };
+        if fingerprint.is_none() {
+            return LocalNetworkAction::None;
+        }
+        if now_mono.saturating_duration_since(since) >= LOCAL_NET_DEBOUNCE {
+            self.pending_reason = None;
+            return action;
+        }
+        LocalNetworkAction::None
+    }
+
+    pub(crate) fn record_unexpected_exit(&mut self, now_mono: std::time::Instant) -> bool {
+        while self
+            .crash_restarts
+            .front()
+            .is_some_and(|ts| now_mono.saturating_duration_since(*ts) > LOCAL_CRASH_WINDOW)
+        {
+            self.crash_restarts.pop_front();
+        }
+        if self.crash_restarts.len() >= MAX_LOCAL_CRASH_RESTARTS {
+            return false;
+        }
+        self.crash_restarts.push_back(now_mono);
+        true
+    }
+}
+
+#[cfg(windows)]
+fn current_network_fingerprint() -> Option<String> {
+    netd_sysproxy::list_network_adapters()
+        .ok()
+        .and_then(|adapters| netd_sysproxy::network_fingerprint_from_adapters(&adapters))
+        .or_else(detect_lan_ipv4)
+}
+
+#[cfg(windows)]
+pub fn spawn_local_network_watcher(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return;
+        };
+        let mut was_managing = false;
+        let mut tracker: Option<NetworkChangeTracker> = None;
+
+        loop {
+            std::thread::sleep(Duration::from_secs(3));
+
+            let local_running = is_local_core_running();
+            let sp_active = sysproxy_status().ok().is_some_and(|s| s.journal_active);
+            if !local_running && !sp_active {
+                was_managing = false;
+                tracker = None;
+                continue;
+            }
+            let tun_active = rt
+                .block_on(fetch_diagnostics())
+                .is_ok_and(|d| d.phase == Phase::Active);
+            if tun_active {
+                was_managing = false;
+                tracker = None;
+                continue;
+            }
+
+            let now_wall = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let now_mono = std::time::Instant::now();
+            let fp = current_network_fingerprint();
+            if !was_managing || tracker.is_none() {
+                was_managing = true;
+                tracker = Some(NetworkChangeTracker::new(now_wall, now_mono, fp.clone()));
+            }
+            let tr = tracker.as_mut().unwrap();
+
+            if !local_running && sp_active {
+                let restarted_or_cleared = rt.block_on(async {
+                    let _guard = WINDOWS_PROXY_OPERATION.lock().await;
+                    if is_local_core_running()
+                        || !sysproxy_status().ok().is_some_and(|s| s.journal_active)
+                        || fetch_diagnostics()
+                            .await
+                            .is_ok_and(|d| d.phase == Phase::Active)
+                    {
+                        return false;
+                    }
+                    if tr.record_unexpected_exit(std::time::Instant::now())
+                        && let Ok(store) = load_profiles()
+                        && start_local_core_for_store(&store).is_ok()
+                    {
+                        return true;
+                    }
+                    let _ = sysproxy_disable();
+                    notify_windows_if_enabled(
+                        bi("本地代理内核已停止", "Local Proxy Core Stopped"),
+                        bi(
+                            "本地代理内核异常退出且未能恢复，已自动关闭系统代理以避免断网，请检查节点配置或日志。",
+                            "Local proxy core stopped unexpectedly; system proxy was restored so your network stays online.",
+                        ),
+                        "home",
+                        DesktopNotificationLevel::Error,
+                    );
+                    true
+                });
+                if !is_local_core_running() {
+                    was_managing = false;
+                    tracker = None;
+                }
+                if restarted_or_cleared {
+                    let _ = app.emit("netd://sync", ());
+                    let _ = app.emit("netd://tray-sync", ());
+                }
+                continue;
+            }
+
+            let action = tr.observe(now_wall, now_mono, fp);
+            if action != LocalNetworkAction::None {
+                let refreshed = rt.block_on(async {
+                    let _guard = WINDOWS_PROXY_OPERATION.lock().await;
+                    let still_tun = fetch_diagnostics()
+                        .await
+                        .is_ok_and(|d| d.phase == Phase::Active);
+                    let still_sp = sysproxy_status().ok().is_some_and(|s| s.journal_active);
+                    if still_tun || (!is_local_core_running() && !still_sp) {
+                        return false;
+                    }
+                    let Ok(store) = load_profiles() else {
+                        return false;
+                    };
+                    if start_local_core_for_store(&store).is_ok() {
+                        if still_sp {
+                            let http_port = store.routing.effective_http_port();
+                            let expected = format!("127.0.0.1:{http_port}");
+                            if sysproxy_status().is_ok_and(|s| {
+                                s.journal_active
+                                    && (!s.enabled || s.server.as_deref() != Some(expected.as_str()))
+                            }) {
+                                let _ = sysproxy_enable(expected);
+                            }
+                        }
+                        return true;
+                    }
+                    false
+                });
+                if refreshed {
+                    let _ = app.emit("netd://sync", ());
+                    let _ = app.emit("netd://tray-sync", ());
+                }
+            }
+        }
+    });
+}
+

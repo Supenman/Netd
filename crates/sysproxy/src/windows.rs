@@ -961,6 +961,142 @@ pub fn list_running_process_names() -> io::Result<Vec<String>> {
     Ok(Vec::new())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AdapterSnapshot {
+    pub friendly_name: String,
+    pub description: String,
+    pub dns_suffix: String,
+    pub cidrs: Vec<String>,
+    pub oper_up: bool,
+}
+
+pub fn list_network_adapters() -> io::Result<Vec<AdapterSnapshot>> {
+    #[cfg(windows)]
+    {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, ERROR_SUCCESS};
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+            GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+        };
+        use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+        use windows_sys::Win32::Networking::WinSock::{
+            AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6,
+        };
+
+        unsafe fn pwstr_to_string(ptr: windows_sys::core::PWSTR) -> String {
+            if ptr.is_null() {
+                return String::new();
+            }
+            let mut len = 0usize;
+            // SAFETY: Win32 PWSTR returned by GetAdaptersAddresses is NUL-terminated.
+            while unsafe { *ptr.add(len) } != 0 && len < 1024 {
+                len += 1;
+            }
+            // SAFETY: slice covers `len` initialized UTF-16 code units before the NUL terminator.
+            let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+            String::from_utf16_lossy(slice).trim().to_owned()
+        }
+
+        let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+        let mut buf_len: u32 = 16 * 1024;
+        let mut storage: Vec<u64> = Vec::new();
+        let mut ok = false;
+        for _ in 0..3 {
+            storage.resize(usize::try_from(buf_len).unwrap_or(16 * 1024).div_ceil(8), 0);
+            let ptr = storage.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+            // SAFETY: storage is 8-byte aligned and has at least `buf_len` bytes.
+            let status = unsafe {
+                GetAdaptersAddresses(u32::from(AF_UNSPEC), flags, null_mut(), ptr, &mut buf_len)
+            };
+            if status == ERROR_SUCCESS {
+                ok = true;
+                break;
+            }
+            if status == ERROR_NO_DATA {
+                return Ok(Vec::new());
+            }
+            if status == ERROR_BUFFER_OVERFLOW {
+                continue;
+            }
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        if !ok {
+            return Err(io::Error::from_raw_os_error(ERROR_BUFFER_OVERFLOW as i32));
+        }
+
+        let mut out = Vec::new();
+        let mut cur = storage.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        while !cur.is_null() {
+            // SAFETY: `cur` points to an initialized node inside `storage`.
+            let adapter = unsafe { &*cur };
+            // SAFETY: strings live inside the Win32-populated buffer.
+            let friendly_name = unsafe { pwstr_to_string(adapter.FriendlyName) };
+            // SAFETY: description string lives inside the Win32-populated buffer.
+            let description = unsafe { pwstr_to_string(adapter.Description) };
+            // SAFETY: dns_suffix string lives inside the Win32-populated buffer.
+            let dns_suffix = unsafe { pwstr_to_string(adapter.DnsSuffix) };
+            let oper_up = adapter.OperStatus == IfOperStatusUp;
+
+            let mut cidrs = Vec::new();
+            let mut unicast = adapter.FirstUnicastAddress;
+            while !unicast.is_null() {
+                // SAFETY: `unicast` points to a valid IP_ADAPTER_UNICAST_ADDRESS_LH node.
+                let ua = unsafe { &*unicast };
+                let sa = ua.Address.lpSockaddr;
+                let sa_len = ua.Address.iSockaddrLength;
+                if !sa.is_null() && sa_len >= size_of::<SOCKADDR>() as i32 {
+                    // SAFETY: `sa` points to at least `SOCKADDR` bytes.
+                    let family = unsafe { (*sa).sa_family };
+                    if family == AF_INET && sa_len >= size_of::<SOCKADDR_IN>() as i32 {
+                        // SAFETY: `sa_family == AF_INET` and length covers `SOCKADDR_IN`.
+                        let sin = unsafe { &*sa.cast::<SOCKADDR_IN>() };
+                        // SAFETY: `sin_addr` is a populated IPv4 address from GetAdaptersAddresses.
+                        let raw_v4 = unsafe { sin.sin_addr.S_un.S_addr };
+                        let ip = Ipv4Addr::from(raw_v4.to_ne_bytes());
+                        if !ip.is_loopback() && !ip.is_unspecified() {
+                            let prefix = ua.OnLinkPrefixLength.min(32);
+                            let mask = u32::MAX.checked_shl(u32::from(32 - prefix)).unwrap_or(0);
+                            let net = Ipv4Addr::from(u32::from(ip) & mask);
+                            let cidr = format!("{net}/{prefix}");
+                            if !cidrs.contains(&cidr) {
+                                cidrs.push(cidr);
+                            }
+                        }
+                    } else if family == AF_INET6 && sa_len >= size_of::<SOCKADDR_IN6>() as i32 {
+                        // SAFETY: `sa_family == AF_INET6` and length covers `SOCKADDR_IN6`.
+                        let sin6 = unsafe { &*sa.cast::<SOCKADDR_IN6>() };
+                        // SAFETY: `sin6_addr` is a populated IPv6 address from GetAdaptersAddresses.
+                        let raw_v6 = unsafe { sin6.sin6_addr.u.Byte };
+                        let ip = Ipv6Addr::from(raw_v6);
+                        if !ip.is_loopback() && !ip.is_unspecified() {
+                            let prefix = ua.OnLinkPrefixLength.min(128);
+                            let mask = u128::MAX.checked_shl(u32::from(128 - prefix)).unwrap_or(0);
+                            let net = Ipv6Addr::from(u128::from(ip) & mask);
+                            let cidr = format!("{net}/{prefix}");
+                            if !cidrs.contains(&cidr) {
+                                cidrs.push(cidr);
+                            }
+                        }
+                    }
+                }
+                unicast = ua.Next;
+            }
+            out.push(AdapterSnapshot {
+                friendly_name,
+                description,
+                dns_suffix,
+                cidrs,
+                oper_up,
+            });
+            cur = adapter.Next;
+        }
+        Ok(out)
+    }
+    #[cfg(not(windows))]
+    Ok(Vec::new())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

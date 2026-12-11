@@ -15,7 +15,7 @@ use windows_service::{
     service_dispatcher,
 };
 
-use crate::{ipc::Login, run};
+use crate::{control::PowerSignal, ipc::Login, run};
 
 pub const SERVICE_NAME: &str = "NetdService";
 const WAIT_HINT: Duration = Duration::from_secs(10);
@@ -38,10 +38,14 @@ fn service_main(_: Vec<OsString>) {
 
 fn run_service() -> io::Result<()> {
     let (stop, mut stopped) = watch::channel(());
-    let (resume_tx, resume_rx) = watch::channel(());
+    let (power_tx, power_rx) = watch::channel(PowerSignal::default());
     let status = service_control_handler::register(SERVICE_NAME, move |control| match control {
         ServiceControl::Stop | ServiceControl::Shutdown | ServiceControl::Preshutdown => {
             stop.send_replace(());
+            ServiceControlHandlerResult::NoError
+        }
+        ServiceControl::PowerEvent(PowerEventParam::Suspend) => {
+            power_tx.send_modify(|s| s.suspended = true);
             ServiceControlHandlerResult::NoError
         }
         ServiceControl::PowerEvent(
@@ -49,7 +53,10 @@ fn run_service() -> io::Result<()> {
             | PowerEventParam::ResumeSuspend
             | PowerEventParam::ResumeCritical,
         ) => {
-            resume_tx.send_replace(());
+            power_tx.send_modify(|s| {
+                s.suspended = false;
+                s.resume_seq = s.resume_seq.wrapping_add(1);
+            });
             ServiceControlHandlerResult::NoError
         }
         ServiceControl::PowerEvent(_) | ServiceControl::Interrogate => {
@@ -67,7 +74,7 @@ fn run_service() -> io::Result<()> {
             .build()?
             .block_on(run(
                 Login::ActiveConsole,
-                Some(resume_rx),
+                Some(power_rx),
                 || {
                     set_status(&status, ServiceState::Running, 0)?;
                     let _ = std::fs::remove_file(service_error_log_path());

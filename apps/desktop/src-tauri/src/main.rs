@@ -910,6 +910,7 @@ fn main() {
             backend::spawn_mcp_approval_watcher(handle.clone(), mcp_wake_rx);
             backend::spawn_background_subscription_updater(handle.clone());
             backend::spawn_background_auto_failover(handle.clone());
+            backend::spawn_local_network_watcher(handle.clone());
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.set_icon(make_window_icon());
                 if let Some(geom) = app

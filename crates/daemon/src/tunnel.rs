@@ -18,6 +18,8 @@ use crate::socks5;
 const INIT_TIMEOUT: Duration = Duration::from_secs(4);
 const ROUTE_DEBOUNCE: Duration = Duration::from_millis(350);
 const ROUTE_RETRY_LIMIT: Duration = Duration::from_secs(5);
+const POWER_RESUME_DEBOUNCE: Duration = Duration::from_millis(800);
+const POWER_RESUME_RETRY_LIMIT: Duration = Duration::from_secs(15);
 const ROUTE_METRIC: u32 = 0;
 
 #[derive(Deserialize)]
@@ -220,6 +222,7 @@ impl Config {
             &[
                 "10.0.0.0/8",
                 "100.64.0.0/10",
+                "169.254.0.0/16",
                 "172.16.0.0/12",
                 "192.168.0.0/16",
                 "fc00::/7",
@@ -319,10 +322,61 @@ pub struct BypassTarget {
     pub required: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshReason {
+    RouteChange,
+    PowerResume,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshOutcome {
+    NoChange,
+    Rebound { alias: String, power_resume: bool },
+    ResumedSameUnderlay { alias: Option<String> },
+    NeedsTunnelRebuild { reason: String },
+}
+
+pub(crate) fn compute_refresh_backoff(elapsed: Duration, reason: RefreshReason) -> Duration {
+    let limit = match reason {
+        RefreshReason::RouteChange => ROUTE_RETRY_LIMIT,
+        RefreshReason::PowerResume => POWER_RESUME_RETRY_LIMIT,
+    };
+    if elapsed < limit {
+        ROUTE_DEBOUNCE
+    } else {
+        Duration::from_secs(2)
+    }
+}
+
+pub(crate) fn classify_underlay_transition(
+    prev_alias: Option<&str>,
+    new_alias: Option<&str>,
+    reason: RefreshReason,
+) -> RefreshOutcome {
+    if let Some(alias) = new_alias {
+        let changed = prev_alias.is_none_or(|prev| !prev.eq_ignore_ascii_case(alias));
+        if changed {
+            return RefreshOutcome::Rebound {
+                alias: alias.to_owned(),
+                power_resume: reason == RefreshReason::PowerResume,
+            };
+        }
+    }
+    match reason {
+        RefreshReason::PowerResume => RefreshOutcome::ResumedSameUnderlay {
+            alias: new_alias.map(str::to_owned),
+        },
+        RefreshReason::RouteChange => RefreshOutcome::NoChange,
+    }
+}
+
 pub struct Tunnel {
     interface: String,
+    dns_server: IpAddr,
+    ipv6_enabled: bool,
     targets: Vec<BypassTarget>,
     bypasses: Vec<Bypass>,
+    wfp_apps: Vec<String>,
     monitor: RouteMonitor,
     dns_guard: Option<WfpDnsGuard>,
     exit_lock: Option<WfpExitLock>,
@@ -341,13 +395,16 @@ struct Bypass {
 struct Refresh {
     since: Instant,
     due: Instant,
+    reason: RefreshReason,
 }
 
 impl Tunnel {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         device: (PacketDevice, u16, oneshot::Receiver<()>),
         config: &Config,
         interface: String,
+        ipv6_enabled: bool,
         targets: Vec<BypassTarget>,
         underlay_if_index: Option<u32>,
         underlay_alias: Option<String>,
@@ -357,8 +414,11 @@ impl Tunnel {
         let forwarder = start_forwarder(device, mtu, &config.forwarder_config(underlay_if_index))?;
         Ok(Self {
             interface,
+            dns_server: config.dns_server(),
+            ipv6_enabled,
             targets,
             bypasses: Vec::new(),
+            wfp_apps: Vec::new(),
             monitor,
             dns_guard: None,
             exit_lock: None,
@@ -368,6 +428,10 @@ impl Tunnel {
             forwarder,
             device_released,
         })
+    }
+
+    pub fn set_ipv6_enabled(&mut self, enabled: bool) {
+        self.ipv6_enabled = enabled;
     }
 
     pub fn failed(&self) -> bool {
@@ -391,6 +455,7 @@ impl Tunnel {
     }
 
     pub fn enable_exit_lock(&mut self, bypass_apps: &[String]) -> io::Result<()> {
+        self.wfp_apps = bypass_apps.to_vec();
         if self.exit_lock.is_none() {
             let cidrs: Vec<(IpAddr, u8)> = self.targets.iter().map(|t| (t.ip, t.prefix)).collect();
             self.exit_lock = Some(WfpExitLock::enable(&self.interface, &cidrs, bypass_apps)?);
@@ -411,8 +476,22 @@ impl Tunnel {
     }
 
     pub fn enable_strict_dns(&mut self, bypass_apps: &[String]) -> io::Result<()> {
+        self.wfp_apps = bypass_apps.to_vec();
         if self.dns_guard.is_none() {
             self.dns_guard = Some(WfpDnsGuard::enable(&self.interface, bypass_apps)?);
+        }
+        Ok(())
+    }
+
+    pub fn rebuild_wfp(&mut self) -> io::Result<()> {
+        if self.dns_guard.is_some() {
+            let next = WfpDnsGuard::enable(&self.interface, &self.wfp_apps)?;
+            self.dns_guard = Some(next);
+        }
+        if self.exit_lock.is_some() {
+            let cidrs: Vec<(IpAddr, u8)> = self.targets.iter().map(|t| (t.ip, t.prefix)).collect();
+            let next = WfpExitLock::enable(&self.interface, &cidrs, &self.wfp_apps)?;
+            self.exit_lock = Some(next);
         }
         Ok(())
     }
@@ -472,11 +551,13 @@ impl Tunnel {
         Ok(())
     }
 
-    pub fn trigger_route_refresh(&mut self) {
+    pub fn trigger_power_resume_refresh(&mut self) {
         let now = Instant::now();
+        let since = self.refresh.as_ref().map_or(now, |r| r.since);
         self.refresh = Some(Refresh {
-            since: now,
-            due: now + ROUTE_DEBOUNCE,
+            since,
+            due: now + POWER_RESUME_DEBOUNCE,
+            reason: RefreshReason::PowerResume,
         });
     }
 
@@ -484,12 +565,13 @@ impl Tunnel {
         &mut self,
         network: &mut WindowsNetwork,
         journal: &mut Journal,
-    ) -> io::Result<Option<String>> {
+    ) -> io::Result<RefreshOutcome> {
         let now = Instant::now();
         if self.monitor.take_change() {
             let refresh = self.refresh.get_or_insert(Refresh {
                 since: now,
                 due: now,
+                reason: RefreshReason::RouteChange,
             });
             refresh.due = (now + ROUTE_DEBOUNCE).min(refresh.since + Duration::from_secs(1));
         }
@@ -498,42 +580,78 @@ impl Tunnel {
             .as_ref()
             .is_none_or(|refresh| now < refresh.due)
         {
-            return Ok(None);
+            return Ok(RefreshOutcome::NoChange);
         }
         let refresh = self.refresh.take().unwrap();
         match self.install_bypasses(network, journal) {
             Ok(()) => {
                 let new_idx = network.underlay_interface_index(Some(&self.interface)).ok();
                 self.forwarder.set_underlay_if_index(new_idx);
-                let new_alias = network.underlay_interface_alias(Some(&self.interface)).ok();
-                if let Some(alias) = new_alias {
-                    let changed = self
-                        .underlay_alias
-                        .as_deref()
-                        .is_none_or(|prev| !prev.eq_ignore_ascii_case(&alias));
-                    if changed {
-                        log::info!(
-                            "physical underlay interface changed: {:?} -> `{alias}`",
-                            self.underlay_alias
-                        );
-                        self.underlay_alias = Some(alias.clone());
-                        return Ok(Some(alias));
+                match network.addresses_ready(&self.interface, self.ipv6_enabled) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Ok(RefreshOutcome::NeedsTunnelRebuild {
+                            reason: "Wintun interface addresses missing after network/power change".to_owned(),
+                        });
+                    }
+                    Err(error) if error.kind() == ErrorKind::NotFound => {
+                        return Ok(RefreshOutcome::NeedsTunnelRebuild {
+                            reason: format!("Wintun interface disappeared after network/power change: {error}"),
+                        });
+                    }
+                    Err(error) => return Err(error),
+                }
+                if refresh.reason == RefreshReason::PowerResume {
+                    if network.verify_and_restore_tunnel_routes(
+                        journal,
+                        &self.interface,
+                        self.ipv6_enabled,
+                    )? {
+                        log::info!("restored missing /1 TUN routes after power resume");
+                    }
+                    if network.verify_and_restore_dns(
+                        journal,
+                        &self.interface,
+                        self.dns_server,
+                        self.ipv6_enabled,
+                    )? {
+                        log::info!("restored Netd Wintun DNS settings after power resume");
+                    }
+                    if let Err(error) = self.rebuild_wfp() {
+                        return Ok(RefreshOutcome::NeedsTunnelRebuild {
+                            reason: format!("WFP rebuild failed after resume: {error}"),
+                        });
                     }
                 }
-                Ok(None)
+                let new_alias = network.underlay_interface_alias(Some(&self.interface)).ok();
+                let outcome = classify_underlay_transition(
+                    self.underlay_alias.as_deref(),
+                    new_alias.as_deref(),
+                    refresh.reason,
+                );
+                if let Some(alias) = new_alias
+                    && self
+                        .underlay_alias
+                        .as_deref()
+                        .is_none_or(|prev| !prev.eq_ignore_ascii_case(&alias))
+                {
+                    log::info!(
+                        "physical underlay interface changed: {:?} -> `{alias}`",
+                        self.underlay_alias
+                    );
+                    self.underlay_alias = Some(alias);
+                }
+                Ok(outcome)
             }
             Err(error) if error.kind() == ErrorKind::NetworkUnreachable => {
                 // Keep tunnel & WFP Kill Switch engaged while Wi-Fi / DHCP recovers after sleep/roaming.
-                let backoff = if now.duration_since(refresh.since) < ROUTE_RETRY_LIMIT {
-                    ROUTE_DEBOUNCE
-                } else {
-                    Duration::from_secs(2)
-                };
+                let backoff = compute_refresh_backoff(now.duration_since(refresh.since), refresh.reason);
                 self.refresh = Some(Refresh {
                     since: refresh.since,
                     due: now + backoff,
+                    reason: refresh.reason,
                 });
-                Ok(None)
+                Ok(RefreshOutcome::NoChange)
             }
             Err(error) => Err(error),
         }
@@ -756,5 +874,47 @@ args = ["run", "-c", 'C:\ProgramData\Netd\sidecars\xray.local.json']
 
         assert!(Config::parse_and_validate(&format!("{base}max_sessions = 64\n")).is_err());
         assert!(Config::parse_and_validate(&format!("{base}max_sessions = 99999\n")).is_err());
+    }
+
+    #[test]
+    fn refresh_backoff_and_transition_classification_cover_roaming_and_sleep_resume() {
+        assert_eq!(
+            compute_refresh_backoff(Duration::from_secs(4), RefreshReason::RouteChange),
+            ROUTE_DEBOUNCE
+        );
+        assert_eq!(
+            compute_refresh_backoff(Duration::from_secs(6), RefreshReason::RouteChange),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            compute_refresh_backoff(Duration::from_secs(14), RefreshReason::PowerResume),
+            ROUTE_DEBOUNCE
+        );
+        assert_eq!(
+            compute_refresh_backoff(Duration::from_secs(16), RefreshReason::PowerResume),
+            Duration::from_secs(2)
+        );
+
+        assert_eq!(
+            classify_underlay_transition(Some("Wi-Fi"), Some("wifi"), RefreshReason::RouteChange),
+            RefreshOutcome::NoChange
+        );
+        assert_eq!(
+            classify_underlay_transition(Some("Wi-Fi"), Some("Wi-Fi"), RefreshReason::PowerResume),
+            RefreshOutcome::ResumedSameUnderlay {
+                alias: Some("Wi-Fi".to_owned()),
+            }
+        );
+        assert_eq!(
+            classify_underlay_transition(Some("Wi-Fi"), Some("Ethernet"), RefreshReason::PowerResume),
+            RefreshOutcome::Rebound {
+                alias: "Ethernet".to_owned(),
+                power_resume: true,
+            }
+        );
+        assert_eq!(
+            classify_underlay_transition(None, None, RefreshReason::PowerResume),
+            RefreshOutcome::ResumedSameUnderlay { alias: None }
+        );
     }
 }

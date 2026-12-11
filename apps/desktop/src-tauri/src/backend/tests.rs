@@ -673,3 +673,85 @@ fn resolve_connection_node_name_handles_proxy_groups_and_direct() {
     assert_eq!(resolve_connection_node_name(Some("block"), &store), None);
 }
 
+#[test]
+fn network_change_tracker_detects_switch_offline_recovery_sleep_and_crash_budget() {
+    let t0 = std::time::Instant::now();
+    let w0 = 1_765_140_000u64;
+    let mut tr = NetworkChangeTracker::new(w0, t0, Some("Wi-Fi=192.168.1.0/24".to_owned()));
+
+    // Steady network -> no action
+    assert_eq!(
+        tr.observe(
+            w0 + 3,
+            t0 + Duration::from_secs(3),
+            Some("Wi-Fi=192.168.1.0/24".to_owned())
+        ),
+        LocalNetworkAction::None
+    );
+
+    // NIC switch -> debounced 1.5s, then RestartForNetworkChange
+    assert_eq!(
+        tr.observe(
+            w0 + 6,
+            t0 + Duration::from_secs(6),
+            Some("Ethernet=10.0.0.0/24".to_owned())
+        ),
+        LocalNetworkAction::None
+    );
+    assert_eq!(
+        tr.observe(
+            w0 + 8,
+            t0 + Duration::from_secs(8),
+            Some("Ethernet=10.0.0.0/24".to_owned())
+        ),
+        LocalNetworkAction::RestartForNetworkChange
+    );
+
+    // Brief disconnect while still no new link, then recovery -> restarts
+    assert_eq!(
+        tr.observe(w0 + 11, t0 + Duration::from_secs(11), None),
+        LocalNetworkAction::None
+    );
+    assert_eq!(
+        tr.observe(
+            w0 + 14,
+            t0 + Duration::from_secs(14),
+            Some("Ethernet=10.0.0.0/24".to_owned())
+        ),
+        LocalNetworkAction::None
+    );
+    assert_eq!(
+        tr.observe(
+            w0 + 16,
+            t0 + Duration::from_secs(16),
+            Some("Ethernet=10.0.0.0/24".to_owned())
+        ),
+        LocalNetworkAction::RestartForNetworkChange
+    );
+
+    // Sleep jump: wall clock jumps 45s while monotonic advances 3s -> RestartForPowerResume (even same IP!)
+    assert_eq!(
+        tr.observe(
+            w0 + 61,
+            t0 + Duration::from_secs(19),
+            Some("Ethernet=10.0.0.0/24".to_owned())
+        ),
+        LocalNetworkAction::None
+    );
+    assert_eq!(
+        tr.observe(
+            w0 + 63,
+            t0 + Duration::from_secs(21),
+            Some("Ethernet=10.0.0.0/24".to_owned())
+        ),
+        LocalNetworkAction::RestartForPowerResume
+    );
+
+    // Crash budget: max 3 per 60s, resets after window expires
+    assert!(tr.record_unexpected_exit(t0));
+    assert!(tr.record_unexpected_exit(t0 + Duration::from_secs(5)));
+    assert!(tr.record_unexpected_exit(t0 + Duration::from_secs(10)));
+    assert!(!tr.record_unexpected_exit(t0 + Duration::from_secs(15)));
+    assert!(tr.record_unexpected_exit(t0 + Duration::from_secs(62)));
+}
+
