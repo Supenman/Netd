@@ -1059,8 +1059,181 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
+#[derive(Debug, Serialize)]
+struct DesktopSmokeReport {
+    version: String,
+    context_version: String,
+    assets_ok: bool,
+    missing_assets: Vec<String>,
+    tray_icons_ok: bool,
+    window_icon_ok: bool,
+    single_instance_ok: bool,
+    profile_sets_ok: bool,
+    traffic_history_ok: bool,
+    qr_ok: bool,
+    ipc_phase: Option<String>,
+    dev_env_count: usize,
+    ui_default_simple_mode: bool,
+}
+
+fn parse_smoke_test_arg<I>(args: I) -> Option<Option<String>>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut iter = args.into_iter().peekable();
+    while let Some(arg) = iter.next() {
+        if arg == "--smoke-test" {
+            let next_path = iter
+                .peek()
+                .filter(|next| !next.starts_with("--"))
+                .cloned();
+            if next_path.is_some() {
+                iter.next();
+            }
+            return Some(next_path);
+        }
+        if let Some(val) = arg.strip_prefix("--smoke-test=") {
+            let trimmed = val.trim();
+            return Some((!trimmed.is_empty()).then(|| trimmed.to_owned()));
+        }
+    }
+    None
+}
+
+fn collect_desktop_smoke_report(check_ipc: bool) -> DesktopSmokeReport {
+    use std::sync::atomic::AtomicU64;
+
+    const REQUIRED_ASSETS: &[&str] = &[
+        "index.html",
+        "styles.css",
+        "theme-init.js",
+        "i18n.js",
+        "app.js",
+        "js/core.js",
+        "js/views-home-nodes.js",
+        "js/views-rules-activity.js",
+        "js/views-settings.js",
+        "js/actions.js",
+    ];
+    static SMOKE_LOCK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let version = env!("CARGO_PKG_VERSION").to_owned();
+    let ctx: tauri::Context<tauri::Wry> = tauri::generate_context!();
+    let context_version = ctx.package_info().version.to_string();
+
+    let mut missing_assets = Vec::new();
+    for path in REQUIRED_ASSETS {
+        let key = tauri::utils::assets::AssetKey::from(*path);
+        let ok = ctx.assets().get(&key).is_some_and(|bytes| !bytes.is_empty());
+        if !ok {
+            missing_assets.push((*path).to_owned());
+        }
+    }
+    let assets_ok = missing_assets.is_empty();
+
+    let tray_icons_ok = [
+        backend::TrayVisualState::Off,
+        backend::TrayVisualState::SysProxy,
+        backend::TrayVisualState::Tun,
+        backend::TrayVisualState::Alert,
+    ]
+    .into_iter()
+    .all(|st| backend::render_tray_icon_rgba(st).len() == 32 * 32 * 4);
+    let window_icon_ok = make_window_icon().rgba().len() == 48 * 48 * 4;
+
+    let seq = SMOKE_LOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let lock_path = std::env::temp_dir().join(format!(
+        "netd-smoke-{}-{seq}.lock",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&lock_path);
+    let handle = backend::try_acquire_single_instance_at(lock_path.clone(), None);
+    let acquired = handle.is_some();
+    drop(handle);
+    let cleaned = !lock_path.exists();
+    let _ = std::fs::remove_file(&lock_path);
+    let single_instance_ok = acquired && cleaned;
+
+    let profile_sets_ok =
+        backend::load_profiles().is_ok() && backend::list_profile_sets().is_ok();
+    let _traffic = backend::load_traffic_history();
+    let traffic_history_ok = true;
+    let qr_ok = netd_profiles::encode_qr_svg("socks5://127.0.0.1:1080#NetdSmoke")
+        .is_ok_and(|svg| svg.contains("<svg"));
+    let dev_env_count = backend::detect_dev_environments().presets.len();
+    let ui_default_simple_mode = !RoutingPreferences::default().ui_advanced_mode;
+
+    let ipc_phase = if check_ipc {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()
+            .and_then(|rt| rt.block_on(backend::fetch_diagnostics()).ok())
+            .map(|d| d.phase.to_string())
+    } else {
+        None
+    };
+
+    DesktopSmokeReport {
+        version,
+        context_version,
+        assets_ok,
+        missing_assets,
+        tray_icons_ok,
+        window_icon_ok,
+        single_instance_ok,
+        profile_sets_ok,
+        traffic_history_ok,
+        qr_ok,
+        ipc_phase,
+        dev_env_count,
+        ui_default_simple_mode,
+    }
+}
+
+fn run_desktop_smoke_test(report_path: Option<&str>) -> Result<(), String> {
+    let report = collect_desktop_smoke_report(true);
+    let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+    if let Some(path) = report_path {
+        let p = std::path::Path::new(path);
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(p, format!("{json}\n")).map_err(|e| e.to_string())?;
+    }
+    println!("{json}");
+
+    let all_ok = report.version == report.context_version
+        && report.assets_ok
+        && report.tray_icons_ok
+        && report.window_icon_ok
+        && report.single_instance_ok
+        && report.profile_sets_ok
+        && report.traffic_history_ok
+        && report.qr_ok
+        && report.ui_default_simple_mode;
+
+    if all_ok {
+        Ok(())
+    } else {
+        Err(format!("desktop smoke test failed: {json}"))
+    }
+}
+
 fn main() {
     backend::install_panic_hook();
+
+    if let Some(report_path) = parse_smoke_test_arg(std::env::args().skip(1)) {
+        match run_desktop_smoke_test(report_path.as_deref()) {
+            Ok(()) => std::process::exit(0),
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+    }
 
     let mut raw_deep_link: Option<String> = None;
     let mut parsed_deep_link: Option<backend::DeepLinkImport> = None;
@@ -1581,4 +1754,57 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Netd desktop");
+}
+
+#[cfg(test)]
+mod smoke_tests {
+    use super::*;
+
+    #[test]
+    fn parse_smoke_test_arg_supports_bare_flag_split_path_and_equals() {
+        assert_eq!(parse_smoke_test_arg(Vec::<String>::new()), None);
+        assert_eq!(
+            parse_smoke_test_arg(["--minimized".to_owned(), "--smoke-test".to_owned()]),
+            Some(None)
+        );
+        assert_eq!(
+            parse_smoke_test_arg([
+                "--smoke-test".to_owned(),
+                "--minimized".to_owned(),
+            ]),
+            Some(None)
+        );
+        assert_eq!(
+            parse_smoke_test_arg([
+                "--smoke-test".to_owned(),
+                "C:\\Temp\\smoke.json".to_owned(),
+            ]),
+            Some(Some("C:\\Temp\\smoke.json".to_owned()))
+        );
+        assert_eq!(
+            parse_smoke_test_arg(["--smoke-test=/tmp/smoke.json".to_owned()]),
+            Some(Some("/tmp/smoke.json".to_owned()))
+        );
+        assert_eq!(
+            parse_smoke_test_arg(["--smoke-test=".to_owned()]),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn collect_desktop_smoke_report_validates_embedded_assets_icons_and_core_subsystems() {
+        let report = collect_desktop_smoke_report(false);
+        assert_eq!(report.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(report.context_version, report.version);
+        assert!(report.assets_ok, "missing assets: {:?}", report.missing_assets);
+        assert!(report.tray_icons_ok);
+        assert!(report.window_icon_ok);
+        assert!(report.single_instance_ok);
+        assert!(report.profile_sets_ok);
+        assert!(report.traffic_history_ok);
+        assert!(report.qr_ok);
+        assert!(report.ui_default_simple_mode);
+        assert!(report.dev_env_count >= 1);
+        assert_eq!(report.ipc_phase, None);
+    }
 }

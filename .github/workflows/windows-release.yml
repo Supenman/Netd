@@ -154,6 +154,31 @@ jobs:
           New-Item -ItemType Directory -Path apps\desktop\target\release -Force | Out-Null
           Copy-Item apps\desktop\src-tauri\target\x86_64-pc-windows-msvc\release\netd-desktop.exe apps\desktop\target\release\netd-desktop.exe -Force
 
+      - name: Smoke test compiled desktop binary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $rootVer = ([regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
+          $smokeLog = Join-Path $env:RUNNER_TEMP "release-desktop-smoke.json"
+          $smokeProc = Start-Process -FilePath "apps\desktop\target\release\netd-desktop.exe" -ArgumentList @("--smoke-test", "`"$smokeLog`"") -Wait -PassThru
+          if ($smokeProc.ExitCode -ne 0 -or -not (Test-Path $smokeLog)) {
+            throw "Release desktop --smoke-test failed with code $($smokeProc.ExitCode)"
+          }
+          $smoke = Get-Content $smokeLog -Raw | ConvertFrom-Json
+          if (
+            $smoke.version -ne $rootVer -or
+            $smoke.context_version -ne $rootVer -or
+            -not $smoke.assets_ok -or
+            -not $smoke.tray_icons_ok -or
+            -not $smoke.window_icon_ok -or
+            -not $smoke.single_instance_ok -or
+            -not $smoke.qr_ok -or
+            -not $smoke.ui_default_simple_mode
+          ) {
+            throw ("Release desktop smoke check failed: " + (Get-Content $smokeLog -Raw))
+          }
+          Remove-Item $smokeLog -Force -ErrorAction SilentlyContinue
+
       - name: Sign binaries & build Inno Setup installer
         shell: pwsh
         env:

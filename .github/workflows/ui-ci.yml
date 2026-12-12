@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -23,7 +24,9 @@ jobs:
             .
 
       - name: Test shared crates
-        run: cargo test --locked -p netd-profiles -p netd-protocol -p netd-cli
+        run: |
+          cargo test --locked -p netd-profiles -p netd-protocol -p netd-cli
+          cargo test --locked -p netd-sysproxy --lib
 
       - name: Check frontend JavaScript
         run: |
