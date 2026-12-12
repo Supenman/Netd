@@ -21,6 +21,9 @@ Usage:
   netd-cli [--json] mcp-policy [deny|ask|allow]
   netd-cli [--json] mcp-pending
   netd-cli [--json] mcp-approve <approval-id>
+  netd-cli [--json] profiles [list | create <name> | rename <id> <name> | switch <id> | delete <id>]
+  netd-cli [--json] traffic [--days <n>] | traffic clear
+  netd-cli [--json] qr [<id-or-name>] [--svg]
   netd-cli [--json] mcp-deny <approval-id>
   netd-cli [--json] mcp-audit [--limit <n>]
   netd-cli mcp";
@@ -231,6 +234,155 @@ async fn main() -> ExitCode {
                 &json!({ "name": "netd-cli", "version": ver }),
                 &format!("netd-cli {ver}"),
             );
+        }
+        ["profiles"] | ["profiles", "list"] => {
+            return match ops::profiles_list() {
+                Ok(v) => {
+                    let active = v["active_id"].as_str().unwrap_or("");
+                    let lines: Vec<String> = v["profiles"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .map(|p| {
+                                    let id = p["id"].as_str().unwrap_or("");
+                                    let mark = if id == active { "*" } else { " " };
+                                    format!(
+                                        "{mark} {id}\t{}\tnodes={} subs={}",
+                                        p["name"].as_str().unwrap_or(""),
+                                        p["node_count"].as_u64().unwrap_or(0),
+                                        p["subscription_count"].as_u64().unwrap_or(0),
+                                    )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    print_out(json_mode, &v, &lines.join("\n"))
+                }
+                Err(e) => print_err(json_mode, &e),
+            };
+        }
+        ["profiles", "create", name] => {
+            return match ops::profiles_create(name, None, false) {
+                Ok(v) => print_out(
+                    json_mode,
+                    &v,
+                    &format!("created profile set (active={})", v["active_id"].as_str().unwrap_or("")),
+                ),
+                Err(e) => print_err(json_mode, &e),
+            };
+        }
+        ["profiles", "rename", id, name] => {
+            return match ops::profiles_rename(id, name) {
+                Ok(v) => print_out(json_mode, &v, &format!("renamed profile `{id}` to `{name}`")),
+                Err(e) => print_err(json_mode, &e),
+            };
+        }
+        ["profiles", "switch", id] => {
+            return match ops::profiles_switch(id) {
+                Ok(v) => print_out(
+                    json_mode,
+                    &v,
+                    &format!(
+                        "active profile={}; nodes={}",
+                        v["active_id"].as_str().unwrap_or(""),
+                        v["node_count"].as_u64().unwrap_or(0),
+                    ),
+                ),
+                Err(e) => print_err(json_mode, &e),
+            };
+        }
+        ["profiles", "delete", id] => {
+            return match ops::profiles_delete(id) {
+                Ok(v) => print_out(
+                    json_mode,
+                    &v,
+                    &format!(
+                        "deleted profile `{id}` (active={})",
+                        v["active_id"].as_str().unwrap_or("")
+                    ),
+                ),
+                Err(e) => print_err(json_mode, &e),
+            };
+        }
+        ["traffic", "clear"] => {
+            return match ops::traffic_clear() {
+                Ok(v) => print_out(json_mode, &v, "cleared persisted traffic history"),
+                Err(e) => print_err(json_mode, &e),
+            };
+        }
+        ["traffic", rest @ ..] => {
+            let days = match rest {
+                [] => 7usize,
+                ["--days", raw] => match raw.parse::<usize>() {
+                    Ok(n) if n > 0 => n,
+                    _ => return print_err(json_mode, "invalid --days value"),
+                },
+                [flag] if flag.starts_with("--days=") => {
+                    match flag["--days=".len()..].parse::<usize>() {
+                        Ok(n) if n > 0 => n,
+                        _ => return print_err(json_mode, "invalid --days value"),
+                    }
+                }
+                _ => {
+                    eprintln!("{USAGE}");
+                    return ExitCode::from(2);
+                }
+            };
+            return match ops::traffic_summary(days) {
+                Ok(v) => {
+                    let mut lines = Vec::new();
+                    if let Some(arr) = v["days"].as_array() {
+                        for d in arr {
+                            lines.push(format!(
+                                "{}\trx={}\ttx={}\ttotal={}",
+                                d["date"].as_str().unwrap_or(""),
+                                d["rx"].as_u64().unwrap_or(0),
+                                d["tx"].as_u64().unwrap_or(0),
+                                d["total"].as_u64().unwrap_or(0),
+                            ));
+                        }
+                    }
+                    lines.push(format!(
+                        "total\trx={}\ttx={}\ttotal={}",
+                        v["total_rx"].as_u64().unwrap_or(0),
+                        v["total_tx"].as_u64().unwrap_or(0),
+                        v["total"].as_u64().unwrap_or(0),
+                    ));
+                    print_out(json_mode, &v, &lines.join("\n"))
+                }
+                Err(e) => print_err(json_mode, &e),
+            };
+        }
+        ["qr", rest @ ..] => {
+            let mut target: Option<&str> = None;
+            let mut svg_mode = false;
+            for arg in rest {
+                if *arg == "--svg" {
+                    svg_mode = true;
+                } else if !arg.starts_with('-') && target.is_none() {
+                    target = Some(*arg);
+                } else {
+                    eprintln!("{USAGE}");
+                    return ExitCode::from(2);
+                }
+            }
+            return match ops::export_node_qr(target) {
+                Ok(v) => {
+                    let human = if svg_mode {
+                        v["svg"].as_str().unwrap_or("").to_owned()
+                    } else {
+                        format!(
+                            "{} ({})\n{}\n{}",
+                            v["name"].as_str().unwrap_or(""),
+                            v["protocol"].as_str().unwrap_or(""),
+                            v["uri"].as_str().unwrap_or(""),
+                            v["ascii"].as_str().unwrap_or(""),
+                        )
+                    };
+                    print_out(json_mode, &v, &human)
+                }
+                Err(e) => print_err(json_mode, &e),
+            };
         }
         ["nodes"] => {
             let Ok((_, store)) = ops::load_store() else {

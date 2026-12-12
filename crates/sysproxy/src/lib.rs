@@ -17,11 +17,11 @@ pub use notify::{
 };
 pub use windows::{
     AdapterSnapshot, WindowsSysProxy, apply_win11_window_chrome, clear_user_proxy_env_vars,
-    command_matches_exe, default_journal_path, force_disable_wininet_proxy,
+    command_matches_exe, decode_dib_to_rgba, default_journal_path, force_disable_wininet_proxy,
     is_url_protocol_registered, is_valid_protocol_scheme, list_network_adapters,
-    list_running_process_names, open_external_url, protocol_command_for_exe, read_clipboard_text,
-    register_url_protocol, unregister_url_protocol, unregister_url_protocol_for_exe,
-    write_clipboard_text,
+    list_running_process_names, open_external_url, protocol_command_for_exe,
+    read_clipboard_image_rgba, read_clipboard_text, register_url_protocol, unregister_url_protocol,
+    unregister_url_protocol_for_exe, write_clipboard_text,
 };
 
 pub fn network_fingerprint_from_adapters(adapters: &[AdapterSnapshot]) -> Option<String> {

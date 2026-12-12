@@ -1382,3 +1382,202 @@ fn routing_defaults_favor_simple_sysproxy_and_config_patch_respects_guardrails()
         assert!(render_node_configs(&hy2, &o).is_err(), "expected hy2 guardrail on {bad_hy}");
     }
 }
+
+#[test]
+fn profile_sets_isolate_nodes_and_preserve_chrome_prefs_and_reject_last_delete() {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path();
+
+    let default_path = store_path_for_profile_in(data_dir, DEFAULT_PROFILE_ID).unwrap();
+    ProfileStore::edit(&default_path, |store| {
+        store.routing.theme = Some("dark".to_owned());
+        store.routing.language = Some("en-US".to_owned());
+        store.routing.ui_advanced_mode = true;
+        store.routing.routing_mode = "global".to_owned();
+        store.import_text("socks5://198.51.100.10:1080#DefaultNode")?;
+        Ok(())
+    })
+    .unwrap();
+
+    let (list1, work_store) = create_profile_set_in(data_dir, "Work", None, true).unwrap();
+    assert_ne!(list1.active_id, DEFAULT_PROFILE_ID);
+    assert_eq!(list1.profiles.len(), 2);
+    assert!(work_store.nodes.is_empty());
+    assert_eq!(work_store.routing.theme.as_deref(), Some("dark"));
+    assert_eq!(work_store.routing.language.as_deref(), Some("en-US"));
+    assert!(work_store.routing.ui_advanced_mode);
+    assert_eq!(work_store.routing.routing_mode, "rule");
+
+    let active_path = active_store_path_in(data_dir);
+    assert_ne!(active_path, default_path);
+
+    let (list2, imported_store, imported_count) = import_profile_set_in(
+        data_dir,
+        "Friend Share",
+        "vless://11111111-2222-3333-4444-555555555555@203.0.113.9:443?security=tls&sni=edge.example.com#FriendNode",
+        true,
+    )
+    .unwrap();
+    assert_eq!(imported_count, 1);
+    assert_eq!(imported_store.nodes.len(), 1);
+    assert_eq!(imported_store.routing.theme.as_deref(), Some("dark"));
+    assert_eq!(list2.profiles.len(), 3);
+
+    let renamed = rename_profile_set_in(data_dir, &list2.active_id, "Travel").unwrap();
+    assert!(renamed.profiles.iter().any(|p| p.id == list2.active_id && p.name == "Travel"));
+
+    let (switched, default_loaded) = switch_profile_set_in(data_dir, DEFAULT_PROFILE_ID).unwrap();
+    assert_eq!(switched.active_id, DEFAULT_PROFILE_ID);
+    assert_eq!(default_loaded.nodes.len(), 1);
+    assert_eq!(default_loaded.nodes[0].name, "DefaultNode");
+
+    let work_id = list1.active_id.clone();
+    let travel_id = list2.active_id.clone();
+    let (after_del1, _) = delete_profile_set_in(data_dir, &work_id).unwrap();
+    let (after_del2, _) = delete_profile_set_in(data_dir, &travel_id).unwrap();
+    assert_eq!(after_del2.profiles.len(), 1);
+    assert_eq!(after_del1.profiles.len(), 2);
+
+    let err = delete_profile_set_in(data_dir, DEFAULT_PROFILE_ID).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+}
+
+#[test]
+fn traffic_history_persists_prunes_merges_and_clears() {
+    let dir = tempdir().unwrap();
+    let path = traffic_history_path_in(dir.path());
+    assert!(is_valid_date_key("2026-12-12"));
+    assert!(!is_valid_date_key("2026-13-01"));
+    assert!(!is_valid_date_key("bad-date"));
+
+    TrafficHistory::edit(&path, |hist| {
+        for day in 1..=35u8 {
+            let key = if day <= 31 {
+                format!("2026-10-{day:02}")
+            } else {
+                format!("2026-11-{:02}", day - 31)
+            };
+            hist.record(&key, 100, 50);
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    let reloaded = TrafficHistory::load(&path).unwrap();
+    assert_eq!(reloaded.days.len(), 30);
+    assert!(!reloaded.days.contains_key("2026-10-01"));
+    assert!(reloaded.days.contains_key("2026-11-04"));
+
+    let (recent, total) = reloaded.recent_summary(7);
+    assert_eq!(recent.len(), 7);
+    assert_eq!(total, DailyTraffic { rx: 700, tx: 350 });
+
+    let mut legacy = std::collections::BTreeMap::new();
+    legacy.insert("2026-11-04".to_owned(), DailyTraffic { rx: 900, tx: 20 });
+    legacy.insert("not-a-date".to_owned(), DailyTraffic { rx: 999, tx: 999 });
+    let mut merged = reloaded.clone();
+    assert!(merged.merge_from(&legacy));
+    assert_eq!(merged.days["2026-11-04"], DailyTraffic { rx: 900, tx: 50 });
+    assert!(!merged.days.contains_key("not-a-date"));
+
+    merged.clear();
+    merged.save(&path).unwrap();
+    assert!(TrafficHistory::load(&path).unwrap().days.is_empty());
+}
+
+#[test]
+fn geodata_auto_update_cadence_and_protocol_render_status() {
+    let mut routing = RoutingPreferences::default();
+    assert_eq!(routing.geo_auto_update_days, 7);
+    assert!(should_auto_update_geodata(
+        1_700_000_000,
+        routing.geo_last_updated_secs,
+        routing.geo_auto_update_days
+    ));
+
+    routing.geo_last_updated_secs = 1_700_000_000;
+    assert!(!should_auto_update_geodata(
+        1_700_000_000 + 3 * 86_400,
+        routing.geo_last_updated_secs,
+        routing.geo_auto_update_days
+    ));
+    assert!(should_auto_update_geodata(
+        1_700_000_000 + 7 * 86_400,
+        routing.geo_last_updated_secs,
+        routing.geo_auto_update_days
+    ));
+
+    routing.geo_auto_update_days = 0;
+    assert!(!should_auto_update_geodata(
+        1_800_000_000,
+        routing.geo_last_updated_secs,
+        routing.geo_auto_update_days
+    ));
+
+    let vless = parse_node_uri(
+        "vless://11111111-2222-3333-4444-555555555555@edge.example.com:443?security=tls#V",
+    )
+    .unwrap();
+    assert!(vless.is_render_supported());
+
+    let clash_yaml = r#"
+proxies:
+  - name: EdgeA
+    type: vless
+    server: 198.51.100.1
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    tls: true
+  - name: MasqueNode
+    type: masque
+    server: 198.51.100.2
+    port: 443
+    private-key: priv
+    public-key: pub
+proxy-groups:
+  - name: Balanced
+    type: load-balance
+    proxies:
+      - EdgeA
+rules:
+  - DOMAIN-SUFFIX,example.com,Balanced
+"#;
+    let (nodes, skipped_protocols) = parse_subscription_with_report(clash_yaml).unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert!(skipped_protocols.iter().any(|p| p == "masque"));
+
+    let masque = NodeProfile {
+        id: "masque-status".to_owned(),
+        name: "MasqueNode".to_owned(),
+        host: "198.51.100.2".to_owned(),
+        port: 443,
+        source_id: None,
+        dialer_proxy_id: None,
+        kind: NodeKind::Masque {
+            private_key: "priv".to_owned(),
+            public_key: "pub".to_owned(),
+            local_address: None,
+            mtu: Some(1280),
+            sni: None,
+        },
+    };
+    assert!(!masque.is_render_supported());
+    assert!(!masque.kind.is_render_supported());
+
+    let mut store = ProfileStore::default();
+    store.nodes.push(masque);
+    let added = store
+        .import_text(
+            "vless://11111111-2222-3333-4444-555555555555@edge.example.com:443?security=tls#Renderable",
+        )
+        .unwrap();
+    assert_eq!(added, 1);
+    assert_ne!(store.active_id.as_deref(), Some("masque-status"));
+
+    let route_info = inspect_clash_routes_with_providers(
+        clash_yaml,
+        &nodes,
+        &std::collections::HashMap::new(),
+    );
+    assert_eq!(route_info.mapped_load_balance_groups, vec!["Balanced".to_owned()]);
+}

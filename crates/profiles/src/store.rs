@@ -108,6 +108,10 @@ pub struct RoutingPreferences {
     pub ui_advanced_mode: bool,
     #[serde(default)]
     pub config_override_patch: Option<String>,
+    #[serde(default = "default_geo_auto_update_days")]
+    pub geo_auto_update_days: u32,
+    #[serde(default)]
+    pub geo_last_updated_secs: u64,
 }
 
 const fn default_true() -> bool {
@@ -126,6 +130,10 @@ const fn default_http_port() -> u16 {
     10809
 }
 
+const fn default_geo_auto_update_days() -> u32 {
+    7
+}
+
 fn default_mcp_policy() -> String {
     "deny".to_owned()
 }
@@ -139,6 +147,14 @@ pub fn normalize_update_channel(raw: &str) -> &'static str {
         "prerelease" | "pre-release" | "beta" | "rc" => "prerelease",
         _ => "stable",
     }
+}
+
+pub fn should_auto_update_geodata(
+    now_secs: u64,
+    last_updated_secs: u64,
+    interval_days: u32,
+) -> bool {
+    interval_days > 0 && now_secs.saturating_sub(last_updated_secs) >= u64::from(interval_days).saturating_mul(86_400)
 }
 
 impl Default for RoutingPreferences {
@@ -181,6 +197,8 @@ impl Default for RoutingPreferences {
             desktop_notifications: true,
             ui_advanced_mode: false,
             config_override_patch: None,
+            geo_auto_update_days: default_geo_auto_update_days(),
+            geo_last_updated_secs: 0,
         }
     }
 }
@@ -274,7 +292,7 @@ pub fn default_data_dir() -> io::Result<PathBuf> {
 }
 
 pub fn default_store_path() -> io::Result<PathBuf> {
-    Ok(default_data_dir()?.join("profiles.json"))
+    Ok(crate::profile_sets::active_store_path_in(&default_data_dir()?))
 }
 
 impl ProfileStore {
@@ -391,7 +409,12 @@ impl ProfileStore {
             .as_deref()
             .is_some_and(|aid| removed_ids.contains(aid) || !self.nodes.iter().any(|n| n.id == aid))
         {
-            self.active_id = self.nodes.first().map(|n| n.id.clone());
+            self.active_id = self
+                .nodes
+                .iter()
+                .find(|n| n.kind.is_render_supported())
+                .or_else(|| self.nodes.first())
+                .map(|n| n.id.clone());
         }
     }
 
@@ -418,7 +441,12 @@ impl ProfileStore {
             }
         }
         if self.active_id.is_none() {
-            self.active_id = self.nodes.first().map(|n| n.id.clone());
+            self.active_id = self
+                .nodes
+                .iter()
+                .find(|n| n.kind.is_render_supported())
+                .or_else(|| self.nodes.first())
+                .map(|n| n.id.clone());
         }
         Ok(added)
     }
