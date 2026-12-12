@@ -896,7 +896,7 @@ args = ["run", "-c", 'C:\ProgramData\Netd\sidecars\xray.local.json']
         );
 
         assert_eq!(
-            classify_underlay_transition(Some("Wi-Fi"), Some("wifi"), RefreshReason::RouteChange),
+            classify_underlay_transition(Some("Wi-Fi"), Some("wi-fi"), RefreshReason::RouteChange),
             RefreshOutcome::NoChange
         );
         assert_eq!(
