@@ -84,6 +84,8 @@
         App.closeNodeEditor();
         App.closeShortcutsModal();
         App.closeOobeModal?.(false);
+        App.closeProfileModal?.();
+        App.closeQrModal?.();
         App.closeConnectionDrawer?.();
         return;
       }
@@ -876,10 +878,18 @@
     if (e.key === "Enter") App.runRouteTest();
   });
 
-  $("btn-clear-traffic-hist")?.addEventListener("click", () => {
-    try { localStorage.removeItem(TRAFFIC_HIST_KEY); } catch {}
-    App.renderTrafficHistory();
-    App.toast(isEn() ? "Traffic history cleared" : "已清空历史流量记录");
+  $("btn-clear-traffic-hist")?.addEventListener("click", async () => {
+    try {
+      App.clearPendingTraffic?.();
+      if (invoke) {
+        state.trafficHistory = await invoke("clear_traffic_history");
+      } else {
+        state.trafficHistory = { days: {} };
+      }
+      try { localStorage.removeItem(TRAFFIC_HIST_KEY); } catch {}
+      App.renderTrafficHistory();
+      App.toast(isEn() ? "Traffic history cleared" : "已清空历史流量记录");
+    } catch (err) { App.toast(String(err), true); }
   });
 
   $("btn-lang-zh")?.addEventListener("click", () => App.applyLanguageChange("zh-CN"));
@@ -1144,6 +1154,84 @@
   window.__TAURI__?.event?.listen?.("netd://open-mcp", openMcpReviewSection);
   window.__TAURI__?.event?.listen?.("netd://open-nodes", () => {
     App.switchPage("nodes");
+  });
+
+  $("btn-profile-switcher")?.addEventListener("click", () => App.openProfileModal?.());
+  $("btn-profile-modal-close")?.addEventListener("click", () => App.closeProfileModal?.());
+  $("profile-modal-backdrop")?.addEventListener("click", (e) => {
+    if (e.target === $("profile-modal-backdrop")) App.closeProfileModal?.();
+  });
+  $("btn-profile-create-blank")?.addEventListener("click", () => App.withButtonBusy($("btn-profile-create-blank"), null, async () => {
+    const inp = $("profile-new-name");
+    await App.doCreateProfileSet?.(inp?.value || "", null);
+    if (inp) inp.value = "";
+  }));
+  $("btn-profile-create-clone")?.addEventListener("click", () => App.withButtonBusy($("btn-profile-create-clone"), null, async () => {
+    const inp = $("profile-new-name");
+    const activeId = state.profileSets?.active_id || "default";
+    await App.doCreateProfileSet?.(inp?.value || "", activeId);
+    if (inp) inp.value = "";
+  }));
+  $("btn-profile-import-submit")?.addEventListener("click", () => App.withButtonBusy($("btn-profile-import-submit"), null, async () => {
+    const nameIn = $("profile-import-name");
+    const payIn = $("profile-import-payload");
+    const ok = await App.doImportProfileSet?.(nameIn?.value || "", payIn?.value || "");
+    if (ok) {
+      if (nameIn) nameIn.value = "";
+      if (payIn) payIn.value = "";
+    }
+  }));
+
+  $("btn-qr-modal-close")?.addEventListener("click", () => App.closeQrModal?.());
+  $("qr-modal-backdrop")?.addEventListener("click", (e) => {
+    if (e.target === $("qr-modal-backdrop")) App.closeQrModal?.();
+  });
+  $("btn-qr-copy-uri")?.addEventListener("click", async () => {
+    const uri = state.activeQrExport?.uri || $("qr-uri-text")?.textContent?.trim();
+    if (!uri) return;
+    try {
+      await navigator.clipboard.writeText(uri);
+      App.toast(isEn() ? "Share URI copied to clipboard" : "已复制节点分享链接到剪贴板");
+    } catch (e) { App.toast(String(e), true); }
+  });
+  $("btn-qr-download-svg")?.addEventListener("click", () => {
+    const qr = state.activeQrExport;
+    if (!qr?.svg) return;
+    const blob = new Blob([qr.svg], { type: "image/svg+xml;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const safeName = String(qr.name || "netd-node").replace(/[\\/:*?"<>|\s]+/g, "_");
+    a.href = url;
+    a.download = `${safeName}.qr.svg`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+
+  $("btn-import-qr-clipboard")?.addEventListener("click", () => App.withButtonBusy($("btn-import-qr-clipboard"), isEn() ? "Scanning…" : "识别中…", () => App.scanClipboardQr?.()));
+  $("btn-import-qr-file")?.addEventListener("click", () => $("input-qr-file")?.click());
+  $("input-qr-file")?.addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (file) await App.scanImageFileQr?.(file);
+    e.target.value = "";
+  });
+  $("import-drawer")?.addEventListener("paste", async (e) => {
+    const items = e.clipboardData?.items ? Array.from(e.clipboardData.items) : [];
+    const imgItem = items.find((it) => it.kind === "file" && it.type.startsWith("image/"));
+    if (imgItem) {
+      e.preventDefault();
+      const file = imgItem.getAsFile();
+      if (file) await App.scanImageFileQr?.(file);
+    }
+  });
+
+  $("geo-auto-interval")?.addEventListener("change", (e) => {
+    const days = Number(e.target.value);
+    const label = days === 0
+      ? (isEn() ? "GeoData auto-update disabled" : "已关闭规则库定时自动更新")
+      : (isEn() ? `GeoData auto-update set to every ${days} days` : `已设置规则库每 ${days} 天自动更新`);
+    App.doSaveRouting({ geo_auto_update_days: days }, label);
   });
 
   window.NetdI18n?.applyI18n(window.NetdI18n?.getLang());

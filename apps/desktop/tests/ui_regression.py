@@ -41,7 +41,8 @@ MOCK_INIT_JS = r"""
       takeover_mode: "tun", theme: "light", language: "zh-CN", update_channel: "stable", local_socks_port: 10808, local_http_port: 10809,
       dns_server: "https://1.1.1.1/dns-query",
       auto_connect: true, auto_failover: true, failover_interval_secs: 300,
-      sub_auto_update_hours: 12, node_strategy: "failover", mcp_write_policy: "deny",
+      sub_auto_update_hours: 12, geo_auto_update_days: 7, geo_last_updated_secs: 1765000000,
+      node_strategy: "failover", mcp_write_policy: "deny",
       direct_domains: ["domain:steamcontent.com"], proxy_domains: ["domain:openai.com"],
       block_domains: ["domain:ads.example.com"], direct_ips: ["10.0.0.0/8"],
       proxy_ips: ["149.154.160.0/20"], block_ips: ["198.51.100.1/32"], bypass_apps: [], bypass_cidrs: [],
@@ -52,6 +53,35 @@ MOCK_INIT_JS = r"""
       ],
       node_latencies: { "node-jp-1": 42, "node-hk-1": 28, "node-sg-1": 65, "node-us-1": 148 }
     }
+  };
+  let activeProfileId = "default";
+  const profileStores = { default: store };
+  const profileMeta = [
+    { id: "default", name: "\u9ed8\u8ba4\u914d\u7f6e", created_at_secs: 1765000000, updated_at_secs: 1765000000 }
+  ];
+  const currentStore = () => profileStores[activeProfileId] || store;
+  const buildProfileSets = () => ({
+    active_id: activeProfileId,
+    profiles: profileMeta.map((m) => {
+      const s = profileStores[m.id] || { nodes: [], subscriptions: [], routing: { route_groups: [] } };
+      return {
+        ...m,
+        is_active: m.id === activeProfileId,
+        node_count: (s.nodes || []).length,
+        subscription_count: (s.subscriptions || []).length,
+        route_group_count: (s.routing?.route_groups || []).length,
+      };
+    }),
+  });
+  const d0 = new Date();
+  const fmtDay = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const todayStr = fmtDay(d0);
+  const yest = new Date(d0.getTime() - 86400000);
+  let trafficHistory = {
+    days: {
+      [fmtDay(yest)]: { rx: 1200000, tx: 300000 },
+      [todayStr]: { rx: 2400000, tx: 600000 },
+    },
   };
   let mcpState = {
     policy: "deny",
@@ -79,7 +109,10 @@ MOCK_INIT_JS = r"""
           platform: "windows",
           version: "1.8.0",
           env: { wintun_ready: true, xray_ready: true, singbox_ready: false, config_ready: true },
-          store, local_core_running: !!window.mockLocalEngine, uwp_text: "UWP 已豁免", lan_ip: "192.168.1.42",
+          store: currentStore(),
+          profile_sets: buildProfileSets(),
+          traffic_history: trafficHistory,
+          local_core_running: !!window.mockLocalEngine, uwp_text: "UWP 已豁免", lan_ip: "192.168.1.42",
           crash_notice: window.mockCrashDismissed ? null : {
             timestamp: 1765140000,
             summary: "[1765140000] thread=main panic at src/main.rs:42: simulated panic",
@@ -90,6 +123,143 @@ MOCK_INIT_JS = r"""
           webdav: { url: "", username: "", password: "", passphrase: "" },
           settings: { autostart: true, git_proxy: null, sysproxy: { enabled: false, journal_active: false, server: null } }
         };
+        if (cmd === "list_profile_sets") return buildProfileSets();
+        if (cmd === "create_profile_set") {
+          const newId = `prof-${profileMeta.length + 1}`;
+          const src = args?.cloneFromId ? profileStores[args.cloneFromId] : null;
+          const base = currentStore();
+          profileStores[newId] = src ? JSON.parse(JSON.stringify(src)) : {
+            active_id: null,
+            pinned_ids: [],
+            nodes: [],
+            subscriptions: [],
+            routing: {
+              ...JSON.parse(JSON.stringify(base.routing)),
+              direct_domains: [], proxy_domains: [], block_domains: [],
+              direct_ips: [], proxy_ips: [], block_ips: [],
+              bypass_apps: [], bypass_cidrs: [], route_groups: [], node_latencies: {},
+            },
+          };
+          profileMeta.push({ id: newId, name: String(args?.name || newId), created_at_secs: 1765000001, updated_at_secs: 1765000001 });
+          if (args?.switchNow !== false) activeProfileId = newId;
+          return { profile_sets: buildProfileSets(), store: currentStore(), reconnected: false, disconnected: false };
+        }
+        if (cmd === "import_profile_set") {
+          const newId = `prof-${profileMeta.length + 1}`;
+          const base = currentStore();
+          profileStores[newId] = {
+            active_id: "imp-1",
+            pinned_ids: [],
+            nodes: [{ id: "imp-1", name: "Imported-Profile-Node", host: "imp.example.net", port: 443, protocol: "socks5" }],
+            subscriptions: [],
+            routing: { ...JSON.parse(JSON.stringify(base.routing)), route_groups: [], node_latencies: {} },
+          };
+          profileMeta.push({ id: newId, name: String(args?.name || newId), created_at_secs: 1765000002, updated_at_secs: 1765000002 });
+          if (args?.switchNow !== false) activeProfileId = newId;
+          return { profile_sets: buildProfileSets(), store: currentStore(), reconnected: false, disconnected: false, imported_count: 1 };
+        }
+        if (cmd === "rename_profile_set") {
+          const item = profileMeta.find((m) => m.id === args?.id);
+          if (item) item.name = String(args?.name || item.name);
+          return buildProfileSets();
+        }
+        if (cmd === "switch_profile_set") {
+          activeProfileId = args?.id || "default";
+          return { profile_sets: buildProfileSets(), store: currentStore(), reconnected: false, disconnected: false };
+        }
+        if (cmd === "delete_profile_set") {
+          const idx = profileMeta.findIndex((m) => m.id === args?.id);
+          if (idx >= 0 && profileMeta.length > 1) {
+            profileMeta.splice(idx, 1);
+            delete profileStores[args.id];
+            if (activeProfileId === args.id) activeProfileId = profileMeta[0].id;
+          }
+          return { profile_sets: buildProfileSets(), store: currentStore(), reconnected: false, disconnected: false };
+        }
+        if (cmd === "export_node_qr") {
+          const s = currentStore();
+          const n = (s.nodes || []).find((x) => x.id === args?.id) || s.nodes[0];
+          return {
+            id: n.id,
+            name: n.name,
+            protocol: String(n.protocol || "vless").toUpperCase(),
+            uri: `socks5://${n.host}:${n.port}#${encodeURIComponent(n.name)}`,
+            svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 29 29"><rect width="29" height="29" fill="#ffffff"/><path d="M4,4h7v7h-7z" fill="#111317"/></svg>',
+          };
+        }
+        if (cmd === "decode_clipboard_qr") return "socks5://198.51.100.88:1080#QR-Clipboard-Node";
+        if (cmd === "decode_qr_luma") return "socks5://198.51.100.89:1080#QR-Image-Node";
+        if (cmd === "get_traffic_history") return trafficHistory;
+        if (cmd === "record_traffic_delta") {
+          const dk = String(args?.dateKey || todayStr);
+          const cur = trafficHistory.days[dk] || { rx: 0, tx: 0 };
+          trafficHistory.days[dk] = { rx: cur.rx + Number(args?.rxDelta || 0), tx: cur.tx + Number(args?.txDelta || 0) };
+          return trafficHistory;
+        }
+        if (cmd === "merge_traffic_history") {
+          for (const [dk, dv] of Object.entries(args?.days || {})) {
+            const cur = trafficHistory.days[dk] || { rx: 0, tx: 0 };
+            trafficHistory.days[dk] = { rx: Math.max(cur.rx, dv.rx || 0), tx: Math.max(cur.tx, dv.tx || 0) };
+          }
+          return trafficHistory;
+        }
+        if (cmd === "clear_traffic_history") {
+          trafficHistory = { days: {} };
+          return trafficHistory;
+        }
+        if (cmd === "prepare_import" && args?.input === "socks5://198.51.100.88:1080#QR-Clipboard-Node") {
+          window.mockPendingQrImport = {
+            id: "node-qr-clip",
+            name: "QR-Clipboard-Node",
+            host: "198.51.100.88",
+            port: 1080,
+            protocol: "socks5",
+          };
+          return {
+            ticket: 8801,
+            node_count: 1,
+            skipped_protocols: [],
+            unsupported_render_nodes: [],
+            routes: null,
+            provider_count: 0,
+            provider_failed: [],
+          };
+        }
+        if (cmd === "finish_import" && args?.ticket === 8801) {
+          const st = currentStore();
+          if (window.mockPendingQrImport && !st.nodes.some((n) => n.id === window.mockPendingQrImport.id)) {
+            st.nodes.push(window.mockPendingQrImport);
+          }
+          return {
+            store: st,
+            imported_count: 1,
+            imported_groups: 0,
+            skipped_protocols: [],
+            mapped_load_balance_groups: [],
+            unsupported_render_nodes: [],
+          };
+        }
+        if (cmd === "prepare_import" && args?.input === "mock://compat-lb-masque") {
+          return {
+            ticket: 8802,
+            node_count: 1,
+            skipped_protocols: ["masque"],
+            unsupported_render_nodes: [],
+            routes: {
+              source_groups: [{ name: "BalGrp", group_type: "load-balance", proxies: ["日本 东京 IEPL 01"] }],
+              groups: [{
+                group: { id: "grp-bal", name: "BalGrp", enabled: true, domains: ["domain:example.com"], ips: [], apps: [], ports: [], action: { kind: "auto_fastest" }, exit_lock: false },
+                existing: null,
+                exit: null,
+              }],
+              skipped_rules: [],
+              has_rule_providers: false,
+              mapped_load_balance_groups: ["BalGrp"],
+            },
+            provider_count: 0,
+            provider_failed: [],
+          };
+        }
         if (cmd === "sync_window_theme") {
           window.mockSyncedThemes.push(!!args?.dark);
           return null;
@@ -541,7 +711,7 @@ def run_browser(url):
 
         # 4. Activity: 2-line telemetry rows, readable hostnames, pause toggle, Logs tab hides 7-day history
         page.click('.nav-tab[data-page="activity"]')
-        page.wait_for_timeout(250)
+        page.wait_for_selector(".conn-dest", state="visible", timeout=3000)
         dest_box = page.locator(".conn-dest").first.bounding_box()
         act_box = page.locator(".conn-act-btn").first.bounding_box()
         assert dest_box and dest_box["width"] >= 180, f"Connection hostname squished: {dest_box}"
@@ -1082,6 +1252,8 @@ def run_browser(url):
         simple_page.wait_for_timeout(120)
         assert simple_page.locator("#page-nodes").is_visible(), "#btn-home-quick-import did not switch to Nodes"
         assert simple_page.locator("#import-drawer").is_visible(), "#btn-home-quick-import did not open #import-drawer"
+        simple_page.click("#btn-toggle-import")
+        simple_page.wait_for_timeout(80)
 
         simple_page.click('.nav-tab[data-page="settings"]')
         simple_page.wait_for_timeout(120)
@@ -1159,6 +1331,91 @@ def run_browser(url):
         simple_page.click('.nav-tab[data-page="rules"]')
         simple_page.wait_for_timeout(120)
         assert simple_page.locator("#page-rules").is_visible()
+
+        # Block 4: Multi-profile isolation, QR export/import, disk traffic history, GeoData schedule, protocol notices
+        assert simple_page.locator("#btn-profile-switcher").is_visible(), "#btn-profile-switcher missing in top nav"
+        simple_page.click("#btn-profile-switcher")
+        simple_page.wait_for_timeout(120)
+        assert simple_page.locator("#profile-modal-backdrop").is_visible(), "Profile modal did not open"
+        assert_no_visible_en_cjk(simple_page, "block4-profile-modal-en")
+        assert simple_page.locator(".profile-card .profile-act-del").first.is_disabled(), "Last remaining profile delete button must be disabled"
+
+        simple_page.fill("#profile-new-name", "Work")
+        simple_page.click("#btn-profile-create-blank")
+        simple_page.wait_for_function("(document.getElementById('btn-profile-name')?.textContent || '').trim() === 'Work'")
+        assert simple_page.locator(".profile-card").count() == 2
+        simple_page.keyboard.press("Escape")
+        simple_page.wait_for_timeout(100)
+        simple_page.click('.nav-tab[data-page="nodes"]')
+        simple_page.wait_for_timeout(120)
+        assert simple_page.locator("#nodes-grid .node-card").count() == 0, "New blank profile should isolate node list"
+
+        simple_page.click("#btn-profile-switcher")
+        simple_page.wait_for_timeout(100)
+        simple_page.locator('.profile-card[data-profile-id="prof-2"] .profile-act-rename').click()
+        simple_page.fill('.profile-card[data-profile-id="prof-2"] .profile-rename-input', "Office")
+        simple_page.click('.profile-card[data-profile-id="prof-2"] .profile-act-rename-save')
+        simple_page.wait_for_function("(document.getElementById('btn-profile-name')?.textContent || '').trim() === 'Office'")
+        simple_page.click('.profile-card[data-profile-id="default"] .profile-act-switch')
+        simple_page.wait_for_function("document.querySelectorAll('#nodes-grid .node-card').length === 6")
+        simple_page.click('.profile-card[data-profile-id="prof-2"] .profile-act-del')
+        simple_page.wait_for_function("document.querySelectorAll('#profile-set-list .profile-card').length === 1")
+        assert simple_page.locator(".profile-card .profile-act-del").first.is_disabled()
+        simple_page.keyboard.press("Escape")
+        simple_page.wait_for_timeout(100)
+
+        # Node QR export modal + clipboard QR import
+        simple_page.click('.node-card[data-id="node-jp-1"] details.node-more summary')
+        simple_page.click('.node-card[data-id="node-jp-1"] [data-qr="node-jp-1"]')
+        simple_page.wait_for_timeout(120)
+        assert simple_page.locator("#qr-modal-backdrop").is_visible(), "QR export modal did not open"
+        assert simple_page.locator("#qr-svg-wrap svg").is_visible(), "QR modal SVG not rendered"
+        assert "socks5://jp1.example.net:443" in simple_page.locator("#qr-uri-text").inner_text()
+        assert_no_visible_en_cjk(simple_page, "block4-qr-modal-en")
+        simple_page.keyboard.press("Escape")
+        simple_page.wait_for_timeout(100)
+
+        simple_page.click("#btn-toggle-import")
+        simple_page.wait_for_timeout(100)
+        assert simple_page.locator("#btn-import-qr-clipboard").is_visible(), "Clipboard QR scan button missing"
+        simple_page.click("#btn-import-qr-clipboard")
+        simple_page.wait_for_function("!!document.querySelector('.node-card[data-id=\"node-qr-clip\"]')")
+
+        # MASQUE unsupported render card status + load-balance/MASQUE import preview notices
+        simple_page.evaluate("""() => {
+          window.NetdApp.state.store.nodes.push({ id: "mock-masque", name: "Masque-Demo", host: "198.51.100.99", port: 443, protocol: "masque" });
+          window.NetdApp.renderAll();
+        }""")
+        simple_page.wait_for_timeout(100)
+        assert simple_page.locator('.node-card[data-id="mock-masque"] .proto-pill.err').is_visible(), "MASQUE unsupported badge missing"
+        assert simple_page.locator('.node-card[data-id="mock-masque"] [data-select-node="mock-masque"]').is_disabled(), "MASQUE Select button must be disabled"
+
+        simple_page.evaluate("() => { window.__b4PreviewPromise = window.NetdApp.importWithPreview('mock://compat-lb-masque', true); }")
+        simple_page.wait_for_selector("#import-preview[open]", timeout=3000)
+        compat_txt = simple_page.locator("#import-preview-compat").inner_text()
+        assert "AutoFastest" in compat_txt and "MASQUE" in compat_txt, f"Unexpected compat notice: {compat_txt}"
+        assert_no_visible_en_cjk(simple_page, "block4-compat-preview-en")
+        simple_page.click('#import-preview [data-import-choice="cancel"]')
+        simple_page.wait_for_timeout(100)
+
+        # Disk traffic history summary & clear + GeoData auto-update interval
+        simple_page.click('.nav-tab[data-page="activity"]')
+        simple_page.wait_for_timeout(120)
+        hist_before = simple_page.locator("#history-summary-text").inner_text()
+        assert "7d Total 0 B" not in hist_before, f"Expected seeded disk traffic history, got: {hist_before}"
+        simple_page.click("#btn-clear-traffic-hist")
+        simple_page.wait_for_function("(document.getElementById('history-summary-text')?.textContent || '').includes('7d Total 0 B')")
+
+        simple_page.click('.nav-tab[data-page="settings"]')
+        simple_page.wait_for_timeout(100)
+        simple_page.click('#settings-tabs [data-stab="maint"]')
+        simple_page.wait_for_timeout(100)
+        assert simple_page.locator("#geo-auto-interval").input_value() == "7"
+        simple_page.select_option("#geo-auto-interval", "14")
+        simple_page.wait_for_function("window.NetdApp.state.store?.routing?.geo_auto_update_days === 14")
+
+        simple_page.click('.nav-tab[data-page="rules"]')
+        simple_page.wait_for_timeout(80)
         simple_page.click("#btn-ui-mode")
         simple_page.wait_for_timeout(150)
         assert simple_page.evaluate("document.documentElement.getAttribute('data-ui-mode')") == "simple"

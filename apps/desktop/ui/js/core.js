@@ -331,25 +331,112 @@
       state.store.routing?.takeover_mode, state.localCoreRunning, state.sysproxy?.journal_active, state.diag?.phase]);
   }
   const TRAFFIC_HIST_KEY = "netd.trafficHistory.v1";
+  state.profileSets = { active_id: "default", profiles: [] };
+  state.trafficHistory = { days: {} };
+  let pendingTrafficRx = 0;
+  let pendingTrafficTx = 0;
+  let pendingTrafficTimer = null;
+  let trafficFlushInFlight = false;
+
   function todayKey(offsetDays = 0) {
     const dt = new Date(Date.now() - offsetDays * 86400000);
     return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
   }
-  function loadTrafficHistory() {
+  function isNodeRenderSupported(node) {
+    return protoInfo(node).key !== "masque";
+  }
+  async function flushPendingTraffic() {
+    if (trafficFlushInFlight || !invoke) return;
+    const rxDelta = Math.round(pendingTrafficRx);
+    const txDelta = Math.round(pendingTrafficTx);
+    if (rxDelta <= 0 && txDelta <= 0) return;
+    pendingTrafficRx = 0;
+    pendingTrafficTx = 0;
+    trafficFlushInFlight = true;
+    try {
+      const updated = await invoke("record_traffic_delta", {
+        dateKey: todayKey(0),
+        rxDelta,
+        txDelta,
+      });
+      if (updated && updated.days && typeof updated.days === "object") {
+        state.trafficHistory = { days: { ...updated.days } };
+      }
+    } catch {
+      pendingTrafficRx += rxDelta;
+      pendingTrafficTx += txDelta;
+    } finally {
+      trafficFlushInFlight = false;
+      if ((pendingTrafficRx > 0 || pendingTrafficTx > 0) && !pendingTrafficTimer) {
+        pendingTrafficTimer = setTimeout(() => {
+          pendingTrafficTimer = null;
+          flushPendingTraffic();
+        }, 800);
+      }
+    }
+  }
+  async function hydrateTrafficHistory(serverHist) {
+    const days = serverHist && serverHist.days && typeof serverHist.days === "object"
+      ? { ...serverHist.days }
+      : {};
+    state.trafficHistory = { days };
     try {
       const raw = JSON.parse(localStorage.getItem(TRAFFIC_HIST_KEY) || "{}");
-      return raw && typeof raw === "object" ? raw : {};
-    } catch { return {}; }
+      if (raw && typeof raw === "object") {
+        const legacy = {};
+        for (const [k, v] of Object.entries(raw)) {
+          if (/^\d{4}-\d{2}-\d{2}$/.test(k) && v && typeof v === "object") {
+            const rx = Math.max(0, Math.round(Number(v.rx) || 0));
+            const tx = Math.max(0, Math.round(Number(v.tx) || 0));
+            if (rx > 0 || tx > 0) legacy[k] = { rx, tx };
+          }
+        }
+        if (Object.keys(legacy).length > 0 && invoke) {
+          const merged = await invoke("merge_traffic_history", { days: legacy });
+          if (merged && merged.days && typeof merged.days === "object") {
+            state.trafficHistory = { days: { ...merged.days } };
+          }
+        }
+        localStorage.removeItem(TRAFFIC_HIST_KEY);
+      }
+    } catch {}
+  }
+  function loadTrafficHistory() {
+    return (state.trafficHistory && state.trafficHistory.days && typeof state.trafficHistory.days === "object")
+      ? state.trafficHistory.days
+      : {};
   }
   function recordDailyTraffic(drx, dtx) {
     if (drx <= 0 && dtx <= 0) return;
-    const hist = loadTrafficHistory();
+    if (!state.trafficHistory || typeof state.trafficHistory !== "object") {
+      state.trafficHistory = { days: {} };
+    }
+    if (!state.trafficHistory.days || typeof state.trafficHistory.days !== "object") {
+      state.trafficHistory.days = {};
+    }
     const k = todayKey(0);
-    const cur = hist[k] || { rx: 0, tx: 0 };
-    hist[k] = { rx: (cur.rx || 0) + Math.max(0, drx), tx: (cur.tx || 0) + Math.max(0, dtx) };
-    const keys = Object.keys(hist).sort();
-    while (keys.length > 30) { delete hist[keys.shift()]; }
-    try { localStorage.setItem(TRAFFIC_HIST_KEY, JSON.stringify(hist)); } catch {}
+    const cur = state.trafficHistory.days[k] || { rx: 0, tx: 0 };
+    const incRx = Math.max(0, Math.round(drx));
+    const incTx = Math.max(0, Math.round(dtx));
+    state.trafficHistory.days[k] = { rx: (cur.rx || 0) + incRx, tx: (cur.tx || 0) + incTx };
+    const keys = Object.keys(state.trafficHistory.days).sort();
+    while (keys.length > 30) { delete state.trafficHistory.days[keys.shift()]; }
+    pendingTrafficRx += incRx;
+    pendingTrafficTx += incTx;
+    if (!pendingTrafficTimer) {
+      pendingTrafficTimer = setTimeout(() => {
+        pendingTrafficTimer = null;
+        flushPendingTraffic();
+      }, 250);
+    }
+  }
+  function clearPendingTraffic() {
+    pendingTrafficRx = 0;
+    pendingTrafficTx = 0;
+    if (pendingTrafficTimer) {
+      clearTimeout(pendingTrafficTimer);
+      pendingTrafficTimer = null;
+    }
   }
   function isEditableTarget(el) {
     if (!el) return false;
@@ -412,13 +499,29 @@
     const grp = out.imported_groups
       ? (en ? `, ${out.imported_groups} route groups` : `、${out.imported_groups} 个策略组`)
       : "";
-    const base = en
-      ? `Imported ${out.imported_count} nodes${grp} (${out.store.nodes.length} total)`
-      : `导入 ${out.imported_count} 个节点${grp}（共 ${out.store.nodes.length} 个）`;
+    const parts = [
+      en
+        ? `Imported ${out.imported_count} nodes${grp} (${out.store.nodes.length} total)`
+        : `导入 ${out.imported_count} 个节点${grp}（共 ${out.store.nodes.length} 个）`,
+    ];
     if (out.skipped_protocols && out.skipped_protocols.length) {
-      return `${base} · ${en ? "Skipped unsupported: " : "跳过暂不支持协议："}${out.skipped_protocols.join(", ")}`;
+      parts.push(`${en ? "Skipped unsupported: " : "跳过暂不支持协议："}${out.skipped_protocols.join(", ")}`);
     }
-    return base;
+    if (out.mapped_load_balance_groups && out.mapped_load_balance_groups.length) {
+      parts.push(
+        en
+          ? `load-balance mapped to AutoFastest: ${out.mapped_load_balance_groups.join(", ")}`
+          : `load-balance 已映射为自动最快：${out.mapped_load_balance_groups.join("、")}`
+      );
+    }
+    if (out.unsupported_render_nodes && out.unsupported_render_nodes.length) {
+      parts.push(
+        en
+          ? `Render unsupported (MASQUE): ${out.unsupported_render_nodes.join(", ")}`
+          : `暂不支持内核渲染的节点：${out.unsupported_render_nodes.join("、")}`
+      );
+    }
+    return parts.join(" · ");
   }
   function formatRouteLabel(raw, en) {
     if (!en || !raw) return raw || "";
@@ -528,5 +631,5 @@
     };
   }
 
-  Object.assign(App, { state, $, invoke, tr, isEn, NODE_METRICS_KEY, OOBE_DONE_KEY, SINGBOX_PROTOS, TRAFFIC_HIST_KEY, themeMediaQuery, buildCurvePath, buildSigBarsHTML, connectionContext, deriveSocksAddr, detectRegion, escapeHtml, fmtBytes, fmtBytesParts, fmtRelativeTime, fmtUptime, formatImportToast, formatRouteLabel, formatTraceNote, formatUwpText, generateLanPassword, isEditableTarget, isPhaseActive, latencyTooltip, loadNodeMetrics, loadTrafficHistory, localPorts, nodeAvailability, protoInfo, recordDailyTraffic, recordLatency, regionLabel, resolveRouteGroupPreview, saveNodeMetrics, setSwitch, sortedNodes, toast, todayKey, withButtonBusy });
+  Object.assign(App, { state, $, invoke, tr, isEn, NODE_METRICS_KEY, OOBE_DONE_KEY, SINGBOX_PROTOS, TRAFFIC_HIST_KEY, themeMediaQuery, buildCurvePath, buildSigBarsHTML, clearPendingTraffic, connectionContext, deriveSocksAddr, detectRegion, escapeHtml, fmtBytes, fmtBytesParts, fmtRelativeTime, fmtUptime, formatImportToast, formatRouteLabel, formatTraceNote, formatUwpText, generateLanPassword, hydrateTrafficHistory, isEditableTarget, isNodeRenderSupported, isPhaseActive, latencyTooltip, loadNodeMetrics, loadTrafficHistory, localPorts, nodeAvailability, protoInfo, recordDailyTraffic, recordLatency, regionLabel, resolveRouteGroupPreview, saveNodeMetrics, setSwitch, sortedNodes, toast, todayKey, withButtonBusy });
 })();

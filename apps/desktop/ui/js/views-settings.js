@@ -220,7 +220,7 @@
   }
 
   function anyModalOpen() {
-    return ["cmd-backdrop", "sub-modal-backdrop", "node-modal-backdrop", "shortcuts-modal-backdrop", "oobe-modal-backdrop", "conn-drawer-backdrop"]
+    return ["cmd-backdrop", "sub-modal-backdrop", "node-modal-backdrop", "shortcuts-modal-backdrop", "oobe-modal-backdrop", "profile-modal-backdrop", "qr-modal-backdrop", "conn-drawer-backdrop"]
       .some((id) => {
         const el = $(id);
         return !!el && !el.classList.contains("hidden");
@@ -595,6 +595,26 @@
       if (btn) btn.textContent = isEn() ? "Launching Installer…" : "正在启动安装程序…";
     }
   }
+  function renderGeodataMaintenance() {
+    const sel = $("geo-auto-interval");
+    const lastEl = $("geo-last-updated");
+    const r = state.store?.routing || {};
+    if (sel) {
+      const val = String(Number.isFinite(Number(r.geo_auto_update_days)) ? Number(r.geo_auto_update_days) : 7);
+      if (["0", "3", "7", "14", "30"].includes(val)) sel.value = val;
+      else sel.value = "7";
+    }
+    if (lastEl) {
+      const ts = Number(r.geo_last_updated_secs || 0);
+      if (ts > 0) {
+        const dt = new Date(ts * 1000);
+        const dateStr = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+        lastEl.textContent = isEn() ? `Last updated: ${dateStr}` : `上次更新：${dateStr}`;
+      } else {
+        lastEl.textContent = isEn() ? "Not updated yet" : "尚未执行更新";
+      }
+    }
+  }
   function handleGeodataProgress(payload) {
     const stage = payload?.stage;
     const wrap = $("geo-progress-wrap");
@@ -876,5 +896,5 @@
     }
   }
 
-  Object.assign(App, { anyModalOpen, applySettingsFilter, applyThemeUi, applyUiModeUi, closeCmd, closeOobeModal, closeShortcutsModal, cmdEntries, doCheckUpdates, doInstallUpdate, doNetworkRescue, handleGeodataProgress, handleUpdateProgress, highlightCmdSelection, isAdvancedMode, openCmd, openNetworkRecovery, openOobeModal, openShortcutsModal, refreshConfigPreview, refreshMcpState, renderCmdList, renderConfigPreview, renderMcpGlobalAlert, renderMcpPanel, renderOobeModal, renderSettings, renderSupportBundleResult, renderUpdateUI, resolveTheme, restoreModalFocus, setUiAdvancedMode, switchPage, switchSettingsTab, updateDevCmdPreview });
+  Object.assign(App, { anyModalOpen, applySettingsFilter, applyThemeUi, applyUiModeUi, closeCmd, closeOobeModal, closeShortcutsModal, cmdEntries, doCheckUpdates, doInstallUpdate, doNetworkRescue, handleGeodataProgress, handleUpdateProgress, highlightCmdSelection, isAdvancedMode, openCmd, openNetworkRecovery, openOobeModal, openShortcutsModal, refreshConfigPreview, refreshMcpState, renderCmdList, renderConfigPreview, renderGeodataMaintenance, renderMcpGlobalAlert, renderMcpPanel, renderOobeModal, renderSettings, renderSupportBundleResult, renderUpdateUI, resolveTheme, restoreModalFocus, setUiAdvancedMode, switchPage, switchSettingsTab, updateDevCmdPreview });
 })();
