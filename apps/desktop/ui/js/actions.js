@@ -535,7 +535,7 @@
     if (!invoke) { renderAll(); return; }
     try {
       const b = await invoke("get_bootstrap");
-      state.appVersion = b.version || "1.8.0";
+      state.appVersion = b.version || "1.9.0";
       document.documentElement.dataset.platform = "windows";
       state.env = b.env;
       state.store = b.store;

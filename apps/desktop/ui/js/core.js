@@ -9,7 +9,7 @@
 
   const state = {
     page: "home",
-    appVersion: "1.8.0",
+    appVersion: "1.9.0",
     actTab: "conns",
     sTab: "general",
     diag: null,

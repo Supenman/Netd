@@ -148,7 +148,7 @@
       : (isEn() ? "Git global proxy not configured" : "未配置 Git 全局代理");
     updateDevCmdPreview();
     if ($("maint-version-badge")) {
-      $("maint-version-badge").textContent = `v${state.appVersion || "1.8.0"}`;
+      $("maint-version-badge").textContent = `v${state.appVersion || "1.9.0"}`;
     }
 
     const proxyDom = r.proxy_domains || [];
