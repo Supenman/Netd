@@ -1,11 +1,36 @@
+use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use netd_netctl::{Journal, RouteKey, WindowsNetwork};
 use netd_protocol::{Command, Diagnostics, Phase, Request, Response};
 
 use crate::core_driver::{CoreDriver, ExternalSocks5Driver, ManagedSidecarDriver};
-use crate::tunnel::{BypassTarget, Config, Tunnel, wait_for_addresses};
+use crate::tunnel::{BypassTarget, Config, RefreshOutcome, Tunnel, wait_for_addresses};
+
+const AUTO_REBUILD_WINDOW: Duration = Duration::from_secs(120);
+const MAX_AUTO_REBUILDS: usize = 2;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PowerSignal {
+    pub suspended: bool,
+    pub resume_seq: u64,
+}
+
+pub(crate) fn can_auto_rebuild(timestamps: &mut VecDeque<Instant>, now: Instant) -> bool {
+    while timestamps
+        .front()
+        .is_some_and(|ts| now.duration_since(*ts) > AUTO_REBUILD_WINDOW)
+    {
+        timestamps.pop_front();
+    }
+    if timestamps.len() >= MAX_AUTO_REBUILDS {
+        return false;
+    }
+    timestamps.push_back(now);
+    true
+}
 
 pub struct Control {
     journal: Journal,
@@ -14,6 +39,9 @@ pub struct Control {
     tunnel: Option<Tunnel>,
     driver: Option<Box<dyn CoreDriver>>,
     last_error: Option<String>,
+    suspended: bool,
+    last_resume_seq: u64,
+    rebuild_timestamps: VecDeque<Instant>,
 }
 
 impl Control {
@@ -25,6 +53,9 @@ impl Control {
             tunnel: None,
             driver: None,
             last_error: None,
+            suspended: false,
+            last_resume_seq: 0,
+            rebuild_timestamps: VecDeque::new(),
         };
         if let Err(error) = control.recover().await {
             log::error!(
@@ -366,6 +397,7 @@ impl Control {
             device,
             config,
             interface.clone(),
+            ipv6_enabled,
             bypass,
             underlay_if_index,
             underlay_alias,
@@ -388,6 +420,7 @@ impl Control {
                 if let Err(error) = self.network.apply_route(&mut self.journal, &route, Some(0)) {
                     log::warn!("skipping IPv6 /1 TUN route on this host: {error}");
                     ipv6_enabled = false;
+                    self.tunnel.as_mut().unwrap().set_ipv6_enabled(false);
                     break;
                 }
             }
@@ -433,13 +466,24 @@ impl Control {
         if config.exit_lock() {
             self.tunnel.as_mut().unwrap().enable_exit_lock(&wfp_apps)?;
         }
+        self.suspended = false;
         self.journal.activate()
     }
 
-    pub fn notify_power_resume(&mut self) {
-        if let Some(tunnel) = &mut self.tunnel {
-            log::warn!("system resumed from sleep; scheduling underlay bypass route refresh");
-            tunnel.trigger_route_refresh();
+    pub fn handle_power_signal(&mut self, signal: PowerSignal) {
+        if signal.suspended != self.suspended {
+            self.suspended = signal.suspended;
+            if signal.suspended {
+                log::info!("system suspending; pausing TUN failure teardown");
+            }
+        }
+        if signal.resume_seq != self.last_resume_seq {
+            self.last_resume_seq = signal.resume_seq;
+            self.suspended = false;
+            if let Some(tunnel) = &mut self.tunnel {
+                log::warn!("system resumed from sleep; scheduling deep TUN recovery & underlay refresh");
+                tunnel.trigger_power_resume_refresh();
+            }
         }
     }
 
@@ -448,54 +492,128 @@ impl Control {
     }
 
     pub async fn maintain(&mut self) {
-        let Some(tunnel) = &mut self.tunnel else {
+        if self.suspended {
             return;
+        }
+        enum MaintainAction {
+            Ok,
+            RestartSidecar {
+                alias: Option<String>,
+                require_restart: bool,
+            },
+            Rebuild(String),
+            Fail(io::Error),
+        }
+
+        let action = {
+            let Some(tunnel) = &mut self.tunnel else {
+                return;
+            };
+            let driver_result = match &mut self.driver {
+                Some(driver) => driver.maintain(),
+                None => Ok(()),
+            };
+            if let Err(error) = driver_result {
+                MaintainAction::Fail(error)
+            } else if tunnel.failed() {
+                MaintainAction::Rebuild("TUN forwarder exited".to_owned())
+            } else {
+                match tunnel.refresh_routes(&mut self.network, &mut self.journal) {
+                    Ok(RefreshOutcome::NoChange) => MaintainAction::Ok,
+                    Ok(RefreshOutcome::Rebound {
+                        alias,
+                        power_resume,
+                    }) => {
+                        let killed = tunnel.kill_connections(None);
+                        if killed > 0 {
+                            log::info!(
+                                "flushed {killed} active TUN connections after underlay transition to `{alias}`"
+                            );
+                        }
+                        MaintainAction::RestartSidecar {
+                            alias: Some(alias),
+                            require_restart: power_resume,
+                        }
+                    }
+                    Ok(RefreshOutcome::ResumedSameUnderlay { alias }) => {
+                        let killed = tunnel.kill_connections(None);
+                        if killed > 0 {
+                            log::info!("flushed {killed} stale TUN connections after power resume");
+                        }
+                        MaintainAction::RestartSidecar {
+                            alias,
+                            require_restart: true,
+                        }
+                    }
+                    Ok(RefreshOutcome::NeedsTunnelRebuild { reason }) => {
+                        MaintainAction::Rebuild(reason)
+                    }
+                    Err(error) => MaintainAction::Fail(error),
+                }
+            }
         };
-        let driver_result = match &mut self.driver {
-            Some(driver) => driver.maintain(),
-            None => Ok(()),
-        };
-        let result: io::Result<()> = if let Err(error) = driver_result {
-            Err(error)
-        } else if tunnel.failed() {
-            Err(io::Error::other("TUN forwarder exited"))
-        } else {
-            match tunnel.refresh_routes(&mut self.network, &mut self.journal) {
-                Ok(Some(new_alias)) => {
-                    let mut rebound = false;
-                    if let Some(protected_dir) = self.config.parent() {
-                        for cfg_name in ["engine.local.json", "xray.local.json"] {
-                            let cfg_path = protected_dir.join("sidecars").join(cfg_name);
-                            if cfg_path.exists() {
-                                match crate::sidecar_manager::inject_xray_outbound_interface(
-                                    &cfg_path,
-                                    &new_alias,
-                                ) {
-                                    Ok(true) => rebound = true,
-                                    Ok(false) => {}
-                                    Err(err) => {
-                                        log::warn!(
-                                            "failed to rebind `{cfg_name}` to new underlay `{new_alias}`: {err}"
-                                        );
-                                    }
+
+        let result: io::Result<()> = match action {
+            MaintainAction::Ok => Ok(()),
+            MaintainAction::RestartSidecar {
+                alias,
+                require_restart,
+            } => {
+                let mut rebound = false;
+                if let (Some(new_alias), Some(protected_dir)) =
+                    (alias.as_deref(), self.config.parent())
+                {
+                    for cfg_name in ["engine.local.json", "xray.local.json"] {
+                        let cfg_path = protected_dir.join("sidecars").join(cfg_name);
+                        if cfg_path.exists() {
+                            match crate::sidecar_manager::inject_xray_outbound_interface(
+                                &cfg_path,
+                                new_alias,
+                            ) {
+                                Ok(true) => rebound = true,
+                                Ok(false) => {}
+                                Err(err) => {
+                                    log::warn!(
+                                        "failed to rebind `{cfg_name}` to underlay `{new_alias}`: {err}"
+                                    );
                                 }
                             }
                         }
                     }
-                    if rebound {
-                        if let Some(driver) = &mut self.driver {
-                            if let Err(err) = driver.restart() {
-                                log::warn!(
-                                    "failed to restart sidecar after underlay switch to `{new_alias}`: {err}"
-                                );
-                            }
+                }
+                if rebound || require_restart {
+                    if let Some(driver) = &mut self.driver {
+                        if let Err(err) = driver.restart() {
+                            log::warn!(
+                                "failed to restart sidecar after underlay/power transition ({alias:?}): {err}"
+                            );
                         }
                     }
-                    Ok(())
                 }
-                Ok(None) => Ok(()),
-                Err(error) => Err(error),
+                Ok(())
             }
+            MaintainAction::Rebuild(reason) => {
+                if can_auto_rebuild(&mut self.rebuild_timestamps, Instant::now()) {
+                    log::warn!("rebuilding TUN session automatically: {reason}");
+                    if let Err(err) = self.recover().await {
+                        log::error!("pre-rebuild TUN cleanup failed: {err}");
+                        self.last_error = Some(err.to_string());
+                        return;
+                    }
+                    match self.start().await {
+                        Ok(()) => {
+                            self.last_error = None;
+                            return;
+                        }
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    Err(io::Error::other(format!(
+                        "TUN rebuild budget exhausted: {reason}"
+                    )))
+                }
+            }
+            MaintainAction::Fail(error) => Err(error),
         };
         if let Err(error) = result {
             let reason = error.to_string();
@@ -852,5 +970,17 @@ mod tests {
             "acl": { "inline": ["direct(geoip:cn)"] }
         }), protected)
         .is_ok());
+    }
+
+    #[test]
+    fn auto_rebuild_allows_two_recoveries_per_window_and_resets_after_expiry() {
+        let mut history = VecDeque::new();
+        let t0 = Instant::now();
+        assert!(can_auto_rebuild(&mut history, t0));
+        assert!(can_auto_rebuild(&mut history, t0 + Duration::from_secs(10)));
+        assert!(!can_auto_rebuild(&mut history, t0 + Duration::from_secs(20)));
+
+        // Once the 120s window expires, old timestamps are pruned and rebuild recovers.
+        assert!(can_auto_rebuild(&mut history, t0 + Duration::from_secs(135)));
     }
 }

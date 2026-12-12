@@ -27,17 +27,21 @@
   $("btn-close").addEventListener("click", () => invoke?.(state.closeToTray ? "win_hide" : "win_quit"));
 
   const navTabs = Array.from($("nav-tabs").querySelectorAll(".nav-tab"));
-  navTabs.forEach((t, idx) => {
+  navTabs.forEach((t) => {
     t.addEventListener("click", () => App.switchPage(t.dataset.page));
     t.addEventListener("keydown", (e) => {
       if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      const visibleTabs = navTabs.filter((el) => el.offsetParent !== null);
+      if (!visibleTabs.length) return;
+      const curIdx = Math.max(0, visibleTabs.indexOf(t));
+      const delta = e.key === "ArrowRight" ? 1 : -1;
       e.preventDefault();
-      const nextIdx = (idx + (e.key === "ArrowRight" ? 1 : -1) + navTabs.length) % navTabs.length;
-      const targetTab = navTabs[nextIdx];
+      const targetTab = visibleTabs[(curIdx + delta + visibleTabs.length) % visibleTabs.length];
       targetTab.focus();
       App.switchPage(targetTab.dataset.page);
     });
   });
+  $("btn-ui-mode")?.addEventListener("click", () => App.setUiAdvancedMode?.(!App.isAdvancedMode?.()));
   $("btn-cmd-open").addEventListener("click", App.openCmd);
   $("cmd-backdrop").addEventListener("click", (e) => { if (e.target === $("cmd-backdrop")) App.closeCmd(); });
   $("cmd-input").addEventListener("input", (e) => App.renderCmdList(e.target.value));
@@ -80,6 +84,8 @@
         App.closeNodeEditor();
         App.closeShortcutsModal();
         App.closeOobeModal?.(false);
+        App.closeProfileModal?.();
+        App.closeQrModal?.();
         App.closeConnectionDrawer?.();
         return;
       }
@@ -129,8 +135,8 @@
     if (mod && e.shiftKey && keyLower === "c") { e.preventDefault(); App.doTogglePower(); }
     else if (mod && e.key === "1") { e.preventDefault(); App.switchPage("home"); }
     else if (mod && e.key === "2") { e.preventDefault(); App.switchPage("nodes"); }
-    else if (mod && e.key === "3") { e.preventDefault(); App.switchPage("rules"); }
-    else if (mod && e.key === "4") { e.preventDefault(); App.switchPage("activity"); }
+    else if (mod && e.key === "3" && App.isAdvancedMode?.()) { e.preventDefault(); App.switchPage("rules"); }
+    else if (mod && e.key === "4" && App.isAdvancedMode?.()) { e.preventDefault(); App.switchPage("activity"); }
     else if (mod && e.key === "5") { e.preventDefault(); App.switchPage("settings"); }
     else if (mod && !e.shiftKey && keyLower === "r") { e.preventDefault(); App.pollDiag(); App.toast(isEn() ? "Telemetry refreshed" : "已刷新实时状态"); }
   });
@@ -158,6 +164,12 @@
   $("btn-probe-exit").addEventListener("click", App.doProbeExit);
   $("btn-speed-test").addEventListener("click", App.doSpeedTest);
   $("btn-goto-nodes").addEventListener("click", () => App.switchPage("nodes"));
+  $("btn-home-open-adv")?.addEventListener("click", () => App.setUiAdvancedMode?.(true));
+  $("btn-home-quick-import")?.addEventListener("click", () => {
+    App.switchPage("nodes");
+    $("import-drawer")?.classList.remove("hidden");
+    setTimeout(() => $("input-sub-url")?.focus(), 20);
+  });
   $("btn-act-switch-tun")?.addEventListener("click", () => App.doSetTakeover("tun"));
   $("btn-home-fastest")?.addEventListener("click", () => App.runNodeLatencyBatch("switch"));
   $("btn-home-ping")?.addEventListener("click", () => App.runNodeLatencyBatch("measure"));
@@ -285,10 +297,8 @@
   });
   $("btn-kill-all-conns")?.addEventListener("click", async () => {
     try {
-      const n = await invoke("kill_connections", { id: null });
-      App.toast(n > 0 ? (isEn() ? `Closed ${n} active connections` : `已断开 ${n} 条活跃连接`) : (isEn() ? "No active connections to close" : "当前无活跃连接需要断开"));
-      state.conns = await invoke("get_connections");
-      App.renderActivity();
+      const res = await invoke("kill_connections", { id: null });
+      await App.handleKillOutcome(res, false);
     } catch (err) { App.toast(String(err), true); }
   });
 
@@ -329,6 +339,7 @@
     if (e.target === $("shortcuts-modal-backdrop")) App.closeShortcutsModal();
   });
 
+  $("sw-ui-advanced")?.addEventListener("click", () => App.setUiAdvancedMode?.(!App.isAdvancedMode?.()));
   $("sw-autostart").addEventListener("click", async () => {
     try { state.autostart = await invoke("set_autostart", { on: !state.autostart }); App.toast(state.autostart ? (isEn() ? "Launch at login enabled" : "已开启开机静默自启") : (isEn() ? "Launch at login disabled" : "已关闭开机自启")); App.renderSettings(); } catch (e) { App.toast(String(e), true); }
   });
@@ -522,7 +533,7 @@
   });
   $("btn-check-upd").addEventListener("click", () => App.doCheckUpdates(false));
   $("btn-install-upd").addEventListener("click", App.doInstallUpdate);
-  setTimeout(() => { if (!state.linux) App.doCheckUpdates(true); }, 5000);
+  setTimeout(() => App.doCheckUpdates(true), 5000);
 
   $("btn-support").addEventListener("click", () => App.withButtonBusy($("btn-support"), isEn() ? "Exporting…" : "导出中…", async () => {
     try {
@@ -821,6 +832,8 @@
     } catch (e) { App.toast(String(e), true); }
   });
 
+  $("btn-scan-dev-env")?.addEventListener("click", () => App.scanDevEnvironments?.(false));
+
   // Wave 4 + P1: Purpose-based Route Groups, AutoFastest, HTTP 204 Group Probe & Rule Shadows
 
   $("btn-add-route-group")?.addEventListener("click", () => {
@@ -865,10 +878,18 @@
     if (e.key === "Enter") App.runRouteTest();
   });
 
-  $("btn-clear-traffic-hist")?.addEventListener("click", () => {
-    try { localStorage.removeItem(TRAFFIC_HIST_KEY); } catch {}
-    App.renderTrafficHistory();
-    App.toast(isEn() ? "Traffic history cleared" : "已清空历史流量记录");
+  $("btn-clear-traffic-hist")?.addEventListener("click", async () => {
+    try {
+      App.clearPendingTraffic?.();
+      if (invoke) {
+        state.trafficHistory = await invoke("clear_traffic_history");
+      } else {
+        state.trafficHistory = { days: {} };
+      }
+      try { localStorage.removeItem(TRAFFIC_HIST_KEY); } catch {}
+      App.renderTrafficHistory();
+      App.toast(isEn() ? "Traffic history cleared" : "已清空历史流量记录");
+    } catch (err) { App.toast(String(err), true); }
   });
 
   $("btn-lang-zh")?.addEventListener("click", () => App.applyLanguageChange("zh-CN"));
@@ -897,7 +918,7 @@
           ? `Update channel: ${chan === "prerelease" ? "Pre-release" : "Stable"}`
           : `已切换更新通道：${chan === "prerelease" ? "预览版" : "稳定版"}`,
       );
-      if (!state.linux) App.doCheckUpdates(true);
+      App.doCheckUpdates(true);
     });
   });
 
@@ -917,7 +938,7 @@
     App.renderOobeModal();
   });
   $("btn-oobe-next")?.addEventListener("click", () => {
-    state.oobeStep = Math.min(3, Number(state.oobeStep || 1) + 1);
+    state.oobeStep = Math.min(2, Number(state.oobeStep || 1) + 1);
     App.renderOobeModal();
   });
   $("btn-oobe-finish")?.addEventListener("click", () => {
@@ -964,7 +985,7 @@
     });
   });
   $("btn-oobe-connect")?.addEventListener("click", async () => {
-    const mode = state.linux ? "port" : (state.store?.routing?.takeover_mode || "sysproxy");
+    const mode = state.store?.routing?.takeover_mode || "sysproxy";
     await App.doSetTakeover(mode);
     App.renderOobeModal();
   });
@@ -1003,7 +1024,10 @@
     } catch (e) { App.toast(String(e), true); }
   });
 
-  const openMcpReviewSection = () => {
+  const openMcpReviewSection = async () => {
+    if (!App.isAdvancedMode?.()) {
+      await App.setUiAdvancedMode?.(true);
+    }
     App.switchPage("settings");
     App.switchSettingsTab("devsync");
     App.refreshMcpState?.();
@@ -1028,6 +1052,79 @@
       App.renderMcpPanel?.();
       App.toast(isEn() ? "MCP write request denied" : "已拒绝 MCP 写请求");
     } catch (e) { App.toast(String(e), true); }
+  });
+
+  $("cfg-preview-mode")?.querySelectorAll("[data-cfg-mode]").forEach((b) => {
+    b.addEventListener("click", () => {
+      state.cfgPreviewMode = b.dataset.cfgMode === "tun" ? "tun" : "sysproxy";
+      App.refreshConfigPreview?.(false);
+    });
+  });
+  $("btn-cfg-redact")?.addEventListener("click", () => {
+    state.cfgRedact = !state.cfgRedact;
+    App.refreshConfigPreview?.(false);
+  });
+  $("btn-cfg-refresh")?.addEventListener("click", () => {
+    state.cfgPatchFeedback = null;
+    App.refreshConfigPreview?.(false);
+  });
+  $("btn-cfg-copy")?.addEventListener("click", async () => {
+    const text = $("cfg-preview-code")?.textContent || "";
+    if (!text.trim()) {
+      App.toast(isEn() ? "Nothing to copy yet" : "当前暂无可复制的配置内容", true);
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      App.toast(isEn() ? "Rendered config copied" : "已复制当前渲染配置");
+    } catch (e) { App.toast(String(e), true); }
+  });
+  $("cfg-patch-input")?.addEventListener("input", () => {
+    $("cfg-patch-input").dataset.dirty = "1";
+  });
+  $("btn-cfg-preview-patch")?.addEventListener("click", () => App.refreshConfigPreview?.(true));
+  $("btn-cfg-apply-patch")?.addEventListener("click", async () => {
+    const patchIn = $("cfg-patch-input");
+    const raw = (patchIn?.value || "").trim();
+    if (!raw) {
+      state.cfgPatchFeedback = null;
+      if (patchIn) delete patchIn.dataset.dirty;
+      await App.doApplyRouting({ config_override_patch: null });
+      await App.refreshConfigPreview?.(false);
+      return;
+    }
+    try {
+      const preview = await invoke("preview_rendered_config", {
+        mode: state.cfgPreviewMode,
+        patch: raw,
+        redact: !!state.cfgRedact,
+      });
+      if (patchIn) delete patchIn.dataset.dirty;
+      await App.doApplyRouting({ config_override_patch: raw });
+      state.cfgPreview = preview;
+      state.cfgPreviewError = null;
+      state.cfgPatchFeedback = {
+        ok: true,
+        message: isEn() ? "Override patch validated and applied." : "覆写补丁已校验保存并生效。",
+      };
+      await App.refreshConfigPreview?.(false);
+    } catch (e) {
+      const msg = String(e);
+      state.cfgPatchFeedback = { ok: false, message: msg };
+      App.renderConfigPreview?.();
+      App.toast(msg, true);
+    }
+  });
+  $("btn-cfg-clear-patch")?.addEventListener("click", async () => {
+    const patchIn = $("cfg-patch-input");
+    if (patchIn) {
+      patchIn.value = "";
+      patchIn.dataset.synced = "";
+      delete patchIn.dataset.dirty;
+    }
+    state.cfgPatchFeedback = null;
+    await App.doApplyRouting({ config_override_patch: null });
+    await App.refreshConfigPreview?.(false);
   });
 
   $("btn-conn-drawer-close")?.addEventListener("click", () => App.closeConnectionDrawer?.());
@@ -1057,6 +1154,84 @@
   window.__TAURI__?.event?.listen?.("netd://open-mcp", openMcpReviewSection);
   window.__TAURI__?.event?.listen?.("netd://open-nodes", () => {
     App.switchPage("nodes");
+  });
+
+  $("btn-profile-switcher")?.addEventListener("click", () => App.openProfileModal?.());
+  $("btn-profile-modal-close")?.addEventListener("click", () => App.closeProfileModal?.());
+  $("profile-modal-backdrop")?.addEventListener("click", (e) => {
+    if (e.target === $("profile-modal-backdrop")) App.closeProfileModal?.();
+  });
+  $("btn-profile-create-blank")?.addEventListener("click", () => App.withButtonBusy($("btn-profile-create-blank"), null, async () => {
+    const inp = $("profile-new-name");
+    await App.doCreateProfileSet?.(inp?.value || "", null);
+    if (inp) inp.value = "";
+  }));
+  $("btn-profile-create-clone")?.addEventListener("click", () => App.withButtonBusy($("btn-profile-create-clone"), null, async () => {
+    const inp = $("profile-new-name");
+    const activeId = state.profileSets?.active_id || "default";
+    await App.doCreateProfileSet?.(inp?.value || "", activeId);
+    if (inp) inp.value = "";
+  }));
+  $("btn-profile-import-submit")?.addEventListener("click", () => App.withButtonBusy($("btn-profile-import-submit"), null, async () => {
+    const nameIn = $("profile-import-name");
+    const payIn = $("profile-import-payload");
+    const ok = await App.doImportProfileSet?.(nameIn?.value || "", payIn?.value || "");
+    if (ok) {
+      if (nameIn) nameIn.value = "";
+      if (payIn) payIn.value = "";
+    }
+  }));
+
+  $("btn-qr-modal-close")?.addEventListener("click", () => App.closeQrModal?.());
+  $("qr-modal-backdrop")?.addEventListener("click", (e) => {
+    if (e.target === $("qr-modal-backdrop")) App.closeQrModal?.();
+  });
+  $("btn-qr-copy-uri")?.addEventListener("click", async () => {
+    const uri = state.activeQrExport?.uri || $("qr-uri-text")?.textContent?.trim();
+    if (!uri) return;
+    try {
+      await navigator.clipboard.writeText(uri);
+      App.toast(isEn() ? "Share URI copied to clipboard" : "已复制节点分享链接到剪贴板");
+    } catch (e) { App.toast(String(e), true); }
+  });
+  $("btn-qr-download-svg")?.addEventListener("click", () => {
+    const qr = state.activeQrExport;
+    if (!qr?.svg) return;
+    const blob = new Blob([qr.svg], { type: "image/svg+xml;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const safeName = String(qr.name || "netd-node").replace(/[\\/:*?"<>|\s]+/g, "_");
+    a.href = url;
+    a.download = `${safeName}.qr.svg`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+
+  $("btn-import-qr-clipboard")?.addEventListener("click", () => App.withButtonBusy($("btn-import-qr-clipboard"), isEn() ? "Scanning…" : "识别中…", () => App.scanClipboardQr?.()));
+  $("btn-import-qr-file")?.addEventListener("click", () => $("input-qr-file")?.click());
+  $("input-qr-file")?.addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (file) await App.scanImageFileQr?.(file);
+    e.target.value = "";
+  });
+  $("import-drawer")?.addEventListener("paste", async (e) => {
+    const items = e.clipboardData?.items ? Array.from(e.clipboardData.items) : [];
+    const imgItem = items.find((it) => it.kind === "file" && it.type.startsWith("image/"));
+    if (imgItem) {
+      e.preventDefault();
+      const file = imgItem.getAsFile();
+      if (file) await App.scanImageFileQr?.(file);
+    }
+  });
+
+  $("geo-auto-interval")?.addEventListener("change", (e) => {
+    const days = Number(e.target.value);
+    const label = days === 0
+      ? (isEn() ? "GeoData auto-update disabled" : "已关闭规则库定时自动更新")
+      : (isEn() ? `GeoData auto-update set to every ${days} days` : `已设置规则库每 ${days} 天自动更新`);
+    App.doSaveRouting({ geo_auto_update_days: days }, label);
   });
 
   window.NetdI18n?.applyI18n(window.NetdI18n?.getLang());

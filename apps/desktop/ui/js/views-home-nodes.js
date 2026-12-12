@@ -84,7 +84,7 @@
     const portActive = !active && !spActive && !!state.localCoreRunning;
     const engaged = active || spActive || portActive;
     const preferred = state.store.routing?.takeover_mode;
-    const prefTake = active ? "tun" : spActive ? "sysproxy" : portActive || state.linux ? "port"
+    const prefTake = active ? "tun" : spActive ? "sysproxy" : portActive ? "port"
       : ["sysproxy", "port", "tun"].includes(preferred) ? preferred : "sysproxy";
 
     const power = $("hero-power-switch");
@@ -282,7 +282,7 @@
           <div class="onboard-actions">
             <button class="btn-jade sm" id="btn-empty-paste">${isEn() ? "Import Clipboard" : "剪贴板一键导入"}</button>
             <button class="btn-soft sm" id="btn-empty-import">${isEn() ? "Add Subscription" : "输入订阅链接"}</button>
-            ${!state.linux ? `<button class="btn-soft sm" id="btn-empty-oobe">${isEn() ? "Setup Wizard" : "3 步上手向导"}</button>` : ""}
+            <button class="btn-soft sm" id="btn-empty-oobe">${isEn() ? "Setup Wizard" : "3 步上手向导"}</button>
           </div>
         </div>`;
         $("btn-empty-paste")?.addEventListener("click", App.doPasteImport);
@@ -474,11 +474,12 @@
         <div class="node-host-line mono" title="${App.escapeHtml(n.host)}:${n.port}">${App.escapeHtml(n.host)}:${n.port}</div>
         <div class="node-card-mid">
           <div>
-            <span class="proto-pill">${pi.label}</span>${n.dialer_proxy_id ? `<span class="proto-pill" title="${isEn() ? "Chained relay proxy" : "链式代理中转"}">${isEn() ? "Chain" : "链式"}</span>` : ""}${needsSb ? `<span class="proto-pill warn" title="${isEn() ? "Install optional sing-box core in Settings → Maintenance" : "需在「设置 → 维护与诊断」安装 sing-box 扩展核心"}">${App.escapeHtml(tr("nodes.need_sb", "需 sing-box"))}</span>` : ""}
+            <span class="proto-pill">${pi.label}</span>${n.dialer_proxy_id ? `<span class="proto-pill" title="${isEn() ? "Chained relay proxy" : "链式代理中转"}">${isEn() ? "Chain" : "链式"}</span>` : ""}${needsSb ? `<span class="proto-pill warn" title="${isEn() ? "Install optional sing-box core in Settings → Maintenance" : "需在「设置 → 维护与诊断」安装 sing-box 扩展核心"}">${App.escapeHtml(tr("nodes.need_sb", "需 sing-box"))}</span>` : ""}${!App.isNodeRenderSupported(n) ? `<span class="proto-pill err" title="${App.escapeHtml(tr("nodes.unsupported_select_title", "该协议（MASQUE）当前暂不支持内核渲染"))}">${App.escapeHtml(tr("nodes.unsupported_render", "暂不支持渲染"))}</span>` : ""}
           </div>
           <details class="row-actions node-more">
             <summary class="btn-soft sm">${isEn() ? "More" : "更多"}</summary>
             <div class="row-action-list">
+              ${App.isNodeRenderSupported(n) ? `<button class="copy-btn" data-qr="${safeId}" title="${isEn() ? "Show QR Code" : "生成分享二维码"}">${isEn() ? "QR" : "二维码"}</button>` : ""}
               <button class="copy-btn" data-share="${safeId}" title="${isEn() ? "Copy share URI" : "复制节点分享链接"}">${isEn() ? "URI" : "分享"}</button>
               <button class="copy-btn" data-edit="${safeId}" title="${isEn() ? "Edit node" : "编辑节点"}">${isEn() ? "Edit" : "编辑"}</button>
               <button class="copy-btn" data-copy="${App.escapeHtml(n.host)}:${n.port}" title="${isEn() ? "Copy server address" : "复制服务器地址"}">${isEn() ? "Copy" : "复制"}</button>
@@ -491,7 +492,9 @@
           ${App.buildSigBarsHTML(n.id)}${availHtml}
           ${isSel
             ? `<span class="node-selected">${isEn() ? "Primary" : "主节点"}</span>`
-            : `<button class="btn-soft sm" data-select-node="${safeId}">${isEn() ? "Select" : "选用"}</button>`}
+            : (!App.isNodeRenderSupported(n)
+              ? `<button class="btn-soft sm" data-select-node="${safeId}" disabled title="${App.escapeHtml(tr("nodes.unsupported_select_title", "该协议（MASQUE）当前暂不支持内核渲染"))}">${isEn() ? "Unsupported" : "暂不支持"}</button>`
+              : `<button class="btn-soft sm" data-select-node="${safeId}">${isEn() ? "Select" : "选用"}</button>`)}
         </div>
       </div>`;
     }).join("");
@@ -499,6 +502,10 @@
     grid.querySelectorAll("[data-select-node]").forEach((button) => {
       button.addEventListener("click", () => App.doSwitchNode(button.dataset.selectNode));
     });
+    grid.querySelectorAll("[data-qr]").forEach((b) => b.addEventListener("click", (e) => {
+      e.stopPropagation();
+      App.openNodeQrModal?.(b.dataset.qr);
+    }));
     grid.querySelectorAll("[data-pin]").forEach((b) => b.addEventListener("click", async (e) => {
       e.stopPropagation();
       try { state.store = await invoke("toggle_pin", { id: b.dataset.pin }); App.renderAll(); } catch (err) { App.toast(String(err), true); }
@@ -747,5 +754,85 @@
       : (proto === "tuic" ? (isEn() ? "UUID[:Password]" : "UUID[:密码]") : (isEn() ? "Password" : "密码"));
   }
 
-  Object.assign(App, { closeNodeEditor, closeSubModal, openNodeEditor, openSubModal, populateDialerSelect, renderHome, renderNodes, renderSparkline, renderSubModalList, renderTrafficHistory, updateCreateProtoFields });
+  function renderProfileSwitcher() {
+    const label = $("btn-profile-name");
+    if (!label) return;
+    const ps = state.profileSets || {};
+    const list = Array.isArray(ps.profiles) ? ps.profiles : [];
+    const active = list.find((p) => p.id === ps.active_id) || list.find((p) => p.is_active) || list[0];
+    if (active && active.name) {
+      label.textContent = (active.id === "default" && (active.name === "\u9ed8\u8ba4\u914d\u7f6e" || active.name === "Default"))
+        ? tr("nav.profile_default", "默认配置")
+        : active.name;
+    } else {
+      label.textContent = tr("nav.profile_default", "默认配置");
+    }
+  }
+
+  function renderProfileModal() {
+    const box = $("profile-set-list");
+    if (!box) return;
+    const ps = state.profileSets || {};
+    const list = Array.isArray(ps.profiles) ? ps.profiles : [];
+    const en = isEn();
+    const canDelete = list.length > 1;
+    if (!list.length) {
+      box.innerHTML = `<div class="empty-box">${en ? "Default profile active" : "当前仅默认配置集"}</div>`;
+      return;
+    }
+    box.innerHTML = list.map((p) => {
+      const isAct = p.id === ps.active_id || !!p.is_active;
+      const safeId = App.escapeHtml(p.id);
+      const displayName = (p.id === "default" && (p.name === "\u9ed8\u8ba4\u914d\u7f6e" || p.name === "Default"))
+        ? tr("nav.profile_default", "默认配置")
+        : p.name;
+      const meta = en
+        ? `${p.node_count || 0} nodes · ${p.subscription_count || 0} subs · ${p.route_group_count || 0} groups`
+        : `${p.node_count || 0} 个节点 · ${p.subscription_count || 0} 个订阅 · ${p.route_group_count || 0} 个路由组`;
+      return `<div class="profile-card ${isAct ? "active" : ""}" data-profile-id="${safeId}">
+        <div class="profile-card-info">
+          <div class="profile-card-title">
+            <span class="user-data">${App.escapeHtml(displayName)}</span>
+            ${isAct ? `<span class="tag-proxy">${en ? "Active" : "当前"}</span>` : ""}
+          </div>
+          <div class="profile-card-meta">${App.escapeHtml(meta)}</div>
+          <div class="profile-rename-row hidden" data-rename-row="${safeId}">
+            <input type="text" class="profile-rename-input" value="${App.escapeHtml(displayName)}" />
+            <button type="button" class="btn-jade sm profile-act-rename-save">${en ? "Save" : "保存"}</button>
+            <button type="button" class="btn-soft sm profile-act-rename-cancel">${en ? "Cancel" : "取消"}</button>
+          </div>
+        </div>
+        <div class="profile-card-actions">
+          ${!isAct ? `<button type="button" class="btn-jade sm profile-act-switch">${en ? "Switch" : "切换"}</button>` : ""}
+          <button type="button" class="btn-soft sm profile-act-rename">${en ? "Rename" : "重命名"}</button>
+          <button type="button" class="btn-danger sm profile-act-del" ${canDelete ? "" : "disabled"}>${en ? "Delete" : "删除"}</button>
+        </div>
+      </div>`;
+    }).join("");
+
+    box.querySelectorAll(".profile-card").forEach((card) => {
+      const id = card.dataset.profileId;
+      const renameRow = card.querySelector(".profile-rename-row");
+      const renameIn = card.querySelector(".profile-rename-input");
+      card.querySelector(".profile-act-switch")?.addEventListener("click", () => App.doSwitchProfileSet?.(id));
+      card.querySelector(".profile-act-rename")?.addEventListener("click", () => {
+        renameRow?.classList.remove("hidden");
+        renameIn?.focus();
+        renameIn?.select();
+      });
+      card.querySelector(".profile-act-rename-cancel")?.addEventListener("click", () => {
+        renameRow?.classList.add("hidden");
+      });
+      card.querySelector(".profile-act-rename-save")?.addEventListener("click", () => {
+        App.doRenameProfileSet?.(id, renameIn?.value || "");
+      });
+      renameIn?.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") { e.preventDefault(); App.doRenameProfileSet?.(id, renameIn.value || ""); }
+        else if (e.key === "Escape") { e.stopPropagation(); renameRow?.classList.add("hidden"); }
+      });
+      card.querySelector(".profile-act-del")?.addEventListener("click", () => App.doDeleteProfileSet?.(id));
+    });
+  }
+
+  Object.assign(App, { closeNodeEditor, closeSubModal, openNodeEditor, openSubModal, populateDialerSelect, renderHome, renderNodes, renderProfileModal, renderProfileSwitcher, renderSparkline, renderSubModalList, renderTrafficHistory, updateCreateProtoFields });
 })();

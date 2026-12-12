@@ -1992,9 +1992,8 @@ dependencies = [
 
 [[package]]
 name = "netd-desktop"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
- "libc",
  "netd-profiles",
  "netd-protocol",
  "netd-sidecar",
@@ -2010,7 +2009,7 @@ dependencies = [
 
 [[package]]
 name = "netd-profiles"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2021,7 +2020,7 @@ dependencies = [
 
 [[package]]
 name = "netd-protocol"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2031,7 +2030,7 @@ dependencies = [
 
 [[package]]
 name = "netd-sidecar"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2041,7 +2040,7 @@ dependencies = [
 
 [[package]]
 name = "netd-sysproxy"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "netd-protocol",
  "serde",

@@ -173,6 +173,68 @@ impl WindowsNetwork {
         Ok(())
     }
 
+    pub fn verify_and_restore_dns(
+        &mut self,
+        journal: &mut Journal,
+        interface: &str,
+        server: IpAddr,
+        ipv6_enabled: bool,
+    ) -> io::Result<bool> {
+        let primary_key = DnsKey {
+            interface: interface.to_owned(),
+            ipv6: server.is_ipv6(),
+        };
+        let expected_primary = server.to_string();
+        let primary_ok = ip::read_dns(&primary_key)?
+            .is_some_and(|val| val.trim() == expected_primary);
+
+        let companion_ok = if ipv6_enabled && server.is_ipv4() {
+            let v6_key = DnsKey {
+                interface: interface.to_owned(),
+                ipv6: true,
+            };
+            ip::read_dns(&v6_key)?
+                .is_some_and(|val| val.trim() == "fd4e:6574:6400::53")
+        } else {
+            true
+        };
+
+        if !primary_ok || !companion_ok {
+            self.configure_dns(journal, interface, server, ipv6_enabled)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn verify_and_restore_tunnel_routes(
+        &mut self,
+        journal: &mut Journal,
+        interface: &str,
+        ipv6_enabled: bool,
+    ) -> io::Result<bool> {
+        let mut restored = false;
+        for prefix in ["0.0.0.0", "128.0.0.0"] {
+            let route = RouteKey::on_link(interface, prefix.parse().unwrap(), 1);
+            if self.route_metric(&route)?.is_none() {
+                self.apply_route(journal, &route, Some(0))?;
+                restored = true;
+            }
+        }
+        if ipv6_enabled {
+            for prefix in ["::", "8000::"] {
+                let route = RouteKey::on_link(interface, prefix.parse().unwrap(), 1);
+                if self.route_metric(&route)?.is_none() {
+                    if let Err(error) = self.apply_route(journal, &route, Some(0)) {
+                        log::warn!("could not restore IPv6 /1 TUN route after resume: {error}");
+                    } else {
+                        restored = true;
+                    }
+                }
+            }
+        }
+        Ok(restored)
+    }
+
     pub fn open_device(
         &self,
         interface: &str,

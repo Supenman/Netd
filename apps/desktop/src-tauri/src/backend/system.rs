@@ -409,9 +409,8 @@ pub fn export_backup() -> Result<String, String> {
     let path = default_store_path().map_err(|e| e.to_string())?;
     let store = ProfileStore::load(&path).map_err(|e| e.to_string())?;
     let json = store.export_json_pretty().map_err(|e| e.to_string())?;
-    let out = path
-        .parent()
-        .ok_or_else(|| "missing parent dir".to_owned())?
+    let out = default_data_dir()
+        .map_err(|e| e.to_string())?
         .join("netd-profiles-backup.json");
     write_private_file(&out, json.as_bytes()).map_err(|e| e.to_string())?;
     Ok(out.to_string_lossy().into_owned())
@@ -419,9 +418,8 @@ pub fn export_backup() -> Result<String, String> {
 
 pub fn restore_default_backup() -> Result<ProfileStore, String> {
     let path = default_store_path().map_err(|e| e.to_string())?;
-    let backup = path
-        .parent()
-        .ok_or_else(|| "missing parent dir".to_owned())?
+    let backup = default_data_dir()
+        .map_err(|e| e.to_string())?
         .join("netd-profiles-backup.json");
     if !backup.exists() {
         return Err(if ui_is_en() {
@@ -436,6 +434,168 @@ pub fn restore_default_backup() -> Result<ProfileStore, String> {
         Ok(())
     }).map_err(|e| e.to_string())?;
     Ok(store)
+}
+
+pub fn list_profile_sets() -> Result<ProfileSetList, String> {
+    let data_dir = default_data_dir().map_err(|e| e.to_string())?;
+    list_profile_sets_in(&data_dir).map_err(|e| e.to_string())
+}
+
+pub fn create_profile_set(
+    name: String,
+    clone_from_id: Option<String>,
+    switch_now: bool,
+) -> Result<(ProfileSetList, ProfileStore), String> {
+    let data_dir = default_data_dir().map_err(|e| e.to_string())?;
+    create_profile_set_in(&data_dir, &name, clone_from_id.as_deref(), switch_now)
+        .map_err(|e| e.to_string())
+}
+
+pub fn import_profile_set(
+    name: String,
+    payload: String,
+    switch_now: bool,
+) -> Result<(ProfileSetList, ProfileStore, usize), String> {
+    let data_dir = default_data_dir().map_err(|e| e.to_string())?;
+    import_profile_set_in(&data_dir, &name, &payload, switch_now).map_err(|e| e.to_string())
+}
+
+pub fn rename_profile_set(id: String, name: String) -> Result<ProfileSetList, String> {
+    let data_dir = default_data_dir().map_err(|e| e.to_string())?;
+    rename_profile_set_in(&data_dir, &id, &name).map_err(|e| e.to_string())
+}
+
+pub fn load_traffic_history_in(data_dir: &Path) -> TrafficHistory {
+    let path = traffic_history_path_in(data_dir);
+    TrafficHistory::load(&path).unwrap_or_default()
+}
+
+pub fn load_traffic_history() -> TrafficHistory {
+    default_data_dir()
+        .map(|d| load_traffic_history_in(&d))
+        .unwrap_or_default()
+}
+
+pub fn record_traffic_delta_in(
+    data_dir: &Path,
+    date_key: &str,
+    rx_delta: u64,
+    tx_delta: u64,
+) -> Result<TrafficHistory, String> {
+    let path = traffic_history_path_in(data_dir);
+    let (hist, _) = TrafficHistory::edit(&path, |h| {
+        h.record(date_key, rx_delta, tx_delta);
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
+    Ok(hist)
+}
+
+pub fn record_traffic_delta(
+    date_key: String,
+    rx_delta: u64,
+    tx_delta: u64,
+) -> Result<TrafficHistory, String> {
+    let data_dir = default_data_dir().map_err(|e| e.to_string())?;
+    record_traffic_delta_in(&data_dir, &date_key, rx_delta, tx_delta)
+}
+
+pub fn merge_traffic_history_in(
+    data_dir: &Path,
+    days: std::collections::BTreeMap<String, DailyTraffic>,
+) -> Result<TrafficHistory, String> {
+    let path = traffic_history_path_in(data_dir);
+    let (hist, _) = TrafficHistory::edit(&path, |h| {
+        h.merge_from(&days);
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
+    Ok(hist)
+}
+
+pub fn merge_traffic_history(
+    days: std::collections::BTreeMap<String, DailyTraffic>,
+) -> Result<TrafficHistory, String> {
+    let data_dir = default_data_dir().map_err(|e| e.to_string())?;
+    merge_traffic_history_in(&data_dir, days)
+}
+
+pub fn clear_traffic_history_in(data_dir: &Path) -> Result<TrafficHistory, String> {
+    let path = traffic_history_path_in(data_dir);
+    let (hist, _) = TrafficHistory::edit(&path, |h| {
+        h.clear();
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
+    Ok(hist)
+}
+
+pub fn clear_traffic_history() -> Result<TrafficHistory, String> {
+    let data_dir = default_data_dir().map_err(|e| e.to_string())?;
+    clear_traffic_history_in(&data_dir)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct NodeQrExport {
+    pub id: String,
+    pub name: String,
+    pub protocol: String,
+    pub uri: String,
+    pub svg: String,
+}
+
+pub fn export_node_qr(id: String) -> Result<NodeQrExport, String> {
+    let path = default_store_path().map_err(|e| e.to_string())?;
+    let store = ProfileStore::load(&path).map_err(|e| e.to_string())?;
+    let node = store
+        .nodes
+        .iter()
+        .find(|n| n.id == id)
+        .ok_or_else(|| bi("未找到指定节点", "Node not found").to_owned())?;
+    let uri = node.to_share_uri().ok_or_else(|| {
+        bi(
+            "该节点协议暂不支持导出二维码/分享链接",
+            "This node protocol cannot be exported as a share URI or QR code",
+        )
+        .to_owned()
+    })?;
+    let svg = encode_qr_svg(&uri).map_err(|e| e.to_string())?;
+    Ok(NodeQrExport {
+        id: node.id.clone(),
+        name: node.name.clone(),
+        protocol: node.protocol_label().to_owned(),
+        uri,
+        svg,
+    })
+}
+
+pub fn decode_clipboard_qr() -> Result<String, String> {
+    let img = netd_sysproxy::read_clipboard_image_rgba()
+        .map_err(|e| format!("{}: {e}", bi("读取剪贴板图片失败", "Failed to read clipboard image")))?;
+    let Some((width, height, rgba)) = img else {
+        return Err(bi(
+            "剪贴板中没有图片，请先截图后再扫码导入",
+            "No image found in clipboard; capture or copy a QR screenshot first",
+        )
+        .to_owned());
+    };
+    decode_qr_rgba(width, height, &rgba).map_err(|_| {
+        bi(
+            "未在剪贴板图片中识别到有效二维码",
+            "No valid QR code found in the clipboard image",
+        )
+        .to_owned()
+    })
+}
+
+pub fn decode_qr_luma(width: u32, height: u32, luma_base64: String) -> Result<String, String> {
+    decode_qr_luma_base64(width, height, &luma_base64).map_err(|_| {
+        bi(
+            "未在图片中识别到有效二维码",
+            "No valid QR code detected in the selected image",
+        )
+        .to_owned()
+    })
 }
 
 pub fn open_data_dir(sidecars: bool) -> Result<String, String> {
@@ -456,21 +616,14 @@ pub fn open_release_url(url: &str) -> Result<(), String> {
     if !netd_profiles::update::is_trusted_release_url(trimmed) {
         return Err(bi("不支持的外部链接", "Unsupported external URL").to_owned());
     }
-    #[cfg(target_os = "linux")]
-    return StdCommand::new("xdg-open").arg(trimmed).spawn().map(|_| ()).map_err(|e| e.to_string());
-    #[cfg(windows)]
-    {
-        netd_sysproxy::open_external_url(trimmed).map_err(|e| e.to_string())
-    }
+    netd_sysproxy::open_external_url(trimmed).map_err(|e| e.to_string())
 }
 
-#[cfg(windows)]
 pub fn read_clipboard_sync() -> Result<String, String> {
     netd_sysproxy::read_clipboard_text()
         .map_err(|e| format!("{}: {e}", bi("读取剪贴板失败", "Failed to read clipboard")))
 }
 
-#[cfg(windows)]
 pub fn write_clipboard_sync(text: &str) -> Result<(), String> {
     netd_sysproxy::write_clipboard_text(text)
         .map_err(|e| format!("{}: {e}", bi("写入剪贴板失败", "Failed to write clipboard")))
@@ -483,18 +636,13 @@ pub struct ProtocolRegistrationStatus {
 }
 
 pub fn protocol_registration_status() -> ProtocolRegistrationStatus {
-    #[cfg(windows)]
-    {
-        let Ok(exe) = std::env::current_exe() else {
-            return ProtocolRegistrationStatus::default();
-        };
-        ProtocolRegistrationStatus {
-            netd_registered: netd_sysproxy::is_url_protocol_registered("netd", &exe),
-            clash_registered: netd_sysproxy::is_url_protocol_registered("clash", &exe),
-        }
+    let Ok(exe) = std::env::current_exe() else {
+        return ProtocolRegistrationStatus::default();
+    };
+    ProtocolRegistrationStatus {
+        netd_registered: netd_sysproxy::is_url_protocol_registered("netd", &exe),
+        clash_registered: netd_sysproxy::is_url_protocol_registered("clash", &exe),
     }
-    #[cfg(not(windows))]
-    ProtocolRegistrationStatus::default()
 }
 
 pub fn set_protocol_handler_sync(
@@ -505,42 +653,30 @@ pub fn set_protocol_handler_sync(
     if !matches!(normalized.as_str(), "netd" | "clash") {
         return Err(bi("不支持的 URL 协议类型", "Unsupported URL protocol scheme").to_owned());
     }
-    #[cfg(windows)]
-    {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        if enabled {
-            let desc = if normalized == "netd" {
-                "URL:Netd Protocol"
-            } else {
-                "URL:Clash Import Protocol (Netd)"
-            };
-            netd_sysproxy::register_url_protocol(&normalized, &exe, desc).map_err(|e| {
-                if ui_is_en() {
-                    format!("Failed to register {normalized}:// handler: {e}")
-                } else {
-                    format!("注册 {normalized}:// 协议失败：{e}")
-                }
-            })?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    if enabled {
+        let desc = if normalized == "netd" {
+            "URL:Netd Protocol"
         } else {
-            netd_sysproxy::unregister_url_protocol_for_exe(&normalized, &exe).map_err(|e| {
-                if ui_is_en() {
-                    format!("Failed to unregister {normalized}:// handler: {e}")
-                } else {
-                    format!("取消 {normalized}:// 协议失败：{e}")
-                }
-            })?;
-        }
-        Ok(protocol_registration_status())
+            "URL:Clash Import Protocol (Netd)"
+        };
+        netd_sysproxy::register_url_protocol(&normalized, &exe, desc).map_err(|e| {
+            if ui_is_en() {
+                format!("Failed to register {normalized}:// handler: {e}")
+            } else {
+                format!("注册 {normalized}:// 协议失败：{e}")
+            }
+        })?;
+    } else {
+        netd_sysproxy::unregister_url_protocol_for_exe(&normalized, &exe).map_err(|e| {
+            if ui_is_en() {
+                format!("Failed to unregister {normalized}:// handler: {e}")
+            } else {
+                format!("取消 {normalized}:// 协议失败：{e}")
+            }
+        })?;
     }
-    #[cfg(not(windows))]
-    {
-        let _ = enabled;
-        Err(bi(
-            "仅支持 Windows 端注册 URL 协议",
-            "URL protocol registration is Windows-only",
-        )
-        .to_owned())
-    }
+    Ok(protocol_registration_status())
 }
 
 pub fn proto_label(kind: &NodeKind) -> &'static str {
@@ -851,4 +987,183 @@ pub fn detect_installed_apps() -> Vec<DetectedApp> {
         }
     }
     found
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DevEnvDetection {
+    pub presets: Vec<DevCoexistencePreset>,
+    pub detected_ids: Vec<String>,
+    pub applied_ids: Vec<String>,
+    pub wsl_networking_mode: Option<String>,
+    pub detected_notes: Vec<String>,
+}
+
+fn is_rfc1918_cidr(cidr: &str) -> bool {
+    let trimmed = cidr.trim();
+    let ip_part = trimmed.split('/').next().unwrap_or(trimmed);
+    let Ok(ip) = ip_part.parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let oct = ip.octets();
+    oct[0] == 10
+        || (oct[0] == 172 && (16..=31).contains(&oct[1]))
+        || (oct[0] == 192 && oct[1] == 168)
+}
+
+pub fn detect_dev_environments_from(
+    adapters: &[AdapterSnapshot],
+    process_names: &[String],
+    installed_apps: &[DetectedApp],
+    wslconfig_contents: Option<&str>,
+    routing: &RoutingPreferences,
+) -> DevEnvDetection {
+    let presets = dev_coexistence_presets();
+    let proc_lower: Vec<String> = process_names.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let app_labels: Vec<String> = installed_apps
+        .iter()
+        .map(|a| format!("{} {}", a.label, a.path).to_ascii_lowercase())
+        .collect();
+
+    let adapter_matches = |needles: &[&str]| -> bool {
+        adapters.iter().any(|a| {
+            let hay = format!("{} {} {}", a.friendly_name, a.description, a.dns_suffix).to_ascii_lowercase();
+            needles.iter().any(|n| hay.contains(n))
+        })
+    };
+    let proc_matches = |needles: &[&str]| -> bool {
+        proc_lower.iter().any(|p| needles.iter().any(|n| p == n))
+    };
+    let app_matches = |needles: &[&str]| -> bool {
+        app_labels.iter().any(|l| needles.iter().any(|n| l.contains(n)))
+    };
+
+    let mut detected_ids: Vec<String> = Vec::new();
+    let mut detected_notes: Vec<String> = Vec::new();
+
+    let wsl_networking_mode = wslconfig_contents.and_then(parse_wslconfig_networking_mode);
+    let has_wsl = adapter_matches(&["wsl", "vethernet (wsl"])
+        || proc_matches(&["wsl.exe", "wslhost.exe", "wslservice.exe", "vmmemwsl.exe"])
+        || wslconfig_contents.is_some();
+    if has_wsl {
+        detected_ids.push("wsl2".to_owned());
+        match wsl_networking_mode.as_deref() {
+            Some("mirrored") => detected_notes.push(
+                bi(
+                    "检测到 WSL2 (networkingMode=mirrored 镜像网络)，建议启用「WSL2 兼容」预设以放行虚拟解析与进程",
+                    "Detected WSL2 (networkingMode=mirrored); enable the WSL2 Coexistence preset to bypass WSL domains and processes",
+                )
+                .to_owned(),
+            ),
+            Some(mode) => detected_notes.push(if ui_is_en() {
+                format!("Detected WSL2 (networkingMode={mode}); enable the WSL2 Coexistence preset to avoid 172.16/12 & DNS conflicts")
+            } else {
+                format!("检测到 WSL2 (networkingMode={mode})，建议启用「WSL2 兼容」预设以免 172.16/12 与内网解析冲突")
+            }),
+            None => detected_notes.push(
+                bi(
+                    "检测到 WSL2 虚拟网卡/进程，建议启用「WSL2 兼容」预设",
+                    "Detected WSL2 virtual adapter/process; enable the WSL2 Coexistence preset",
+                )
+                .to_owned(),
+            ),
+        }
+    }
+
+    if adapter_matches(&["docker"])
+        || proc_matches(&["docker.exe", "dockerd.exe", "com.docker.backend.exe", "docker desktop.exe"])
+        || app_matches(&["docker"])
+    {
+        detected_ids.push("docker".to_owned());
+        detected_notes.push(
+            bi(
+                "检测到 Docker 环境，建议放行默认网桥 172.17/16 及 host.docker.internal",
+                "Detected Docker environment; bypass bridge 172.17/16 and host.docker.internal",
+            )
+            .to_owned(),
+        );
+    }
+
+    if adapter_matches(&["hyper-v", "default switch", "virtualbox", "vmware"])
+        || proc_matches(&["vmwp.exe", "vmcompute.exe", "vmware-vmx.exe", "virtualboxvm.exe"])
+    {
+        detected_ids.push("hyperv".to_owned());
+        detected_notes.push(
+            bi(
+                "检测到 Hyper-V / 本地虚拟机，建议启用「虚拟机 / Hyper-V」绕过预设",
+                "Detected Hyper-V or local VM hypervisor; enable the Hyper-V & VMs preset",
+            )
+            .to_owned(),
+        );
+    }
+
+    let has_cgnat = adapters
+        .iter()
+        .any(|a| a.cidrs.iter().any(|c| c.trim().starts_with("100.")));
+    if adapter_matches(&["tailscale", "cloudflare", "warp", "zerotier", "wireguard"])
+        || has_cgnat
+        || proc_matches(&["tailscaled.exe", "tailscale-ipn.exe", "warp-svc.exe", "zerotier-one_x64.exe"])
+        || app_matches(&["tailscale", "cloudflare warp"])
+    {
+        detected_ids.push("tailscale_warp".to_owned());
+        detected_notes.push(
+            bi(
+                "检测到 Tailscale / WARP / Overlay VPN 共存，建议放行 100.64.0.0/10 与 ts.net",
+                "Detected Tailscale / WARP / overlay VPN; bypass 100.64.0.0/10 and ts.net",
+            )
+            .to_owned(),
+        );
+    }
+
+    let up_adapters: Vec<&AdapterSnapshot> = adapters.iter().filter(|a| a.oper_up).collect();
+    let has_corp_suffix = up_adapters.iter().any(|a| {
+        let suf = a.dns_suffix.trim().trim_end_matches('.').to_ascii_lowercase();
+        !suf.is_empty()
+            && !matches!(suf.as_str(), "local" | "lan" | "home" | "mshome.net" | "home.arpa" | "localdomain")
+            && a.cidrs.iter().any(|c| is_rfc1918_cidr(c))
+    });
+    let mut distinct_rfc1918 = std::collections::BTreeSet::new();
+    for a in &up_adapters {
+        for c in &a.cidrs {
+            if is_rfc1918_cidr(c) {
+                distinct_rfc1918.insert(c.trim().to_owned());
+            }
+        }
+    }
+    if has_corp_suffix || distinct_rfc1918.len() >= 2 {
+        detected_ids.push("corp_lan".to_owned());
+        detected_notes.push(
+            bi(
+                "检测到多私网段或企业 DNS 后缀，建议开启「公司内网 / RFC1918」保障系统代理与 TUN 直连",
+                "Detected multiple RFC1918 subnets or corporate DNS suffix; enable Corporate Intranet bypass",
+            )
+            .to_owned(),
+        );
+    }
+
+    let applied_ids = presets
+        .iter()
+        .filter(|p| is_coexistence_preset_applied(routing, &p.id))
+        .map(|p| p.id.clone())
+        .collect();
+
+    DevEnvDetection {
+        presets,
+        detected_ids,
+        applied_ids,
+        wsl_networking_mode,
+        detected_notes,
+    }
+}
+
+#[cfg(windows)]
+pub fn detect_dev_environments() -> DevEnvDetection {
+    let adapters = list_network_adapters().unwrap_or_default();
+    let procs = list_running_process_names().unwrap_or_default();
+    let installed = detect_installed_apps();
+    let wslconfig = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .map(|p| p.join(".wslconfig"))
+        .and_then(|p| fs::read_to_string(p).ok());
+    let routing = load_profiles().map(|s| s.routing).unwrap_or_default();
+    detect_dev_environments_from(&adapters, &procs, &installed, wslconfig.as_deref(), &routing)
 }

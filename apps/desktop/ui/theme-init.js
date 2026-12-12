@@ -10,5 +10,7 @@
         : "light";
     }
     document.documentElement.setAttribute("data-theme", resolved);
+    const uiMode = localStorage.getItem("netd.uiMode");
+    document.documentElement.setAttribute("data-ui-mode", uiMode === "advanced" ? "advanced" : "simple");
   } catch {}
 })();

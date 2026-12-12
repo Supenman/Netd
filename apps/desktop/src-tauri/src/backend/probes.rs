@@ -81,8 +81,6 @@ fn probe_udp_node_via_sidecar_sync(
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
 
-    #[cfg(target_os = "linux")]
-    let spawned = spawn_local_child(cmd);
     #[cfg(windows)]
     let spawned = cmd.spawn();
     let child = match spawned {

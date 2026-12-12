@@ -8,9 +8,7 @@
     const { http } = App.localPorts();
     const a = $("input-sysproxy")?.value.trim() || `127.0.0.1:${http}`;
     const s = App.deriveSocksAddr(a);
-    el.textContent = state.linux
-      ? `export HTTP_PROXY="http://${a}" HTTPS_PROXY="http://${a}" ALL_PROXY="socks5h://${s}"`
-      : `$env:HTTP_PROXY="http://${a}"; $env:HTTPS_PROXY="http://${a}"; $env:ALL_PROXY="socks5h://${s}"`;
+    el.textContent = `$env:HTTP_PROXY="http://${a}"; $env:HTTPS_PROXY="http://${a}"; $env:ALL_PROXY="socks5h://${s}"`;
   }
   function resolveTheme(pref) {
     if (pref === "dark" || pref === "light") return pref;
@@ -29,8 +27,53 @@
       invoke?.("sync_window_theme", { dark: resolved === "dark" }).catch(() => {});
     }
   }
+  function isAdvancedMode() {
+    return !!state.store?.routing?.ui_advanced_mode;
+  }
+  function applyUiModeUi(isAdv) {
+    const mode = isAdv ? "advanced" : "simple";
+    document.documentElement.setAttribute("data-ui-mode", mode);
+    try { localStorage.setItem("netd.uiMode", mode); } catch {}
+    App.setSwitch($("sw-ui-advanced"), !!isAdv);
+    const pill = $("btn-ui-mode");
+    if (pill) {
+      pill.classList.toggle("is-advanced", !!isAdv);
+      pill.setAttribute("aria-pressed", String(!!isAdv));
+    }
+    const lbl = $("btn-ui-mode-label");
+    if (lbl) {
+      lbl.textContent = isAdv
+        ? tr("nav.ui_mode_adv", "高级模式")
+        : tr("nav.ui_mode_simple", "极简模式");
+    }
+    if (!isAdv) {
+      if (state.page === "rules" || state.page === "activity") {
+        state.page = "home";
+        document.querySelectorAll(".nav-tab").forEach((t) => {
+          const active = t.dataset.page === "home";
+          t.classList.toggle("active", active);
+          t.setAttribute("aria-selected", String(active));
+        });
+        document.querySelectorAll(".page").forEach((p) => p.classList.toggle("active", p.id === "page-home"));
+        App.renderHome?.();
+      }
+      if (state.sTab === "devsync") {
+        state.sTab = "general";
+        $("settings-tabs")?.querySelectorAll("[data-stab]").forEach((b) => b.classList.toggle("active", b.dataset.stab === "general"));
+        document.querySelectorAll(".stab-panel").forEach((p) => p.classList.toggle("active", p.id === "stab-general"));
+      }
+    }
+  }
+  async function setUiAdvancedMode(enabled) {
+    const next = !!enabled;
+    const msg = next
+      ? (isEn() ? "Advanced mode enabled" : "已切换到高级模式")
+      : (isEn() ? "Simple mode enabled" : "已切换到极简模式");
+    return App.doSaveRouting({ ui_advanced_mode: next }, msg);
+  }
   function renderSettings() {
     const r = state.store.routing || {};
+    applyUiModeUi(isAdvancedMode());
     const { socks, http, lanAuthSocks, lanAuthHttp } = App.localPorts();
     App.setSwitch($("sw-autostart"), !!state.autostart);
     App.setSwitch($("sw-autoconnect"), !!r.auto_connect);
@@ -91,9 +134,7 @@
         : (isEn() ? `Open LAN proxy: ${lanIp}:${socks} / :${http} (set password below)` : `已开放局域网代理：${lanIp}:${socks} / :${http}（建议在下方设置认证密码）`))
       : (isEn() ? "Allow devices on your LAN to connect to local proxy ports" : "允许同局域网设备连接本机代理端口");
     if ($("wd-note")) {
-      $("wd-note").textContent = state.linux
-        ? tr("set.wd_note_linux", "凭据以仅本用户可读权限 (0600) 保存于本地 webdav.json，不随备份外泄")
-        : tr("set.wd_note", "凭据使用 DPAPI 加密保存于本地 webdav.json；填写口令后将以 AES-256-GCM 加密上传");
+      $("wd-note").textContent = tr("set.wd_note", "凭据使用 DPAPI 加密保存于本地 webdav.json；填写口令后将以 AES-256-GCM 加密上传");
     }
     const sp = state.sysproxy;
     const spTxt = sp?.journal_active
@@ -107,7 +148,7 @@
       : (isEn() ? "Git global proxy not configured" : "未配置 Git 全局代理");
     updateDevCmdPreview();
     if ($("maint-version-badge")) {
-      $("maint-version-badge").textContent = `v${state.appVersion || "1.7.0"}`;
+      $("maint-version-badge").textContent = `v${state.appVersion || "1.9.0"}`;
     }
 
     const proxyDom = r.proxy_domains || [];
@@ -120,8 +161,8 @@
 
     const sep = isEn() ? ": " : "：";
     $("env-badges").innerHTML = [
-      ...(!state.linux ? [[isEn() ? "Service" : "服务", !!state.diag, isEn() ? "Running" : "运行中", isEn() ? "Stopped" : "未启动", true]] : []),
-      ...(!state.linux ? [["Wintun", state.env.wintun_ready, isEn() ? "Ready" : "就绪", isEn() ? "Pending" : "待部署", false]] : []),
+      [isEn() ? "Service" : "服务", !!state.diag, isEn() ? "Running" : "运行中", isEn() ? "Stopped" : "未启动", true],
+      ["Wintun", state.env.wintun_ready, isEn() ? "Ready" : "就绪", isEn() ? "Pending" : "待部署", false],
       ["Xray", state.env.xray_ready, isEn() ? "Ready" : "就绪", isEn() ? "Missing" : "未找到", true],
       ["sing-box", !!state.env.singbox_ready, isEn() ? "Installed" : "已安装", isEn() ? "On-demand" : "按需安装", false],
     ].map(([k, ok, okTxt, missTxt, warn]) => `<span class="${ok ? "tag-proxy" : (warn ? "chip-warn" : "tag-direct")}">${k}${sep}${ok ? okTxt : missTxt}</span>`).join("");
@@ -134,9 +175,13 @@
 
     renderMcpPanel();
     renderSupportBundleResult();
+    renderConfigPreview();
     applySettingsFilter();
   }
   function switchPage(page) {
+    if (!isAdvancedMode() && (page === "rules" || page === "activity")) {
+      page = "home";
+    }
     state.page = page;
     document.querySelectorAll(".nav-tab").forEach((t) => {
       const active = t.dataset.page === page;
@@ -145,21 +190,37 @@
     });
     document.querySelectorAll(".page").forEach((p) => p.classList.toggle("active", p.id === `page-${page}`));
     if (page === "activity") App.pollActivity();
-    if (page === "rules") App.refreshRuleShadows();
-    if (page === "settings" && state.sTab === "devsync") refreshMcpState();
+    if (page === "rules") {
+      App.refreshRuleShadows();
+      if (state.devEnv === null) App.scanDevEnvironments?.(true);
+    }
+    if (page === "settings" && state.sTab === "devsync") {
+      if (!isAdvancedMode()) {
+        state.sTab = "general";
+      } else {
+        refreshMcpState();
+        if (!state.cfgPreview && !state.cfgPreviewLoading) refreshConfigPreview(false);
+      }
+    }
     App.renderAll();
   }
 
   function switchSettingsTab(stab) {
+    if (!isAdvancedMode() && stab === "devsync") {
+      stab = "general";
+    }
     state.sTab = stab;
     $("settings-tabs").querySelectorAll("[data-stab]").forEach((b) => b.classList.toggle("active", b.dataset.stab === stab));
     document.querySelectorAll(".stab-panel").forEach((p) => p.classList.toggle("active", p.id === `stab-${stab}`));
-    if (stab === "devsync") refreshMcpState();
+    if (stab === "devsync") {
+      refreshMcpState();
+      if (!state.cfgPreview && !state.cfgPreviewLoading) refreshConfigPreview(false);
+    }
     applySettingsFilter();
   }
 
   function anyModalOpen() {
-    return ["cmd-backdrop", "sub-modal-backdrop", "node-modal-backdrop", "shortcuts-modal-backdrop", "oobe-modal-backdrop", "conn-drawer-backdrop"]
+    return ["cmd-backdrop", "sub-modal-backdrop", "node-modal-backdrop", "shortcuts-modal-backdrop", "oobe-modal-backdrop", "profile-modal-backdrop", "qr-modal-backdrop", "conn-drawer-backdrop"]
       .some((id) => {
         const el = $(id);
         return !!el && !el.classList.contains("hidden");
@@ -202,33 +263,37 @@
   }
 
   function cmdEntries() {
+    const adv = isAdvancedMode();
     const active = App.isPhaseActive(state.diag?.phase) || state.localCoreRunning || state.sysproxy?.journal_active;
     const curTheme = state.store.routing.theme || "light";
     const nextTheme = curTheme === "light" ? "dark" : (curTheme === "dark" ? "system" : "light");
     const actions = [
       { title: active ? (isEn() ? "Disconnect Proxy" : "断开代理") : (isEn() ? "Connect Proxy" : "连接代理"), tag: isEn() ? "Power" : "电源", run: App.doTogglePower },
-      ...(!state.linux ? [
-        { title: isEn() ? "Mode: TUN Virtual NIC" : "切换接管：TUN 虚拟网卡", tag: isEn() ? "Mode" : "接管", run: () => App.doSetTakeover("tun") },
-        { title: isEn() ? "Mode: System Proxy (WinINet)" : "切换接管：系统代理（WinINet）", tag: isEn() ? "Mode" : "接管", run: () => App.doSetTakeover("sysproxy") },
+      { title: isEn() ? "Mode: TUN Virtual NIC" : "切换接管：TUN 虚拟网卡", tag: isEn() ? "Mode" : "接管", run: () => App.doSetTakeover("tun") },
+      { title: isEn() ? "Mode: System Proxy (WinINet)" : "切换接管：系统代理（WinINet）", tag: isEn() ? "Mode" : "接管", run: () => App.doSetTakeover("sysproxy") },
+      ...(adv ? [
+        { title: isEn() ? `Mode: Local Port Only (:${App.localPorts().socks} / :${App.localPorts().http})` : `切换接管：仅本地端口 (:${App.localPorts().socks} / :${App.localPorts().http})`, tag: isEn() ? "Mode" : "接管", run: () => App.doSetTakeover("port") },
       ] : []),
-      { title: isEn() ? `Mode: Local Port Only (:${App.localPorts().socks} / :${App.localPorts().http})` : `切换接管：仅本地端口 (:${App.localPorts().socks} / :${App.localPorts().http})`, tag: isEn() ? "Mode" : "接管", run: () => App.doSetTakeover("port") },
       { title: isEn() ? "Routing: Rule Mode (Bypass CN)" : "切换为：规则模式（绕过大陆）", tag: isEn() ? "Route" : "分流", run: () => App.doApplyRouting({ routing_mode: "rule", bypass_cn: true }) },
       { title: isEn() ? "Routing: Global Mode" : "切换为：全局模式", tag: isEn() ? "Route" : "分流", run: () => App.doApplyRouting({ routing_mode: "global", bypass_cn: false }) },
-      { title: isEn() ? "Routing: Direct Mode" : "切换为：直连模式", tag: isEn() ? "Route" : "分流", run: () => App.doApplyRouting({ routing_mode: "direct", bypass_cn: false }) },
+      ...(adv ? [
+        { title: isEn() ? "Routing: Direct Mode" : "切换为：直连模式", tag: isEn() ? "Route" : "分流", run: () => App.doApplyRouting({ routing_mode: "direct", bypass_cn: false }) },
+      ] : []),
       { title: isEn() ? "Auto Test & Switch to Fastest Node" : "自动测速并切换到最快节点", tag: isEn() ? "Ping" : "测速", run: () => App.runNodeLatencyBatch("switch") },
       { title: isEn() ? "Check Exit IP & Latency" : "检测真实出口 IP 与延迟", tag: isEn() ? "Exit" : "出口", run: App.doProbeExit },
       { title: isEn() ? "Run 10MB Download Speed Test" : "执行 10MB 真实下行测速", tag: isEn() ? "Speed" : "测速", run: App.doSpeedTest },
       { title: isEn() ? "Run Network Health Check" : "执行网络健康体检", tag: isEn() ? "Diag" : "诊断", run: App.doHealthCheck },
-      ...(!state.linux ? [
-        { title: isEn() ? "Run Network Rescue Kit" : "运行一键网络急救箱", tag: isEn() ? "Rescue" : "急救", run: () => App.doNetworkRescue?.() },
-        { title: isEn() ? "Open Setup Wizard" : "打开快速上手向导", tag: isEn() ? "Guide" : "向导", run: () => App.openOobeModal?.(1) },
-      ] : []),
+      { title: isEn() ? "Run Network Rescue Kit" : "运行一键网络急救箱", tag: isEn() ? "Rescue" : "急救", run: () => App.doNetworkRescue?.() },
+      { title: isEn() ? "Open Setup Wizard" : "打开快速上手向导", tag: isEn() ? "Guide" : "向导", run: () => App.openOobeModal?.(1) },
+      { title: adv ? (isEn() ? "Switch to Simple Mode" : "切换到：极简模式") : (isEn() ? "Switch to Advanced Mode" : "切换到：高级模式"), tag: isEn() ? "UI" : "界面", run: () => setUiAdvancedMode(!adv) },
       { title: isEn() ? `Cycle Theme (Light / Dark / System -> ${nextTheme})` : `切换外观主题（浅色 / 深色 / 跟随系统 -> ${nextTheme}）`, tag: isEn() ? "Theme" : "外观", run: () => App.doSaveRouting({ theme: nextTheme }) },
       { title: isEn() ? "Show Keyboard Shortcuts" : "显示键盘快捷键列表", tag: isEn() ? "Help" : "帮助", run: openShortcutsModal },
       { title: isEn() ? "Go to Overview" : "前往：总览", tag: isEn() ? "Nav" : "页面", run: () => switchPage("home") },
       { title: isEn() ? "Go to Nodes" : "前往：节点", tag: isEn() ? "Nav" : "页面", run: () => switchPage("nodes") },
-      { title: isEn() ? "Go to Rules" : "前往：规则", tag: isEn() ? "Nav" : "页面", run: () => switchPage("rules") },
-      { title: isEn() ? "Go to Connections & Logs" : "前往：连接与日志", tag: isEn() ? "Nav" : "页面", run: () => switchPage("activity") },
+      ...(adv ? [
+        { title: isEn() ? "Go to Rules" : "前往：规则", tag: isEn() ? "Nav" : "页面", run: () => switchPage("rules") },
+        { title: isEn() ? "Go to Connections & Logs" : "前往：连接与日志", tag: isEn() ? "Nav" : "页面", run: () => switchPage("activity") },
+      ] : []),
       { title: isEn() ? "Go to Settings" : "前往：设置", tag: isEn() ? "Nav" : "页面", run: () => switchPage("settings") },
     ];
     const nodeItems = (state.store.nodes || []).map((n) => ({
@@ -273,6 +338,7 @@
     $("btn-recover").focus();
   }
   function applySettingsFilter() {
+    const advMode = isAdvancedMode();
     const input = $("settings-search");
     const q = (state.settingsFilter || "").trim().toLowerCase();
     if (input && document.activeElement !== input && input.value !== state.settingsFilter) {
@@ -283,9 +349,12 @@
     const adv = document.querySelector("#page-settings details.advanced-settings");
     if (!q) {
       panels.forEach((p) => {
-        p.style.display = "";
-        p.classList.toggle("active", p.id === `stab-${state.sTab}`);
-        p.querySelectorAll(".settings-card").forEach((c) => { c.style.display = ""; });
+        const panelBlocked = !advMode && p.classList.contains("adv-only");
+        p.style.display = panelBlocked ? "none" : "";
+        p.classList.toggle("active", !panelBlocked && p.id === `stab-${state.sTab}`);
+        p.querySelectorAll(".settings-card").forEach((c) => {
+          c.style.display = (!advMode && c.classList.contains("adv-only")) ? "none" : "";
+        });
       });
       if (adv && adv.dataset.filterOpened === "1") {
         adv.open = false;
@@ -296,8 +365,17 @@
     }
     let totalMatched = 0;
     panels.forEach((p) => {
+      if (!advMode && p.classList.contains("adv-only")) {
+        p.classList.remove("active");
+        p.style.display = "none";
+        return;
+      }
       let panelCount = 0;
       p.querySelectorAll(".settings-card").forEach((card) => {
+        if (!advMode && card.classList.contains("adv-only")) {
+          card.style.display = "none";
+          return;
+        }
         const hay = `${card.dataset.keywords || ""} ${card.textContent || ""}`.toLowerCase();
         const hit = hay.includes(q);
         card.style.display = hit ? "" : "none";
@@ -517,6 +595,26 @@
       if (btn) btn.textContent = isEn() ? "Launching Installer…" : "正在启动安装程序…";
     }
   }
+  function renderGeodataMaintenance() {
+    const sel = $("geo-auto-interval");
+    const lastEl = $("geo-last-updated");
+    const r = state.store?.routing || {};
+    if (sel) {
+      const val = String(Number.isFinite(Number(r.geo_auto_update_days)) ? Number(r.geo_auto_update_days) : 7);
+      if (["0", "3", "7", "14", "30"].includes(val)) sel.value = val;
+      else sel.value = "7";
+    }
+    if (lastEl) {
+      const ts = Number(r.geo_last_updated_secs || 0);
+      if (ts > 0) {
+        const dt = new Date(ts * 1000);
+        const dateStr = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+        lastEl.textContent = isEn() ? `Last updated: ${dateStr}` : `上次更新：${dateStr}`;
+      } else {
+        lastEl.textContent = isEn() ? "Not updated yet" : "尚未执行更新";
+      }
+    }
+  }
   function handleGeodataProgress(payload) {
     const stage = payload?.stage;
     const wrap = $("geo-progress-wrap");
@@ -617,18 +715,18 @@
   }
 
   function renderOobeModal() {
-    const step = Math.max(1, Math.min(3, Number(state.oobeStep || 1)));
+    const step = Math.max(1, Math.min(2, Number(state.oobeStep || 1)));
     state.oobeStep = step;
     const en = isEn();
     $("oobe-steps")?.querySelectorAll("[data-oobe-step]").forEach((b) => {
       b.classList.toggle("active", Number(b.dataset.oobeStep) === step);
     });
-    for (let i = 1; i <= 3; i++) {
+    for (let i = 1; i <= 2; i++) {
       $(`oobe-step-${i}`)?.classList.toggle("active", i === step);
     }
     if ($("btn-oobe-prev")) $("btn-oobe-prev").disabled = step === 1;
-    $("btn-oobe-next")?.classList.toggle("hidden", step === 3);
-    $("btn-oobe-finish")?.classList.toggle("hidden", step !== 3);
+    $("btn-oobe-next")?.classList.toggle("hidden", step === 2);
+    $("btn-oobe-finish")?.classList.toggle("hidden", step !== 2);
 
     const nodes = state.store?.nodes || [];
     const active = nodes.find((n) => n.id === state.store?.active_id);
@@ -640,7 +738,7 @@
         : (en ? "No nodes imported yet — paste a subscription link or import from clipboard" : "尚未导入节点，可粘贴订阅或从剪贴板导入");
     }
 
-    const prefTake = state.linux ? "port" : (state.store?.routing?.takeover_mode || "sysproxy");
+    const prefTake = state.store?.routing?.takeover_mode || "sysproxy";
     $("oobe-take-seg")?.querySelectorAll("[data-oobe-take]").forEach((b) => {
       b.classList.toggle("active", b.dataset.oobeTake === prefTake);
     });
@@ -657,7 +755,7 @@
     state.oobeStep = step;
     $("oobe-modal-backdrop")?.classList.remove("hidden");
     renderOobeModal();
-    setTimeout(() => $("btn-oobe-check")?.focus(), 20);
+    setTimeout(() => ($("oobe-sub-url") || $("btn-oobe-close"))?.focus(), 20);
   }
 
   function closeOobeModal(markDone = false) {
@@ -690,5 +788,113 @@
     box.classList.remove("hidden");
   }
 
-  Object.assign(App, { anyModalOpen, applySettingsFilter, applyThemeUi, closeCmd, closeOobeModal, closeShortcutsModal, cmdEntries, doCheckUpdates, doInstallUpdate, doNetworkRescue, handleGeodataProgress, handleUpdateProgress, highlightCmdSelection, openCmd, openNetworkRecovery, openOobeModal, openShortcutsModal, refreshMcpState, renderCmdList, renderMcpGlobalAlert, renderMcpPanel, renderOobeModal, renderSettings, renderSupportBundleResult, renderUpdateUI, resolveTheme, restoreModalFocus, switchPage, switchSettingsTab, updateDevCmdPreview });
+  function renderConfigPreview() {
+    const en = isEn();
+    const mode = state.cfgPreviewMode === "tun" ? "tun" : "sysproxy";
+    state.cfgPreviewMode = mode;
+    $("cfg-preview-mode")?.querySelectorAll("[data-cfg-mode]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.cfgMode === mode);
+    });
+    const redactBtn = $("btn-cfg-redact");
+    if (redactBtn) {
+      redactBtn.textContent = state.cfgRedact
+        ? tr("set.cfg_redacted", "已脱敏")
+        : tr("set.cfg_unredacted", "显示原始敏感字段");
+      redactBtn.setAttribute("aria-pressed", String(!!state.cfgRedact));
+    }
+    const patchIn = $("cfg-patch-input");
+    const savedPatch = state.store?.routing?.config_override_patch || "";
+    if (patchIn && document.activeElement !== patchIn && (!patchIn.dataset.dirty || patchIn.dataset.synced !== savedPatch)) {
+      patchIn.value = savedPatch;
+      patchIn.dataset.synced = savedPatch;
+      delete patchIn.dataset.dirty;
+    }
+
+    const metaEl = $("cfg-preview-meta");
+    const codeEl = $("cfg-preview-code");
+    const preview = state.cfgPreview;
+    if (metaEl) {
+      if (state.cfgPreviewLoading) {
+        metaEl.textContent = en ? "Rendering config preview…" : "正在渲染配置预览…";
+      } else if (preview) {
+        const modeTxt = preview.mode === "tun" ? "TUN" : (en ? "System Proxy" : "系统代理");
+        const patchTxt = preview.patch_applied
+          ? (en ? "Patch Applied" : "已应用覆写补丁")
+          : (en ? "Default Output" : "默认渲染输出");
+        const protectedPaths = Array.isArray(preview.protected_paths) && preview.protected_paths.length
+          ? `${en ? "Protected: " : "受保护路径："}${preview.protected_paths.join(", ")}`
+          : "";
+        const parts = [
+          `<strong class="user-data">${App.escapeHtml(preview.node_name || "-")}</strong>`,
+          App.escapeHtml(`${preview.engine || "-"} (${modeTxt})`),
+          App.escapeHtml(patchTxt),
+        ];
+        if (protectedPaths) parts.push(App.escapeHtml(protectedPaths));
+        metaEl.innerHTML = parts.join(" · ");
+      } else if (state.cfgPreviewError) {
+        metaEl.textContent = state.cfgPreviewError;
+      } else {
+        metaEl.textContent = en
+          ? "Open Dev & Sync or click Refresh to inspect rendered config"
+          : "点击“刷新预览”查看当前节点渲染后的完整内核配置";
+      }
+    }
+    if (codeEl) {
+      codeEl.textContent = preview ? (preview.core_config_json || preview.netd_toml || "") : "";
+    }
+    const statusEl = $("cfg-patch-status");
+    if (statusEl) {
+      const fb = state.cfgPatchFeedback;
+      if (fb && fb.message) {
+        statusEl.classList.remove("hidden", "is-error", "is-ok");
+        statusEl.classList.add(fb.ok ? "is-ok" : "is-error");
+        statusEl.textContent = fb.message;
+      } else {
+        statusEl.classList.add("hidden");
+        statusEl.classList.remove("is-error", "is-ok");
+        statusEl.textContent = "";
+      }
+    }
+  }
+
+  async function refreshConfigPreview(useDraft = false) {
+    if (!invoke) return null;
+    if (!state.store?.active_id || !(state.store?.nodes || []).length) {
+      state.cfgPreview = null;
+      state.cfgPreviewError = isEn() ? "Select an active node first to preview config" : "请先选择一个代理节点再预览配置";
+      renderConfigPreview();
+      return null;
+    }
+    const rawPatch = useDraft ? ($("cfg-patch-input")?.value ?? "") : null;
+    state.cfgPreviewLoading = true;
+    renderConfigPreview();
+    try {
+      const preview = await invoke("preview_rendered_config", {
+        mode: state.cfgPreviewMode,
+        patch: rawPatch,
+        redact: !!state.cfgRedact,
+      });
+      state.cfgPreview = preview;
+      state.cfgPreviewError = null;
+      if (useDraft) {
+        state.cfgPatchFeedback = {
+          ok: true,
+          message: (rawPatch && rawPatch.trim())
+            ? (isEn() ? "Patch validated and preview updated (click Validate & Apply to save)." : "补丁校验通过并已刷新预览（点击“校验并应用”生效）。")
+            : (isEn() ? "Patch is empty — showing default rendered config." : "补丁为空，当前展示默认渲染配置。"),
+        };
+      }
+      return preview;
+    } catch (err) {
+      const msg = String(err);
+      state.cfgPreviewError = msg;
+      state.cfgPatchFeedback = { ok: false, message: msg };
+      return null;
+    } finally {
+      state.cfgPreviewLoading = false;
+      renderConfigPreview();
+    }
+  }
+
+  Object.assign(App, { anyModalOpen, applySettingsFilter, applyThemeUi, applyUiModeUi, closeCmd, closeOobeModal, closeShortcutsModal, cmdEntries, doCheckUpdates, doInstallUpdate, doNetworkRescue, handleGeodataProgress, handleUpdateProgress, highlightCmdSelection, isAdvancedMode, openCmd, openNetworkRecovery, openOobeModal, openShortcutsModal, refreshConfigPreview, refreshMcpState, renderCmdList, renderConfigPreview, renderGeodataMaintenance, renderMcpGlobalAlert, renderMcpPanel, renderOobeModal, renderSettings, renderSupportBundleResult, renderUpdateUI, resolveTheme, restoreModalFocus, setUiAdvancedMode, switchPage, switchSettingsTab, updateDevCmdPreview });
 })();

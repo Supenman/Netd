@@ -236,6 +236,11 @@ const fn default_shadowtls_version() -> u8 {
 }
 
 impl NodeKind {
+    /// Returns true if Netd can currently render configs to connect via this protocol.
+    pub fn is_render_supported(&self) -> bool {
+        !matches!(self, NodeKind::Masque { .. })
+    }
+
     /// Returns true if this protocol requires the optional `sing-box` full-protocol extension engine.
     pub fn requires_singbox(&self) -> bool {
         match self {
@@ -265,6 +270,13 @@ pub struct NodeProfile {
     pub dialer_proxy_id: Option<String>,
     #[serde(flatten)]
     pub kind: NodeKind,
+}
+
+impl NodeProfile {
+    /// Returns true if this node's protocol can currently be rendered and connected.
+    pub fn is_render_supported(&self) -> bool {
+        self.kind.is_render_supported()
+    }
 }
 
 /// Parses either a newline-separated list of proxy URIs or a Base64-encoded
@@ -2967,11 +2979,14 @@ pub fn extract_clash_route_groups_with_providers(
     inspect_clash_routes_with_providers(text, nodes, provider_node_names).groups
 }
 
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ClashRouteImport {
     pub source_groups: Vec<ClashProxyGroup>,
     pub groups: Vec<crate::RouteGroup>,
     pub skipped_rules: Vec<String>,
     pub has_rule_providers: bool,
+    #[serde(default)]
+    pub mapped_load_balance_groups: Vec<String>,
 }
 
 /// Returns the converted rules and the original entries that cannot be converted.
@@ -3072,6 +3087,7 @@ pub fn inspect_clash_routes_with_providers(
         }
     }
 
+    let mut mapped_load_balance_groups = Vec::new();
     let mut out = Vec::new();
     for pg in &proxy_groups {
         let key = pg.name.to_ascii_lowercase();
@@ -3121,6 +3137,16 @@ pub fn inspect_clash_routes_with_providers(
                 }
             }
         };
+        let mapped_via_lb = pg.group_type == "load-balance"
+            || (pg.group_type != "fallback"
+                && pg.group_type != "url-test"
+                && !first_proxy.eq_ignore_ascii_case("DIRECT")
+                && !first_proxy.eq_ignore_ascii_case("REJECT")
+                && !first_proxy.eq_ignore_ascii_case("BLOCK")
+                && first_nested.is_some_and(|sub| sub.group_type == "load-balance"));
+        if mapped_via_lb && !mapped_load_balance_groups.contains(&pg.name) {
+            mapped_load_balance_groups.push(pg.name.clone());
+        }
 
         // Preserve first nested subgroup probe URL if parent select group omitted its own.
         let raw_probe = pg
@@ -3189,5 +3215,6 @@ pub fn inspect_clash_routes_with_providers(
         groups: out,
         skipped_rules,
         has_rule_providers,
+        mapped_load_balance_groups,
     }
 }

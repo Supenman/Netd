@@ -103,11 +103,6 @@ pub(crate) fn find_port_owner(port: u16) -> Option<(u32, String)> {
             .unwrap_or_else(|| format!("PID {pid}"));
         Some((pid, name))
     }
-    #[cfg(not(windows))]
-    {
-        let _ = port;
-        None
-    }
 }
 
 fn fnv1a_u64(s: &str) -> u64 {
@@ -183,7 +178,7 @@ fn parse_xray_access_log_connections(path: &std::path::Path) -> Vec<LocalCoreCon
     let Ok(mut file) = fs::File::open(path) else {
         return Vec::new();
     };
-    let limit = 32 * 1024;
+    let limit = 128 * 1024;
     let Ok(metadata) = file.metadata() else {
         return Vec::new();
     };
@@ -196,7 +191,7 @@ fn parse_xray_access_log_connections(path: &std::path::Path) -> Vec<LocalCoreCon
     let text = String::from_utf8_lossy(&bytes);
     let mut out: Vec<LocalCoreConnection> = Vec::new();
     for (idx, line) in text.lines().rev().enumerate() {
-        if out.len() >= 64 {
+        if out.len() >= 256 {
             break;
         }
         let Some((before_acc, after_acc)) = line.split_once(" accepted ") else {
@@ -284,8 +279,8 @@ fn fetch_clash_api_connections(addr: &str, secret: Option<&str>) -> Vec<LocalCor
         return Vec::new();
     };
     let mut id_map = std::collections::HashMap::new();
-    let mut out = Vec::with_capacity(arr.len().min(64));
-    for item in arr.iter().take(64) {
+    let mut out = Vec::with_capacity(arr.len().min(512));
+    for item in arr.iter().take(512) {
         let uuid = item.get("id").and_then(serde_json::Value::as_str).unwrap_or("");
         let id = fnv1a_u64(uuid);
         if !uuid.is_empty() {
@@ -439,14 +434,109 @@ pub fn local_core_connections() -> Vec<LocalCoreConnection> {
     Vec::new()
 }
 
-pub fn local_core_kill_connections(id: Option<u64>) -> Result<usize, String> {
-    let (clash_api, clash_secret) = {
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct KillConnectionsOutcome {
+    pub count: usize,
+    pub supported: bool,
+    pub restarted_core: bool,
+    pub engine: Option<String>,
+    pub message: String,
+}
+
+pub fn local_core_supports_single_kill() -> bool {
+    local_core_slot()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|h| h.clash_api.is_some()))
+        .unwrap_or(false)
+}
+
+pub(crate) fn build_local_kill_outcome(
+    engine: Option<&str>,
+    id: Option<u64>,
+    has_clash_api: bool,
+    deleted_count: usize,
+    restarted_core: bool,
+) -> KillConnectionsOutcome {
+    let eng_owned = engine.map(str::to_owned);
+    if has_clash_api {
+        let message = if id.is_some() {
+            if deleted_count > 0 {
+                bi("已断开该连接", "Connection closed").to_owned()
+            } else {
+                bi("该连接已关闭", "Already closed").to_owned()
+            }
+        } else if deleted_count > 0 {
+            if ui_is_en() {
+                format!("Closed {deleted_count} active connections")
+            } else {
+                format!("已断开 {deleted_count} 条活跃连接")
+            }
+        } else {
+            bi("当前无活跃连接需要断开", "No active connections to close").to_owned()
+        };
+        return KillConnectionsOutcome {
+            count: deleted_count,
+            supported: true,
+            restarted_core: false,
+            engine: eng_owned,
+            message,
+        };
+    }
+
+    if id.is_some() {
+        let eng_zh = engine.unwrap_or("内核");
+        let eng_en = engine.unwrap_or("proxy");
+        return KillConnectionsOutcome {
+            count: 0,
+            supported: false,
+            restarted_core: false,
+            engine: eng_owned,
+            message: if ui_is_en() {
+                format!(
+                    "Local {eng_en} System Proxy does not support closing a single connection; use \"Reset All Connections\" or switch to TUN mode."
+                )
+            } else {
+                format!(
+                    "本地 {eng_zh} 系统代理暂不支持精确断开单条连接，请使用“重置全部连接”或切换到 TUN 模式"
+                )
+            },
+        };
+    }
+
+    if restarted_core {
+        let eng_zh = engine.unwrap_or("代理");
+        let eng_en = engine.unwrap_or("proxy");
+        return KillConnectionsOutcome {
+            count: 1,
+            supported: true,
+            restarted_core: true,
+            engine: eng_owned,
+            message: if ui_is_en() {
+                format!("Reset local {eng_en} core; all connections were closed.")
+            } else {
+                format!("已重启本地 {eng_zh} 内核并重置全部连接")
+            },
+        };
+    }
+
+    KillConnectionsOutcome {
+        count: 0,
+        supported: false,
+        restarted_core: false,
+        engine: eng_owned,
+        message: bi("当前无运行中的本地代理内核", "No running local proxy core").to_owned(),
+    }
+}
+
+pub fn local_core_kill_connections(id: Option<u64>) -> Result<KillConnectionsOutcome, String> {
+    let (engine, clash_api, clash_secret) = {
         let guard = local_core_slot()
             .lock()
             .map_err(|_| bi("本地代理内核锁异常", "Local proxy core lock poisoned").to_owned())?;
         guard
             .as_ref()
-            .map_or((None, None), |h| (h.clash_api.clone(), h.clash_secret.clone()))
+            .map_or((None, None, None), |h| (Some(h.engine.clone()), h.clash_api.clone(), h.clash_secret.clone()))
     };
     if let Some(addr) = clash_api {
         if let Some(cid) = id {
@@ -461,21 +551,30 @@ pub fn local_core_kill_connections(id: Option<u64>) -> Result<usize, String> {
                     &format!("/connections/{u}"),
                     clash_secret.as_deref(),
                 );
-                return Ok(1);
+                return Ok(build_local_kill_outcome(engine.as_deref(), id, true, 1, false));
             }
-            return Ok(0);
+            return Ok(build_local_kill_outcome(engine.as_deref(), id, true, 0, false));
         } else {
+            let active_count = fetch_clash_api_summary(&addr, clash_secret.as_deref())
+                .map(|(_, _, active)| active)
+                .unwrap_or(0);
             let _ = http_loopback_request(&addr, "DELETE", "/connections", clash_secret.as_deref());
-            return Ok(1);
+            if let Ok(mut m) = clash_conn_ids_slot().lock() {
+                m.clear();
+            }
+            return Ok(build_local_kill_outcome(engine.as_deref(), None, true, active_count, false));
         }
     }
-    // For Xray/Hysteria2 in local-core mode, closing all connections resets the local core cleanly.
-    if id.is_none() {
+    if id.is_some() {
+        return Ok(build_local_kill_outcome(engine.as_deref(), id, false, 0, false));
+    }
+    if engine.is_some() {
+        // For Xray/Hysteria2 in local-core mode, closing all connections resets the local core cleanly.
         let store = load_profiles()?;
         start_local_core_for_store(&store)?;
-        return Ok(1);
+        return Ok(build_local_kill_outcome(engine.as_deref(), None, false, 1, true));
     }
-    Ok(0)
+    Ok(build_local_kill_outcome(None, None, false, 0, false))
 }
 
 #[cfg(windows)]
@@ -510,22 +609,21 @@ fn read_process_io_bytes(child: &std::process::Child) -> (u64, u64) {
     }
 }
 
-#[cfg(not(windows))]
-fn read_process_io_bytes(_child: &std::process::Child) -> (u64, u64) {
-    (0, 0)
-}
-
-fn fetch_clash_api_totals(addr: &str, secret: Option<&str>) -> Option<(u64, u64)> {
+fn fetch_clash_api_summary(addr: &str, secret: Option<&str>) -> Option<(u64, u64, usize)> {
     let body = http_loopback_request(addr, "GET", "/connections", secret)?;
     let val: serde_json::Value = serde_json::from_str(&body).ok()?;
     let tx = val.get("uploadTotal").and_then(serde_json::Value::as_u64)?;
     let rx = val.get("downloadTotal").and_then(serde_json::Value::as_u64)?;
-    Some((tx, rx))
+    let active_sessions = val
+        .get("connections")
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, Vec::len);
+    Some((tx, rx, active_sessions))
 }
 
-/// Returns `(engine_name, uptime_secs, tx_bytes, rx_bytes)` when the local
+/// Returns `(engine_name, uptime_secs, tx_bytes, rx_bytes, active_sessions)` when the local
 /// System Proxy sidecar is alive.
-pub fn local_core_metrics() -> Option<(String, u64, u64, u64)> {
+pub fn local_core_metrics() -> Option<(String, u64, u64, u64, usize)> {
     let (engine, uptime, mut tx, mut rx, clash_api, clash_secret) = {
         let mut guard = local_core_slot().lock().ok()?;
         let handle = guard.as_mut()?;
@@ -543,13 +641,17 @@ pub fn local_core_metrics() -> Option<(String, u64, u64, u64)> {
             handle.clash_secret.clone(),
         )
     };
+    let mut active_sessions = 0usize;
     if let Some(addr) = clash_api {
-        if let Some((api_tx, api_rx)) = fetch_clash_api_totals(&addr, clash_secret.as_deref()) {
+        if let Some((api_tx, api_rx, active)) =
+            fetch_clash_api_summary(&addr, clash_secret.as_deref())
+        {
             tx = api_tx;
             rx = api_rx;
+            active_sessions = active;
         }
     }
-    Some((engine, uptime, tx, rx))
+    Some((engine, uptime, tx, rx, active_sessions))
 }
 
 
@@ -575,8 +677,6 @@ pub fn is_local_core_running() -> bool {
 }
 
 pub(crate) fn find_sidecar_exe(filename: &str) -> Option<PathBuf> {
-    #[cfg(target_os = "linux")]
-    let filename = filename.trim_end_matches(".exe").trim_end_matches("-windows-amd64");
     let user_sc = private_user_work_dir("sidecars").join(filename);
     if user_sc.is_file() {
         return Some(user_sc);
@@ -589,8 +689,6 @@ pub(crate) fn find_sidecar_exe(filename: &str) -> Option<PathBuf> {
             }
         }
     }
-    #[cfg(windows)]
-    {
     let pd = PathBuf::from(r"C:\ProgramData\Netd\sidecars").join(filename);
     if pd.is_file() {
         return Some(pd);
@@ -598,15 +696,6 @@ pub(crate) fn find_sidecar_exe(filename: &str) -> Option<PathBuf> {
     let pf = PathBuf::from(r"C:\Program Files\Netd\sidecars").join(filename);
     if pf.is_file() {
         return Some(pf);
-    }
-    }
-    #[cfg(target_os = "linux")]
-    if let Some(path) = std::env::var_os("PATH") {
-        use std::os::unix::fs::PermissionsExt;
-        return std::env::split_paths(&path)
-            .filter(|dir| dir.is_absolute())
-            .map(|dir| dir.join(filename))
-            .find(|file| file.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0));
     }
     None
 }
@@ -686,6 +775,7 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         singbox_cache_file: Some(singbox_cache_path),
         singbox_ruleset_dir: Some(user_sidecars.to_string_lossy().into_owned()),
         singbox_managed_rulesets: true,
+        config_override_patch: routing.config_override_patch.clone(),
         ..RenderOptions::default()
     };
     let generated = render_node_configs_with_nodes(node, &store.nodes, &opts).map_err(|e| {
@@ -889,9 +979,6 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         .stdout(stdout_stdio)
         .stderr(stderr_stdio);
 
-    #[cfg(target_os = "linux")]
-    let spawned = spawn_local_child(cmd);
-    #[cfg(windows)]
     let spawned = cmd.spawn();
     let mut child = spawned.map_err(|e| {
         format!(
@@ -936,7 +1023,8 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
     // sing-box may fetch remote SRS rule-sets on first launch, so give it a generous window.
     let ports = [opts.sidecar_socks_port, http_port];
     let wait_secs = if generated.engine == EngineKind::SingBox { 18 } else { 4 };
-    let deadline = std::time::Instant::now() + Duration::from_secs(wait_secs);
+    let poll_start = std::time::Instant::now();
+    let deadline = poll_start + Duration::from_secs(wait_secs);
     let mut ready = false;
     while std::time::Instant::now() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
@@ -961,7 +1049,8 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
             ready = true;
             break;
         }
-        std::thread::sleep(Duration::from_millis(80));
+        let step_ms = if poll_start.elapsed() < Duration::from_millis(500) { 35 } else { 80 };
+        std::thread::sleep(Duration::from_millis(step_ms));
     }
     if !ready {
         let _ = child.kill();

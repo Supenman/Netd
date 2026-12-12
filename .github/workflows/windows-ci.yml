@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -22,6 +23,10 @@ jobs:
 
       - name: Cache Cargo registry & build
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            apps/desktop/src-tauri
 
       - name: License gate (forbid GPL/AGPL crates)
         shell: pwsh
@@ -59,7 +64,42 @@ jobs:
             Write-Error "Version mismatch! workspace=$rootVer desktop=$deskVer tauri=$tauriVer iss=$issVer"
             exit 1
           }
-          Write-Host "Version sync gate passed: all manifests at v$rootVer"
+          $wingetRaw = Get-Content packaging/winget/Supenman.Netd.yaml -Raw
+          $wingetVer = ([regex]::Match($wingetRaw, '(?m)^PackageVersion:\s*([^\s#]+)')).Groups[1].Value
+          $wingetSha = ([regex]::Match($wingetRaw, '(?m)^\s*InstallerSha256:\s*([0-9a-fA-F]{64})')).Groups[1].Value
+          $scoopJson = Get-Content packaging/scoop/netd.json -Raw | ConvertFrom-Json
+          $scoopVer = [string]$scoopJson.version
+          $scoopSha = [string]$scoopJson.architecture.'64bit'.hash
+          if (-not $wingetVer -or $wingetVer -ne $scoopVer) {
+            Write-Error "Packaging manifest version mismatch! winget=$wingetVer scoop=$scoopVer"
+            exit 1
+          }
+          $pkgCore = [version]($wingetVer -replace '-.*$', '')
+          $rootCore = [version]($rootVer -replace '-.*$', '')
+          if ($pkgCore -gt $rootCore) {
+            Write-Error "Packaging manifest version $wingetVer exceeds workspace version $rootVer"
+            exit 1
+          }
+          python scripts/release/update-manifests.py `
+            --version $wingetVer `
+            --setup-sha256 $wingetSha `
+            --portable-sha256 $scoopSha `
+            --check
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Packaging manifest integrity check failed."
+            exit 1
+          }
+          Write-Host "Version sync gate passed: workspace/desktop/tauri/iss at v$rootVer; winget/scoop verified at v$wingetVer"
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
+      - name: Security audit (cargo-audit)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          cargo audit --file Cargo.lock
+          cargo audit --file apps/desktop/src-tauri/Cargo.lock
 
       - name: Run workspace unit & integration tests
         run: cargo test --workspace --target x86_64-pc-windows-msvc --locked
@@ -98,6 +138,14 @@ jobs:
       - name: Build release binaries
         run: cargo build --workspace --release --target x86_64-pc-windows-msvc --locked
 
+      - name: Build Tauri v2 desktop binary
+        shell: pwsh
+        run: |
+          cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml --release --target x86_64-pc-windows-msvc --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Path apps\desktop\target\release -Force | Out-Null
+          Copy-Item apps\desktop\src-tauri\target\x86_64-pc-windows-msvc\release\netd-desktop.exe apps\desktop\target\release\netd-desktop.exe -Force
+
       - name: Rehearse Inno Setup install, in-place upgrade, service & uninstall
         shell: pwsh
         run: |
@@ -115,9 +163,16 @@ jobs:
 
           $installDir = "C:\Program Files\Netd"
           $runKeyPs = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+          $protoKeyPs = "HKCU:\Software\Classes\netd"
+          $userDataDir = Join-Path $env:APPDATA "Netd"
+          $userProfilePath = Join-Path $userDataDir "profiles.json"
+          $profilePreexisted = Test-Path $userProfilePath
           $instLog = Join-Path $env:RUNNER_TEMP "inno-install.log"
           $upgLog = Join-Path $env:RUNNER_TEMP "inno-upgrade.log"
           $uninstLog = Join-Path $env:RUNNER_TEMP "inno-uninst.log"
+          $smokeLog = Join-Path $env:RUNNER_TEMP "desktop-smoke-install.json"
+          $smokeUpgLog = Join-Path $env:RUNNER_TEMP "desktop-smoke-upgrade.json"
+          $deskProc = $null
           try {
             # 1. Silent fresh install
             $p1 = Start-Process $installer.FullName -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$installDir`" /LOG=`"$instLog`"" -Wait -PassThru
@@ -132,18 +187,67 @@ jobs:
             if ($LASTEXITCODE -ne 0 -or $phase1 -ne "idle") {
               throw "NetdService did not answer 'idle' after fresh install (got: $phase1)"
             }
+            if (-not (Test-Path "$installDir\netd-desktop.exe")) {
+              throw "Missing installed netd-desktop.exe at $installDir"
+            }
 
-            # 2. Seed HKCU autostart key to verify uninstaller cleanup
+            $smokeProc = Start-Process -FilePath "$installDir\netd-desktop.exe" -ArgumentList @("--smoke-test", "`"$smokeLog`"") -Wait -PassThru
+            if ($smokeProc.ExitCode -ne 0 -or -not (Test-Path $smokeLog)) {
+              throw "Installed netd-desktop --smoke-test failed with code $($smokeProc.ExitCode)"
+            }
+            $smoke = Get-Content $smokeLog -Raw | ConvertFrom-Json
+            if (
+              $smoke.version -ne $expectedVer -or
+              $smoke.context_version -ne $expectedVer -or
+              -not $smoke.assets_ok -or
+              -not $smoke.tray_icons_ok -or
+              -not $smoke.window_icon_ok -or
+              -not $smoke.single_instance_ok -or
+              -not $smoke.profile_sets_ok -or
+              -not $smoke.traffic_history_ok -or
+              -not $smoke.qr_ok -or
+              -not $smoke.ui_default_simple_mode -or
+              $smoke.ipc_phase -ne "idle"
+            ) {
+              throw ("Installed desktop smoke report failed invariants: " + (Get-Content $smokeLog -Raw))
+            }
+
+            # Minimized live-launch smoke (kept alive into in-place upgrade to verify live replacement)
+            $deskProc = Start-Process -FilePath "$installDir\netd-desktop.exe" -ArgumentList "--minimized" -PassThru
+            Start-Sleep -Seconds 3
+            if ($deskProc.HasExited) {
+              throw "netd-desktop.exe exited unexpectedly during minimized startup (code=$($deskProc.ExitCode))"
+            }
+            if (Test-Path (Join-Path $userDataDir "crash.log")) {
+              throw "crash.log written during minimized desktop startup"
+            }
+
+            # 2. Seed HKCU autostart & URL protocol keys plus user profile marker
             New-Item -Path $runKeyPs -Force | Out-Null
             Set-ItemProperty -Path $runKeyPs -Name "NetdDesktop" -Value "`"$installDir\netd-desktop.exe`" --minimized"
+            New-Item -Path "$protoKeyPs\shell\open\command" -Force | Out-Null
+            Set-ItemProperty -Path $protoKeyPs -Name "(default)" -Value "URL:Netd Protocol"
+            Set-ItemProperty -Path "$protoKeyPs\shell\open\command" -Name "(default)" -Value "`"$installDir\netd-desktop.exe`" --deep-link `"%1`""
+            if (-not $profilePreexisted) {
+              New-Item -ItemType Directory -Path $userDataDir -Force | Out-Null
+              '{"ci_marker":"keep-user-profiles"}' | Set-Content -Path $userProfilePath -Encoding UTF8
+            }
 
-            # 3. Silent in-place upgrade over running service
+            # 3. Silent in-place upgrade over running service & running desktop app
             $p2 = Start-Process $installer.FullName -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$installDir`" /LOG=`"$upgLog`"" -Wait -PassThru
             if ($p2.ExitCode -ne 0) { throw "In-place silent upgrade exited with $($p2.ExitCode)" }
 
             $phase2 = (& "$installDir\netd-cli.exe" status | Out-String).Trim()
             if ($LASTEXITCODE -ne 0 -or $phase2 -ne "idle") {
               throw "NetdService did not answer 'idle' after in-place upgrade (got: $phase2)"
+            }
+            $smokeUpgProc = Start-Process -FilePath "$installDir\netd-desktop.exe" -ArgumentList @("--smoke-test", "`"$smokeUpgLog`"") -Wait -PassThru
+            if ($smokeUpgProc.ExitCode -ne 0 -or -not (Test-Path $smokeUpgLog)) {
+              throw "Post-upgrade netd-desktop --smoke-test failed with code $($smokeUpgProc.ExitCode)"
+            }
+            $smokeUpg = Get-Content $smokeUpgLog -Raw | ConvertFrom-Json
+            if ($smokeUpg.version -ne $expectedVer -or $smokeUpg.ipc_phase -ne "idle") {
+              throw ("Post-upgrade desktop smoke check mismatch: " + (Get-Content $smokeUpgLog -Raw))
             }
 
             # 4. Silent uninstall & cleanup verification
@@ -155,22 +259,31 @@ jobs:
             $removed = $false
             for ($i = 0; $i -lt 90; $i++) {
               $svc = Get-Service -Name NetdService -ErrorAction SilentlyContinue
-              if (-not $svc -and -not (Test-Path "$installDir\netd.exe") -and -not (Test-Path $unins)) {
+              if (-not $svc -and -not (Test-Path "$installDir\netd.exe") -and -not (Test-Path "$installDir\netd-desktop.exe") -and -not (Test-Path $unins)) {
                 $removed = $true
                 break
               }
               Start-Sleep -Milliseconds 500
             }
             if (-not $removed) {
-              throw "Clean uninstall timed out (service=$([bool](Get-Service NetdService -ErrorAction SilentlyContinue)), netd=$(Test-Path "$installDir\netd.exe"), unins=$(Test-Path $unins))"
+              throw "Clean uninstall timed out (service=$([bool](Get-Service NetdService -ErrorAction SilentlyContinue)), netd=$(Test-Path "$installDir\netd.exe"), desktop=$(Test-Path "$installDir\netd-desktop.exe"), unins=$(Test-Path $unins))"
             }
 
             if (Get-ItemProperty -Path $runKeyPs -Name "NetdDesktop" -ErrorAction SilentlyContinue) {
               throw "Uninstaller left behind HKCU Run NetdDesktop autostart value"
             }
-            Write-Host "Windows Inno Setup install -> in-place upgrade -> uninstall rehearsal passed."
+            if (Test-Path $protoKeyPs) {
+              throw "Uninstaller left behind HKCU\Software\Classes\netd URL protocol key"
+            }
+            if (-not (Test-Path $userProfilePath)) {
+              throw "Uninstaller removed user profile data at $userProfilePath"
+            }
+            if (-not $profilePreexisted -and -not ((Get-Content $userProfilePath -Raw) -match 'keep-user-profiles')) {
+              throw "Uninstaller corrupted seeded user profile marker at $userProfilePath"
+            }
+            Write-Host "Windows Inno Setup install -> desktop smoke -> in-place upgrade -> uninstall rehearsal passed."
           } catch {
-            foreach ($logFile in @($instLog, $upgLog, $uninstLog)) {
+            foreach ($logFile in @($instLog, $upgLog, $uninstLog, $smokeLog, $smokeUpgLog)) {
               if (Test-Path $logFile) {
                 Write-Host "=== $logFile ==="
                 Get-Content $logFile -Tail 80
@@ -184,12 +297,18 @@ jobs:
             if (Test-Path $diagnostic) { Get-Content $diagnostic }
             throw
           } finally {
+            Get-Process -Name "netd-desktop" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
             Stop-Service -Name NetdService -Force -ErrorAction SilentlyContinue
             Get-Process -Name "netd" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
             Remove-ItemProperty -Path $runKeyPs -Name "NetdDesktop" -ErrorAction SilentlyContinue
+            Remove-Item -Path $protoKeyPs -Recurse -Force -ErrorAction SilentlyContinue
+            if (-not $profilePreexisted) {
+              Remove-Item -Path $userProfilePath -Force -ErrorAction SilentlyContinue
+            }
             if (Get-Service -Name NetdService -ErrorAction SilentlyContinue) {
               & sc.exe delete NetdService 2>$null | Out-Null
             }
+            Remove-Item -Path $smokeLog, $smokeUpgLog -Force -ErrorAction SilentlyContinue
             Remove-Item -Path $installDir -Recurse -Force -ErrorAction SilentlyContinue
             Remove-Item -Path "$env:ProgramData\Netd" -Recurse -Force -ErrorAction SilentlyContinue
           }
@@ -217,5 +336,6 @@ jobs:
             target/x86_64-pc-windows-msvc/release/netd.exe
             target/x86_64-pc-windows-msvc/release/netd-cli.exe
             target/x86_64-pc-windows-msvc/release/netd-sysproxy.exe
+            apps/desktop/target/release/netd-desktop.exe
             LICENSE
             THIRD_PARTY_NOTICES.md

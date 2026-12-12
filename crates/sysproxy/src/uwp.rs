@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -19,6 +20,7 @@ use crate::{robust_remove, robust_rename};
 
 const APP_CONTAINER_MAPPINGS: &str =
     r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings";
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -166,10 +168,11 @@ fn check_net_isolation_path() -> std::path::PathBuf {
 }
 
 fn list_exempt_sids() -> io::Result<BTreeSet<String>> {
-    let output = Command::new(check_net_isolation_path())
-        .args(["LoopbackExempt", "-s"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()?;
+    let mut cmd = Command::new(check_net_isolation_path());
+    cmd.args(["LoopbackExempt", "-s"]);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let output = cmd.output()?;
     if !output.status.success() {
         return Err(io::Error::other("CheckNetIsolation LoopbackExempt -s failed"));
     }
@@ -178,10 +181,11 @@ fn list_exempt_sids() -> io::Result<BTreeSet<String>> {
 }
 
 fn run_check_net_isolation(args: &[&str]) -> io::Result<Result<(), String>> {
-    let output = Command::new(check_net_isolation_path())
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()?;
+    let mut cmd = Command::new(check_net_isolation_path());
+    cmd.args(args);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let output = cmd.output()?;
     if output.status.success() {
         Ok(Ok(()))
     } else {

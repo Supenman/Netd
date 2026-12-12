@@ -465,12 +465,6 @@ fn write_private_file_writes_restrictive_permissions_and_overwrites() {
     let target = dir.join("nested").join("secret.json");
     write_private_file(&target, b"first").unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), b"first");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-    }
     write_private_file(&target, b"second").unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), b"second");
     let _ = std::fs::remove_dir_all(&dir);
@@ -489,31 +483,6 @@ fn git_proxy_set_rejects_invalid_schemes_whitespace_and_controls() {
             "expected git_proxy_set to reject `{bad}`"
         );
     }
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn autostart_set_at_escapes_shell_metacharacters_and_rejects_controls() {
-    let dir = std::env::temp_dir().join(format!("netd-test-{}-autostart", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let desktop_path = dir.join("autostart").join("netd.desktop");
-    assert!(super::linux::autostart_set_at(
-        &desktop_path,
-        std::path::Path::new("/tmp/netd\nexec"),
-        true
-    )
-    .is_err());
-
-    let ok = super::linux::autostart_set_at(
-        &desktop_path,
-        std::path::Path::new("/tmp/netd$`\"%20/netd"),
-        true,
-    )
-    .unwrap();
-    assert!(ok);
-    let content = std::fs::read_to_string(&desktop_path).unwrap();
-    assert!(content.contains(r#"Exec="/tmp/netd\$\`\"%%20/netd""#));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -702,5 +671,389 @@ fn resolve_connection_node_name_handles_proxy_groups_and_direct() {
     assert_eq!(resolve_connection_node_name(Some("direct"), &store), None);
     assert_eq!(resolve_connection_node_name(Some("direct-app"), &store), None);
     assert_eq!(resolve_connection_node_name(Some("block"), &store), None);
+}
+
+#[test]
+fn network_change_tracker_detects_switch_offline_recovery_sleep_and_crash_budget() {
+    let t0 = std::time::Instant::now();
+    let w0 = 1_765_140_000u64;
+    let mut tr = NetworkChangeTracker::new(w0, t0, Some("Wi-Fi=192.168.1.0/24".to_owned()));
+
+    // Steady network -> no action
+    assert_eq!(
+        tr.observe(
+            w0 + 3,
+            t0 + Duration::from_secs(3),
+            Some("Wi-Fi=192.168.1.0/24".to_owned())
+        ),
+        LocalNetworkAction::None
+    );
+
+    // NIC switch -> debounced 1.5s, then RestartForNetworkChange
+    assert_eq!(
+        tr.observe(
+            w0 + 6,
+            t0 + Duration::from_secs(6),
+            Some("Ethernet=10.0.0.0/24".to_owned())
+        ),
+        LocalNetworkAction::None
+    );
+    assert_eq!(
+        tr.observe(
+            w0 + 8,
+            t0 + Duration::from_secs(8),
+            Some("Ethernet=10.0.0.0/24".to_owned())
+        ),
+        LocalNetworkAction::RestartForNetworkChange
+    );
+
+    // Brief disconnect while still no new link, then recovery -> restarts
+    assert_eq!(
+        tr.observe(w0 + 11, t0 + Duration::from_secs(11), None),
+        LocalNetworkAction::None
+    );
+    assert_eq!(
+        tr.observe(
+            w0 + 14,
+            t0 + Duration::from_secs(14),
+            Some("Ethernet=10.0.0.0/24".to_owned())
+        ),
+        LocalNetworkAction::None
+    );
+    assert_eq!(
+        tr.observe(
+            w0 + 16,
+            t0 + Duration::from_secs(16),
+            Some("Ethernet=10.0.0.0/24".to_owned())
+        ),
+        LocalNetworkAction::RestartForNetworkChange
+    );
+
+    // Sleep jump: wall clock jumps 45s while monotonic advances 3s -> RestartForPowerResume (even same IP!)
+    assert_eq!(
+        tr.observe(
+            w0 + 61,
+            t0 + Duration::from_secs(19),
+            Some("Ethernet=10.0.0.0/24".to_owned())
+        ),
+        LocalNetworkAction::None
+    );
+    assert_eq!(
+        tr.observe(
+            w0 + 63,
+            t0 + Duration::from_secs(21),
+            Some("Ethernet=10.0.0.0/24".to_owned())
+        ),
+        LocalNetworkAction::RestartForPowerResume
+    );
+
+    // Crash budget: max 3 per 60s, resets after window expires
+    assert!(tr.record_unexpected_exit(t0));
+    assert!(tr.record_unexpected_exit(t0 + Duration::from_secs(5)));
+    assert!(tr.record_unexpected_exit(t0 + Duration::from_secs(10)));
+    assert!(!tr.record_unexpected_exit(t0 + Duration::from_secs(15)));
+    assert!(tr.record_unexpected_exit(t0 + Duration::from_secs(62)));
+}
+
+#[test]
+fn dev_env_detection_identifies_all_presets_wsl_mirrored_applied_ids_and_en_notes() {
+    let adapters = vec![
+        AdapterSnapshot {
+            friendly_name: "vEthernet (WSL (Hyper-V firewall))".to_owned(),
+            description: "Hyper-V Virtual Ethernet Adapter".to_owned(),
+            dns_suffix: "mshome.net".to_owned(),
+            cidrs: vec!["172.24.160.1/20".to_owned()],
+            oper_up: true,
+        },
+        AdapterSnapshot {
+            friendly_name: "Tailscale".to_owned(),
+            description: "Tailscale Tunnel".to_owned(),
+            dns_suffix: "ts.net".to_owned(),
+            cidrs: vec!["100.88.1.2/32".to_owned()],
+            oper_up: true,
+        },
+        AdapterSnapshot {
+            friendly_name: "Ethernet".to_owned(),
+            description: "Intel(R) Ethernet".to_owned(),
+            dns_suffix: "corp.example.internal".to_owned(),
+            cidrs: vec!["10.10.0.25/16".to_owned()],
+            oper_up: true,
+        },
+    ];
+    let procs = vec![
+        "com.docker.backend.exe".to_owned(),
+        "vmwp.exe".to_owned(),
+    ];
+    let wslconfig = "[wsl2]\nnetworkingMode=mirrored\n";
+    let mut routing = RoutingPreferences::default();
+    netd_profiles::apply_coexistence_preset(&mut routing, "wsl2", true).unwrap();
+
+    set_ui_language("zh-CN");
+    let res_zh = detect_dev_environments_from(&adapters, &procs, &[], Some(wslconfig), &routing);
+    assert_eq!(res_zh.presets.len(), 5);
+    assert_eq!(res_zh.wsl_networking_mode.as_deref(), Some("mirrored"));
+    assert_eq!(res_zh.applied_ids, vec!["wsl2".to_owned()]);
+    for expected in ["wsl2", "docker", "hyperv", "tailscale_warp", "corp_lan"] {
+        assert!(res_zh.detected_ids.contains(&expected.to_owned()), "missing {expected}");
+    }
+
+    set_ui_language("en-US");
+    let res_en = detect_dev_environments_from(&adapters, &procs, &[], Some(wslconfig), &routing);
+    assert!(!res_en.detected_notes.is_empty());
+    for note in &res_en.detected_notes {
+        assert!(note.is_ascii(), "EN note contains non-ASCII/CJK characters: {note}");
+    }
+    set_ui_language("zh-CN");
+}
+
+#[test]
+fn local_kill_outcome_messages_cover_clash_api_and_non_clash_engines() {
+    set_ui_language("zh-CN");
+    let clash_single = build_local_kill_outcome(Some("sing-box"), Some(42), true, 1, false);
+    assert!(clash_single.supported);
+    assert_eq!(clash_single.count, 1);
+    assert!(!clash_single.restarted_core);
+
+    let clash_all = build_local_kill_outcome(Some("sing-box"), None, true, 7, false);
+    assert!(clash_all.supported);
+    assert_eq!(clash_all.count, 7);
+
+    let xray_single = build_local_kill_outcome(Some("xray"), Some(99), false, 0, false);
+    assert!(!xray_single.supported);
+    assert_eq!(xray_single.count, 0);
+    assert!(!xray_single.restarted_core);
+    assert!(xray_single.message.contains("xray"));
+
+    set_ui_language("en-US");
+    let hy2_reset = build_local_kill_outcome(Some("hysteria2"), None, false, 1, true);
+    assert!(hy2_reset.supported);
+    assert!(hy2_reset.restarted_core);
+    assert_eq!(hy2_reset.engine.as_deref(), Some("hysteria2"));
+    assert!(hy2_reset.message.is_ascii());
+    set_ui_language("zh-CN");
+}
+
+#[test]
+fn tray_four_states_speed_tooltip_and_notification_gate_behave_accurately() {
+    assert_eq!(
+        classify_tray_visual_state(false, false, false, false, false, 0, false),
+        TrayVisualState::Off
+    );
+    assert_eq!(
+        classify_tray_visual_state(false, true, false, false, false, 0, false),
+        TrayVisualState::SysProxy
+    );
+    assert_eq!(
+        classify_tray_visual_state(false, false, true, false, false, 0, false),
+        TrayVisualState::SysProxy
+    );
+    assert_eq!(
+        classify_tray_visual_state(true, false, false, false, false, 0, false),
+        TrayVisualState::Tun
+    );
+    assert_eq!(
+        classify_tray_visual_state(false, true, false, true, false, 0, false),
+        TrayVisualState::Alert
+    );
+    assert_eq!(
+        classify_tray_visual_state(true, false, false, false, true, 0, false),
+        TrayVisualState::Alert
+    );
+    assert_eq!(
+        classify_tray_visual_state(false, true, false, false, false, 1, false),
+        TrayVisualState::Alert
+    );
+    assert_eq!(
+        classify_tray_visual_state(false, false, false, false, false, 0, true),
+        TrayVisualState::Alert
+    );
+
+    let off = render_tray_icon_rgba(TrayVisualState::Off);
+    let sp = render_tray_icon_rgba(TrayVisualState::SysProxy);
+    let tun = render_tray_icon_rgba(TrayVisualState::Tun);
+    let alert = render_tray_icon_rgba(TrayVisualState::Alert);
+    for icon in [&off, &sp, &tun, &alert] {
+        assert_eq!(icon.len(), 32 * 32 * 4);
+    }
+    assert_ne!(off, sp);
+    assert_ne!(sp, tun);
+    assert_ne!(tun, alert);
+    assert_ne!(off, alert);
+
+    let t0 = std::time::Instant::now();
+    let mut tracker = TraySpeedTracker::default();
+    assert_eq!(tracker.observe(t0, 1000, 500, true), (0, 0));
+    let (rx_bps, tx_bps) = tracker.observe(
+        t0 + Duration::from_secs(2),
+        1000 + 2 * 1024 * 1024,
+        500 + 256 * 1024,
+        true,
+    );
+    assert_eq!(rx_bps, 1024 * 1024);
+    assert_eq!(tx_bps, 128 * 1024);
+    assert_eq!(format_rate_compact(rx_bps), "1.0 MB/s");
+    assert_eq!(format_rate_compact(tx_bps), "128 KB/s");
+    // Counter reset or disconnect returns zero.
+    assert_eq!(tracker.observe(t0 + Duration::from_secs(3), 100, 50, true), (0, 0));
+    assert_eq!(tracker.observe(t0 + Duration::from_secs(4), 900, 300, false), (0, 0));
+
+    let tip_en = format_tray_tooltip(
+        TrayVisualState::SysProxy,
+        "System Proxy",
+        "Rule-Based",
+        Some("Tokyo-IEPL-01"),
+        Some(42),
+        1024 * 1024,
+        128 * 1024,
+        0,
+        true,
+    );
+    assert!(tip_en.chars().count() <= 120);
+    assert!(tip_en.contains("Tokyo-IEPL-01 (42 ms)"));
+    assert!(tip_en.contains("↓ 1.0 MB/s ↑ 128 KB/s"));
+
+    let tip_long = format_tray_tooltip(
+        TrayVisualState::Tun,
+        "TUN Virtual Adapter",
+        "Rule-Based",
+        Some(&"VeryLongNodeName".repeat(10)),
+        Some(88),
+        512,
+        256,
+        2,
+        false,
+    );
+    assert!(tip_long.chars().count() <= 120);
+
+    let mut gate = NotificationGate::new(Duration::from_secs(30));
+    assert!(gate.should_send(t0, "reconnect|home"));
+    assert!(!gate.should_send(t0 + Duration::from_secs(10), "reconnect|home"));
+    assert!(gate.should_send(t0 + Duration::from_secs(10), "mcp|apr-1"));
+    assert!(gate.should_send(t0 + Duration::from_secs(31), "reconnect|home"));
+}
+
+#[test]
+fn rendered_config_preview_masks_secrets_applies_draft_patch_and_enforces_guardrails() {
+    let mut store = ProfileStore::default();
+    let vless = netd_profiles::parse_node_uri(
+        "vless://aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee@edge.example.com:443?type=tcp&security=tls#HK-Secret",
+    )
+    .unwrap();
+    let nid = vless.id.clone();
+    store.nodes.push(vless);
+    store.active_id = Some(nid);
+
+    let redacted = build_rendered_config_preview_for_store(&store, "sysproxy", None, true).unwrap();
+    assert_eq!(redacted.engine, "xray");
+    assert!(!redacted.patch_applied);
+    assert!(redacted.redacted);
+    let rjson = redacted.core_config_json.unwrap();
+    assert!(!rjson.contains("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+    assert!(rjson.contains("\"***\""));
+    assert!(redacted.protected_paths.contains(&"/inbounds".to_owned()));
+
+    let draft = build_rendered_config_preview_for_store(
+        &store,
+        "sysproxy",
+        Some(r#"{"log":{"loglevel":"debug"}}"#.to_owned()),
+        true,
+    )
+    .unwrap();
+    assert!(draft.patch_applied);
+    let dv: serde_json::Value = serde_json::from_str(&draft.core_config_json.unwrap()).unwrap();
+    assert_eq!(dv["log"]["loglevel"], "debug");
+
+    let unmasked = build_rendered_config_preview_for_store(&store, "sysproxy", None, false).unwrap();
+    assert!(unmasked
+        .core_config_json
+        .unwrap()
+        .contains("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+
+    let bad = build_rendered_config_preview_for_store(
+        &store,
+        "sysproxy",
+        Some(r#"{"inbounds":[]}"#.to_owned()),
+        true,
+    );
+    assert!(bad.is_err());
+}
+
+#[test]
+fn qr_luma_base64_traffic_history_helpers_and_mapped_load_balance_work() {
+    fn encode_b64(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = chunk.get(1).copied().unwrap_or(0);
+            let b2 = chunk.get(2).copied().unwrap_or(0);
+            out.push(TABLE[usize::from(b0 >> 2)] as char);
+            out.push(TABLE[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[usize::from(((b1 & 0x0f) << 2) | (b2 >> 6))] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[usize::from(b2 & 0x3f)] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    let payload = "ss://aes-256-gcm:pass@198.51.100.4:8388#DeskQR";
+    let (w, h, rgba) = netd_profiles::encode_qr_rgba(payload, 4).unwrap();
+    let luma: Vec<u8> = rgba.chunks_exact(4).map(|px| px[0]).collect();
+    let b64 = encode_b64(&luma);
+    let decoded = decode_qr_luma(w, h, b64).unwrap();
+    assert_eq!(decoded, payload);
+
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("netd-desk-b4-{}-{uniq}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+
+    let h1 = record_traffic_delta_in(&dir, "2026-12-11", 1024, 256).unwrap();
+    assert_eq!(h1.days["2026-12-11"].rx, 1024);
+    let mut legacy = std::collections::BTreeMap::new();
+    legacy.insert(
+        "2026-12-11".to_owned(),
+        netd_profiles::DailyTraffic { rx: 2048, tx: 100 },
+    );
+    legacy.insert(
+        "2026-12-10".to_owned(),
+        netd_profiles::DailyTraffic { rx: 500, tx: 300 },
+    );
+    let h2 = merge_traffic_history_in(&dir, legacy).unwrap();
+    assert_eq!(h2.days["2026-12-11"].rx, 2048);
+    assert_eq!(h2.days["2026-12-11"].tx, 256);
+    assert_eq!(h2.days["2026-12-10"].rx, 500);
+    let h3 = clear_traffic_history_in(&dir).unwrap();
+    assert!(h3.days.is_empty());
+    let _ = fs::remove_dir_all(&dir);
+
+    let clash_yaml = r#"
+proxies:
+  - name: Tokyo
+    type: socks5
+    server: 198.51.100.1
+    port: 1080
+proxy-groups:
+  - name: BalGrp
+    type: load-balance
+    proxies:
+      - Tokyo
+rules:
+  - DOMAIN-SUFFIX,example.com,BalGrp
+"#;
+    let route_info = netd_profiles::inspect_clash_routes_with_providers(
+        clash_yaml,
+        &[],
+        &std::collections::HashMap::new(),
+    );
+    assert_eq!(route_info.mapped_load_balance_groups, vec!["BalGrp".to_owned()]);
 }
 

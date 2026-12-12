@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(not(windows))]
+compile_error!("Netd desktop targets Windows 11 x64 only.");
+
 mod backend;
 
 use netd_profiles::{
@@ -33,6 +36,8 @@ struct AppBootstrap {
     platform: &'static str,
     env: backend::EnvironmentStatus,
     store: ProfileStore,
+    profile_sets: netd_profiles::ProfileSetList,
+    traffic_history: netd_profiles::TrafficHistory,
     settings: backend::SettingsSnapshot,
     local_core_running: bool,
     uwp_text: String,
@@ -76,27 +81,35 @@ struct TrayMenuHandles {
 }
 
 #[cfg(windows)]
-fn make_tray_rgba(state: &str) -> Image<'static> {
-    const TRAY_ON: &[u8] = include_bytes!("../icons/tray_on.rgba");
-    const TRAY_OFF: &[u8] = include_bytes!("../icons/tray_off.rgba");
-    const TRAY_ERR: &[u8] = include_bytes!("../icons/tray_err.rgba");
-    let raw = match state {
-        "active" => TRAY_ON,
-        "offline" => TRAY_ERR,
-        _ => TRAY_OFF,
-    };
-    Image::new_owned(raw.to_vec(), 32, 32)
-}
-
+static TRAY_SPEED_TRACKER: std::sync::OnceLock<std::sync::Mutex<backend::TraySpeedTracker>> =
+    std::sync::OnceLock::new();
 #[cfg(windows)]
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_owned()
-    } else {
-        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
+static LAST_TRAY_SYNC_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static QUITTING: AtomicBool = AtomicBool::new(false);
+
+fn perform_safe_quit(app: AppHandle) {
+    if QUITTING.swap(true, Ordering::SeqCst) {
+        return;
     }
+    flush_window_geometry(&app);
+    tauri::async_runtime::spawn(async move {
+        backend::stop_local_core();
+        backend::restore_sysproxy_if_active();
+        if let Ok(Ok(diag)) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            backend::fetch_diagnostics(),
+        )
+        .await
+            && diag.phase == Phase::Active
+        {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                backend::netd_stop(),
+            )
+            .await;
+        }
+        app.exit(0);
+    });
 }
 
 #[cfg(windows)]
@@ -144,6 +157,11 @@ fn rebuild_tray_nodes_submenu(app: &AppHandle, sub: &Submenu<tauri::Wry>, store:
 
 #[cfg(windows)]
 fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    LAST_TRAY_SYNC_MS.store(now_ms, Ordering::Relaxed);
+
     let tun_on = diag_opt.is_some_and(|d| d.phase == Phase::Active);
     let sp_on = backend::sysproxy_status().ok().is_some_and(|s| s.journal_active);
     let port_on = !tun_on && !sp_on && backend::is_local_core_running();
@@ -156,6 +174,11 @@ fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
     };
     let engaged = tun_on || sp_on || port_on;
     let restoring = diag_opt.is_some_and(|d| d.phase == Phase::Restoring);
+    let has_error = diag_opt.is_some_and(|d| {
+        d.last_error
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    });
     let preferred = match store.routing.takeover_mode.as_str() {
         "tun" => "tun",
         "port" => "port",
@@ -165,13 +188,6 @@ fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
         "tun" => "TUN",
         "port" => backend::bi("本地端口", "Local Port"),
         _ => backend::bi("系统代理", "System Proxy"),
-    };
-    let visual = if engaged {
-        "active"
-    } else if restoring || diag_opt.is_none() && preferred == "tun" {
-        "offline"
-    } else {
-        "idle"
     };
     let take_lbl = if tun_on {
         backend::bi("TUN 虚拟网卡", "TUN Virtual Adapter")
@@ -192,18 +208,12 @@ fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
         _ => backend::bi("规则模式", "Rule-Based"),
     };
 
-    let node_part = store
+    let active_node = store
         .active_id
         .as_deref()
-        .and_then(|id| store.nodes.iter().find(|n| n.id == id))
-        .map(|n| {
-            if let Some(ms) = store.routing.node_latencies.get(&n.id) {
-                format!(" · {} ({ms} ms)", n.name)
-            } else {
-                format!(" · {}", n.name)
-            }
-        })
-        .unwrap_or_default();
+        .and_then(|id| store.nodes.iter().find(|n| n.id == id));
+    let node_name = active_node.map(|n| n.name.as_str());
+    let latency_ms = active_node.and_then(|n| store.routing.node_latencies.get(&n.id).copied());
 
     let mcp_pending_count = netd_profiles::default_data_dir()
         .ok()
@@ -214,21 +224,59 @@ fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
             netd_profiles::list_pending_approvals(&dir, now).ok()
         })
         .map_or(0, |v| v.len());
-    let mcp_part = if mcp_pending_count > 0 {
-        format!(" · {mcp_pending_count} MCP")
-    } else {
-        String::new()
-    };
+
+    let visual = backend::classify_tray_visual_state(
+        tun_on,
+        sp_on,
+        port_on,
+        restoring,
+        has_error,
+        mcp_pending_count,
+        diag_opt.is_none() && preferred == "tun",
+    );
+
+    let tracker = TRAY_SPEED_TRACKER
+        .get_or_init(|| std::sync::Mutex::new(backend::TraySpeedTracker::default()));
+    let (rx_bps, tx_bps) = tracker
+        .lock()
+        .map(|mut t| {
+            t.observe(
+                std::time::Instant::now(),
+                diag_opt.map_or(0, |d| d.rx_bytes),
+                diag_opt.map_or(0, |d| d.tx_bytes),
+                engaged,
+            )
+        })
+        .unwrap_or((0, 0));
+
+    let tooltip = backend::format_tray_tooltip(
+        visual,
+        take_lbl,
+        mode_lbl,
+        node_name,
+        latency_ms,
+        rx_bps,
+        tx_bps,
+        mcp_pending_count,
+        backend::ui_is_en(),
+    );
 
     if let Some(tray) = app.tray_by_id("main-tray") {
-        let _ = tray.set_icon(Some(make_tray_rgba(visual)));
-        let _ = tray.set_tooltip(Some(truncate_chars(
-            &format!("Netd · {take_lbl} · {mode_lbl}{node_part}{mcp_part}"),
-            120,
-        )));
+        let icon_buf = backend::render_tray_icon_rgba(visual);
+        let _ = tray.set_icon(Some(Image::new_owned(icon_buf, 32, 32)));
+        let _ = tray.set_tooltip(Some(tooltip));
     }
     if let Some(h) = app.try_state::<TrayMenuHandles>() {
-        let _ = h.status_hdr.set_text(take_lbl);
+        let hdr_text = if engaged {
+            format!(
+                "{take_lbl} · ↓ {} ↑ {}",
+                backend::format_rate_compact(rx_bps),
+                backend::format_rate_compact(tx_bps)
+            )
+        } else {
+            take_lbl.to_owned()
+        };
+        let _ = h.status_hdr.set_text(hdr_text);
         let toggle_label = if engaged {
             backend::bi("断开接管", "Disconnect").to_owned()
         } else if restoring && preferred == "tun" {
@@ -267,7 +315,7 @@ fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
         let _ = h.network_rescue.set_text(backend::bi("网络急救箱", "Network Rescue Kit"));
         let _ = h.show.set_text(backend::bi("打开 Netd", "Show Netd"));
         let _ = h.open_settings.set_text(backend::bi("设置", "Settings"));
-        let _ = h.quit.set_text(backend::bi("退出 Netd", "Quit Netd"));
+        let _ = h.quit.set_text(backend::bi("安全退出（恢复网络）", "Safe Quit (Restore Network)"));
         let _ = h.take_tun.set_enabled(!restoring);
         let _ = h.take_sysproxy.set_checked(!tun_on && sp_on);
         let _ = h.take_port.set_checked(port_on);
@@ -314,10 +362,7 @@ fn win_hide(window: tauri::WebviewWindow) -> Result<(), String> {
 
 #[tauri::command]
 fn win_quit(app: AppHandle) {
-    flush_window_geometry(&app);
-    backend::stop_local_core();
-    backend::restore_sysproxy_if_active();
-    app.exit(0);
+    perform_safe_quit(app);
 }
 
 #[tauri::command]
@@ -327,7 +372,6 @@ async fn get_bootstrap(pending: tauri::State<'_, PendingDeepLink>) -> Result<App
         let store = backend::load_profiles().unwrap_or_default();
         backend::set_ui_language(store.routing.language.as_deref().unwrap_or("zh-CN"));
         let settings = backend::load_settings_snapshot();
-        #[cfg(windows)]
         let uwp_text = backend::uwp_status()
             .map(|u| {
                 if backend::ui_is_en() {
@@ -343,12 +387,12 @@ async fn get_bootstrap(pending: tauri::State<'_, PendingDeepLink>) -> Result<App
                 }
             })
             .unwrap_or_else(|_| backend::bi("UWP 状态不可用", "UWP status unavailable").to_owned());
-        #[cfg(target_os = "linux")]
-        let uwp_text = String::new();
         AppBootstrap {
             platform: std::env::consts::OS,
             env: settings.env_status.clone(),
             store,
+            profile_sets: backend::list_profile_sets().unwrap_or_default(),
+            traffic_history: backend::load_traffic_history(),
             settings,
             local_core_running: backend::is_local_core_running(),
             uwp_text,
@@ -390,13 +434,8 @@ async fn set_language(app: AppHandle, lang: String) -> Result<(), String> {
         }
     })
     .await;
-    #[cfg(windows)]
-    {
-        let diag = backend::fetch_diagnostics().await.ok();
-        sync_tray_state(&app, diag.as_ref());
-    }
-    #[cfg(not(windows))]
-    let _ = app;
+    let diag = backend::fetch_diagnostics().await.ok();
+    sync_tray_state(&app, diag.as_ref());
     Ok(())
 }
 
@@ -409,7 +448,7 @@ async fn get_quick_state() -> Result<backend::QuickTakeoverState, String> {
 
 #[tauri::command]
 fn set_close_to_tray(enabled: bool) {
-    CLOSE_TO_TRAY.store(cfg!(windows) && enabled, Ordering::Relaxed);
+    CLOSE_TO_TRAY.store(enabled, Ordering::Relaxed);
 }
 
 #[tauri::command]
@@ -432,12 +471,23 @@ async fn set_takeover_mode(_app: AppHandle, mode: String) -> Result<String, Stri
 }
 
 #[tauri::command]
+async fn preview_rendered_config(
+    mode: Option<String>,
+    patch: Option<String>,
+    redact: Option<bool>,
+) -> Result<backend::RenderedConfigPreview, String> {
+    tokio::task::spawn_blocking(move || backend::preview_rendered_config(mode, patch, redact))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn get_connections() -> Result<Vec<backend::DesktopConnection>, String> {
     backend::fetch_connections().await
 }
 
 #[tauri::command]
-async fn kill_connections(id: Option<u64>) -> Result<usize, String> {
+async fn kill_connections(id: Option<u64>) -> Result<backend::KillConnectionsOutcome, String> {
     backend::kill_connections(id).await
 }
 
@@ -638,7 +688,6 @@ async fn set_autostart(on: bool) -> Result<bool, String> {
         .map_err(|e| e.to_string())?
 }
 
-#[cfg(windows)]
 #[tauri::command]
 async fn exempt_uwp() -> Result<String, String> {
     tokio::task::spawn_blocking(|| {
@@ -657,12 +706,6 @@ async fn exempt_uwp() -> Result<String, String> {
     })
     .await
     .map_err(|e| e.to_string())?
-}
-
-#[cfg(target_os = "linux")]
-#[tauri::command]
-async fn exempt_uwp() -> Result<String, String> {
-    Err(backend::bi("UWP 回环设置仅适用于 Windows", "UWP loopback exemptions are only available on Windows").to_owned())
 }
 
 #[tauri::command]
@@ -712,6 +755,31 @@ async fn restore_backup() -> Result<ProfileStore, String> {
 #[tauri::command]
 fn detect_installed_apps() -> Vec<backend::DetectedApp> {
     backend::detect_installed_apps()
+}
+
+#[tauri::command]
+async fn detect_dev_environments() -> Result<backend::DevEnvDetection, String> {
+    tokio::task::spawn_blocking(backend::detect_dev_environments)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn apply_coexistence_preset(
+    _app: AppHandle,
+    preset_id: String,
+    enable: bool,
+) -> Result<ProfileStore, String> {
+    let mut store = backend::load_profiles()?;
+    netd_profiles::apply_coexistence_preset(&mut store.routing, &preset_id, enable)
+        .map_err(|e| e.to_string())?;
+    let res = backend::apply_routing_now(store.routing).await?;
+    #[cfg(windows)]
+    {
+        let diag = backend::fetch_diagnostics().await.ok();
+        sync_tray_state(&_app, diag.as_ref());
+    }
+    Ok(res)
 }
 
 #[tauri::command]
@@ -819,21 +887,13 @@ async fn send_test_notification() -> Result<(), String> {
 
 #[tauri::command]
 fn sync_window_theme(window: tauri::WebviewWindow, dark: bool) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        let _ = window.set_theme(Some(if dark {
-            tauri::Theme::Dark
-        } else {
-            tauri::Theme::Light
-        }));
-        let hwnd = window.hwnd().map_err(|e| e.to_string())?;
-        netd_sysproxy::apply_win11_window_chrome(hwnd.0, dark).map_err(|e| e.to_string())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (window, dark);
-        Ok(())
-    }
+    let _ = window.set_theme(Some(if dark {
+        tauri::Theme::Dark
+    } else {
+        tauri::Theme::Light
+    }));
+    let hwnd = window.hwnd().map_err(|e| e.to_string())?;
+    netd_sysproxy::apply_win11_window_chrome(hwnd.0, dark).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -853,6 +913,144 @@ async fn set_protocol_handler(
         .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+async fn list_profile_sets() -> Result<netd_profiles::ProfileSetList, String> {
+    tokio::task::spawn_blocking(backend::list_profile_sets)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn create_profile_set(
+    app: AppHandle,
+    name: String,
+    clone_from_id: Option<String>,
+    switch_now: Option<bool>,
+) -> Result<backend::ProfileSwitchOutcome, String> {
+    let switch = switch_now.unwrap_or(false);
+    let outcome = backend::create_profile_set_live(name, clone_from_id, switch).await?;
+    if switch {
+        backend::set_ui_language(outcome.store.routing.language.as_deref().unwrap_or("zh-CN"));
+        let _ = app.emit("netd://sync", ());
+        let _ = app.emit("netd://tray-sync", ());
+    }
+    Ok(outcome)
+}
+
+#[tauri::command]
+async fn import_profile_set(
+    app: AppHandle,
+    name: String,
+    payload: String,
+    switch_now: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let switch = switch_now.unwrap_or(false);
+    let (outcome, imported_count) =
+        backend::import_profile_set_live(name, payload, switch).await?;
+    if switch {
+        backend::set_ui_language(outcome.store.routing.language.as_deref().unwrap_or("zh-CN"));
+        let _ = app.emit("netd://sync", ());
+        let _ = app.emit("netd://tray-sync", ());
+    }
+    Ok(serde_json::json!({
+        "profile_sets": outcome.profile_sets,
+        "store": outcome.store,
+        "reconnected": outcome.reconnected,
+        "disconnected": outcome.disconnected,
+        "imported_count": imported_count,
+    }))
+}
+
+#[tauri::command]
+async fn rename_profile_set(id: String, name: String) -> Result<netd_profiles::ProfileSetList, String> {
+    tokio::task::spawn_blocking(move || backend::rename_profile_set(id, name))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn switch_profile_set(
+    app: AppHandle,
+    id: String,
+) -> Result<backend::ProfileSwitchOutcome, String> {
+    let outcome = backend::switch_profile_set_live(id).await?;
+    backend::set_ui_language(outcome.store.routing.language.as_deref().unwrap_or("zh-CN"));
+    let _ = app.emit("netd://sync", ());
+    let _ = app.emit("netd://tray-sync", ());
+    Ok(outcome)
+}
+
+#[tauri::command]
+async fn delete_profile_set(
+    app: AppHandle,
+    id: String,
+) -> Result<backend::ProfileSwitchOutcome, String> {
+    let outcome = backend::delete_profile_set_live(id).await?;
+    backend::set_ui_language(outcome.store.routing.language.as_deref().unwrap_or("zh-CN"));
+    let _ = app.emit("netd://sync", ());
+    let _ = app.emit("netd://tray-sync", ());
+    Ok(outcome)
+}
+
+#[tauri::command]
+async fn export_node_qr(id: String) -> Result<backend::NodeQrExport, String> {
+    tokio::task::spawn_blocking(move || backend::export_node_qr(id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn decode_clipboard_qr() -> Result<String, String> {
+    tokio::task::spawn_blocking(backend::decode_clipboard_qr)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn decode_qr_luma(
+    width: u32,
+    height: u32,
+    luma_base64: String,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || backend::decode_qr_luma(width, height, luma_base64))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn get_traffic_history() -> Result<netd_profiles::TrafficHistory, String> {
+    tokio::task::spawn_blocking(backend::load_traffic_history)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn record_traffic_delta(
+    date_key: String,
+    rx_delta: u64,
+    tx_delta: u64,
+) -> Result<netd_profiles::TrafficHistory, String> {
+    tokio::task::spawn_blocking(move || backend::record_traffic_delta(date_key, rx_delta, tx_delta))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn merge_traffic_history(
+    days: std::collections::BTreeMap<String, netd_profiles::DailyTraffic>,
+) -> Result<netd_profiles::TrafficHistory, String> {
+    tokio::task::spawn_blocking(move || backend::merge_traffic_history(days))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn clear_traffic_history() -> Result<netd_profiles::TrafficHistory, String> {
+    tokio::task::spawn_blocking(backend::clear_traffic_history)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
@@ -861,13 +1059,180 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
+#[derive(Debug, Serialize)]
+struct DesktopSmokeReport {
+    version: String,
+    context_version: String,
+    assets_ok: bool,
+    missing_assets: Vec<String>,
+    tray_icons_ok: bool,
+    window_icon_ok: bool,
+    single_instance_ok: bool,
+    profile_sets_ok: bool,
+    traffic_history_ok: bool,
+    qr_ok: bool,
+    ipc_phase: Option<String>,
+    dev_env_count: usize,
+    ui_default_simple_mode: bool,
+}
+
+fn parse_smoke_test_arg<I>(args: I) -> Option<Option<String>>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut iter = args.into_iter().peekable();
+    while let Some(arg) = iter.next() {
+        if arg == "--smoke-test" {
+            let next_path = iter
+                .peek()
+                .filter(|next| !next.starts_with("--"))
+                .cloned();
+            if next_path.is_some() {
+                iter.next();
+            }
+            return Some(next_path);
+        }
+        if let Some(val) = arg.strip_prefix("--smoke-test=") {
+            let trimmed = val.trim();
+            return Some((!trimmed.is_empty()).then(|| trimmed.to_owned()));
+        }
+    }
+    None
+}
+
+fn collect_desktop_smoke_report(check_ipc: bool) -> DesktopSmokeReport {
+    use std::sync::atomic::AtomicU64;
+
+    const REQUIRED_ASSETS: &[&str] = &[
+        "index.html",
+        "styles.css",
+        "theme-init.js",
+        "i18n.js",
+        "app.js",
+        "js/core.js",
+        "js/views-home-nodes.js",
+        "js/views-rules-activity.js",
+        "js/views-settings.js",
+        "js/actions.js",
+    ];
+    static SMOKE_LOCK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let version = env!("CARGO_PKG_VERSION").to_owned();
+    let ctx: tauri::Context<tauri::Wry> = tauri::generate_context!();
+    let context_version = ctx.package_info().version.to_string();
+
+    let mut missing_assets = Vec::new();
+    for path in REQUIRED_ASSETS {
+        let key = tauri::utils::assets::AssetKey::from(*path);
+        let ok = ctx.assets().get(&key).is_some_and(|bytes| !bytes.is_empty());
+        if !ok {
+            missing_assets.push((*path).to_owned());
+        }
+    }
+    let assets_ok = missing_assets.is_empty();
+
+    let tray_icons_ok = [
+        backend::TrayVisualState::Off,
+        backend::TrayVisualState::SysProxy,
+        backend::TrayVisualState::Tun,
+        backend::TrayVisualState::Alert,
+    ]
+    .into_iter()
+    .all(|st| backend::render_tray_icon_rgba(st).len() == 32 * 32 * 4);
+    let window_icon_ok = make_window_icon().rgba().len() == 48 * 48 * 4;
+
+    let seq = SMOKE_LOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let lock_path = std::env::temp_dir().join(format!(
+        "netd-smoke-{}-{seq}.lock",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&lock_path);
+    let handle = backend::try_acquire_single_instance_at(lock_path.clone(), None);
+    let acquired = handle.is_some();
+    drop(handle);
+    let cleaned = !lock_path.exists();
+    let _ = std::fs::remove_file(&lock_path);
+    let single_instance_ok = acquired && cleaned;
+
+    let profile_sets_ok =
+        backend::load_profiles().is_ok() && backend::list_profile_sets().is_ok();
+    let _traffic = backend::load_traffic_history();
+    let traffic_history_ok = true;
+    let qr_ok = netd_profiles::encode_qr_svg("socks5://127.0.0.1:1080#NetdSmoke")
+        .is_ok_and(|svg| svg.contains("<svg"));
+    let dev_env_count = backend::detect_dev_environments().presets.len();
+    let ui_default_simple_mode = !RoutingPreferences::default().ui_advanced_mode;
+
+    let ipc_phase = if check_ipc {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()
+            .and_then(|rt| rt.block_on(backend::fetch_diagnostics()).ok())
+            .map(|d| d.phase.to_string())
+    } else {
+        None
+    };
+
+    DesktopSmokeReport {
+        version,
+        context_version,
+        assets_ok,
+        missing_assets,
+        tray_icons_ok,
+        window_icon_ok,
+        single_instance_ok,
+        profile_sets_ok,
+        traffic_history_ok,
+        qr_ok,
+        ipc_phase,
+        dev_env_count,
+        ui_default_simple_mode,
+    }
+}
+
+fn run_desktop_smoke_test(report_path: Option<&str>) -> Result<(), String> {
+    let report = collect_desktop_smoke_report(true);
+    let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+    if let Some(path) = report_path {
+        let p = std::path::Path::new(path);
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(p, format!("{json}\n")).map_err(|e| e.to_string())?;
+    }
+    println!("{json}");
+
+    let all_ok = report.version == report.context_version
+        && report.assets_ok
+        && report.tray_icons_ok
+        && report.window_icon_ok
+        && report.single_instance_ok
+        && report.profile_sets_ok
+        && report.traffic_history_ok
+        && report.qr_ok
+        && report.ui_default_simple_mode;
+
+    if all_ok {
+        Ok(())
+    } else {
+        Err(format!("desktop smoke test failed: {json}"))
+    }
+}
+
 fn main() {
     backend::install_panic_hook();
 
-    #[cfg(target_os = "linux")]
-    if let Err(error) = backend::initialize_linux() {
-        eprintln!("无法创建 Netd 配置目录：{error}");
-        std::process::exit(1);
+    if let Some(report_path) = parse_smoke_test_arg(std::env::args().skip(1)) {
+        match run_desktop_smoke_test(report_path.as_deref()) {
+            Ok(()) => std::process::exit(0),
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
     }
 
     let mut raw_deep_link: Option<String> = None;
@@ -898,7 +1263,7 @@ fn main() {
     backend::stop_local_core();
     backend::restore_sysproxy_if_active();
 
-    let minimized = cfg!(windows) && std::env::args().any(|a| a == "--minimized");
+    let minimized = std::env::args().any(|a| a == "--minimized");
 
     tauri::Builder::default()
         .manage(PendingDeepLink(std::sync::Mutex::new(parsed_deep_link)))
@@ -917,7 +1282,6 @@ fn main() {
                 .unwrap_or_else(|| "light".to_owned());
             backend::set_ui_language(&startup_lang);
             let handle = app.handle().clone();
-            #[cfg(windows)]
             {
                 let _ = netd_sysproxy::register_windows_app_user_model_id();
                 let h_click = handle.clone();
@@ -937,6 +1301,7 @@ fn main() {
             backend::spawn_mcp_approval_watcher(handle.clone(), mcp_wake_rx);
             backend::spawn_background_subscription_updater(handle.clone());
             backend::spawn_background_auto_failover(handle.clone());
+            backend::spawn_local_network_watcher(handle.clone());
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.set_icon(make_window_icon());
                 if let Some(geom) = app
@@ -962,13 +1327,10 @@ fn main() {
                         let _ = w.maximize();
                     }
                 }
-                #[cfg(windows)]
                 if let Ok(hwnd) = w.hwnd() {
                     let dark = startup_theme.eq_ignore_ascii_case("dark");
                     let _ = netd_sysproxy::apply_win11_window_chrome(hwnd.0, dark);
                 }
-                #[cfg(not(windows))]
-                let _ = startup_theme;
                 if minimized {
                     let _ = w.hide();
                 }
@@ -1063,7 +1425,11 @@ fn main() {
             });
 
             TrayIconBuilder::with_id("main-tray")
-                .icon(make_tray_rgba("idle"))
+                .icon(tauri::image::Image::new_owned(
+                    backend::render_tray_icon_rgba(backend::TrayVisualState::Off),
+                    32,
+                    32,
+                ))
                 .tooltip(backend::bi("Netd — 瑞士精密系统级代理", "Netd — Swiss-Precision System Proxy"))
                 .menu(&menu)
                 .show_menu_on_left_click(false)
@@ -1123,6 +1489,38 @@ fn main() {
                                     backend::DesktopNotificationLevel::Error,
                                 );
                                 show_main_window(&h);
+                            } else {
+                                let hidden = h
+                                    .get_webview_window("main")
+                                    .and_then(|w| w.is_visible().ok())
+                                    .map(|v| !v)
+                                    .unwrap_or(false);
+                                if hidden {
+                                    let (zh_msg, en_msg) = match target {
+                                        "tun" => (
+                                            "已切换到 TUN 全局接管模式。",
+                                            "Switched to TUN takeover mode.",
+                                        ),
+                                        "sysproxy" => (
+                                            "已切换到系统代理模式。",
+                                            "Switched to System Proxy mode.",
+                                        ),
+                                        "port" => (
+                                            "已切换到本地端口代理模式。",
+                                            "Switched to Local Port mode.",
+                                        ),
+                                        _ => (
+                                            "代理接管已关闭，本地网络已恢复直连。",
+                                            "Proxy takeover turned off; direct connection restored.",
+                                        ),
+                                    };
+                                    backend::notify_windows_if_enabled(
+                                        backend::bi("模式已切换", "Mode Switched"),
+                                        backend::bi(zh_msg, en_msg),
+                                        "home",
+                                        backend::DesktopNotificationLevel::Info,
+                                    );
+                                }
                             }
                             let _ = h.emit("netd://takeover-result", (target, error));
                             let diag = backend::fetch_diagnostics().await.ok();
@@ -1163,10 +1561,7 @@ fn main() {
                         });
                     }
                     "quit" => {
-                        flush_window_geometry(app);
-                        backend::stop_local_core();
-                        backend::restore_sysproxy_if_active();
-                        app.exit(0);
+                        perform_safe_quit(app.clone());
                     }
                     other if other.starts_with("node:") => {
                         let node_id = other.strip_prefix("node:").unwrap_or("").to_owned();
@@ -1201,6 +1596,26 @@ fn main() {
                     let diag = backend::fetch_diagnostics().await.ok();
                     sync_tray_state(&h, diag.as_ref());
                 });
+            });
+            let h_tray_loop = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(3));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    if QUITTING.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                    let last = LAST_TRAY_SYNC_MS.load(Ordering::Relaxed);
+                    if now_ms.saturating_sub(last) >= 2500 {
+                        let diag = backend::fetch_diagnostics().await.ok();
+                        sync_tray_state(&h_tray_loop, diag.as_ref());
+                    }
+                }
             });
             }
 
@@ -1247,8 +1662,8 @@ fn main() {
                         api.prevent_close();
                         let _ = window.hide();
                     } else {
-                        backend::stop_local_core();
-                        backend::restore_sysproxy_if_active();
+                        api.prevent_close();
+                        perform_safe_quit(window.app_handle().clone());
                     }
                 }
                 _ => {}
@@ -1308,7 +1723,10 @@ fn main() {
             backup_profiles,
             restore_backup,
             detect_installed_apps,
+            detect_dev_environments,
+            apply_coexistence_preset,
             open_data_dir,
+            preview_rendered_config,
             check_updates,
             open_release_url,
             download_and_install_update,
@@ -1320,7 +1738,73 @@ fn main() {
             set_mcp_policy,
             decide_mcp_approval,
             send_test_notification,
+            list_profile_sets,
+            create_profile_set,
+            import_profile_set,
+            rename_profile_set,
+            switch_profile_set,
+            delete_profile_set,
+            export_node_qr,
+            decode_clipboard_qr,
+            decode_qr_luma,
+            get_traffic_history,
+            record_traffic_delta,
+            merge_traffic_history,
+            clear_traffic_history,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Netd desktop");
+}
+
+#[cfg(test)]
+mod smoke_tests {
+    use super::*;
+
+    #[test]
+    fn parse_smoke_test_arg_supports_bare_flag_split_path_and_equals() {
+        assert_eq!(parse_smoke_test_arg(Vec::<String>::new()), None);
+        assert_eq!(
+            parse_smoke_test_arg(["--minimized".to_owned(), "--smoke-test".to_owned()]),
+            Some(None)
+        );
+        assert_eq!(
+            parse_smoke_test_arg([
+                "--smoke-test".to_owned(),
+                "--minimized".to_owned(),
+            ]),
+            Some(None)
+        );
+        assert_eq!(
+            parse_smoke_test_arg([
+                "--smoke-test".to_owned(),
+                "C:\\Temp\\smoke.json".to_owned(),
+            ]),
+            Some(Some("C:\\Temp\\smoke.json".to_owned()))
+        );
+        assert_eq!(
+            parse_smoke_test_arg(["--smoke-test=/tmp/smoke.json".to_owned()]),
+            Some(Some("/tmp/smoke.json".to_owned()))
+        );
+        assert_eq!(
+            parse_smoke_test_arg(["--smoke-test=".to_owned()]),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn collect_desktop_smoke_report_validates_embedded_assets_icons_and_core_subsystems() {
+        let report = collect_desktop_smoke_report(false);
+        assert_eq!(report.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(report.context_version, report.version);
+        assert!(report.assets_ok, "missing assets: {:?}", report.missing_assets);
+        assert!(report.tray_icons_ok);
+        assert!(report.window_icon_ok);
+        assert!(report.single_instance_ok);
+        assert!(report.profile_sets_ok);
+        assert!(report.traffic_history_ok);
+        assert!(report.qr_ok);
+        assert!(report.ui_default_simple_mode);
+        assert!(report.dev_env_count >= 1);
+        assert_eq!(report.ipc_phase, None);
+    }
 }

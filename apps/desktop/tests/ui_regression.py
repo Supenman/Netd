@@ -35,12 +35,14 @@ MOCK_INIT_JS = r"""
       { id: "sub-2", name: "AI 备用订阅", url: "https://ai.example.net/sub", traffic: { upload: 2100000000, download: 19500000000, total: 107374182400, expire: 1804000000 } }
     ],
     routing: {
+      ui_advanced_mode: window.mockSimpleMode ? false : true, config_override_patch: null,
       routing_mode: "rule", bypass_cn: true, strict_dns: true, exit_lock: true,
       auto_bypass_lan: true, fake_ip: true, allow_lan: false, block_ads: true, desktop_notifications: true,
       takeover_mode: "tun", theme: "light", language: "zh-CN", update_channel: "stable", local_socks_port: 10808, local_http_port: 10809,
       dns_server: "https://1.1.1.1/dns-query",
       auto_connect: true, auto_failover: true, failover_interval_secs: 300,
-      sub_auto_update_hours: 12, node_strategy: "failover", mcp_write_policy: "deny",
+      sub_auto_update_hours: 12, geo_auto_update_days: 7, geo_last_updated_secs: 1765000000,
+      node_strategy: "failover", mcp_write_policy: "deny",
       direct_domains: ["domain:steamcontent.com"], proxy_domains: ["domain:openai.com"],
       block_domains: ["domain:ads.example.com"], direct_ips: ["10.0.0.0/8"],
       proxy_ips: ["149.154.160.0/20"], block_ips: ["198.51.100.1/32"], bypass_apps: [], bypass_cidrs: [],
@@ -51,6 +53,35 @@ MOCK_INIT_JS = r"""
       ],
       node_latencies: { "node-jp-1": 42, "node-hk-1": 28, "node-sg-1": 65, "node-us-1": 148 }
     }
+  };
+  let activeProfileId = "default";
+  const profileStores = { default: store };
+  const profileMeta = [
+    { id: "default", name: "\u9ed8\u8ba4\u914d\u7f6e", created_at_secs: 1765000000, updated_at_secs: 1765000000 }
+  ];
+  const currentStore = () => profileStores[activeProfileId] || store;
+  const buildProfileSets = () => ({
+    active_id: activeProfileId,
+    profiles: profileMeta.map((m) => {
+      const s = profileStores[m.id] || { nodes: [], subscriptions: [], routing: { route_groups: [] } };
+      return {
+        ...m,
+        is_active: m.id === activeProfileId,
+        node_count: (s.nodes || []).length,
+        subscription_count: (s.subscriptions || []).length,
+        route_group_count: (s.routing?.route_groups || []).length,
+      };
+    }),
+  });
+  const d0 = new Date();
+  const fmtDay = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const todayStr = fmtDay(d0);
+  const yest = new Date(d0.getTime() - 86400000);
+  let trafficHistory = {
+    days: {
+      [fmtDay(yest)]: { rx: 1200000, tx: 300000 },
+      [todayStr]: { rx: 2400000, tx: 600000 },
+    },
   };
   let mcpState = {
     policy: "deny",
@@ -76,9 +107,12 @@ MOCK_INIT_JS = r"""
       invoke: async (cmd, args) => {
         if (cmd === "get_bootstrap") return {
           platform: "windows",
-          version: "1.8.0",
+          version: "1.9.0",
           env: { wintun_ready: true, xray_ready: true, singbox_ready: false, config_ready: true },
-          store, local_core_running: false, uwp_text: "UWP 已豁免", lan_ip: "192.168.1.42",
+          store: currentStore(),
+          profile_sets: buildProfileSets(),
+          traffic_history: trafficHistory,
+          local_core_running: !!window.mockLocalEngine, uwp_text: "UWP 已豁免", lan_ip: "192.168.1.42",
           crash_notice: window.mockCrashDismissed ? null : {
             timestamp: 1765140000,
             summary: "[1765140000] thread=main panic at src/main.rs:42: simulated panic",
@@ -89,6 +123,143 @@ MOCK_INIT_JS = r"""
           webdav: { url: "", username: "", password: "", passphrase: "" },
           settings: { autostart: true, git_proxy: null, sysproxy: { enabled: false, journal_active: false, server: null } }
         };
+        if (cmd === "list_profile_sets") return buildProfileSets();
+        if (cmd === "create_profile_set") {
+          const newId = `prof-${profileMeta.length + 1}`;
+          const src = args?.cloneFromId ? profileStores[args.cloneFromId] : null;
+          const base = currentStore();
+          profileStores[newId] = src ? JSON.parse(JSON.stringify(src)) : {
+            active_id: null,
+            pinned_ids: [],
+            nodes: [],
+            subscriptions: [],
+            routing: {
+              ...JSON.parse(JSON.stringify(base.routing)),
+              direct_domains: [], proxy_domains: [], block_domains: [],
+              direct_ips: [], proxy_ips: [], block_ips: [],
+              bypass_apps: [], bypass_cidrs: [], route_groups: [], node_latencies: {},
+            },
+          };
+          profileMeta.push({ id: newId, name: String(args?.name || newId), created_at_secs: 1765000001, updated_at_secs: 1765000001 });
+          if (args?.switchNow !== false) activeProfileId = newId;
+          return { profile_sets: buildProfileSets(), store: currentStore(), reconnected: false, disconnected: false };
+        }
+        if (cmd === "import_profile_set") {
+          const newId = `prof-${profileMeta.length + 1}`;
+          const base = currentStore();
+          profileStores[newId] = {
+            active_id: "imp-1",
+            pinned_ids: [],
+            nodes: [{ id: "imp-1", name: "Imported-Profile-Node", host: "imp.example.net", port: 443, protocol: "socks5" }],
+            subscriptions: [],
+            routing: { ...JSON.parse(JSON.stringify(base.routing)), route_groups: [], node_latencies: {} },
+          };
+          profileMeta.push({ id: newId, name: String(args?.name || newId), created_at_secs: 1765000002, updated_at_secs: 1765000002 });
+          if (args?.switchNow !== false) activeProfileId = newId;
+          return { profile_sets: buildProfileSets(), store: currentStore(), reconnected: false, disconnected: false, imported_count: 1 };
+        }
+        if (cmd === "rename_profile_set") {
+          const item = profileMeta.find((m) => m.id === args?.id);
+          if (item) item.name = String(args?.name || item.name);
+          return buildProfileSets();
+        }
+        if (cmd === "switch_profile_set") {
+          activeProfileId = args?.id || "default";
+          return { profile_sets: buildProfileSets(), store: currentStore(), reconnected: false, disconnected: false };
+        }
+        if (cmd === "delete_profile_set") {
+          const idx = profileMeta.findIndex((m) => m.id === args?.id);
+          if (idx >= 0 && profileMeta.length > 1) {
+            profileMeta.splice(idx, 1);
+            delete profileStores[args.id];
+            if (activeProfileId === args.id) activeProfileId = profileMeta[0].id;
+          }
+          return { profile_sets: buildProfileSets(), store: currentStore(), reconnected: false, disconnected: false };
+        }
+        if (cmd === "export_node_qr") {
+          const s = currentStore();
+          const n = (s.nodes || []).find((x) => x.id === args?.id) || s.nodes[0];
+          return {
+            id: n.id,
+            name: n.name,
+            protocol: String(n.protocol || "vless").toUpperCase(),
+            uri: `socks5://${n.host}:${n.port}#${encodeURIComponent(n.name)}`,
+            svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 29 29"><rect width="29" height="29" fill="#ffffff"/><path d="M4,4h7v7h-7z" fill="#111317"/></svg>',
+          };
+        }
+        if (cmd === "decode_clipboard_qr") return "socks5://198.51.100.88:1080#QR-Clipboard-Node";
+        if (cmd === "decode_qr_luma") return "socks5://198.51.100.89:1080#QR-Image-Node";
+        if (cmd === "get_traffic_history") return trafficHistory;
+        if (cmd === "record_traffic_delta") {
+          const dk = String(args?.dateKey || todayStr);
+          const cur = trafficHistory.days[dk] || { rx: 0, tx: 0 };
+          trafficHistory.days[dk] = { rx: cur.rx + Number(args?.rxDelta || 0), tx: cur.tx + Number(args?.txDelta || 0) };
+          return trafficHistory;
+        }
+        if (cmd === "merge_traffic_history") {
+          for (const [dk, dv] of Object.entries(args?.days || {})) {
+            const cur = trafficHistory.days[dk] || { rx: 0, tx: 0 };
+            trafficHistory.days[dk] = { rx: Math.max(cur.rx, dv.rx || 0), tx: Math.max(cur.tx, dv.tx || 0) };
+          }
+          return trafficHistory;
+        }
+        if (cmd === "clear_traffic_history") {
+          trafficHistory = { days: {} };
+          return trafficHistory;
+        }
+        if (cmd === "prepare_import" && args?.input === "socks5://198.51.100.88:1080#QR-Clipboard-Node") {
+          window.mockPendingQrImport = {
+            id: "node-qr-clip",
+            name: "QR-Clipboard-Node",
+            host: "198.51.100.88",
+            port: 1080,
+            protocol: "socks5",
+          };
+          return {
+            ticket: 8801,
+            node_count: 1,
+            skipped_protocols: [],
+            unsupported_render_nodes: [],
+            routes: null,
+            provider_count: 0,
+            provider_failed: [],
+          };
+        }
+        if (cmd === "finish_import" && args?.ticket === 8801) {
+          const st = currentStore();
+          if (window.mockPendingQrImport && !st.nodes.some((n) => n.id === window.mockPendingQrImport.id)) {
+            st.nodes.push(window.mockPendingQrImport);
+          }
+          return {
+            store: st,
+            imported_count: 1,
+            imported_groups: 0,
+            skipped_protocols: [],
+            mapped_load_balance_groups: [],
+            unsupported_render_nodes: [],
+          };
+        }
+        if (cmd === "prepare_import" && args?.input === "mock://compat-lb-masque") {
+          return {
+            ticket: 8802,
+            node_count: 1,
+            skipped_protocols: ["masque"],
+            unsupported_render_nodes: [],
+            routes: {
+              source_groups: [{ name: "BalGrp", group_type: "load-balance", proxies: ["日本 东京 IEPL 01"] }],
+              groups: [{
+                group: { id: "grp-bal", name: "BalGrp", enabled: true, domains: ["domain:example.com"], ips: [], apps: [], ports: [], action: { kind: "auto_fastest" }, exit_lock: false },
+                existing: null,
+                exit: null,
+              }],
+              skipped_rules: [],
+              has_rule_providers: false,
+              mapped_load_balance_groups: ["BalGrp"],
+            },
+            provider_count: 0,
+            provider_failed: [],
+          };
+        }
         if (cmd === "sync_window_theme") {
           window.mockSyncedThemes.push(!!args?.dark);
           return null;
@@ -119,9 +290,9 @@ MOCK_INIT_JS = r"""
         }
         if (cmd === "check_updates") {
           const isPre = store.routing.update_channel === "prerelease";
-          const ver = isPre ? "1.9.0-rc.1" : "1.9.0";
+          const ver = isPre ? "1.10.0-rc.1" : "1.10.0";
           return {
-            current_version: "1.8.0",
+            current_version: "1.9.0",
             latest_version: ver,
             update_available: true,
             prerelease: isPre,
@@ -152,26 +323,81 @@ MOCK_INIT_JS = r"""
         ];
         if (cmd === "get_quick_state") return {
           sysproxy: { enabled: false, journal_active: false, server: null },
-          local_core_running: false
+          local_core_running: !!window.mockLocalEngine
         };
         if (cmd === "get_diagnostics") {
           tick += 1;
           return {
             phase: window.mockPhase || "Active", pending_journal_changes: window.mockPhase === "restoring" ? 1 : 0,
-            uptime_secs: 3842 + tick * 2, engine: "xray-core",
+            uptime_secs: 3842 + tick * 2, engine: window.mockLocalEngine || "xray-core",
             wintun_ready: true, xray_ready: true, config_ready: true,
             rx_bytes: 120000000 + tick * 6400000, tx_bytes: 14000000 + tick * 920000,
             sidecar_restarts: 0, last_error: window.mockPhase === "restoring" ? "Adapter: " + "X".repeat(240) : null
           };
         }
         if (cmd === "get_connections" && window.mockAccessLog) return [
-          { id: 3, active: false, from_access_log: true, protocol: "tcp", destination: "192.0.2.10:443", tx_bytes: 0, rx_bytes: 0 }
+          { id: 3, active: false, from_access_log: true, can_kill_single: false, protocol: "tcp", destination: "192.0.2.10:443", tx_bytes: 0, rx_bytes: 0 }
         ];
         if (cmd === "get_connections") return [
-          { id: 1, active: true, protocol: "tcp", host: "api.openai.com", destination: "104.18.7.192:443", process_name: "chrome.exe", process_path: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", source: "127.0.0.1:53120", inbound_type: "Mixed", start_time: "2026-12-10T10:00:00Z", chains: ["grp-ai", "node-us-1"], resolved_node: "美国 洛杉矶 AI 专线", route: "fakeip", rule: "AI 服务", outbound: "grp-ai", tx_bytes: 184200, rx_bytes: 2941200 },
-          { id: 2, active: true, protocol: "udp", host: "rr2---sn-oguesnzz.googlevideo.com", destination: "142.250.196.78:443", process_name: "msedge.exe", process_path: "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe", source: "127.0.0.1:53122", inbound_type: "Mixed", start_time: "2026-12-10T10:01:00Z", chains: ["grp-media", "node-hk-1"], resolved_node: "香港 专线 BGP 02", route: "fakeip", rule: "流媒体", outbound: "grp-media", tx_bytes: 512000, rx_bytes: 48200000 },
-          { id: 3, active: false, protocol: "tcp", host: "cn.example.cn", destination: "223.5.5.5:443", process_name: "curl.exe", process_path: "C:\\Windows\\System32\\curl.exe", source: "127.0.0.1:53124", inbound_type: "SOCKS5", start_time: "2026-12-10T10:02:00Z", chains: ["direct"], resolved_node: null, route: "direct", rule: "geosite:cn", outbound: "direct", tx_bytes: 1200, rx_bytes: 8400 }
+          { id: 1, active: true, can_kill_single: true, protocol: "tcp", host: "api.openai.com", destination: "104.18.7.192:443", process_name: "chrome.exe", process_path: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", source: "127.0.0.1:53120", inbound_type: "Mixed", start_time: "2026-12-10T10:00:00Z", chains: ["grp-ai", "node-us-1"], resolved_node: "美国 洛杉矶 AI 专线", route: "fakeip", rule: "AI 服务", outbound: "grp-ai", tx_bytes: 184200, rx_bytes: 2941200 },
+          { id: 2, active: true, can_kill_single: true, protocol: "udp", host: "rr2---sn-oguesnzz.googlevideo.com", destination: "142.250.196.78:443", process_name: "msedge.exe", process_path: "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe", source: "127.0.0.1:53122", inbound_type: "Mixed", start_time: "2026-12-10T10:01:00Z", chains: ["grp-media", "node-hk-1"], resolved_node: "香港 专线 BGP 02", route: "fakeip", rule: "流媒体", outbound: "grp-media", tx_bytes: 512000, rx_bytes: 48200000 },
+          { id: 3, active: false, can_kill_single: false, protocol: "tcp", host: "cn.example.cn", destination: "223.5.5.5:443", process_name: "curl.exe", process_path: "C:\\Windows\\System32\\curl.exe", source: "127.0.0.1:53124", inbound_type: "SOCKS5", start_time: "2026-12-10T10:02:00Z", chains: ["direct"], resolved_node: null, route: "direct", rule: "geosite:cn", outbound: "direct", tx_bytes: 1200, rx_bytes: 8400 }
         ];
+        if (cmd === "kill_connections") {
+          window.mockKillCalls = (window.mockKillCalls || 0) + 1;
+          const en = (document.documentElement.lang || "").startsWith("en");
+          if (args?.id == null && (window.mockLocalEngine === "xray" || window.mockLocalEngine === "hysteria2")) {
+            return {
+              count: 1, supported: true, restarted_core: true, engine: window.mockLocalEngine,
+              message: en ? ("Reset local " + window.mockLocalEngine + " core; all connections were closed.") : ("已重启本地 " + window.mockLocalEngine + " 内核并重置全部连接")
+            };
+          }
+          return {
+            count: args?.id != null ? 1 : 2, supported: true, restarted_core: false, engine: window.mockLocalEngine || "tun",
+            message: en ? "Closed active connections" : "已断开活跃连接"
+          };
+        }
+        if (cmd === "detect_dev_environments") {
+          const en = (document.documentElement.lang || "").startsWith("en");
+          const presets = [
+            { id: "wsl2", name_zh: "WSL2 兼容", name_en: "WSL2 Coexistence", summary_zh: "放行 WSL2 虚拟网段与 DNS", summary_en: "Bypass WSL2 subnets & DNS", cidrs: ["172.16.0.0/12"], domains: ["domain:mshome.net", "domain:wsl.internal"], apps: ["wsl.exe", "wslhost.exe", "wslservice.exe", "vmmemwsl.exe"] },
+            { id: "docker", name_zh: "Docker 容器", name_en: "Docker Desktop", summary_zh: "放行 Docker 网桥", summary_en: "Bypass Docker bridges", cidrs: ["172.17.0.0/16", "172.18.0.0/15", "172.20.0.0/14", "192.168.65.0/24"], domains: ["domain:docker.internal", "full:host.docker.internal", "full:gateway.docker.internal"], apps: ["docker.exe", "com.docker.backend.exe", "com.docker.build.exe", "dockerd.exe"] },
+            { id: "hyperv", name_zh: "虚拟机 / Hyper-V", name_en: "Hyper-V & VMs", summary_zh: "放行 Hyper-V 与本地虚拟机", summary_en: "Bypass Hyper-V & VMs", cidrs: ["172.16.0.0/12", "192.168.56.0/24", "192.168.122.0/24"], domains: ["domain:mshome.net"], apps: ["vmwp.exe", "vmcompute.exe", "vmware-vmx.exe", "VirtualBoxVM.exe"] },
+            { id: "corp_lan", name_zh: "公司内网 / RFC1918", name_en: "Corporate Intranet", summary_zh: "显式放行私有网段", summary_en: "Bypass RFC1918 subnets", cidrs: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"], domains: ["domain:corp", "domain:intranet", "domain:internal", "domain:lan", "domain:home.arpa"], apps: [] },
+            { id: "tailscale_warp", name_zh: "Tailscale / WARP / ZeroTier", name_en: "Tailscale / WARP / Overlay VPN", summary_zh: "放行 CGNAT 100.64/10", summary_en: "Bypass 100.64.0.0/10 CGNAT", cidrs: ["100.64.0.0/10", "fd7a:115c:a1e0::/48"], domains: ["domain:ts.net", "domain:beta.tailscale.net"], apps: ["tailscaled.exe", "tailscale-ipn.exe", "warp-svc.exe", "zerotier-one_x64.exe"] }
+          ];
+          const applied_ids = presets.filter((p) => p.cidrs.every((c) => (store.routing.bypass_cidrs || []).includes(c))).map((p) => p.id);
+          return {
+            presets,
+            detected_ids: ["wsl2", "docker"],
+            applied_ids,
+            wsl_networking_mode: "mirrored",
+            detected_notes: [
+              en ? "Detected WSL2 (networkingMode=mirrored); enable WSL2 Coexistence preset" : "检测到 WSL2 (networkingMode=mirrored 镜像网络)，建议启用「WSL2 兼容」预设"
+            ]
+          };
+        }
+        if (cmd === "apply_coexistence_preset") {
+          const map = {
+            wsl2: { cidrs: ["172.16.0.0/12"], domains: ["domain:mshome.net", "domain:wsl.internal"], apps: ["wsl.exe", "wslhost.exe", "wslservice.exe", "vmmemwsl.exe"] },
+            docker: { cidrs: ["172.17.0.0/16", "172.18.0.0/15", "172.20.0.0/14", "192.168.65.0/24"], domains: ["domain:docker.internal", "full:host.docker.internal", "full:gateway.docker.internal"], apps: ["docker.exe", "com.docker.backend.exe", "com.docker.build.exe", "dockerd.exe"] },
+            hyperv: { cidrs: ["172.16.0.0/12", "192.168.56.0/24", "192.168.122.0/24"], domains: ["domain:mshome.net"], apps: ["vmwp.exe", "vmcompute.exe", "vmware-vmx.exe", "VirtualBoxVM.exe"] },
+            corp_lan: { cidrs: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"], domains: ["domain:corp", "domain:intranet", "domain:internal", "domain:lan", "domain:home.arpa"], apps: [] },
+            tailscale_warp: { cidrs: ["100.64.0.0/10", "fd7a:115c:a1e0::/48"], domains: ["domain:ts.net", "domain:beta.tailscale.net"], apps: ["tailscaled.exe", "tailscale-ipn.exe", "warp-svc.exe", "zerotier-one_x64.exe"] }
+          };
+          const p = map[args?.presetId] || { cidrs: [], domains: [], apps: [] };
+          const uniq = (arr) => Array.from(new Set(arr));
+          if (args?.enable) {
+            store.routing.bypass_cidrs = uniq([...(store.routing.bypass_cidrs || []), ...p.cidrs]);
+            store.routing.direct_domains = uniq([...(store.routing.direct_domains || []), ...p.domains]);
+            store.routing.bypass_apps = uniq([...(store.routing.bypass_apps || []), ...p.apps]);
+          } else {
+            store.routing.bypass_cidrs = (store.routing.bypass_cidrs || []).filter((x) => !p.cidrs.includes(x));
+            store.routing.direct_domains = (store.routing.direct_domains || []).filter((x) => !p.domains.includes(x));
+            store.routing.bypass_apps = (store.routing.bypass_apps || []).filter((x) => !p.apps.includes(x));
+          }
+          return store;
+        }
         if (cmd === "get_logs") return [
           { timestamp_secs: 1765140000, level: "INFO", message: "NetdService active" },
           { timestamp_secs: 1765140012, level: "WARN", message: "DNS fallback check" }
@@ -234,7 +460,88 @@ MOCK_INIT_JS = r"""
         if (cmd === "probe_exit") return { reachable: true, exit_ip: "203.0.113.9", country: "JP", latency_ms: 38, error: null };
         if (cmd === "run_speed_test") return { ok: true, mbps: 42.5, bytes: 10485760, duration_ms: 247, error: null };
         if (cmd === "update_subscription" || cmd === "remove_subscription") return store;
+        const PROTECTED_CFG_PATHS = ["/inbounds", "/api"];
+        const isProtectedPointer = (ptr) => PROTECTED_CFG_PATHS.some((p) => ptr === p || ptr.startsWith(p + "/") || p.startsWith(ptr + "/"));
+        const applyMockConfigPatch = (baseObj, rawPatch) => {
+          const trimmed = String(rawPatch || "").trim();
+          if (!trimmed) return { doc: baseObj, patchApplied: false };
+          let parsed;
+          try { parsed = JSON.parse(trimmed); } catch (e) { throw `Invalid JSON patch: ${e.message}`; }
+          if (Array.isArray(parsed)) {
+            for (const op of parsed) {
+              if (!op || typeof op !== "object" || typeof op.path !== "string") throw "Invalid RFC 6902 patch op";
+              if (!["add", "replace", "remove"].includes(op.op)) throw `Unsupported op: ${op.op}`;
+              if (isProtectedPointer(op.path)) throw `Blocked protected path: ${op.path}`;
+              const segs = op.path.replace(/^\//, "").split("/").filter(Boolean);
+              if (!segs.length) throw "Blocked root overwrite";
+              let cur = baseObj;
+              for (let i = 0; i < segs.length - 1; i++) {
+                if (typeof cur[segs[i]] !== "object" || cur[segs[i]] === null) cur[segs[i]] = {};
+                cur = cur[segs[i]];
+              }
+              const last = segs[segs.length - 1];
+              if (op.op === "remove") delete cur[last];
+              else cur[last] = op.value;
+            }
+            return { doc: baseObj, patchApplied: true };
+          }
+          if (parsed && typeof parsed === "object") {
+            const mergeObj = (target, patchObj, prefix = "") => {
+              for (const [k, v] of Object.entries(patchObj)) {
+                const ptr = `${prefix}/${k}`;
+                if (isProtectedPointer(ptr)) throw `Blocked protected path: ${ptr}`;
+                if (v === null) {
+                  delete target[k];
+                } else if (v && typeof v === "object" && !Array.isArray(v) && target[k] && typeof target[k] === "object" && !Array.isArray(target[k])) {
+                  mergeObj(target[k], v, ptr);
+                } else {
+                  target[k] = v;
+                }
+              }
+            };
+            mergeObj(baseObj, parsed);
+            return { doc: baseObj, patchApplied: true };
+          }
+          throw "Patch must be JSON object or array";
+        };
+        if (cmd === "preview_rendered_config") {
+          const node = store.nodes.find((n) => n.id === store.active_id) || store.nodes[0];
+          const redact = args?.redact !== false;
+          const mode = args?.mode === "tun" ? "tun" : "sysproxy";
+          const baseCfg = {
+            log: { loglevel: "warning" },
+            inbounds: [{ tag: "socks-in", port: store.routing.local_socks_port || 10808, protocol: "socks" }],
+            api: { tag: "api", services: ["StatsService"] },
+            outbounds: [{
+              tag: "proxy",
+              protocol: "vless",
+              settings: {
+                vnext: [{
+                  address: node?.host || "jp1.example.net",
+                  port: node?.port || 443,
+                  users: [{ id: redact ? "***REDACTED***" : "11111111-2222-3333-4444-555555555555" }]
+                }]
+              }
+            }]
+          };
+          const rawPatch = args?.patch != null ? args.patch : store.routing.config_override_patch;
+          const { doc, patchApplied } = applyMockConfigPatch(baseCfg, rawPatch);
+          return {
+            node_name: node?.name || "-",
+            engine: "xray",
+            mode,
+            redacted: redact,
+            patch_applied: patchApplied,
+            protected_paths: PROTECTED_CFG_PATHS,
+            core_config_json: JSON.stringify(doc, null, 2),
+            netd_toml: 'mode = "tun"\n'
+          };
+        }
         if (cmd === "save_routing" || cmd === "apply_routing") {
+          const nextPatch = args?.routing?.config_override_patch;
+          if (typeof nextPatch === "string" && nextPatch.trim()) {
+            applyMockConfigPatch({ log: { loglevel: "warning" } }, nextPatch);
+          }
           store.routing = { ...store.routing, ...(args?.routing || {}) };
           return store;
         }
@@ -404,7 +711,7 @@ def run_browser(url):
 
         # 4. Activity: 2-line telemetry rows, readable hostnames, pause toggle, Logs tab hides 7-day history
         page.click('.nav-tab[data-page="activity"]')
-        page.wait_for_timeout(250)
+        page.wait_for_selector(".conn-dest", state="visible", timeout=3000)
         dest_box = page.locator(".conn-dest").first.bounding_box()
         act_box = page.locator(".conn-act-btn").first.bounding_box()
         assert dest_box and dest_box["width"] >= 180, f"Connection hostname squished: {dest_box}"
@@ -509,7 +816,7 @@ def run_browser(url):
         page.wait_for_timeout(200)
         badges_text = page.locator("#env-badges").inner_text()
         assert "服务：运行中" in badges_text and "配置：缺失" not in badges_text, f"Unexpected env badges: {badges_text}"
-        assert "v1.8.0" in page.locator("#maint-version-badge").inner_text(), "Maintenance version badge missing v1.8.0"
+        assert "v1.9.0" in page.locator("#maint-version-badge").inner_text(), "Maintenance version badge missing v1.9.0"
 
         page.click("#btn-check-upd")
         page.wait_for_timeout(150)
@@ -528,7 +835,7 @@ def run_browser(url):
         page.click('#upd-channel-seg [data-uchan="prerelease"]')
         page.wait_for_timeout(200)
         assert page.locator("#upd-prerelease-pill").is_visible(), "Prerelease pill did not appear after switching channel"
-        assert "1.9.0-rc.1" in page.locator("#upd-title").inner_text()
+        assert "1.10.0-rc.1" in page.locator("#upd-title").inner_text()
         page.evaluate("window.mockTrayEvent['netd://update-progress']({payload:{stage:'downloading',downloaded_bytes:8388608,total_bytes:20971520,percent:40}})")
         page.wait_for_timeout(100)
         assert page.locator("#upd-progress-wrap").is_visible(), "Update progress bar did not appear"
@@ -563,19 +870,19 @@ def run_browser(url):
         page.click('#settings-tabs [data-stab="general"]')
         page.wait_for_timeout(120)
 
-        # Batch 2 OOBE 3-step Setup Wizard (ZH step walkthrough)
+        # Batch 2 OOBE 2-step Setup Wizard (ZH step walkthrough)
         page.click("#btn-open-oobe")
         page.wait_for_timeout(120)
         assert page.locator("#oobe-modal").is_visible(), "OOBE wizard did not open"
-        page.click("#btn-oobe-check")
-        page.wait_for_timeout(150)
-        assert "System Clock Skew" in page.locator("#oobe-health-list").inner_text()
-        page.click("#btn-oobe-next")
-        page.wait_for_timeout(80)
         assert "6 个节点" in page.locator("#oobe-node-summary").inner_text()
         page.click("#btn-oobe-next")
         page.wait_for_timeout(80)
         assert page.locator("#btn-oobe-finish").is_visible()
+        page.locator("#oobe-diag-details summary").click()
+        page.wait_for_timeout(80)
+        page.click("#btn-oobe-check")
+        page.wait_for_timeout(150)
+        assert "System Clock Skew" in page.locator("#oobe-health-list").inner_text()
         page.keyboard.press("Escape")
         page.wait_for_timeout(120)
         assert not page.locator("#oobe-modal").is_visible(), "Escape did not close OOBE modal"
@@ -623,9 +930,6 @@ def run_browser(url):
         page.click("#btn-oobe-next")
         page.wait_for_timeout(80)
         assert_no_visible_en_cjk(page, "oobe-step2")
-        page.click("#btn-oobe-next")
-        page.wait_for_timeout(80)
-        assert_no_visible_en_cjk(page, "oobe-step3")
         page.keyboard.press("Escape")
         page.wait_for_timeout(120)
         page.click('#settings-tabs [data-stab="devsync"]')
@@ -811,31 +1115,6 @@ def run_browser(url):
         sub_alert_page.wait_for_timeout(100)
         assert not sub_alert_page.locator("#sub-alert-banner").is_visible(), "Subscription alert banner did not dismiss"
 
-        linux_page = browser.new_page(viewport={"width": 1280, "height": 820})
-        linux_page.on("pageerror", lambda e: errors.append(f"linux pageerror: {e}"))
-        linux_page.add_init_script(MOCK_INIT_JS.replace('platform: "windows"', 'platform: "linux"'))
-        linux_page.goto(url)
-        linux_page.locator('.nav-tab[data-page="home"]').wait_for()
-        wd_text = (linux_page.locator("#wd-note").text_content() or "").strip()
-        assert wd_text and "DPAPI" not in wd_text, f"Unexpected Linux #wd-note: {wd_text}"
-        linux_page.click('.nav-tab[data-page="settings"]')
-        linux_page.click('#settings-tabs [data-stab="general"]')
-        linux_page.wait_for_timeout(150)
-        assert linux_page.locator("#sw-autostart").is_visible(), "#sw-autostart should be visible on Linux"
-        linux_page.locator("details.advanced-settings summary").click()
-        linux_page.wait_for_timeout(100)
-        assert linux_page.locator("#sw-allow-lan").is_visible(), "#sw-allow-lan should be visible on Linux"
-        assert not linux_page.locator("#sw-proto-netd").is_visible(), "#sw-proto-netd should be hidden on Linux"
-        linux_page.click('#settings-tabs [data-stab="devsync"]')
-        linux_page.wait_for_timeout(120)
-        assert not linux_page.locator("#wd-passphrase").is_visible(), "#wd-passphrase should be hidden on Linux"
-        linux_page.click('#settings-tabs [data-stab="maint"]')
-        linux_page.wait_for_timeout(150)
-        assert linux_page.locator("#btn-update-geodata").is_visible(), "#btn-update-geodata should be visible on Linux"
-        assert not linux_page.locator("#sw-desktop-notify").is_visible(), "#sw-desktop-notify should be hidden on Linux"
-        assert not linux_page.locator("#btn-test-notify").is_visible(), "#btn-test-notify should be hidden on Linux"
-        assert linux_page.locator("[data-windows]:visible").count() == 0, "[data-windows] should be hidden on Linux"
-
         # Batch 3 Windows High-Frequency Features: Global MCP Banner, Failover Policy Groups, Native Notifications, Connection Detail Drawer
         b3 = browser.new_page(viewport={"width": 1080, "height": 720})
         b3.on("pageerror", lambda e: errors.append(f"batch3 pageerror: {e}"))
@@ -872,6 +1151,20 @@ def run_browser(url):
         assert "youtube.com/generate_204" in b3.locator('[data-rgprobeurl]').input_value()
         assert b3.locator('[data-rgtol]').input_value() == "40"
 
+        # Block 2: Dev & overlay coexistence scan + one-click preset toggle syncing bypass_cidrs
+        b3.click("#btn-scan-dev-env")
+        b3.wait_for_timeout(150)
+        wsl_pill = b3.locator('#dev-coexist-pills [data-coexist="wsl2"]')
+        assert wsl_pill.is_visible() and "已检测到" in wsl_pill.inner_text(), f"WSL2 detected pill missing: {wsl_pill.inner_text()}"
+        assert "mirrored" in b3.locator("#dev-coexist-notes").inner_text(), "WSL2 mirrored note missing"
+        wsl_pill.click()
+        b3.wait_for_timeout(150)
+        assert "172.16.0.0/12" in b3.locator("#input-bypass-cidrs").input_value(), "Applying WSL2 preset did not sync bypass CIDRs input"
+        assert "active" in (wsl_pill.get_attribute("class") or ""), "WSL2 preset pill did not activate"
+        wsl_pill.click()
+        b3.wait_for_timeout(150)
+        assert "172.16.0.0/12" not in b3.locator("#input-bypass-cidrs").input_value(), "Disabling WSL2 preset did not clean bypass CIDRs input"
+
         # Connection Detail Drawer (metadata, chains, embedded trace, Escape close) + EN zero-CJK verification
         b3.click('.nav-tab[data-page="settings"]')
         b3.click("#btn-lang-en")
@@ -880,6 +1173,7 @@ def run_browser(url):
 
         b3.click('.nav-tab[data-page="rules"]')
         b3.wait_for_timeout(150)
+        assert "WSL2 Coexistence" in b3.locator("#dev-coexist-pills").inner_text()
         assert_no_visible_en_cjk(b3, "batch3-rules-fallback")
 
         b3.click('.nav-tab[data-page="activity"]')
@@ -912,6 +1206,220 @@ def run_browser(url):
         b3.click("#btn-top-mcp")
         b3.wait_for_timeout(150)
         assert b3.locator("#card-mcp").is_visible(), "Clicking #btn-top-mcp did not navigate to #card-mcp"
+
+        # Block 2: Local Xray System Proxy banner, Reset All Connections label/action, and zero EN CJK leak
+        b3.click('.nav-tab[data-page="activity"]')
+        b3.evaluate("window.mockPhase = 'Idle'; window.mockLocalEngine = 'xray'; window.mockAccessLog = true;")
+        b3.evaluate("window.NetdApp.pollDiag().then(() => window.NetdApp.pollActivity())")
+        b3.wait_for_function("document.getElementById('btn-kill-all-conns')?.textContent === 'Reset All Connections'")
+        assert "Xray" in b3.locator("#act-tun-hint-title").inner_text()
+        assert b3.locator("#act-tun-hint").is_visible()
+        b3.click("#btn-kill-all-conns")
+        b3.wait_for_timeout(150)
+        assert b3.evaluate("window.mockKillCalls === 1"), "Reset All Connections did not invoke kill_connections"
+        assert "Reset local xray core" in b3.locator("#toast-msg").inner_text()
+        assert_no_visible_en_cjk(b3, "batch3-local-xray-en")
+
+        b3.click('.nav-tab[data-page="settings"]')
+        b3.click('#settings-tabs [data-stab="general"]')
+        b3.click("#btn-lang-zh")
+        b3.click('.nav-tab[data-page="activity"]')
+        b3.wait_for_function("document.getElementById('btn-kill-all-conns')?.textContent === '重置全部连接'")
+        assert "Xray" in b3.locator("#act-tun-hint-title").inner_text()
+
+        # Block 3: Default Simple Mode -> 2-step OOBE -> Advanced Mode -> Config Preview/Patch -> Revert to Simple Mode
+        simple_page = browser.new_page(viewport={"width": 1080, "height": 720})
+        simple_page.on("pageerror", lambda e: errors.append(f"simple pageerror: {e}"))
+        simple_page.on("console", lambda m: errors.append(f"simple console error: {m.text}") if m.type == "error" else None)
+        simple_page.add_init_script("window.mockSimpleMode = true;\n" + MOCK_INIT_JS)
+        simple_page.goto(url)
+        simple_page.wait_for_timeout(350)
+
+        assert simple_page.evaluate("document.documentElement.getAttribute('data-ui-mode')") == "simple", "Expected default data-ui-mode=simple"
+        assert not simple_page.locator('.nav-tab[data-page="rules"]').is_visible(), "Rules tab should be hidden in Simple Mode"
+        assert not simple_page.locator('.nav-tab[data-page="activity"]').is_visible(), "Connections tab should be hidden in Simple Mode"
+        assert not simple_page.locator("#btn-cmd-open").is_visible(), "Command palette pill should be hidden in Simple Mode"
+        assert not simple_page.locator('#home-takeover-seg [data-take="port"]').is_visible(), "Local port mode should be hidden in Simple Mode"
+        assert not simple_page.locator('#home-rmode-seg [data-rmode="direct"]').is_visible(), "Direct routing mode should be hidden in Simple Mode"
+        assert not simple_page.locator("#home-row-dns").is_visible(), "Home DNS guard switch should be hidden in Simple Mode"
+        assert not simple_page.locator("#home-row-lock").is_visible(), "Home kill-switch should be hidden in Simple Mode"
+        assert not simple_page.locator("#home-strategy-seg").is_visible(), "Home strategy selector should be hidden in Simple Mode"
+        assert not simple_page.locator("#home-route-strip").is_visible(), "Home route strip should be hidden in Simple Mode"
+        assert simple_page.locator("#btn-home-quick-import").is_visible(), "#btn-home-quick-import missing in Simple Mode"
+        assert simple_page.locator("#btn-home-open-adv").is_visible(), "#btn-home-open-adv missing in Simple Mode"
+
+        simple_page.click("#btn-home-quick-import")
+        simple_page.wait_for_timeout(120)
+        assert simple_page.locator("#page-nodes").is_visible(), "#btn-home-quick-import did not switch to Nodes"
+        assert simple_page.locator("#import-drawer").is_visible(), "#btn-home-quick-import did not open #import-drawer"
+        simple_page.click("#btn-toggle-import")
+        simple_page.wait_for_timeout(80)
+
+        simple_page.click('.nav-tab[data-page="settings"]')
+        simple_page.wait_for_timeout(120)
+        assert not simple_page.locator('#settings-tabs [data-stab="devsync"]').is_visible(), "Dev & Sync tab should be hidden in Simple Mode"
+        assert not simple_page.locator("details.advanced-settings").is_visible(), "Advanced settings card should be hidden in Simple Mode"
+        assert not simple_page.locator("#sw-fake-ip").is_visible(), "FakeIP toggle should be hidden in Simple Mode"
+        assert not simple_page.locator("#dns-custom-input").is_visible(), "Custom DNS input should be hidden in Simple Mode"
+        assert simple_page.locator("#sw-ui-advanced").is_visible(), "#sw-ui-advanced should be visible in Settings"
+        assert simple_page.locator("#sw-ui-advanced").get_attribute("aria-checked") == "false"
+
+        simple_page.fill("#settings-search", "WebDAV")
+        simple_page.wait_for_timeout(120)
+        assert simple_page.locator("#settings-search-empty").is_visible(), "Searching WebDAV in Simple Mode should show #settings-search-empty"
+        assert not simple_page.locator("#wd-url").is_visible(), "#wd-url must not leak into Simple Mode search"
+        simple_page.click("#btn-settings-search-clear")
+        simple_page.wait_for_timeout(100)
+
+        simple_page.click("#btn-open-oobe")
+        simple_page.wait_for_timeout(120)
+        assert simple_page.locator("#oobe-steps [data-oobe-step]").count() == 2, "OOBE should have exactly 2 steps"
+        simple_page.click("#btn-oobe-next")
+        simple_page.wait_for_timeout(100)
+        assert not simple_page.locator('[data-oobe-take="port"]').is_visible(), "OOBE port takeover option should be hidden in Simple Mode"
+        assert simple_page.locator("#btn-oobe-finish").is_visible(), "#btn-oobe-finish missing on OOBE Step 2"
+        simple_page.keyboard.press("Escape")
+        simple_page.wait_for_timeout(100)
+
+        simple_page.click("#btn-lang-en")
+        simple_page.wait_for_timeout(120)
+        assert_no_visible_en_cjk(simple_page, "simple-settings-en")
+        simple_page.click("#btn-open-oobe")
+        simple_page.wait_for_timeout(100)
+        assert_no_visible_en_cjk(simple_page, "simple-oobe-step1-en")
+        simple_page.click("#btn-oobe-next")
+        simple_page.wait_for_timeout(80)
+        assert_no_visible_en_cjk(simple_page, "simple-oobe-step2-en")
+        simple_page.keyboard.press("Escape")
+        simple_page.wait_for_timeout(100)
+        simple_page.click('.nav-tab[data-page="home"]')
+        simple_page.wait_for_timeout(120)
+        assert_no_visible_en_cjk(simple_page, "simple-home-en")
+
+        simple_page.click("#btn-ui-mode")
+        simple_page.wait_for_timeout(150)
+        assert simple_page.evaluate("document.documentElement.getAttribute('data-ui-mode')") == "advanced", "Failed to toggle to Advanced Mode"
+        assert simple_page.locator('.nav-tab[data-page="rules"]').is_visible(), "Rules tab did not appear in Advanced Mode"
+        simple_page.click('.nav-tab[data-page="settings"]')
+        simple_page.wait_for_timeout(100)
+        assert simple_page.locator('#settings-tabs [data-stab="devsync"]').is_visible(), "Dev & Sync tab did not appear in Advanced Mode"
+        simple_page.click('#settings-tabs [data-stab="devsync"]')
+        simple_page.wait_for_function("(document.getElementById('cfg-preview-code')?.textContent || '').includes('***REDACTED***')")
+        assert "/inbounds" in simple_page.locator("#cfg-preview-meta").inner_text()
+
+        simple_page.click("#btn-cfg-redact")
+        simple_page.wait_for_function("(document.getElementById('cfg-preview-code')?.textContent || '').includes('11111111-2222-3333-4444-555555555555')")
+        simple_page.click("#btn-cfg-redact")
+        simple_page.wait_for_function("(document.getElementById('cfg-preview-code')?.textContent || '').includes('***REDACTED***')")
+
+        simple_page.fill("#cfg-patch-input", '{"inbounds": []}')
+        simple_page.click("#btn-cfg-preview-patch")
+        simple_page.wait_for_timeout(150)
+        assert simple_page.locator("#cfg-patch-status").is_visible(), "Protected path error status missing"
+        assert "/inbounds" in simple_page.locator("#cfg-patch-status").inner_text()
+
+        simple_page.fill("#cfg-patch-input", '{"log": {"loglevel": "debug"}}')
+        simple_page.click("#btn-cfg-apply-patch")
+        simple_page.wait_for_function("(document.getElementById('cfg-preview-code')?.textContent || '').includes('debug')")
+        assert "is-ok" in (simple_page.locator("#cfg-patch-status").get_attribute("class") or "")
+        assert_no_visible_en_cjk(simple_page, "block3-config-override-en")
+
+        simple_page.click("#btn-cfg-clear-patch")
+        simple_page.wait_for_function("!(document.getElementById('cfg-preview-code')?.textContent || '').includes('debug')")
+        assert simple_page.locator("#cfg-patch-input").input_value() == ""
+
+        simple_page.click('.nav-tab[data-page="rules"]')
+        simple_page.wait_for_timeout(120)
+        assert simple_page.locator("#page-rules").is_visible()
+
+        # Block 4: Multi-profile isolation, QR export/import, disk traffic history, GeoData schedule, protocol notices
+        assert simple_page.locator("#btn-profile-switcher").is_visible(), "#btn-profile-switcher missing in top nav"
+        simple_page.click("#btn-profile-switcher")
+        simple_page.wait_for_timeout(120)
+        assert simple_page.locator("#profile-modal-backdrop").is_visible(), "Profile modal did not open"
+        assert_no_visible_en_cjk(simple_page, "block4-profile-modal-en")
+        assert simple_page.locator(".profile-card .profile-act-del").first.is_disabled(), "Last remaining profile delete button must be disabled"
+
+        simple_page.fill("#profile-new-name", "Work")
+        simple_page.click("#btn-profile-create-blank")
+        simple_page.wait_for_function("(document.getElementById('btn-profile-name')?.textContent || '').trim() === 'Work'")
+        assert simple_page.locator(".profile-card").count() == 2
+        simple_page.keyboard.press("Escape")
+        simple_page.wait_for_timeout(100)
+        simple_page.click('.nav-tab[data-page="nodes"]')
+        simple_page.wait_for_timeout(120)
+        assert simple_page.locator("#nodes-grid .node-card").count() == 0, "New blank profile should isolate node list"
+
+        simple_page.click("#btn-profile-switcher")
+        simple_page.wait_for_timeout(100)
+        simple_page.locator('.profile-card[data-profile-id="prof-2"] .profile-act-rename').click()
+        simple_page.fill('.profile-card[data-profile-id="prof-2"] .profile-rename-input', "Office")
+        simple_page.click('.profile-card[data-profile-id="prof-2"] .profile-act-rename-save')
+        simple_page.wait_for_function("(document.getElementById('btn-profile-name')?.textContent || '').trim() === 'Office'")
+        simple_page.click('.profile-card[data-profile-id="default"] .profile-act-switch')
+        simple_page.wait_for_function("document.querySelectorAll('#nodes-grid .node-card').length === 6")
+        simple_page.click('.profile-card[data-profile-id="prof-2"] .profile-act-del')
+        simple_page.wait_for_function("document.querySelectorAll('#profile-set-list .profile-card').length === 1")
+        assert simple_page.locator(".profile-card .profile-act-del").first.is_disabled()
+        simple_page.keyboard.press("Escape")
+        simple_page.wait_for_timeout(100)
+
+        # Node QR export modal + clipboard QR import
+        simple_page.click('.node-card[data-id="node-jp-1"] details.node-more summary')
+        simple_page.click('.node-card[data-id="node-jp-1"] [data-qr="node-jp-1"]')
+        simple_page.wait_for_timeout(120)
+        assert simple_page.locator("#qr-modal-backdrop").is_visible(), "QR export modal did not open"
+        assert simple_page.locator("#qr-svg-wrap svg").is_visible(), "QR modal SVG not rendered"
+        assert "socks5://jp1.example.net:443" in simple_page.locator("#qr-uri-text").inner_text()
+        assert_no_visible_en_cjk(simple_page, "block4-qr-modal-en")
+        simple_page.keyboard.press("Escape")
+        simple_page.wait_for_timeout(100)
+
+        simple_page.click("#btn-toggle-import")
+        simple_page.wait_for_timeout(100)
+        assert simple_page.locator("#btn-import-qr-clipboard").is_visible(), "Clipboard QR scan button missing"
+        simple_page.click("#btn-import-qr-clipboard")
+        simple_page.wait_for_function("!!document.querySelector('.node-card[data-id=\"node-qr-clip\"]')")
+
+        # MASQUE unsupported render card status + load-balance/MASQUE import preview notices
+        simple_page.evaluate("""() => {
+          window.NetdApp.state.store.nodes.push({ id: "mock-masque", name: "Masque-Demo", host: "198.51.100.99", port: 443, protocol: "masque" });
+          window.NetdApp.renderAll();
+        }""")
+        simple_page.wait_for_timeout(100)
+        assert simple_page.locator('.node-card[data-id="mock-masque"] .proto-pill.err').is_visible(), "MASQUE unsupported badge missing"
+        assert simple_page.locator('.node-card[data-id="mock-masque"] [data-select-node="mock-masque"]').is_disabled(), "MASQUE Select button must be disabled"
+
+        simple_page.evaluate("() => { window.__b4PreviewPromise = window.NetdApp.importWithPreview('mock://compat-lb-masque', true); }")
+        simple_page.wait_for_selector("#import-preview[open]", timeout=3000)
+        compat_txt = simple_page.locator("#import-preview-compat").inner_text()
+        assert "AutoFastest" in compat_txt and "MASQUE" in compat_txt, f"Unexpected compat notice: {compat_txt}"
+        assert_no_visible_en_cjk(simple_page, "block4-compat-preview-en")
+        simple_page.click('#import-preview [data-import-choice="cancel"]')
+        simple_page.wait_for_timeout(100)
+
+        # Disk traffic history summary & clear + GeoData auto-update interval
+        simple_page.click('.nav-tab[data-page="activity"]')
+        simple_page.wait_for_timeout(120)
+        hist_before = simple_page.locator("#history-summary-text").inner_text()
+        assert "7d Total 0 B" not in hist_before, f"Expected seeded disk traffic history, got: {hist_before}"
+        simple_page.click("#btn-clear-traffic-hist")
+        simple_page.wait_for_function("(document.getElementById('history-summary-text')?.textContent || '').includes('7d Total 0 B')")
+
+        simple_page.click('.nav-tab[data-page="settings"]')
+        simple_page.wait_for_timeout(100)
+        simple_page.click('#settings-tabs [data-stab="maint"]')
+        simple_page.wait_for_timeout(100)
+        assert simple_page.locator("#geo-auto-interval").input_value() == "7"
+        simple_page.select_option("#geo-auto-interval", "14")
+        simple_page.wait_for_function("window.NetdApp.state.store?.routing?.geo_auto_update_days === 14")
+
+        simple_page.click('.nav-tab[data-page="rules"]')
+        simple_page.wait_for_timeout(80)
+        simple_page.click("#btn-ui-mode")
+        simple_page.wait_for_timeout(150)
+        assert simple_page.evaluate("document.documentElement.getAttribute('data-ui-mode')") == "simple"
+        assert simple_page.locator("#page-home").is_visible(), "Returning to Simple Mode from Rules should redirect to Home"
 
         browser.close()
         assert not errors, f"Runtime JS/console errors: {errors}"

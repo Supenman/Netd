@@ -140,6 +140,8 @@ pub struct ImportOutcome {
     pub imported_count: usize,
     pub imported_groups: usize,
     pub skipped_protocols: Vec<String>,
+    pub mapped_load_balance_groups: Vec<String>,
+    pub unsupported_render_nodes: Vec<String>,
 }
 
 struct PreparedImport {
@@ -158,6 +160,7 @@ struct ImportRoutes {
     groups: Vec<ImportRoute>,
     skipped_rules: Vec<String>,
     has_rule_providers: bool,
+    mapped_load_balance_groups: Vec<String>,
 }
 
 #[derive(PartialEq, serde::Serialize)]
@@ -172,6 +175,7 @@ pub struct ImportPreview {
     ticket: u32,
     node_count: usize,
     skipped_protocols: Vec<String>,
+    unsupported_render_nodes: Vec<String>,
     routes: Option<ImportRoutes>,
     provider_count: usize,
     provider_failed: Vec<String>,
@@ -199,7 +203,12 @@ impl PreparedImport {
         }
         upsert_nodes_into(store, nodes);
         if store.active_id.as_ref().is_some_and(|id| !store.nodes.iter().any(|n| &n.id == id)) {
-            store.active_id = store.nodes.first().map(|node| node.id.clone());
+            store.active_id = store
+                .nodes
+                .iter()
+                .find(|node| node.is_render_supported())
+                .or_else(|| store.nodes.first())
+                .map(|node| node.id.clone());
         }
         Ok(())
     }
@@ -229,6 +238,7 @@ impl PreparedImport {
             groups,
             skipped_rules: report.skipped_rules,
             has_rule_providers: report.has_rule_providers,
+            mapped_load_balance_groups: report.mapped_load_balance_groups,
         })
     }
 }
@@ -262,10 +272,17 @@ pub fn prepare_import(input: String, is_url: bool) -> Result<serde_json::Value, 
     let mut store = ProfileStore::load(&path).map_err(|e| e.to_string())?;
     prepared.add_nodes(&mut store, None)?;
     let ticket = IMPORT_TICKET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let unsupported_render_nodes: Vec<String> = prepared
+        .nodes
+        .iter()
+        .filter(|n| !n.is_render_supported())
+        .map(|n| n.name.clone())
+        .collect();
     let preview = ImportPreview {
         ticket,
         node_count: prepared.nodes.len(),
         skipped_protocols: prepared.skipped_protocols.clone(),
+        unsupported_render_nodes,
         routes: prepared.routes(&store),
         provider_count: prepared.provider_count,
         provider_failed: prepared.provider_failed.clone(),
@@ -283,6 +300,16 @@ pub fn finish_import(ticket: u32, include_routes: Option<bool>) -> Result<Option
         *pending = None;
         return Ok(None);
     };
+    let mapped_load_balance_groups = if include_routes {
+        preview
+            .routes
+            .as_ref()
+            .map(|r| r.mapped_load_balance_groups.clone())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let unsupported_render_nodes = preview.unsupported_render_nodes.clone();
     let path = default_store_path().map_err(|e| e.to_string())?;
     let (store, imported_groups) = ProfileStore::edit(&path, |store| {
         prepared.add_nodes(store, Some(include_routes)).map_err(std::io::Error::other)?;
@@ -310,6 +337,8 @@ pub fn finish_import(ticket: u32, include_routes: Option<bool>) -> Result<Option
         imported_count: prepared.nodes.len(),
         imported_groups,
         skipped_protocols: prepared.skipped_protocols.clone(),
+        mapped_load_balance_groups,
+        unsupported_render_nodes,
     };
     *pending = None;
     Ok(Some(outcome))
@@ -410,7 +439,12 @@ pub(crate) fn apply_subscription_refresh(
         }
     }
     if store.active_id.as_ref().is_some_and(|id| !live_ids.contains(id)) {
-        store.active_id = store.nodes.first().map(|node| node.id.clone());
+        store.active_id = store
+            .nodes
+            .iter()
+            .find(|node| node.is_render_supported())
+            .or_else(|| store.nodes.first())
+            .map(|node| node.id.clone());
     }
     let imported_groups = if let Some(rules) = update.rules.filter(|_| import_routes) {
         let groups = netd_profiles::extract_clash_route_groups_with_providers(
@@ -432,8 +466,34 @@ pub fn refresh_one_subscription(id: String) -> Result<ImportOutcome, String> {
         .ok_or_else(|| bi("未找到该订阅源", "Subscription not found").to_owned())?;
     let proxy = active_http_proxy();
     let update = prepare_subscription_refresh(source, proxy.as_deref()).map_err(|e| e.to_string())?;
+    let unsupported_render_nodes: Vec<String> = update
+        .nodes
+        .iter()
+        .filter(|n| !n.is_render_supported())
+        .map(|n| n.name.clone())
+        .collect();
+    let import_routes = update.source.import_route_groups;
+    let rules_snapshot = update.rules.clone();
+    let provider_names_snapshot = update.provider_node_names.clone();
     let (store, (imported_count, imported_groups, skipped_protocols)) =
         ProfileStore::edit(&path, |store| apply_subscription_refresh(store, update))
             .map_err(|e| e.to_string())?;
-    Ok(ImportOutcome { store, imported_count, imported_groups, skipped_protocols })
+    let mapped_load_balance_groups = if import_routes && let Some(rules) = rules_snapshot.as_deref() {
+        netd_profiles::inspect_clash_routes_with_providers(
+            rules,
+            &store.nodes,
+            &provider_names_snapshot,
+        )
+        .mapped_load_balance_groups
+    } else {
+        Vec::new()
+    };
+    Ok(ImportOutcome {
+        store,
+        imported_count,
+        imported_groups,
+        skipped_protocols,
+        mapped_load_balance_groups,
+        unsupported_render_nodes,
+    })
 }

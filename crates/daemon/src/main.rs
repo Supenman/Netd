@@ -19,7 +19,7 @@ use netd_netctl::JOURNAL_PATH;
 use netd_protocol::PIPE_PATH;
 use windows_sys::Win32::Foundation::ERROR_FAILED_SERVICE_CONTROLLER_CONNECT;
 
-use control::Control;
+use control::{Control, PowerSignal};
 use netd_sidecar::{SidecarManifest, verify_binary};
 use tunnel::Config;
 use ipc::Login;
@@ -89,7 +89,7 @@ fn run_console() -> io::Result<()> {
 
 async fn run(
     login: Login,
-    power_resume: Option<tokio::sync::watch::Receiver<()>>,
+    power_signal: Option<tokio::sync::watch::Receiver<PowerSignal>>,
     ready: impl FnOnce() -> io::Result<()>,
     shutdown: impl Future<Output = io::Result<()>>,
 ) -> io::Result<()> {
@@ -105,7 +105,7 @@ async fn run(
     let mut control = Control::open(journal).await.map_err(|error| {
         io::Error::new(error.kind(), format!("open network recovery journal: {error}"))
     })?;
-    let result = ipc::serve(PIPE_PATH, &mut control, login, power_resume, ready, shutdown).await;
+    let result = ipc::serve(PIPE_PATH, &mut control, login, power_signal, ready, shutdown).await;
     let recovery = control.recover().await;
     result.and(recovery)
 }

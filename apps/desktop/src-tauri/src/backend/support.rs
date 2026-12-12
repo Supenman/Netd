@@ -353,7 +353,6 @@ pub async fn export_support_bundle() -> Result<SupportBundleResult, String> {
     );
     let mcp_audit_tail = read_tail_redacted(&dir.join("mcp-audit.log"), 8 * 1024);
 
-    #[cfg(windows)]
     let (service_error_log, journal_exists, journal_phase) = {
         let pd = Path::new(r"C:\ProgramData\Netd");
         let svc_err = read_tail_redacted(&pd.join("service-error.log"), 8 * 1024);
@@ -365,9 +364,6 @@ pub async fn export_support_bundle() -> Result<SupportBundleResult, String> {
             .and_then(|v| v.get("phase").and_then(|p| p.as_str()).map(str::to_owned));
         (svc_err, Some(j_exists), j_phase)
     };
-    #[cfg(not(windows))]
-    let (service_error_log, journal_exists, journal_phase): (Option<String>, Option<bool>, Option<String>) =
-        (None, None, None);
 
     let mut included_sections = vec!["environment".to_owned()];
     if routing_summary.is_some() {
@@ -1055,44 +1051,6 @@ pub async fn run_network_rescue(options: NetworkRescueOptions) -> NetworkRescueR
                 detail,
             });
         }
-    }
-
-    #[cfg(not(windows))]
-    {
-        let _ = &options;
-        items.push(RescueActionItem {
-            id: "local_core".to_owned(),
-            name: bi("本地代理进程清理", "Local Proxy Core").to_owned(),
-            ok: true,
-            detail: bi(
-                "已确保本地代理核心处于停止状态",
-                "Verified local proxy core is stopped",
-            )
-            .to_owned(),
-        });
-        let env_set: Vec<&str> = [
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "all_proxy",
-        ]
-        .into_iter()
-        .filter(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
-        .collect();
-        items.push(RescueActionItem {
-            id: "env_proxies".to_owned(),
-            name: bi("代理环境变量检查", "Proxy Env Var Check").to_owned(),
-            ok: env_set.is_empty(),
-            detail: if env_set.is_empty() {
-                bi("未检测到残留代理环境变量", "No proxy env vars set").to_owned()
-            } else if ui_is_en() {
-                format!("Active shell env vars: {}", env_set.join(", "))
-            } else {
-                format!("当前环境存在代理变量：{}", env_set.join(", "))
-            },
-        });
     }
 
     let env = environment_status();

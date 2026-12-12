@@ -3,9 +3,15 @@
   const { state, $, invoke, tr, isEn, SINGBOX_PROTOS, TRAFFIC_HIST_KEY, themeMediaQuery } = App;
 
   function renderAll() {
+    App.renderProfileSwitcher?.();
+    App.renderGeodataMaintenance?.();
+    if (!$("profile-modal-backdrop")?.classList.contains("hidden")) {
+      App.renderProfileModal?.();
+    }
     App.renderHome();
     App.renderNodes();
     App.renderActivity();
+    App.renderTrafficHistory?.();
     App.renderSettings();
     App.renderRuleControls();
     App.renderMcpGlobalAlert?.();
@@ -27,7 +33,7 @@
       $("import-drawer").classList.remove("hidden");
       return;
     }
-    if (mode === "tun" && !state.linux && (!state.diag || !state.env.wintun_ready || !state.env.xray_ready)) {
+    if (mode === "tun" && (!state.diag || !state.env.wintun_ready || !state.env.xray_ready)) {
       const ok = await doSetupAll(true);
       if (!ok) return;
     }
@@ -63,7 +69,7 @@
       await doSetTakeover("off");
     } else {
       const m = state.store.routing?.takeover_mode;
-      const pref = state.linux ? "port" : (m === "tun" || m === "port") ? m : "sysproxy";
+      const pref = (m === "tun" || m === "port") ? m : "sysproxy";
       const node = state.store.nodes.find((entry) => entry.id === state.store.active_id);
       if (!node) {
         App.toast(isEn() ? "Please import and select a node first" : "请先导入并选择一个节点", true);
@@ -72,11 +78,6 @@
           $("import-drawer").classList.remove("hidden");
           $("input-sub-text").focus();
         }
-        return;
-      }
-      if (state.diagLoaded && state.linux && !state.env.xray_ready && !state.env.singbox_ready) {
-        App.toast(isEn() ? "Proxy core not found, opening sidecars folder…" : "未找到代理内核，正在打开 sidecars 目录…", true);
-        await invoke("open_data_dir", { sidecars: true }).catch((error) => App.toast(String(error), true));
         return;
       }
       await doSetTakeover(pref);
@@ -119,6 +120,16 @@
 
   async function doSwitchNode(id) {
     App.closeCmd();
+    const target = (state.store.nodes || []).find((x) => x.id === id);
+    if (target && !App.isNodeRenderSupported(target)) {
+      App.toast(
+        isEn()
+          ? "This node protocol (MASQUE) is not yet supported for core rendering"
+          : "该节点协议（MASQUE）当前暂不支持内核渲染，请选择其他节点",
+        true
+      );
+      return;
+    }
     try {
       state.store = await invoke("switch_node", { id, routing: state.store.routing });
       state.takeoverError = null;
@@ -184,8 +195,10 @@
 
   async function ensureActiveNodeAfterImport() {
     if (!state.store.active_id && state.store.nodes.length > 0) {
+      const firstSupported = state.store.nodes.find((n) => App.isNodeRenderSupported(n));
+      if (!firstSupported) return;
       try {
-        state.store = await invoke("switch_node", { id: state.store.nodes[0].id, routing: state.store.routing });
+        state.store = await invoke("switch_node", { id: firstSupported.id, routing: state.store.routing });
       } catch {}
     }
   }
@@ -226,6 +239,30 @@
         ppEl.hidden = true;
       }
     }
+    const compatEl = $("import-preview-compat");
+    if (compatEl) {
+      const compatMsgs = [];
+      const lbGroups = Array.isArray(routes.mapped_load_balance_groups) ? routes.mapped_load_balance_groups : [];
+      if (lbGroups.length) {
+        compatMsgs.push(
+          en
+            ? `Clash load-balance group(s) (${lbGroups.join(", ")}) will be mapped to AutoFastest (lowest-latency auto selection).`
+            : `Clash load-balance 策略组（${lbGroups.join("、")}）将自动映射为「自动选最快 (AutoFastest)」。`
+        );
+      }
+      const hasMasqueSkip = Array.isArray(preview.skipped_protocols)
+        && preview.skipped_protocols.some((p) => String(p).toLowerCase() === "masque");
+      const unsupRender = Array.isArray(preview.unsupported_render_nodes) ? preview.unsupported_render_nodes : [];
+      if (hasMasqueSkip || unsupRender.length) {
+        compatMsgs.push(
+          en
+            ? "Note: MASQUE is not yet supported for core rendering and will not be selected as an active outbound."
+            : "提示：MASQUE 协议当前暂不支持内核渲染，不会参与代理出站连接。"
+        );
+      }
+      compatEl.textContent = compatMsgs.join(" ");
+      compatEl.hidden = compatMsgs.length === 0;
+    }
     $("import-preview-groups").innerHTML = routes.source_groups.map((source) => {
       const converted = routes.groups.find((item) => item.group.name === source.name);
       const name = escape(source.name);
@@ -247,8 +284,8 @@
       ].filter((rule) => !rules.includes(rule)) : [];
       const removedHtml = removed.length
         ? `<p>${en ? "Will remove from existing group:" : "将从现有组移除："}</p><ul>${removed.map((rule) => `<li>${escape(rule)}</li>`).join("")}</ul>` : "";
-      const sourcePolicy = source.proxies.length ? `<p>${en ? "Original members: " : "原组成员："}${escape(source.proxies.join(en ? ", " : "、"))}</p>` : "";
-      return `<details><summary><strong>${name}</strong> · ${kind} → ${escape(describeExit(effective.action, exit))}${stateText}${notes}</summary>${sourcePolicy}<ul>${imported}</ul>${removedHtml}</details>`;
+      const sourcePolicy = source.proxies.length ? `<p>${en ? "Original members: " : "原组成员："}<span class="user-data">${escape(source.proxies.join(en ? ", " : "、"))}</span></p>` : "";
+      return `<details><summary><strong class="user-data">${name}</strong> · ${kind} → <span class="user-data">${escape(describeExit(effective.action, exit))}</span>${stateText}${notes}</summary>${sourcePolicy}<ul>${imported}</ul>${removedHtml}</details>`;
     }).join("");
     const skipped = $("import-preview-skipped");
     skipped.hidden = !routes.skipped_rules.length;
@@ -420,7 +457,7 @@
     try {
       const [d] = await Promise.all([
         invoke("get_diagnostics"),
-        state.linux ? Promise.resolve() : refreshQuickState(),
+        refreshQuickState(),
       ]);
       const now = performance.now();
       if (state.prevTraffic) {
@@ -451,7 +488,6 @@
         && (state.store.nodes || []).length > 1
         && !state.busyPing;
       state.diag = d;
-      if (state.linux) state.localCoreRunning = !!d.engine;
       state.env = {
         wintun_ready: !!d.wintun_ready,
         xray_ready: !!d.xray_ready,
@@ -467,7 +503,7 @@
       state.diag = null;
       state.rxSpeed = 0;
       state.txSpeed = 0;
-      if (!state.linux) await refreshQuickState();
+      await refreshQuickState();
     } finally {
       state.diagLoaded = true;
       state.pollDiagBusy = false;
@@ -499,15 +535,12 @@
     if (!invoke) { renderAll(); return; }
     try {
       const b = await invoke("get_bootstrap");
-      state.linux = b.platform === "linux";
-      state.appVersion = b.version || "1.7.0";
-      document.documentElement.dataset.platform = state.linux ? "linux" : "windows";
-      if (state.linux) {
-        state.closeToTray = false;
-        $("btn-close").title = isEn() ? "Quit Netd" : "退出 Netd";
-      }
+      state.appVersion = b.version || "1.9.0";
+      document.documentElement.dataset.platform = "windows";
       state.env = b.env;
       state.store = b.store;
+      state.profileSets = b.profile_sets || { active_id: "default", profiles: [] };
+      await App.hydrateTrafficHistory?.(b.traffic_history);
       state.crashNotice = b.crash_notice || null;
       if (b.store?.routing?.mcp_write_policy) {
         state.mcpState = { ...(state.mcpState || {}), policy: b.store.routing.mcp_write_policy };
@@ -547,7 +580,7 @@
       App.refreshMcpState?.();
       if (b.pending_deep_link) {
         openDeepLinkModal(b.pending_deep_link);
-      } else if (!state.linux && validIds.length === 0 && !localStorage.getItem(App.OOBE_DONE_KEY)) {
+      } else if (validIds.length === 0 && !localStorage.getItem(App.OOBE_DONE_KEY)) {
         App.openOobeModal?.(1);
       }
     } catch (e) { App.toast(String(e), true); }
@@ -583,19 +616,236 @@
   function applyLanguageChange(lang) {
     clearTimeout(state.toastTimer);
     $("toast")?.classList.add("hidden");
+    state.cfgPatchFeedback = null;
+    state.cfgPreviewError = null;
     ["rescue-results", "health-results", "oobe-health-list"].forEach((id) => {
       const el = $(id);
       if (el) el.innerHTML = "";
     });
     window.NetdI18n?.applyI18n(lang);
     invoke?.("set_language", { lang }).catch(() => {});
-    if (state.linux && $("btn-close")) {
-      $("btn-close").title = isEn() ? "Quit Netd" : "退出 Netd";
-    }
+    state.devEnv = null;
+    if (state.page === "rules") App.scanDevEnvironments?.(true);
     renderAll();
     App.renderTrafficHistory();
     App.renderUpdateUI();
   }
 
-  Object.assign(App, { applyBatchConnRule, applyLanguageChange, bootstrap, chooseImportMode, closeDeepLinkModal, doApplyRouting, doHealthCheck, doInstallSingbox, doPasteImport, doProbeExit, doSaveRouting, doSetTakeover, doSetupAll, doSpeedTest, doSwitchNode, doTogglePower, ensureActiveNodeAfterImport, importWithPreview, openDeepLinkModal, pollActivity, pollDiag, refreshQuickState, renderAll, runNodeLatencyBatch });
+  async function openNodeQrModal(nodeId) {
+    if (!invoke) return;
+    state.lastModalTrigger = document.activeElement;
+    try {
+      const qr = await invoke("export_node_qr", { id: nodeId });
+      state.activeQrExport = qr;
+      if ($("qr-modal-title")) {
+        $("qr-modal-title").textContent = `${qr.name || "QR"} · ${qr.protocol || ""}`;
+      }
+      const wrap = $("qr-svg-wrap");
+      if (wrap) {
+        const doc = new DOMParser().parseFromString(String(qr.svg || ""), "image/svg+xml");
+        const svgEl = doc?.documentElement;
+        if (svgEl && svgEl.tagName?.toLowerCase() === "svg") {
+          wrap.replaceChildren(document.importNode(svgEl, true));
+        } else {
+          wrap.replaceChildren();
+        }
+      }
+      if ($("qr-uri-text")) $("qr-uri-text").textContent = qr.uri || "";
+      $("qr-modal-backdrop")?.classList.remove("hidden");
+      setTimeout(() => $("btn-qr-copy-uri")?.focus(), 20);
+    } catch (e) { App.toast(String(e), true); }
+  }
+  function closeQrModal() {
+    const backdrop = $("qr-modal-backdrop");
+    if (!backdrop || backdrop.classList.contains("hidden")) return;
+    backdrop.classList.add("hidden");
+    state.activeQrExport = null;
+    App.restoreModalFocus?.();
+  }
+  async function importQrDecodedPayload(text) {
+    const trimmed = String(text || "").trim();
+    if (!trimmed) {
+      App.toast(isEn() ? "QR code contains empty content" : "二维码内容为空", true);
+      return false;
+    }
+    const isUrl = /^https?:\/\//i.test(trimmed);
+    const ok = await importWithPreview(trimmed, isUrl);
+    if (ok) App.switchPage?.("nodes");
+    return ok;
+  }
+  async function scanClipboardQr() {
+    if (!invoke) return;
+    try {
+      const decoded = await invoke("decode_clipboard_qr");
+      await importQrDecodedPayload(decoded);
+    } catch (e) { App.toast(String(e), true); }
+  }
+  async function scanImageFileQr(file) {
+    if (!invoke || !file) return;
+    const objUrl = URL.createObjectURL(file);
+    try {
+      const img = await new Promise((resolve, reject) => {
+        const image = new Image();
+        image.onload = () => resolve(image);
+        image.onerror = () => reject(new Error(isEn() ? "Unable to decode selected image file" : "无法加载所选图片文件"));
+        image.src = objUrl;
+      });
+      const srcW = img.naturalWidth || img.width || 0;
+      const srcH = img.naturalHeight || img.height || 0;
+      if (srcW < 21 || srcH < 21) {
+        throw new Error(isEn() ? "Image is too small to contain a QR code" : "图片尺寸过小，无法包含有效二维码");
+      }
+      const maxSide = 1600;
+      const scale = Math.max(srcW, srcH) > maxSide ? (maxSide / Math.max(srcW, srcH)) : 1;
+      const w = Math.max(21, Math.round(srcW * scale));
+      const h = Math.max(21, Math.round(srcH * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error(isEn() ? "Canvas context unavailable" : "无法初始化图像画布");
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
+      const rgba = ctx.getImageData(0, 0, w, h).data;
+      const luma = new Uint8Array(w * h);
+      for (let i = 0, p = 0; i < luma.length; i++, p += 4) {
+        luma[i] = (77 * rgba[p] + 150 * rgba[p + 1] + 29 * rgba[p + 2] + 128) >> 8;
+      }
+      let bin = "";
+      const CHUNK = 8192;
+      for (let i = 0; i < luma.length; i += CHUNK) {
+        bin += String.fromCharCode(...luma.subarray(i, i + CHUNK));
+      }
+      const lumaBase64 = btoa(bin);
+      const decoded = await invoke("decode_qr_luma", { width: w, height: h, lumaBase64 });
+      await importQrDecodedPayload(decoded);
+    } catch (e) {
+      App.toast(String(e?.message || e), true);
+    } finally {
+      URL.revokeObjectURL(objUrl);
+    }
+  }
+
+  function applyProfileSwitchOutcome(outcome, customMsg) {
+    if (!outcome) return;
+    if (outcome.profile_sets) state.profileSets = outcome.profile_sets;
+    if (outcome.store) state.store = outcome.store;
+    state.subFilter = "all";
+    state.exitProbe = null;
+    state.speedTest = null;
+    state.takeoverError = null;
+    state.cfgPreview = null;
+    state.cfgPatchFeedback = null;
+    state.cfgPreviewError = null;
+    const lang = state.store?.routing?.language;
+    if (lang) window.NetdI18n?.applyI18n(lang);
+    App.applyThemeUi?.();
+    App.applyUiModeUi?.();
+    renderAll();
+    App.renderProfileModal?.();
+    if (customMsg) {
+      App.toast(customMsg);
+    } else if (outcome.reconnected) {
+      App.toast(isEn() ? "Switched profile set and hot-reloaded proxy" : "已切换配置集并热重载当前代理连接");
+    } else if (outcome.disconnected) {
+      App.toast(isEn() ? "Switched to empty profile set; active proxy safely stopped" : "已切换至空配置集，已安全断开原代理接管");
+    } else {
+      App.toast(isEn() ? "Profile set switched" : "已切换配置集");
+    }
+  }
+  async function openProfileModal() {
+    state.lastModalTrigger = document.activeElement;
+    if (invoke) {
+      try { state.profileSets = await invoke("list_profile_sets"); } catch {}
+    }
+    App.renderProfileModal?.();
+    $("profile-modal-backdrop")?.classList.remove("hidden");
+    setTimeout(() => $("profile-new-name")?.focus(), 20);
+  }
+  function closeProfileModal() {
+    const backdrop = $("profile-modal-backdrop");
+    if (!backdrop || backdrop.classList.contains("hidden")) return;
+    backdrop.classList.add("hidden");
+    App.restoreModalFocus?.();
+  }
+  async function doSwitchProfileSet(id) {
+    if (!invoke || !id) return;
+    try {
+      const outcome = await invoke("switch_profile_set", { id });
+      applyProfileSwitchOutcome(outcome);
+    } catch (e) { App.toast(String(e), true); }
+  }
+  async function doCreateProfileSet(name, cloneFromId = null) {
+    if (!invoke) return;
+    const trimmed = String(name || "").trim();
+    if (!trimmed) {
+      App.toast(isEn() ? "Enter a profile name first" : "请先输入配置集名称", true);
+      return;
+    }
+    try {
+      const outcome = await invoke("create_profile_set", {
+        name: trimmed,
+        cloneFromId: cloneFromId || null,
+        switchNow: true,
+      });
+      applyProfileSwitchOutcome(
+        outcome,
+        outcome.reconnected
+          ? (isEn() ? `Created & switched to "${trimmed}" (reloaded)` : `已创建并切换到「${trimmed}」（已热重载）`)
+          : (outcome.disconnected
+            ? (isEn() ? `Created & switched to "${trimmed}" (standby)` : `已创建并切换到「${trimmed}」（空配置集已安全待机）`)
+            : (isEn() ? `Created & switched to "${trimmed}"` : `已创建并切换到配置集「${trimmed}」`))
+      );
+    } catch (e) { App.toast(String(e), true); }
+  }
+  async function doImportProfileSet(name, payload) {
+    if (!invoke) return false;
+    const trimmedName = String(name || "").trim();
+    const trimmedPayload = String(payload || "").trim();
+    if (!trimmedName || !trimmedPayload) {
+      App.toast(isEn() ? "Enter profile name and import content" : "请填写配置集名称与导入文本内容", true);
+      return false;
+    }
+    try {
+      const outcome = await invoke("import_profile_set", {
+        name: trimmedName,
+        payload: trimmedPayload,
+        switchNow: true,
+      });
+      applyProfileSwitchOutcome(
+        outcome,
+        isEn()
+          ? `Imported "${trimmedName}" (${outcome.imported_count || 0} nodes)`
+          : `已创建并导入配置集「${trimmedName}」（共 ${outcome.imported_count || 0} 个节点）`
+      );
+      return true;
+    } catch (e) {
+      App.toast(String(e), true);
+      return false;
+    }
+  }
+  async function doRenameProfileSet(id, name) {
+    if (!invoke || !id) return;
+    const trimmed = String(name || "").trim();
+    if (!trimmed) {
+      App.toast(isEn() ? "Profile name cannot be empty" : "配置集名称不能为空", true);
+      return;
+    }
+    try {
+      state.profileSets = await invoke("rename_profile_set", { id, name: trimmed });
+      renderAll();
+      App.renderProfileModal?.();
+      App.toast(isEn() ? `Renamed profile to "${trimmed}"` : `配置集已重命名为「${trimmed}」`);
+    } catch (e) { App.toast(String(e), true); }
+  }
+  async function doDeleteProfileSet(id) {
+    if (!invoke || !id) return;
+    try {
+      const outcome = await invoke("delete_profile_set", { id });
+      applyProfileSwitchOutcome(outcome, isEn() ? "Profile set deleted" : "已删除该配置集");
+    } catch (e) { App.toast(String(e), true); }
+  }
+
+  Object.assign(App, { applyBatchConnRule, applyLanguageChange, bootstrap, chooseImportMode, closeDeepLinkModal, closeProfileModal, closeQrModal, doApplyRouting, doCreateProfileSet, doDeleteProfileSet, doHealthCheck, doImportProfileSet, doInstallSingbox, doPasteImport, doProbeExit, doRenameProfileSet, doSaveRouting, doSetTakeover, doSetupAll, doSpeedTest, doSwitchNode, doSwitchProfileSet, doTogglePower, ensureActiveNodeAfterImport, importWithPreview, openDeepLinkModal, openNodeQrModal, openProfileModal, pollActivity, pollDiag, refreshQuickState, renderAll, runNodeLatencyBatch, scanClipboardQr, scanImageFileQr });
 })();

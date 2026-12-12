@@ -29,11 +29,51 @@
     }
   }
 
+  async function handleKillOutcome(res, single) {
+    if (res && typeof res === "object") {
+      App.toast(res.message || (isEn() ? "Done" : "操作完成"), res.supported === false);
+      if (res.restarted_core) {
+        await App.pollDiag?.();
+      }
+    } else {
+      const n = Number(res) || 0;
+      if (single) {
+        App.toast(n > 0 ? (isEn() ? "Connection closed" : "已断开该连接") : (isEn() ? "Already closed" : "该连接已关闭"));
+      } else {
+        App.toast(n > 0 ? (isEn() ? `Closed ${n} active connections` : `已断开 ${n} 条活跃连接`) : (isEn() ? "No active connections to close" : "当前无活跃连接需要断开"));
+      }
+    }
+    state.conns = await invoke("get_connections");
+    renderActivity();
+  }
+
   function renderActivity() {
     const en = isEn();
-    $("act-tun-hint")?.classList.toggle("hidden", state.actTab !== "conns" || App.isPhaseActive(state.diag?.phase));
+    const activeTun = App.isPhaseActive(state.diag?.phase);
+    const localEng = String(state.diag?.engine || "").toLowerCase();
+    const isLocalXrayOrHy2 = !activeTun && state.localCoreRunning && (localEng === "xray" || localEng === "hysteria2");
+    $("act-tun-hint")?.classList.toggle("hidden", state.actTab !== "conns" || activeTun);
+    if (!activeTun) {
+      const titleEl = $("act-tun-hint-title");
+      const descEl = $("act-tun-hint-desc");
+      if (titleEl && descEl) {
+        if (localEng === "xray") {
+          titleEl.textContent = tr("act.tun_hint_xray_title", en ? "Local Xray System Proxy Mode (showing access log history)" : "当前为本地 Xray 系统代理模式（展示最近访问日志）");
+          descEl.textContent = tr("act.tun_hint_xray_desc", en ? "Xray in System Proxy mode does not expose live per-connection bytes or single-kill; use Reset All Connections or switch to TUN" : "系统代理下的 Xray 不支持单连接字节统计与精准单条断开，可点右上“重置全部连接”或切换 TUN 网卡模式");
+        } else if (localEng === "hysteria2") {
+          titleEl.textContent = tr("act.tun_hint_hy2_title", en ? "Local Hysteria2 System Proxy Mode (totals & uptime only)" : "当前为本地 Hysteria2 系统代理模式（展示内核总流量与运行时长）");
+          descEl.textContent = tr("act.tun_hint_hy2_desc", en ? "Hysteria2 does not report individual connections; switch to TUN mode for per-connection monitoring and kill" : "Hysteria2 客户端不暴露单连接明细，如需逐条连接观测与精细规则控制请切换 TUN 模式");
+        } else if (localEng === "sing-box") {
+          titleEl.textContent = tr("act.tun_hint_sb_title", en ? "Local sing-box System Proxy Mode (live Clash API active)" : "当前为本地 sing-box 系统代理模式（支持 Clash API 实时管控）");
+          descEl.textContent = tr("act.tun_hint_sb_desc", en ? "Live session list and single-connection kill are active; switch to TUN mode to capture CLI, WSL2, or Docker traffic" : "可实时查看与精准断开单条代理连接；如需对不走系统代理的 CLI/WSL/Docker 全接管可切换 TUN 模式");
+        } else {
+          titleEl.textContent = tr("act.tun_hint_title", en ? "Local Proxy Mode (showing core connection log)" : "当前为代理端口模式（已展示内核连接记录）");
+          descEl.textContent = tr("act.tun_hint_desc", en ? "Switch to TUN NIC mode for per-process tracking, live byte counters, and FakeIP" : "如需按 Windows 进程名追踪、逐连接实时流量统计或 FakeIP，可切换到 TUN 网卡模式");
+        }
+      }
+    }
     $("traffic-history-card")?.classList.toggle("hidden", state.actTab !== "conns");
-    const historyOnly = (state.diag?.engine === "xray" && !App.isPhaseActive(state.diag?.phase))
+    const historyOnly = (state.diag?.engine === "xray" && !activeTun)
       || (state.conns.length > 0 && state.conns.every((c) => c.from_access_log));
     const showLiveControls = state.actTab === "conns" && !historyOnly;
     $("tab-conns").textContent = historyOnly ? tr("act.conns_log", "连接记录") : tr("act.conns", "连接");
@@ -87,7 +127,17 @@
     }
 
     $("btn-copy-logs").classList.toggle("hidden", state.actTab !== "logs");
-    $("btn-kill-all-conns")?.classList.toggle("hidden", state.actTab !== "conns" || (historyOnly && !state.localCoreRunning));
+    const killAllBtn = $("btn-kill-all-conns");
+    if (killAllBtn) {
+      killAllBtn.classList.toggle("hidden", state.actTab !== "conns" || (historyOnly && !state.localCoreRunning));
+      if (isLocalXrayOrHy2) {
+        killAllBtn.textContent = tr("act.reset_all", en ? "Reset All Connections" : "重置全部连接");
+        killAllBtn.title = tr("act.reset_all_title", en ? "Restart the local proxy core to force-close all connections" : "重启本地代理内核以强制断开全部连接");
+      } else {
+        killAllBtn.textContent = tr("act.kill_all", en ? "Close All" : "断开全部");
+        killAllBtn.title = tr("act.kill_all_title", en ? "Close all active connections" : "断开当前所有活跃连接");
+      }
+    }
     const sf = $("act-subfilters");
     const q = ($("act-search").value || "").trim().toLowerCase();
     const box = $("activity-list");
@@ -108,7 +158,7 @@
         rows.sort((a, b) => String(a.process_name || "").localeCompare(String(b.process_name || "")));
       }
 
-      const visibleSlice = rows.slice(0, 80);
+      const visibleSlice = rows.slice(0, 200);
       const getRuleTarget = (c) => {
         const destination = String(c.destination || "");
         const bracketedHost = destination.match(/^\[([^\]]+)\](?::\d+)?$/)?.[1];
@@ -142,7 +192,10 @@
 
       updateBatchBar();
       if (!rows.length) {
-        box.innerHTML = `<div class="empty-box">${en ? "No matching connections" : "暂无匹配的连接记录"}</div>`;
+        const emptyMsg = !activeTun && state.localCoreRunning && localEng === "hysteria2"
+          ? (en ? "Hysteria2 local System Proxy reports aggregate traffic & uptime only (no per-connection list)" : "本地 Hysteria2 系统代理仅上报总流量与运行时长，暂不暴露逐条连接列表")
+          : (en ? "No matching connections" : "暂无匹配的连接记录");
+        box.innerHTML = `<div class="empty-box">${emptyMsg}</div>`;
         return;
       }
       box.innerHTML = visibleSlice.map((c) => {
@@ -175,7 +228,7 @@
         const nodeBadge = c.resolved_node
           ? `<span class="conn-proc user-data" title="${App.escapeHtml(c.resolved_node)}">↳ ${App.escapeHtml(c.resolved_node)}</span>`
           : "";
-        const killBtn = c.active ? `<button class="conn-act-btn blk" data-kill="${c.id}" title="${en ? "Close connection" : "断开此连接"}">${en ? "Kill" : "断开"}</button>` : "";
+        const killBtn = (c.active && c.can_kill_single !== false) ? `<button class="conn-act-btn blk" data-kill="${c.id}" title="${en ? "Close connection" : "断开此连接"}">${en ? "Kill" : "断开"}</button>` : "";
         const destHtml = c.host
           ? `<span class="conn-dest mono user-data">${App.escapeHtml(c.host)}<span class="conn-host-sub">${App.escapeHtml(c.destination)}</span></span>`
           : `<span class="conn-dest mono user-data">${App.escapeHtml(c.destination)}</span>`;
@@ -236,10 +289,8 @@
       }));
       box.querySelectorAll("[data-kill]").forEach((b) => b.addEventListener("click", async () => {
         try {
-          const n = await invoke("kill_connections", { id: Number(b.dataset.kill) });
-          App.toast(n > 0 ? (isEn() ? "Connection closed" : "已断开该连接") : (isEn() ? "Already closed" : "该连接已关闭"));
-          state.conns = await invoke("get_connections");
-          renderActivity();
+          const res = await invoke("kill_connections", { id: Number(b.dataset.kill) });
+          await handleKillOutcome(res, true);
         } catch (err) { App.toast(String(err), true); }
       }));
       if (state.selectedConnId !== null && !$("conn-drawer-backdrop")?.classList.contains("hidden")) {
@@ -296,6 +347,7 @@
     syncRuleInput("input-block-ips", prefs.block_ips);
     syncRuleInput("input-bypass-cidrs", prefs.bypass_cidrs);
     renderBypassAppsList();
+    renderDevCoexistence();
     renderRouteGroups();
   }
   function togglePreset(key) {
@@ -404,6 +456,117 @@
       const next = (state.store.routing.bypass_apps || []).filter((_, idx) => idx !== i);
       App.doApplyRouting({ bypass_apps: next });
     }));
+  }
+
+  const FALLBACK_COEXIST_RULES = {
+    wsl2: { cidrs: ["172.16.0.0/12"], domains: ["domain:mshome.net", "domain:wsl.internal"], apps: ["wsl.exe", "wslhost.exe", "wslservice.exe", "vmmemwsl.exe"] },
+    docker: { cidrs: ["172.17.0.0/16", "172.18.0.0/15", "172.20.0.0/14", "192.168.65.0/24"], domains: ["domain:docker.internal", "full:host.docker.internal", "full:gateway.docker.internal"], apps: ["docker.exe", "com.docker.backend.exe", "com.docker.build.exe", "dockerd.exe"] },
+    hyperv: { cidrs: ["172.16.0.0/12", "192.168.56.0/24", "192.168.122.0/24"], domains: ["domain:mshome.net"], apps: ["vmwp.exe", "vmcompute.exe", "vmware-vmx.exe", "VirtualBoxVM.exe"] },
+    corp_lan: { cidrs: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"], domains: ["domain:corp", "domain:intranet", "domain:internal", "domain:lan", "domain:home.arpa"], apps: [] },
+    tailscale_warp: { cidrs: ["100.64.0.0/10", "fd7a:115c:a1e0::/48"], domains: ["domain:ts.net", "domain:beta.tailscale.net"], apps: ["tailscaled.exe", "tailscale-ipn.exe", "warp-svc.exe", "zerotier-one_x64.exe"] },
+  };
+
+  function presetFallbackMeta(id, en) {
+    if (id === "wsl2") return { name: en ? "WSL2 Coexistence" : "WSL2 兼容", summary: en ? "Bypass WSL2 virtual subnets and .mshome.net/.wsl.internal domains" : "放行 WSL2 虚拟网段与镜像/NAT DNS，避免拉库与内网解析断连" };
+    if (id === "docker") return { name: en ? "Docker Desktop" : "Docker 容器", summary: en ? "Bypass Docker bridge subnets, host.docker.internal, and Docker helper processes" : "放行 Docker 默认网桥与宿主机域名，避免容器拉取与互访异常" };
+    if (id === "hyperv") return { name: en ? "Hyper-V & VMs" : "虚拟机 / Hyper-V", summary: en ? "Bypass Hyper-V Default Switch, VirtualBox/libvirt subnets, and VM hypervisors" : "放行 Hyper-V Default Switch 与常见本地虚拟机网段及宿主机进程" };
+    if (id === "corp_lan") return { name: en ? "Corporate Intranet" : "公司内网 / RFC1918", summary: en ? "Explicitly bypass RFC1918 networks and internal suffixes across Wintun and System Proxy" : "显式放行私有网段与常见内网后缀，确保系统代理与 Wintun 均不误劫持" };
+    return { name: en ? "Tailscale / WARP / Overlay VPN" : "Tailscale / WARP / ZeroTier", summary: en ? "Bypass 100.64.0.0/10 CGNAT, Tailscale IPv6/ts.net, and overlay VPN daemons" : "放行 CGNAT 100.64/10、ts.net 与共存客户端进程，避免与 TUN 争抢路由" };
+  }
+
+  function isCoexistenceApplied(preset) {
+    const r = state.store.routing || {};
+    const cidrs = (r.bypass_cidrs || []).map((x) => String(x).trim().toLowerCase());
+    const domains = (r.direct_domains || []).map((x) => String(x).trim().toLowerCase());
+    const apps = (r.bypass_apps || []).map((x) => String(x).trim().split(/[\\/]/).pop().toLowerCase());
+    const hasCidr = (preset.cidrs || []).every((c) => cidrs.includes(String(c).trim().toLowerCase()));
+    const hasDomain = (preset.domains || []).every((d) => {
+      const ld = String(d).trim().toLowerCase();
+      const bare = ld.startsWith("domain:") ? ld.slice(7) : "";
+      return domains.includes(ld) || (!!bare && domains.includes(bare));
+    });
+    const hasApp = (preset.apps || []).every((a) => apps.includes(String(a).trim().toLowerCase()));
+    return hasCidr && hasDomain && hasApp;
+  }
+
+  function renderDevCoexistence() {
+    const pillsEl = $("dev-coexist-pills");
+    const notesEl = $("dev-coexist-notes");
+    if (!pillsEl) return;
+    const en = isEn();
+    const detectedSet = new Set(state.devEnv?.detected_ids || []);
+    const serverApplied = new Set(state.devEnv?.applied_ids || []);
+    const presets = state.devEnv?.presets?.length
+      ? state.devEnv.presets
+      : Object.entries(FALLBACK_COEXIST_RULES).map(([id, rules]) => {
+          const meta = presetFallbackMeta(id, en);
+          return { id, name_en: meta.name, name_zh: meta.name, summary_en: meta.summary, summary_zh: meta.summary, ...rules };
+        });
+
+    pillsEl.innerHTML = presets.map((p) => {
+      const label = en ? (p.name_en || p.id) : (p.name_zh || p.id);
+      const summary = en ? (p.summary_en || "") : (p.summary_zh || "");
+      const detected = detectedSet.has(p.id);
+      const applied = isCoexistenceApplied(p) || (state.devEnv === null && serverApplied.has(p.id));
+      const badge = detected ? ` · ${en ? "Detected" : "已检测到"}` : "";
+      return `<button class="pill-chip${applied ? " active" : ""}${detected ? " detected" : ""}" data-coexist="${App.escapeHtml(p.id)}" aria-pressed="${applied}" title="${App.escapeHtml(summary)}">${App.escapeHtml(label)}${badge}</button>`;
+    }).join("");
+
+    pillsEl.querySelectorAll("[data-coexist]").forEach((btn) => btn.addEventListener("click", async () => {
+      if (!invoke) return;
+      const id = btn.dataset.coexist;
+      const preset = presets.find((p) => p.id === id);
+      const wasApplied = preset ? isCoexistenceApplied(preset) : btn.classList.contains("active");
+      const enable = !wasApplied;
+      try {
+        const nextStore = await invoke("apply_coexistence_preset", { presetId: id, enable });
+        state.store = nextStore;
+        if (state.devEnv && Array.isArray(state.devEnv.applied_ids)) {
+          const s = new Set(state.devEnv.applied_ids);
+          if (enable) s.add(id); else s.delete(id);
+          state.devEnv.applied_ids = Array.from(s);
+        }
+        App.renderAll();
+        App.toast(en ? (enable ? "Applied coexistence preset" : "Removed coexistence preset") : (enable ? "已启用共存预设" : "已移除共存预设"));
+      } catch (err) {
+        App.toast(String(err), true);
+      }
+    }));
+
+    if (notesEl) {
+      const notes = state.devEnv?.detected_notes || [];
+      if (notes.length) {
+        notesEl.textContent = notes.join(" · ");
+        notesEl.classList.remove("hidden");
+      } else {
+        notesEl.textContent = "";
+        notesEl.classList.add("hidden");
+      }
+    }
+  }
+
+  async function scanDevEnvironments(silent = false) {
+    if (!invoke || state.busyDevScan) return;
+    state.busyDevScan = true;
+    const btn = $("btn-scan-dev-env");
+    if (btn && !silent) btn.disabled = true;
+    try {
+      const res = await invoke("detect_dev_environments");
+      state.devEnv = res || null;
+      renderDevCoexistence();
+      if (!silent) {
+        const en = isEn();
+        const count = (res?.detected_ids || []).length;
+        App.toast(count > 0
+          ? (en ? `Detected ${count} dev/intranet environment(s)` : `检测到 ${count} 项开发/内网环境`)
+          : (en ? "Scan complete; click any preset below to enable manually" : "扫描完成，暂未发现特殊开发环境，可按需手动点选"));
+      }
+    } catch (err) {
+      if (!silent) App.toast(String(err), true);
+    } finally {
+      state.busyDevScan = false;
+      if (btn) btn.disabled = false;
+    }
   }
   function groupActionToKey(action) {
     if (!action || typeof action !== "object") return "default_proxy";
@@ -986,13 +1149,11 @@
     }
     const killBtn = $("btn-cd-kill");
     if (killBtn) {
-      killBtn.classList.toggle("hidden", !conn.active);
+      killBtn.classList.toggle("hidden", !conn.active || conn.can_kill_single === false);
       killBtn.onclick = async () => {
         try {
-          const n = await invoke("kill_connections", { id: Number(conn.id) });
-          App.toast(n > 0 ? (isEn() ? "Connection closed" : "已断开该连接") : (isEn() ? "Already closed" : "该连接已关闭"));
-          state.conns = await invoke("get_connections");
-          renderActivity();
+          const res = await invoke("kill_connections", { id: Number(conn.id) });
+          await handleKillOutcome(res, true);
         } catch (e) { App.toast(String(e), true); }
       };
     }
@@ -1046,5 +1207,5 @@
     App.restoreModalFocus?.();
   }
 
-  Object.assign(App, { classifyConnOutcome, closeConnectionDrawer, groupActionToKey, keyToGroupAction, openConnectionDrawer, quickRouteHost, quickRouteHosts, readGroupRules, refreshRuleShadows, renderActivity, renderBypassAppsList, renderConnectionDrawer, renderRouteGroups, renderRuleControls, runRouteTest, syncRuleInput, togglePreset, updateBatchBar });
+  Object.assign(App, { classifyConnOutcome, closeConnectionDrawer, groupActionToKey, handleKillOutcome, keyToGroupAction, openConnectionDrawer, quickRouteHost, quickRouteHosts, readGroupRules, refreshRuleShadows, renderActivity, renderBypassAppsList, renderConnectionDrawer, renderDevCoexistence, renderRouteGroups, renderRuleControls, runRouteTest, scanDevEnvironments, syncRuleInput, togglePreset, updateBatchBar });
 })();

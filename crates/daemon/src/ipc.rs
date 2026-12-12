@@ -8,7 +8,7 @@ use tokio::sync::watch;
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use windows_sys::Win32::Foundation::ERROR_PIPE_NOT_CONNECTED;
 
-use crate::control::Control;
+use crate::control::{Control, PowerSignal};
 use crate::security::{SecurityDescriptor, active_console_user_sid, process_user_sid};
 
 #[derive(Clone, Copy)]
@@ -30,7 +30,7 @@ pub async fn serve(
     path: &str,
     control: &mut Control,
     login: Login,
-    mut power_resume: Option<watch::Receiver<()>>,
+    mut power_signal: Option<watch::Receiver<PowerSignal>>,
     ready: impl FnOnce() -> io::Result<()>,
     shutdown: impl Future<Output = io::Result<()>>,
 ) -> io::Result<()> {
@@ -69,12 +69,12 @@ pub async fn serve(
                     }
                 }
             }
-            Ok(()) = async {
-                match &mut power_resume {
-                    Some(rx) => rx.changed().await.map_err(|_| ()),
+            Ok(signal) = async {
+                match &mut power_signal {
+                    Some(rx) => rx.changed().await.map(|()| *rx.borrow_and_update()).map_err(|_| ()),
                     None => std::future::pending().await,
                 }
-            } => control.notify_power_resume(),
+            } => control.handle_power_signal(signal),
             _ = network.tick(), if control.needs_maintenance() => control.maintain().await,
             result = pipe.connect() => {
                 result?;

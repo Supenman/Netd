@@ -27,11 +27,251 @@ pub async fn daemon_request(req: &Request) -> std::io::Result<Response> {
 }
 
 pub fn data_dir_for(store_path: &Path) -> PathBuf {
-    store_path
+    let parent = store_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf()
+        .unwrap_or_else(|| Path::new("."));
+    if parent.file_name() == Some(std::ffi::OsStr::new(netd_profiles::PROFILES_SUBDIR))
+        && store_path.file_name() != Some(std::ffi::OsStr::new("profiles.json"))
+        && let Some(root) = parent.parent()
+        && !root.as_os_str().is_empty()
+    {
+        return root.to_path_buf();
+    }
+    parent.to_path_buf()
+}
+
+pub fn profiles_list_in(data_dir: &Path) -> Result<serde_json::Value, String> {
+    let list = netd_profiles::list_profile_sets_in(data_dir).map_err(|e| e.to_string())?;
+    serde_json::to_value(&list).map_err(|e| e.to_string())
+}
+
+pub fn profiles_list() -> Result<serde_json::Value, String> {
+    let data_dir = netd_profiles::default_data_dir().map_err(|e| e.to_string())?;
+    profiles_list_in(&data_dir)
+}
+
+pub fn profiles_create_in(
+    data_dir: &Path,
+    name: &str,
+    clone_from_id: Option<&str>,
+    switch_now: bool,
+) -> Result<serde_json::Value, String> {
+    let (list, store) =
+        netd_profiles::create_profile_set_in(data_dir, name, clone_from_id, switch_now)
+            .map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "active_id": list.active_id,
+        "profiles": list.profiles,
+        "active_node_id": store.active_id,
+        "node_count": store.nodes.len(),
+    }))
+}
+
+pub fn profiles_create(
+    name: &str,
+    clone_from_id: Option<&str>,
+    switch_now: bool,
+) -> Result<serde_json::Value, String> {
+    let data_dir = netd_profiles::default_data_dir().map_err(|e| e.to_string())?;
+    profiles_create_in(&data_dir, name, clone_from_id, switch_now)
+}
+
+pub fn profiles_rename_in(data_dir: &Path, id: &str, name: &str) -> Result<serde_json::Value, String> {
+    let list = netd_profiles::rename_profile_set_in(data_dir, id, name).map_err(|e| e.to_string())?;
+    serde_json::to_value(&list).map_err(|e| e.to_string())
+}
+
+pub fn profiles_rename(id: &str, name: &str) -> Result<serde_json::Value, String> {
+    let data_dir = netd_profiles::default_data_dir().map_err(|e| e.to_string())?;
+    profiles_rename_in(&data_dir, id, name)
+}
+
+pub fn profiles_switch_in(data_dir: &Path, id: &str) -> Result<serde_json::Value, String> {
+    let (list, store) =
+        netd_profiles::switch_profile_set_in(data_dir, id).map_err(|e| e.to_string())?;
+    let active_node = store
+        .active_id
+        .as_deref()
+        .and_then(|aid| store.nodes.iter().find(|n| n.id == aid));
+    Ok(serde_json::json!({
+        "active_id": list.active_id,
+        "profiles": list.profiles,
+        "active_node_id": store.active_id,
+        "active_node_name": active_node.map(|n| n.name.clone()),
+        "node_count": store.nodes.len(),
+    }))
+}
+
+pub fn profiles_switch(id: &str) -> Result<serde_json::Value, String> {
+    let data_dir = netd_profiles::default_data_dir().map_err(|e| e.to_string())?;
+    profiles_switch_in(&data_dir, id)
+}
+
+pub fn profiles_delete_in(data_dir: &Path, id: &str) -> Result<serde_json::Value, String> {
+    let (list, store) =
+        netd_profiles::delete_profile_set_in(data_dir, id).map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "active_id": list.active_id,
+        "profiles": list.profiles,
+        "active_node_id": store.active_id,
+        "node_count": store.nodes.len(),
+    }))
+}
+
+pub fn profiles_delete(id: &str) -> Result<serde_json::Value, String> {
+    let data_dir = netd_profiles::default_data_dir().map_err(|e| e.to_string())?;
+    profiles_delete_in(&data_dir, id)
+}
+
+pub fn traffic_summary_in(data_dir: &Path, days: usize) -> Result<serde_json::Value, String> {
+    let clamped_days = days.clamp(1, 30);
+    let path = netd_profiles::traffic_history_path_in(data_dir);
+    let hist = netd_profiles::TrafficHistory::load(&path).map_err(|e| e.to_string())?;
+    let (rows, total) = hist.recent_summary(clamped_days);
+    let items: Vec<_> = rows
+        .into_iter()
+        .map(|(date, d)| {
+            serde_json::json!({
+                "date": date,
+                "rx": d.rx,
+                "tx": d.tx,
+                "total": d.rx.saturating_add(d.tx),
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "days_requested": clamped_days,
+        "days": items,
+        "total_rx": total.rx,
+        "total_tx": total.tx,
+        "total": total.rx.saturating_add(total.tx),
+    }))
+}
+
+pub fn traffic_summary(days: usize) -> Result<serde_json::Value, String> {
+    let data_dir = netd_profiles::default_data_dir().map_err(|e| e.to_string())?;
+    traffic_summary_in(&data_dir, days)
+}
+
+pub fn traffic_clear_in(data_dir: &Path) -> Result<serde_json::Value, String> {
+    let path = netd_profiles::traffic_history_path_in(data_dir);
+    netd_profiles::TrafficHistory::edit(&path, |hist| {
+        hist.clear();
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "cleared": true }))
+}
+
+pub fn traffic_clear() -> Result<serde_json::Value, String> {
+    let data_dir = netd_profiles::default_data_dir().map_err(|e| e.to_string())?;
+    traffic_clear_in(&data_dir)
+}
+
+pub fn export_node_qr_in(store_path: &Path, target: Option<&str>) -> Result<serde_json::Value, String> {
+    let store = netd_profiles::ProfileStore::load(store_path).map_err(|e| e.to_string())?;
+    let wanted = target.map(str::trim).filter(|s| !s.is_empty());
+    let node = match wanted {
+        None | Some("active") => store
+            .active_id
+            .as_deref()
+            .and_then(|aid| store.nodes.iter().find(|n| n.id == aid))
+            .ok_or_else(|| "no active node selected".to_owned())?,
+        Some(q) => store
+            .nodes
+            .iter()
+            .find(|n| n.id == q || n.name.eq_ignore_ascii_case(q))
+            .ok_or_else(|| format!("node `{q}` not found"))?,
+    };
+    let uri = node
+        .to_share_uri()
+        .ok_or_else(|| format!("node `{}` ({}) cannot be exported as a share link", node.name, node.protocol_label()))?;
+    let matrix = netd_profiles::encode_qr_matrix(&uri).map_err(|e| e.to_string())?;
+    let ascii = netd_profiles::encode_qr_ascii(&uri).map_err(|e| e.to_string())?;
+    let svg = netd_profiles::encode_qr_svg(&uri).map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "id": node.id,
+        "name": node.name,
+        "protocol": node.protocol_label(),
+        "uri": uri,
+        "version": matrix.version,
+        "size": matrix.size,
+        "ascii": ascii,
+        "svg": svg,
+    }))
+}
+
+pub fn export_node_qr(target: Option<&str>) -> Result<serde_json::Value, String> {
+    let store_path = netd_profiles::default_store_path().map_err(|e| e.to_string())?;
+    export_node_qr_in(&store_path, target)
+}
+
+#[cfg(test)]
+mod block4_ops_tests {
+    use super::*;
+
+    #[test]
+    fn data_dir_for_resolves_root_for_default_and_profile_subset_paths() {
+        assert_eq!(
+            data_dir_for(Path::new("/home/user/.config/Netd/profiles.json")),
+            PathBuf::from("/home/user/.config/Netd")
+        );
+        assert_eq!(
+            data_dir_for(Path::new("/home/user/.config/Netd/profiles/work.json")),
+            PathBuf::from("/home/user/.config/Netd")
+        );
+    }
+
+    #[test]
+    fn profile_set_traffic_and_node_qr_ops_work_isolated_in_temp_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+
+        let listed = profiles_list_in(data_dir).unwrap();
+        assert_eq!(listed["active_id"], "default");
+
+        let created = profiles_create_in(data_dir, "Work", None, true).unwrap();
+        assert_ne!(created["active_id"], "default");
+        let work_id = created["active_id"].as_str().unwrap().to_owned();
+
+        let renamed = profiles_rename_in(data_dir, &work_id, "Office").unwrap();
+        assert!(renamed["profiles"].as_array().unwrap().iter().any(|p| p["id"] == work_id && p["name"] == "Office"));
+
+        let work_store_path = netd_profiles::store_path_for_profile_in(data_dir, &work_id).unwrap();
+        netd_profiles::ProfileStore::edit(&work_store_path, |s| {
+            s.import_text("socks5://198.51.100.7:1080#OfficeExit")?;
+            Ok(())
+        })
+        .unwrap();
+
+        let qr = export_node_qr_in(&work_store_path, Some("OfficeExit")).unwrap();
+        assert_eq!(qr["name"], "OfficeExit");
+        assert!(qr["svg"].as_str().unwrap().contains("<svg"));
+        assert!(!qr["ascii"].as_str().unwrap().is_empty());
+
+        let switched_back = profiles_switch_in(data_dir, "default").unwrap();
+        assert_eq!(switched_back["active_id"], "default");
+        let after_del = profiles_delete_in(data_dir, &work_id).unwrap();
+        assert_eq!(after_del["profiles"].as_array().unwrap().len(), 1);
+
+        let th_path = netd_profiles::traffic_history_path_in(data_dir);
+        netd_profiles::TrafficHistory::edit(&th_path, |h| {
+            h.record("2026-12-10", 1000, 500);
+            h.record("2026-12-11", 2000, 1500);
+            Ok(())
+        })
+        .unwrap();
+        let summary = traffic_summary_in(data_dir, 7).unwrap();
+        assert_eq!(summary["total_rx"], 3000);
+        assert_eq!(summary["total_tx"], 2000);
+        assert_eq!(summary["days"].as_array().unwrap().len(), 2);
+
+        traffic_clear_in(data_dir).unwrap();
+        let cleared = traffic_summary_in(data_dir, 7).unwrap();
+        assert_eq!(cleared["total"], 0);
+        assert!(cleared["days"].as_array().unwrap().is_empty());
+    }
 }
 
 pub fn now_unix_secs() -> u64 {
@@ -92,6 +332,7 @@ fn build_daemon_render_options(r: &netd_profiles::RoutingPreferences) -> RenderO
         dns_proxy_port: Some(10553),
         singbox_ruleset_dir: Some(r"C:\ProgramData\Netd\sidecars".to_owned()),
         singbox_managed_rulesets: true,
+        config_override_patch: r.config_override_patch.clone(),
         ..RenderOptions::default()
     }
 }

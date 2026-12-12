@@ -3,6 +3,6 @@ contact_links:
   - name: Architecture & Engineering Design
     url: https://github.com/Supenman/Netd/blob/main/docs/architecture.md
     about: Read how Netd handles TUN, WFP anti-leak, cores, and MCP gating.
-  - name: Platform Parity Matrix
-    url: https://github.com/Supenman/Netd/blob/main/docs/platform-parity.md
-    about: Check which features are supported on Windows 11 vs. Linux x86_64.
+  - name: Windows 11 Maturity Roadmap
+    url: https://github.com/Supenman/Netd/blob/main/docs/v1.9-roadmap.md
+    about: Check the Windows 11 x64 single-platform development roadmap and progress.

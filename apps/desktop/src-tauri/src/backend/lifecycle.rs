@@ -218,11 +218,6 @@ pub fn install_panic_hook() {
             }
             let mut open_opts = fs::OpenOptions::new();
             open_opts.create(true).append(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                open_opts.mode(0o600);
-            }
             if let Ok(mut file) = open_opts.open(&crash_path) {
                 let _ = file.write_all(entry.as_bytes());
             }
@@ -374,52 +369,46 @@ pub enum DesktopNotificationLevel {
     Error,
 }
 
+static NOTIFICATION_GATE: OnceLock<Mutex<NotificationGate>> = OnceLock::new();
+
 pub fn notify_windows_if_enabled(
     title: &str,
     body: &str,
     tag: &str,
     level: DesktopNotificationLevel,
 ) -> bool {
-    #[cfg(windows)]
-    {
-        let enabled = load_profiles()
-            .map(|s| s.routing.desktop_notifications)
-            .unwrap_or(true);
-        if !enabled {
+    let enabled = load_profiles()
+        .map(|s| s.routing.desktop_notifications)
+        .unwrap_or(true);
+    if !enabled {
+        return false;
+    }
+    let gate = NOTIFICATION_GATE.get_or_init(|| Mutex::new(NotificationGate::default()));
+    if let Ok(mut guard) = gate.lock() {
+        let key = format!("{tag}|{title}|{body}");
+        if !guard.should_send(std::time::Instant::now(), &key) {
             return false;
         }
-        let win_level = match level {
-            DesktopNotificationLevel::Info => netd_sysproxy::NotificationLevel::Info,
-            DesktopNotificationLevel::Warning => netd_sysproxy::NotificationLevel::Warning,
-            DesktopNotificationLevel::Error => netd_sysproxy::NotificationLevel::Error,
-        };
-        netd_sysproxy::show_windows_notification(title, body, tag, win_level).is_ok()
     }
-    #[cfg(not(windows))]
-    {
-        let _ = (title, body, tag, level);
-        false
-    }
+    let win_level = match level {
+        DesktopNotificationLevel::Info => netd_sysproxy::NotificationLevel::Info,
+        DesktopNotificationLevel::Warning => netd_sysproxy::NotificationLevel::Warning,
+        DesktopNotificationLevel::Error => netd_sysproxy::NotificationLevel::Error,
+    };
+    netd_sysproxy::show_windows_notification(title, body, tag, win_level).is_ok()
 }
 
 pub fn send_test_notification_sync() -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        netd_sysproxy::show_windows_notification(
-            bi("Netd 通知测试", "Netd Notification Test"),
-            bi(
-                "Windows 原生通知已就绪，点击通知可回到 Netd 窗口。",
-                "Windows native notifications are active. Click to focus Netd.",
-            ),
-            "settings",
-            netd_sysproxy::NotificationLevel::Info,
-        )
-        .map_err(|e| e.to_string())
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(())
-    }
+    netd_sysproxy::show_windows_notification(
+        bi("Netd 通知测试", "Netd Notification Test"),
+        bi(
+            "Windows 原生通知已就绪，点击通知可回到 Netd 窗口。",
+            "Windows native notifications are active. Click to focus Netd.",
+        ),
+        "settings",
+        netd_sysproxy::NotificationLevel::Info,
+    )
+    .map_err(|e| e.to_string())
 }
 
 fn approvals_file_stamp(data_dir: &std::path::Path) -> Option<(u64, u128)> {
@@ -493,60 +482,96 @@ pub fn spawn_background_subscription_updater(app: tauri::AppHandle) {
             std::thread::sleep(Duration::from_secs(900));
             let Ok(path) = default_store_path() else { continue; };
             let Ok(store) = ProfileStore::load(&path) else { continue; };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+
             let hours = store.routing.sub_auto_update_hours;
-            if hours == 0 || store.subscriptions.is_empty() {
-                continue;
-            }
             let before_active = store
                 .active_id
                 .as_deref()
                 .and_then(|id| store.nodes.iter().find(|n| n.id == id).cloned());
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            let interval = u64::from(hours) * 3600;
-            let proxy = active_http_proxy();
+            let before_groups = store.routing.route_groups.clone();
             let mut updated_names: Vec<String> = Vec::new();
-            for sub in store.subscriptions.into_iter()
-                .filter(|sub| now.saturating_sub(sub.last_updated_secs) >= interval)
-            {
-                let sub_name = sub.name.clone();
-                if let Ok(update) = prepare_subscription_refresh(sub, proxy.as_deref()) {
-                    if ProfileStore::edit(&path, |s| apply_subscription_refresh(s, update)).is_ok() {
-                        updated_names.push(sub_name);
+            if hours > 0 && !store.subscriptions.is_empty() {
+                let interval = u64::from(hours) * 3600;
+                let proxy = active_http_proxy();
+                for sub in store.subscriptions.iter()
+                    .filter(|sub| now.saturating_sub(sub.last_updated_secs) >= interval)
+                    .cloned()
+                {
+                    let sub_name = sub.name.clone();
+                    if let Ok(update) = prepare_subscription_refresh(sub, proxy.as_deref()) {
+                        if ProfileStore::edit(&path, |s| apply_subscription_refresh(s, update)).is_ok() {
+                            updated_names.push(sub_name);
+                        }
                     }
                 }
             }
-            if updated_names.is_empty() {
-                continue;
+
+            let mut need_live_reload = false;
+            if !updated_names.is_empty() {
+                let summary_body = if ui_is_en() {
+                    format!(
+                        "Refreshed {} subscription(s): {}.",
+                        updated_names.len(),
+                        updated_names.join(", ")
+                    )
+                } else {
+                    format!(
+                        "已自动刷新 {} 个订阅源：{}",
+                        updated_names.len(),
+                        updated_names.join("、")
+                    )
+                };
+                notify_windows_if_enabled(
+                    bi("订阅已自动更新", "Subscriptions Updated"),
+                    &summary_body,
+                    "nodes",
+                    DesktopNotificationLevel::Info,
+                );
+                let _ = app.emit("netd://sync", ());
+                if let Ok(fresh) = ProfileStore::load(&path) {
+                    let after_active = fresh
+                        .active_id
+                        .as_deref()
+                        .and_then(|id| fresh.nodes.iter().find(|n| n.id == id).cloned());
+                    if before_active != after_active || before_groups != fresh.routing.route_groups {
+                        need_live_reload = true;
+                    }
+                }
             }
-            let summary_body = if ui_is_en() {
-                format!(
-                    "Refreshed {} subscription(s): {}.",
-                    updated_names.len(),
-                    updated_names.join(", ")
+
+            if let Ok(geo_store) = ProfileStore::load(&path)
+                && should_auto_update_geodata(
+                    now,
+                    geo_store.routing.geo_last_updated_secs,
+                    geo_store.routing.geo_auto_update_days,
                 )
-            } else {
-                format!(
-                    "已自动刷新 {} 个订阅源：{}",
-                    updated_names.len(),
-                    updated_names.join("、")
-                )
-            };
-            notify_windows_if_enabled(
-                bi("订阅已自动更新", "Subscriptions Updated"),
-                &summary_body,
-                "nodes",
-                DesktopNotificationLevel::Info,
-            );
-            let _ = app.emit("netd://sync", ());
-            let Ok(fresh) = ProfileStore::load(&path) else { continue; };
-            let after_active = fresh
-                .active_id
-                .as_deref()
-                .and_then(|id| fresh.nodes.iter().find(|n| n.id == id).cloned());
-            if before_active != after_active {
-                if let Some(node) = after_active {
+            {
+                if update_geodata_background(Some(&app)).is_ok() {
+                    notify_windows_if_enabled(
+                        bi("分流规则库已自动更新", "Routing Rules Auto-Updated"),
+                        bi(
+                            "GeoIP / GeoSite 与 .srs 规则集已按计划自动校验更新",
+                            "GeoIP / GeoSite and .srs rule-sets were verified and updated on schedule",
+                        ),
+                        "settings",
+                        DesktopNotificationLevel::Info,
+                    );
+                    let _ = app.emit("netd://sync", ());
+                    need_live_reload = true;
+                }
+            }
+
+            if need_live_reload {
+                if let Ok(fresh) = ProfileStore::load(&path)
+                    && let Some(node_id) = fresh
+                        .active_id
+                        .as_deref()
+                        .and_then(|id| fresh.nodes.iter().find(|n| n.id == id && n.is_render_supported()))
+                        .map(|n| n.id.clone())
+                {
                     if rt_opt.is_none() {
                         rt_opt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok();
                     }
@@ -555,7 +580,7 @@ pub fn spawn_background_subscription_updater(app: tauri::AppHandle) {
                             .block_on(fetch_diagnostics())
                             .is_ok_and(|d| d.phase == Phase::Active);
                         if tun_active || is_local_core_running() {
-                            let _ = rt.block_on(switch_node_now(node.id, fresh.routing));
+                            let _ = rt.block_on(switch_node_now(node_id, fresh.routing));
                             let _ = app.emit("netd://sync", ());
                             let _ = app.emit("netd://tray-sync", ());
                         }
@@ -842,5 +867,234 @@ pub fn restore_sysproxy_if_active() {
             }
         }
     }
+}
+
+const LOCAL_NET_DEBOUNCE: Duration = Duration::from_millis(1500);
+const LOCAL_CRASH_WINDOW: Duration = Duration::from_secs(60);
+const MAX_LOCAL_CRASH_RESTARTS: usize = 3;
+const SLEEP_WALL_DELTA_EXTRA_SECS: u64 = 12;
+const SLEEP_MONO_GAP_SECS: u64 = 15;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalNetworkAction {
+    None,
+    RestartForNetworkChange,
+    RestartForPowerResume,
+}
+
+pub(crate) struct NetworkChangeTracker {
+    last_wall_secs: u64,
+    last_mono: std::time::Instant,
+    last_fingerprint: Option<String>,
+    pending_reason: Option<(LocalNetworkAction, std::time::Instant)>,
+    crash_restarts: std::collections::VecDeque<std::time::Instant>,
+}
+
+impl NetworkChangeTracker {
+    pub(crate) fn new(
+        now_wall_secs: u64,
+        now_mono: std::time::Instant,
+        initial_fingerprint: Option<String>,
+    ) -> Self {
+        Self {
+            last_wall_secs: now_wall_secs,
+            last_mono: now_mono,
+            last_fingerprint: initial_fingerprint,
+            pending_reason: None,
+            crash_restarts: std::collections::VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        now_wall_secs: u64,
+        now_mono: std::time::Instant,
+        fingerprint: Option<String>,
+    ) -> LocalNetworkAction {
+        let mono_delta = now_mono.saturating_duration_since(self.last_mono);
+        let wall_delta = now_wall_secs.saturating_sub(self.last_wall_secs);
+        self.last_mono = now_mono;
+        self.last_wall_secs = now_wall_secs;
+
+        let woke_from_sleep = wall_delta
+            > mono_delta
+                .as_secs()
+                .saturating_add(SLEEP_WALL_DELTA_EXTRA_SECS)
+            || mono_delta >= Duration::from_secs(SLEEP_MONO_GAP_SECS);
+        let fp_changed = fingerprint.is_some() && fingerprint != self.last_fingerprint;
+        if woke_from_sleep || fp_changed || fingerprint.is_none() {
+            self.last_fingerprint = fingerprint.clone();
+        }
+
+        if woke_from_sleep {
+            self.pending_reason = Some((LocalNetworkAction::RestartForPowerResume, now_mono));
+        } else if fp_changed && self.pending_reason.is_none() {
+            self.pending_reason = Some((LocalNetworkAction::RestartForNetworkChange, now_mono));
+        }
+
+        let Some((action, since)) = self.pending_reason else {
+            return LocalNetworkAction::None;
+        };
+        if fingerprint.is_none() {
+            return LocalNetworkAction::None;
+        }
+        if now_mono.saturating_duration_since(since) >= LOCAL_NET_DEBOUNCE {
+            self.pending_reason = None;
+            return action;
+        }
+        LocalNetworkAction::None
+    }
+
+    pub(crate) fn record_unexpected_exit(&mut self, now_mono: std::time::Instant) -> bool {
+        while self
+            .crash_restarts
+            .front()
+            .is_some_and(|ts| now_mono.saturating_duration_since(*ts) > LOCAL_CRASH_WINDOW)
+        {
+            self.crash_restarts.pop_front();
+        }
+        if self.crash_restarts.len() >= MAX_LOCAL_CRASH_RESTARTS {
+            return false;
+        }
+        self.crash_restarts.push_back(now_mono);
+        true
+    }
+}
+
+#[cfg(windows)]
+fn current_network_fingerprint() -> Option<String> {
+    netd_sysproxy::list_network_adapters()
+        .ok()
+        .and_then(|adapters| netd_sysproxy::network_fingerprint_from_adapters(&adapters))
+        .or_else(detect_lan_ipv4)
+}
+
+#[cfg(windows)]
+pub fn spawn_local_network_watcher(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return;
+        };
+        let mut was_managing = false;
+        let mut tracker: Option<NetworkChangeTracker> = None;
+
+        loop {
+            std::thread::sleep(Duration::from_secs(3));
+
+            let local_running = is_local_core_running();
+            let sp_active = sysproxy_status().ok().is_some_and(|s| s.journal_active);
+            if !local_running && !sp_active {
+                was_managing = false;
+                tracker = None;
+                continue;
+            }
+            let tun_active = rt
+                .block_on(fetch_diagnostics())
+                .is_ok_and(|d| d.phase == Phase::Active);
+            if tun_active {
+                was_managing = false;
+                tracker = None;
+                continue;
+            }
+
+            let now_wall = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let now_mono = std::time::Instant::now();
+            let fp = current_network_fingerprint();
+            if !was_managing || tracker.is_none() {
+                was_managing = true;
+                tracker = Some(NetworkChangeTracker::new(now_wall, now_mono, fp.clone()));
+            }
+            let tr = tracker.as_mut().unwrap();
+
+            if !local_running && sp_active {
+                let restarted_or_cleared = rt.block_on(async {
+                    let _guard = WINDOWS_PROXY_OPERATION.lock().await;
+                    if is_local_core_running()
+                        || !sysproxy_status().ok().is_some_and(|s| s.journal_active)
+                        || fetch_diagnostics()
+                            .await
+                            .is_ok_and(|d| d.phase == Phase::Active)
+                    {
+                        return false;
+                    }
+                    if tr.record_unexpected_exit(std::time::Instant::now())
+                        && let Ok(store) = load_profiles()
+                        && start_local_core_for_store(&store).is_ok()
+                    {
+                        return true;
+                    }
+                    let _ = sysproxy_disable();
+                    notify_windows_if_enabled(
+                        bi("本地代理内核已停止", "Local Proxy Core Stopped"),
+                        bi(
+                            "本地代理内核异常退出且未能恢复，已自动关闭系统代理以避免断网，请检查节点配置或日志。",
+                            "Local proxy core stopped unexpectedly; system proxy was restored so your network stays online.",
+                        ),
+                        "home",
+                        DesktopNotificationLevel::Error,
+                    );
+                    true
+                });
+                if !is_local_core_running() {
+                    was_managing = false;
+                    tracker = None;
+                }
+                if restarted_or_cleared {
+                    let _ = app.emit("netd://sync", ());
+                    let _ = app.emit("netd://tray-sync", ());
+                }
+                continue;
+            }
+
+            let action = tr.observe(now_wall, now_mono, fp);
+            if action != LocalNetworkAction::None {
+                let refreshed = rt.block_on(async {
+                    let _guard = WINDOWS_PROXY_OPERATION.lock().await;
+                    let still_tun = fetch_diagnostics()
+                        .await
+                        .is_ok_and(|d| d.phase == Phase::Active);
+                    let still_sp = sysproxy_status().ok().is_some_and(|s| s.journal_active);
+                    if still_tun || (!is_local_core_running() && !still_sp) {
+                        return false;
+                    }
+                    let Ok(store) = load_profiles() else {
+                        return false;
+                    };
+                    if start_local_core_for_store(&store).is_ok() {
+                        if still_sp {
+                            let http_port = store.routing.effective_http_port();
+                            let expected = format!("127.0.0.1:{http_port}");
+                            if sysproxy_status().is_ok_and(|s| {
+                                s.journal_active
+                                    && (!s.enabled || s.server.as_deref() != Some(expected.as_str()))
+                            }) {
+                                let _ = sysproxy_enable(expected);
+                            }
+                        }
+                        return true;
+                    }
+                    false
+                });
+                if refreshed {
+                    notify_windows_if_enabled(
+                        bi("本地代理已自动恢复", "Local Proxy Reconnected"),
+                        bi(
+                            "检测到休眠唤醒或网络切换，已自动重建本地代理连接。",
+                            "Network switch or wake from sleep detected; local proxy reconnected automatically.",
+                        ),
+                        "home",
+                        DesktopNotificationLevel::Info,
+                    );
+                    let _ = app.emit("netd://sync", ());
+                    let _ = app.emit("netd://tray-sync", ());
+                }
+            }
+        }
+    });
 }
 
