@@ -57,20 +57,23 @@ pub(crate) fn bi<'a>(zh: &'a str, en: &'a str) -> &'a str {
 use tauri::Emitter;
 
 use netd_profiles::{
-    ClashProxyGroup, DevCoexistencePreset, EngineKind, ExitProbeResult, GroupAction,
-    McpApprovalTicket, McpAuditEntry, NodeKind, NodeProfile, PingResult, ProfileStore,
-    RenderOptions, RouteGroup, RouteMode, RouteTestResult, RoutingPreferences, SpeedTestResult,
-    SubscriptionTraffic, WebDavConfig, append_mcp_audit_in,
+    ClashProxyGroup, DailyTraffic, DevCoexistencePreset, EngineKind, ExitProbeResult, GroupAction,
+    McpApprovalTicket, McpAuditEntry, NodeKind, NodeProfile, PingResult, ProfileSetList,
+    ProfileStore, RenderOptions, RouteGroup, RouteMode, RouteTestResult, RoutingPreferences,
+    SpeedTestResult, SubscriptionTraffic, TrafficHistory, WebDavConfig, append_mcp_audit_in,
     apply_coexistence_preset as apply_profile_coexistence_preset, apply_config_override_patch,
-    decide_approval, default_data_dir, default_store_path, default_webdav_config_path,
-    detect_rule_shadows, dev_coexistence_presets, extract_clash_route_groups,
-    fetch_subscription_with_meta_proxy, hidden_command, inspect_clash_routes,
-    is_coexistence_preset_applied, list_pending_approvals, normalize_mcp_policy,
+    create_profile_set_in, decide_approval, decode_qr_luma_base64, decode_qr_rgba,
+    default_data_dir, default_store_path, default_traffic_history_path, default_webdav_config_path,
+    delete_profile_set_in, detect_rule_shadows, dev_coexistence_presets, encode_qr_svg,
+    extract_clash_route_groups, fetch_subscription_with_meta_proxy, hidden_command,
+    import_profile_set_in, inspect_clash_routes, is_coexistence_preset_applied,
+    list_pending_approvals, list_profile_sets_in, normalize_mcp_policy,
     parse_subscription_with_report, parse_wslconfig_networking_mode, ping_all_nodes,
-    protected_config_paths, read_recent_mcp_audit_in, render_node_configs_with_nodes, tcp_ping_ms,
-    test_route_target_with_app, validate_config_override_patch, validate_route_groups,
-    webdav_download_json, webdav_download_json_with_proxy, webdav_upload_json,
-    webdav_upload_json_with_proxy,
+    protected_config_paths, read_recent_mcp_audit_in, rename_profile_set_in,
+    render_node_configs_with_nodes, should_auto_update_geodata, switch_profile_set_in, tcp_ping_ms,
+    test_route_target_with_app, traffic_history_path_in, validate_config_override_patch,
+    validate_route_groups, webdav_download_json, webdav_download_json_with_proxy,
+    webdav_upload_json, webdav_upload_json_with_proxy,
 };
 use netd_protocol::{
     Command, ConnectionEntry, Diagnostics, LogEntry, Phase, Response,
@@ -130,7 +133,7 @@ pub(crate) use local_core::sysproxy_op_lock;
 pub(crate) use probes::active_http_proxy;
 pub(crate) use setup::{
     curl_download_file, ensure_singbox_rulesets, is_srs_file, parse_sha256sum_for,
-    private_user_work_dir, sha256_file, verify_downloaded_geodata,
+    private_user_work_dir, sha256_file, update_geodata_background, verify_downloaded_geodata,
 };
 #[cfg(test)]
 pub(crate) use support::{

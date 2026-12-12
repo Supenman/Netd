@@ -36,6 +36,8 @@ struct AppBootstrap {
     platform: &'static str,
     env: backend::EnvironmentStatus,
     store: ProfileStore,
+    profile_sets: netd_profiles::ProfileSetList,
+    traffic_history: netd_profiles::TrafficHistory,
     settings: backend::SettingsSnapshot,
     local_core_running: bool,
     uwp_text: String,
@@ -389,6 +391,8 @@ async fn get_bootstrap(pending: tauri::State<'_, PendingDeepLink>) -> Result<App
             platform: std::env::consts::OS,
             env: settings.env_status.clone(),
             store,
+            profile_sets: backend::list_profile_sets().unwrap_or_default(),
+            traffic_history: backend::load_traffic_history(),
             settings,
             local_core_running: backend::is_local_core_running(),
             uwp_text,
@@ -909,6 +913,144 @@ async fn set_protocol_handler(
         .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+async fn list_profile_sets() -> Result<netd_profiles::ProfileSetList, String> {
+    tokio::task::spawn_blocking(backend::list_profile_sets)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn create_profile_set(
+    app: AppHandle,
+    name: String,
+    clone_from_id: Option<String>,
+    switch_now: Option<bool>,
+) -> Result<backend::ProfileSwitchOutcome, String> {
+    let switch = switch_now.unwrap_or(false);
+    let outcome = backend::create_profile_set_live(name, clone_from_id, switch).await?;
+    if switch {
+        backend::set_ui_language(outcome.store.routing.language.as_deref().unwrap_or("zh-CN"));
+        let _ = app.emit("netd://sync", ());
+        let _ = app.emit("netd://tray-sync", ());
+    }
+    Ok(outcome)
+}
+
+#[tauri::command]
+async fn import_profile_set(
+    app: AppHandle,
+    name: String,
+    payload: String,
+    switch_now: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let switch = switch_now.unwrap_or(false);
+    let (outcome, imported_count) =
+        backend::import_profile_set_live(name, payload, switch).await?;
+    if switch {
+        backend::set_ui_language(outcome.store.routing.language.as_deref().unwrap_or("zh-CN"));
+        let _ = app.emit("netd://sync", ());
+        let _ = app.emit("netd://tray-sync", ());
+    }
+    Ok(serde_json::json!({
+        "profile_sets": outcome.profile_sets,
+        "store": outcome.store,
+        "reconnected": outcome.reconnected,
+        "disconnected": outcome.disconnected,
+        "imported_count": imported_count,
+    }))
+}
+
+#[tauri::command]
+async fn rename_profile_set(id: String, name: String) -> Result<netd_profiles::ProfileSetList, String> {
+    tokio::task::spawn_blocking(move || backend::rename_profile_set(id, name))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn switch_profile_set(
+    app: AppHandle,
+    id: String,
+) -> Result<backend::ProfileSwitchOutcome, String> {
+    let outcome = backend::switch_profile_set_live(id).await?;
+    backend::set_ui_language(outcome.store.routing.language.as_deref().unwrap_or("zh-CN"));
+    let _ = app.emit("netd://sync", ());
+    let _ = app.emit("netd://tray-sync", ());
+    Ok(outcome)
+}
+
+#[tauri::command]
+async fn delete_profile_set(
+    app: AppHandle,
+    id: String,
+) -> Result<backend::ProfileSwitchOutcome, String> {
+    let outcome = backend::delete_profile_set_live(id).await?;
+    backend::set_ui_language(outcome.store.routing.language.as_deref().unwrap_or("zh-CN"));
+    let _ = app.emit("netd://sync", ());
+    let _ = app.emit("netd://tray-sync", ());
+    Ok(outcome)
+}
+
+#[tauri::command]
+async fn export_node_qr(id: String) -> Result<backend::NodeQrExport, String> {
+    tokio::task::spawn_blocking(move || backend::export_node_qr(id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn decode_clipboard_qr() -> Result<String, String> {
+    tokio::task::spawn_blocking(backend::decode_clipboard_qr)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn decode_qr_luma(
+    width: u32,
+    height: u32,
+    luma_base64: String,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || backend::decode_qr_luma(width, height, luma_base64))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn get_traffic_history() -> Result<netd_profiles::TrafficHistory, String> {
+    tokio::task::spawn_blocking(backend::load_traffic_history)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn record_traffic_delta(
+    date_key: String,
+    rx_delta: u64,
+    tx_delta: u64,
+) -> Result<netd_profiles::TrafficHistory, String> {
+    tokio::task::spawn_blocking(move || backend::record_traffic_delta(date_key, rx_delta, tx_delta))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn merge_traffic_history(
+    days: std::collections::BTreeMap<String, netd_profiles::DailyTraffic>,
+) -> Result<netd_profiles::TrafficHistory, String> {
+    tokio::task::spawn_blocking(move || backend::merge_traffic_history(days))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn clear_traffic_history() -> Result<netd_profiles::TrafficHistory, String> {
+    tokio::task::spawn_blocking(backend::clear_traffic_history)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
@@ -1423,6 +1565,19 @@ fn main() {
             set_mcp_policy,
             decide_mcp_approval,
             send_test_notification,
+            list_profile_sets,
+            create_profile_set,
+            import_profile_set,
+            rename_profile_set,
+            switch_profile_set,
+            delete_profile_set,
+            export_node_qr,
+            decode_clipboard_qr,
+            decode_qr_luma,
+            get_traffic_history,
+            record_traffic_delta,
+            merge_traffic_history,
+            clear_traffic_history,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Netd desktop");

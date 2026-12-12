@@ -978,3 +978,82 @@ fn rendered_config_preview_masks_secrets_applies_draft_patch_and_enforces_guardr
     assert!(bad.is_err());
 }
 
+#[test]
+fn qr_luma_base64_traffic_history_helpers_and_mapped_load_balance_work() {
+    fn encode_b64(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = chunk.get(1).copied().unwrap_or(0);
+            let b2 = chunk.get(2).copied().unwrap_or(0);
+            out.push(TABLE[usize::from(b0 >> 2)] as char);
+            out.push(TABLE[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[usize::from(((b1 & 0x0f) << 2) | (b2 >> 6))] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[usize::from(b2 & 0x3f)] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    let payload = "ss://aes-256-gcm:pass@198.51.100.4:8388#DeskQR";
+    let (w, h, rgba) = netd_profiles::encode_qr_rgba(payload, 4).unwrap();
+    let luma: Vec<u8> = rgba.chunks_exact(4).map(|px| px[0]).collect();
+    let b64 = encode_b64(&luma);
+    let decoded = decode_qr_luma(w, h, b64).unwrap();
+    assert_eq!(decoded, payload);
+
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("netd-desk-b4-{}-{uniq}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+
+    let h1 = record_traffic_delta_in(&dir, "2026-12-11", 1024, 256).unwrap();
+    assert_eq!(h1.days["2026-12-11"].rx, 1024);
+    let mut legacy = std::collections::BTreeMap::new();
+    legacy.insert(
+        "2026-12-11".to_owned(),
+        netd_profiles::DailyTraffic { rx: 2048, tx: 100 },
+    );
+    legacy.insert(
+        "2026-12-10".to_owned(),
+        netd_profiles::DailyTraffic { rx: 500, tx: 300 },
+    );
+    let h2 = merge_traffic_history_in(&dir, legacy).unwrap();
+    assert_eq!(h2.days["2026-12-11"].rx, 2048);
+    assert_eq!(h2.days["2026-12-11"].tx, 256);
+    assert_eq!(h2.days["2026-12-10"].rx, 500);
+    let h3 = clear_traffic_history_in(&dir).unwrap();
+    assert!(h3.days.is_empty());
+    let _ = fs::remove_dir_all(&dir);
+
+    let clash_yaml = r#"
+proxies:
+  - name: Tokyo
+    type: socks5
+    server: 198.51.100.1
+    port: 1080
+proxy-groups:
+  - name: BalGrp
+    type: load-balance
+    proxies:
+      - Tokyo
+rules:
+  - DOMAIN-SUFFIX,example.com,BalGrp
+"#;
+    let route_info = netd_profiles::inspect_clash_routes_with_providers(
+        clash_yaml,
+        &[],
+        &std::collections::HashMap::new(),
+    );
+    assert_eq!(route_info.mapped_load_balance_groups, vec!["BalGrp".to_owned()]);
+}
+

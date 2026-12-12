@@ -809,7 +809,7 @@ pub fn install_singbox_sync(local_path: Option<String>) -> Result<String, String
 /// (verified against `.sha256sum`) into `%LOCALAPPDATA%\Netd\sidecars\` and syncs to
 /// `C:\ProgramData\Netd\sidecars\` when present.
 #[cfg(windows)]
-pub fn update_geodata_sync(app: Option<&tauri::AppHandle>) -> Result<String, String> {
+fn update_geodata_with_options(app: Option<&tauri::AppHandle>, allow_uac_sync: bool) -> Result<String, String> {
     let active_proxy = active_http_proxy();
     let user_sidecars = private_user_work_dir("sidecars");
     fs::create_dir_all(&user_sidecars)
@@ -839,7 +839,7 @@ pub fn update_geodata_sync(app: Option<&tauri::AppHandle>) -> Result<String, Str
 
     let mut pd_synced = false;
     let pd_sidecars = PathBuf::from(r"C:\ProgramData\Netd\sidecars");
-    if pd_sidecars.is_dir() {
+    if allow_uac_sync && pd_sidecars.is_dir() {
         let geoip_esc = stage.join("geoip.dat").to_string_lossy().replace('\'', "''");
         let geosite_esc = stage.join("geosite.dat").to_string_lossy().replace('\'', "''");
         let ps1 = stage.join("sync-geo.ps1");
@@ -871,6 +871,15 @@ pub fn update_geodata_sync(app: Option<&tauri::AppHandle>) -> Result<String, Str
     }
 
     let _ = fs::remove_dir_all(&stage);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if let Ok(store_path) = default_store_path() {
+        let _ = ProfileStore::edit(&store_path, |store| {
+            store.routing.geo_last_updated_secs = now;
+            Ok(())
+        });
+    }
     if let Some(handle) = app {
         let _ = handle.emit(
             "netd://geodata-progress",
@@ -890,6 +899,16 @@ pub fn update_geodata_sync(app: Option<&tauri::AppHandle>) -> Result<String, Str
             format!("已校验并更新最新 GeoIP / GeoSite 及 {srs_ready}/{} 项 .srs 规则集，下次切换节点或重启代理生效", srs_tags.len())
         })
     }
+}
+
+#[cfg(windows)]
+pub fn update_geodata_sync(app: Option<&tauri::AppHandle>) -> Result<String, String> {
+    update_geodata_with_options(app, true)
+}
+
+#[cfg(windows)]
+pub(crate) fn update_geodata_background(app: Option<&tauri::AppHandle>) -> Result<String, String> {
+    update_geodata_with_options(app, false)
 }
 
 pub fn check_updates_sync() -> Result<netd_profiles::update::UpdateInfo, String> {

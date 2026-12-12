@@ -519,6 +519,13 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
         .find(|n| n.id == id)
         .cloned()
         .ok_or_else(|| bi("未找到目标节点", "Target node not found").to_owned())?;
+    if !node.is_render_supported() {
+        return Err(bi(
+            "该节点协议（MASQUE）暂不支持内核渲染，请改用其他协议节点",
+            "This node protocol (MASQUE) is not yet supported for core rendering; please choose another node",
+        )
+        .to_owned());
+    }
     let mut store = previous.clone();
     store.active_id = Some(id);
     store.routing = routing.clone();
@@ -638,6 +645,127 @@ pub async fn apply_routing_now(routing: RoutingPreferences) -> Result<ProfileSto
         return switch_node_now(active_id, routing).await;
     }
     save_routing_prefs(routing)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ProfileSwitchOutcome {
+    pub profile_sets: ProfileSetList,
+    pub store: ProfileStore,
+    pub reconnected: bool,
+    pub disconnected: bool,
+}
+
+#[cfg(windows)]
+async fn apply_switched_profile_live(
+    list: ProfileSetList,
+    store: ProfileStore,
+) -> Result<ProfileSwitchOutcome, String> {
+    let tun_active = fetch_diagnostics()
+        .await
+        .is_ok_and(|d| d.phase == Phase::Active);
+    let local_running = is_local_core_running();
+    if !tun_active && !local_running {
+        return Ok(ProfileSwitchOutcome {
+            profile_sets: list,
+            store,
+            reconnected: false,
+            disconnected: false,
+        });
+    }
+    let target_id = store
+        .active_id
+        .as_deref()
+        .and_then(|aid| store.nodes.iter().find(|n| n.id == aid && n.is_render_supported()))
+        .or_else(|| store.nodes.iter().find(|n| n.is_render_supported()))
+        .map(|n| n.id.clone());
+    if let Some(tid) = target_id {
+        let updated = switch_node_now(tid, store.routing.clone()).await?;
+        Ok(ProfileSwitchOutcome {
+            profile_sets: list,
+            store: updated,
+            reconnected: true,
+            disconnected: false,
+        })
+    } else {
+        apply_takeover_mode("off").await?;
+        Ok(ProfileSwitchOutcome {
+            profile_sets: list,
+            store,
+            reconnected: false,
+            disconnected: true,
+        })
+    }
+}
+
+#[cfg(windows)]
+pub async fn switch_profile_set_live(id: String) -> Result<ProfileSwitchOutcome, String> {
+    let (list, store) = tokio::task::spawn_blocking(move || -> Result<(ProfileSetList, ProfileStore), String> {
+        let data_dir = default_data_dir().map_err(|e| e.to_string())?;
+        switch_profile_set_in(&data_dir, &id).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    apply_switched_profile_live(list, store).await
+}
+
+#[cfg(windows)]
+pub async fn create_profile_set_live(
+    name: String,
+    clone_from_id: Option<String>,
+    switch_now: bool,
+) -> Result<ProfileSwitchOutcome, String> {
+    let (list, store) = create_profile_set(name, clone_from_id, switch_now)?;
+    if switch_now {
+        apply_switched_profile_live(list, store).await
+    } else {
+        Ok(ProfileSwitchOutcome {
+            profile_sets: list,
+            store,
+            reconnected: false,
+            disconnected: false,
+        })
+    }
+}
+
+#[cfg(windows)]
+pub async fn import_profile_set_live(
+    name: String,
+    payload: String,
+    switch_now: bool,
+) -> Result<(ProfileSwitchOutcome, usize), String> {
+    let (list, store, imported_count) = import_profile_set(name, payload, switch_now)?;
+    let outcome = if switch_now {
+        apply_switched_profile_live(list, store).await?
+    } else {
+        ProfileSwitchOutcome {
+            profile_sets: list,
+            store,
+            reconnected: false,
+            disconnected: false,
+        }
+    };
+    Ok((outcome, imported_count))
+}
+
+#[cfg(windows)]
+pub async fn delete_profile_set_live(id: String) -> Result<ProfileSwitchOutcome, String> {
+    let prev_active = list_profile_sets().ok().map(|l| l.active_id);
+    let (list, store) = tokio::task::spawn_blocking(move || -> Result<(ProfileSetList, ProfileStore), String> {
+        let data_dir = default_data_dir().map_err(|e| e.to_string())?;
+        delete_profile_set_in(&data_dir, &id).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    if prev_active.as_deref() != Some(list.active_id.as_str()) {
+        apply_switched_profile_live(list, store).await
+    } else {
+        Ok(ProfileSwitchOutcome {
+            profile_sets: list,
+            store,
+            reconnected: false,
+            disconnected: false,
+        })
+    }
 }
 
 pub fn test_route_sync(target: String, app: Option<String>) -> Result<RouteTestResult, String> {

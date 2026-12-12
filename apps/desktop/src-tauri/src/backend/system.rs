@@ -409,9 +409,8 @@ pub fn export_backup() -> Result<String, String> {
     let path = default_store_path().map_err(|e| e.to_string())?;
     let store = ProfileStore::load(&path).map_err(|e| e.to_string())?;
     let json = store.export_json_pretty().map_err(|e| e.to_string())?;
-    let out = path
-        .parent()
-        .ok_or_else(|| "missing parent dir".to_owned())?
+    let out = default_data_dir()
+        .map_err(|e| e.to_string())?
         .join("netd-profiles-backup.json");
     write_private_file(&out, json.as_bytes()).map_err(|e| e.to_string())?;
     Ok(out.to_string_lossy().into_owned())
@@ -419,9 +418,8 @@ pub fn export_backup() -> Result<String, String> {
 
 pub fn restore_default_backup() -> Result<ProfileStore, String> {
     let path = default_store_path().map_err(|e| e.to_string())?;
-    let backup = path
-        .parent()
-        .ok_or_else(|| "missing parent dir".to_owned())?
+    let backup = default_data_dir()
+        .map_err(|e| e.to_string())?
         .join("netd-profiles-backup.json");
     if !backup.exists() {
         return Err(if ui_is_en() {
@@ -436,6 +434,168 @@ pub fn restore_default_backup() -> Result<ProfileStore, String> {
         Ok(())
     }).map_err(|e| e.to_string())?;
     Ok(store)
+}
+
+pub fn list_profile_sets() -> Result<ProfileSetList, String> {
+    let data_dir = default_data_dir().map_err(|e| e.to_string())?;
+    list_profile_sets_in(&data_dir).map_err(|e| e.to_string())
+}
+
+pub fn create_profile_set(
+    name: String,
+    clone_from_id: Option<String>,
+    switch_now: bool,
+) -> Result<(ProfileSetList, ProfileStore), String> {
+    let data_dir = default_data_dir().map_err(|e| e.to_string())?;
+    create_profile_set_in(&data_dir, &name, clone_from_id.as_deref(), switch_now)
+        .map_err(|e| e.to_string())
+}
+
+pub fn import_profile_set(
+    name: String,
+    payload: String,
+    switch_now: bool,
+) -> Result<(ProfileSetList, ProfileStore, usize), String> {
+    let data_dir = default_data_dir().map_err(|e| e.to_string())?;
+    import_profile_set_in(&data_dir, &name, &payload, switch_now).map_err(|e| e.to_string())
+}
+
+pub fn rename_profile_set(id: String, name: String) -> Result<ProfileSetList, String> {
+    let data_dir = default_data_dir().map_err(|e| e.to_string())?;
+    rename_profile_set_in(&data_dir, &id, &name).map_err(|e| e.to_string())
+}
+
+pub fn load_traffic_history_in(data_dir: &Path) -> TrafficHistory {
+    let path = traffic_history_path_in(data_dir);
+    TrafficHistory::load(&path).unwrap_or_default()
+}
+
+pub fn load_traffic_history() -> TrafficHistory {
+    default_data_dir()
+        .map(|d| load_traffic_history_in(&d))
+        .unwrap_or_default()
+}
+
+pub fn record_traffic_delta_in(
+    data_dir: &Path,
+    date_key: &str,
+    rx_delta: u64,
+    tx_delta: u64,
+) -> Result<TrafficHistory, String> {
+    let path = traffic_history_path_in(data_dir);
+    let (hist, _) = TrafficHistory::edit(&path, |h| {
+        h.record(date_key, rx_delta, tx_delta);
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
+    Ok(hist)
+}
+
+pub fn record_traffic_delta(
+    date_key: String,
+    rx_delta: u64,
+    tx_delta: u64,
+) -> Result<TrafficHistory, String> {
+    let data_dir = default_data_dir().map_err(|e| e.to_string())?;
+    record_traffic_delta_in(&data_dir, &date_key, rx_delta, tx_delta)
+}
+
+pub fn merge_traffic_history_in(
+    data_dir: &Path,
+    days: std::collections::BTreeMap<String, DailyTraffic>,
+) -> Result<TrafficHistory, String> {
+    let path = traffic_history_path_in(data_dir);
+    let (hist, _) = TrafficHistory::edit(&path, |h| {
+        h.merge_from(&days);
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
+    Ok(hist)
+}
+
+pub fn merge_traffic_history(
+    days: std::collections::BTreeMap<String, DailyTraffic>,
+) -> Result<TrafficHistory, String> {
+    let data_dir = default_data_dir().map_err(|e| e.to_string())?;
+    merge_traffic_history_in(&data_dir, days)
+}
+
+pub fn clear_traffic_history_in(data_dir: &Path) -> Result<TrafficHistory, String> {
+    let path = traffic_history_path_in(data_dir);
+    let (hist, _) = TrafficHistory::edit(&path, |h| {
+        h.clear();
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
+    Ok(hist)
+}
+
+pub fn clear_traffic_history() -> Result<TrafficHistory, String> {
+    let data_dir = default_data_dir().map_err(|e| e.to_string())?;
+    clear_traffic_history_in(&data_dir)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct NodeQrExport {
+    pub id: String,
+    pub name: String,
+    pub protocol: String,
+    pub uri: String,
+    pub svg: String,
+}
+
+pub fn export_node_qr(id: String) -> Result<NodeQrExport, String> {
+    let path = default_store_path().map_err(|e| e.to_string())?;
+    let store = ProfileStore::load(&path).map_err(|e| e.to_string())?;
+    let node = store
+        .nodes
+        .iter()
+        .find(|n| n.id == id)
+        .ok_or_else(|| bi("未找到指定节点", "Node not found").to_owned())?;
+    let uri = node.to_share_uri().ok_or_else(|| {
+        bi(
+            "该节点协议暂不支持导出二维码/分享链接",
+            "This node protocol cannot be exported as a share URI or QR code",
+        )
+        .to_owned()
+    })?;
+    let svg = encode_qr_svg(&uri).map_err(|e| e.to_string())?;
+    Ok(NodeQrExport {
+        id: node.id.clone(),
+        name: node.name.clone(),
+        protocol: node.protocol_label().to_owned(),
+        uri,
+        svg,
+    })
+}
+
+pub fn decode_clipboard_qr() -> Result<String, String> {
+    let img = netd_sysproxy::read_clipboard_image_rgba()
+        .map_err(|e| format!("{}: {e}", bi("读取剪贴板图片失败", "Failed to read clipboard image")))?;
+    let Some((width, height, rgba)) = img else {
+        return Err(bi(
+            "剪贴板中没有图片，请先截图后再扫码导入",
+            "No image found in clipboard; capture or copy a QR screenshot first",
+        )
+        .to_owned());
+    };
+    decode_qr_rgba(width, height, &rgba).map_err(|_| {
+        bi(
+            "未在剪贴板图片中识别到有效二维码",
+            "No valid QR code found in the clipboard image",
+        )
+        .to_owned()
+    })
+}
+
+pub fn decode_qr_luma(width: u32, height: u32, luma_base64: String) -> Result<String, String> {
+    decode_qr_luma_base64(width, height, &luma_base64).map_err(|_| {
+        bi(
+            "未在图片中识别到有效二维码",
+            "No valid QR code detected in the selected image",
+        )
+        .to_owned()
+    })
 }
 
 pub fn open_data_dir(sidecars: bool) -> Result<String, String> {

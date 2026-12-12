@@ -482,60 +482,96 @@ pub fn spawn_background_subscription_updater(app: tauri::AppHandle) {
             std::thread::sleep(Duration::from_secs(900));
             let Ok(path) = default_store_path() else { continue; };
             let Ok(store) = ProfileStore::load(&path) else { continue; };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+
             let hours = store.routing.sub_auto_update_hours;
-            if hours == 0 || store.subscriptions.is_empty() {
-                continue;
-            }
             let before_active = store
                 .active_id
                 .as_deref()
                 .and_then(|id| store.nodes.iter().find(|n| n.id == id).cloned());
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            let interval = u64::from(hours) * 3600;
-            let proxy = active_http_proxy();
+            let before_groups = store.routing.route_groups.clone();
             let mut updated_names: Vec<String> = Vec::new();
-            for sub in store.subscriptions.into_iter()
-                .filter(|sub| now.saturating_sub(sub.last_updated_secs) >= interval)
-            {
-                let sub_name = sub.name.clone();
-                if let Ok(update) = prepare_subscription_refresh(sub, proxy.as_deref()) {
-                    if ProfileStore::edit(&path, |s| apply_subscription_refresh(s, update)).is_ok() {
-                        updated_names.push(sub_name);
+            if hours > 0 && !store.subscriptions.is_empty() {
+                let interval = u64::from(hours) * 3600;
+                let proxy = active_http_proxy();
+                for sub in store.subscriptions.iter()
+                    .filter(|sub| now.saturating_sub(sub.last_updated_secs) >= interval)
+                    .cloned()
+                {
+                    let sub_name = sub.name.clone();
+                    if let Ok(update) = prepare_subscription_refresh(sub, proxy.as_deref()) {
+                        if ProfileStore::edit(&path, |s| apply_subscription_refresh(s, update)).is_ok() {
+                            updated_names.push(sub_name);
+                        }
                     }
                 }
             }
-            if updated_names.is_empty() {
-                continue;
+
+            let mut need_live_reload = false;
+            if !updated_names.is_empty() {
+                let summary_body = if ui_is_en() {
+                    format!(
+                        "Refreshed {} subscription(s): {}.",
+                        updated_names.len(),
+                        updated_names.join(", ")
+                    )
+                } else {
+                    format!(
+                        "已自动刷新 {} 个订阅源：{}",
+                        updated_names.len(),
+                        updated_names.join("、")
+                    )
+                };
+                notify_windows_if_enabled(
+                    bi("订阅已自动更新", "Subscriptions Updated"),
+                    &summary_body,
+                    "nodes",
+                    DesktopNotificationLevel::Info,
+                );
+                let _ = app.emit("netd://sync", ());
+                if let Ok(fresh) = ProfileStore::load(&path) {
+                    let after_active = fresh
+                        .active_id
+                        .as_deref()
+                        .and_then(|id| fresh.nodes.iter().find(|n| n.id == id).cloned());
+                    if before_active != after_active || before_groups != fresh.routing.route_groups {
+                        need_live_reload = true;
+                    }
+                }
             }
-            let summary_body = if ui_is_en() {
-                format!(
-                    "Refreshed {} subscription(s): {}.",
-                    updated_names.len(),
-                    updated_names.join(", ")
+
+            if let Ok(geo_store) = ProfileStore::load(&path)
+                && should_auto_update_geodata(
+                    now,
+                    geo_store.routing.geo_last_updated_secs,
+                    geo_store.routing.geo_auto_update_days,
                 )
-            } else {
-                format!(
-                    "已自动刷新 {} 个订阅源：{}",
-                    updated_names.len(),
-                    updated_names.join("、")
-                )
-            };
-            notify_windows_if_enabled(
-                bi("订阅已自动更新", "Subscriptions Updated"),
-                &summary_body,
-                "nodes",
-                DesktopNotificationLevel::Info,
-            );
-            let _ = app.emit("netd://sync", ());
-            let Ok(fresh) = ProfileStore::load(&path) else { continue; };
-            let after_active = fresh
-                .active_id
-                .as_deref()
-                .and_then(|id| fresh.nodes.iter().find(|n| n.id == id).cloned());
-            if before_active != after_active {
-                if let Some(node) = after_active {
+            {
+                if update_geodata_background(Some(&app)).is_ok() {
+                    notify_windows_if_enabled(
+                        bi("分流规则库已自动更新", "Routing Rules Auto-Updated"),
+                        bi(
+                            "GeoIP / GeoSite 与 .srs 规则集已按计划自动校验更新",
+                            "GeoIP / GeoSite and .srs rule-sets were verified and updated on schedule",
+                        ),
+                        "settings",
+                        DesktopNotificationLevel::Info,
+                    );
+                    let _ = app.emit("netd://sync", ());
+                    need_live_reload = true;
+                }
+            }
+
+            if need_live_reload {
+                if let Ok(fresh) = ProfileStore::load(&path)
+                    && let Some(node_id) = fresh
+                        .active_id
+                        .as_deref()
+                        .and_then(|id| fresh.nodes.iter().find(|n| n.id == id && n.is_render_supported()))
+                        .map(|n| n.id.clone())
+                {
                     if rt_opt.is_none() {
                         rt_opt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok();
                     }
@@ -544,7 +580,7 @@ pub fn spawn_background_subscription_updater(app: tauri::AppHandle) {
                             .block_on(fetch_diagnostics())
                             .is_ok_and(|d| d.phase == Phase::Active);
                         if tun_active || is_local_core_running() {
-                            let _ = rt.block_on(switch_node_now(node.id, fresh.routing));
+                            let _ = rt.block_on(switch_node_now(node_id, fresh.routing));
                             let _ = app.emit("netd://sync", ());
                             let _ = app.emit("netd://tray-sync", ());
                         }
