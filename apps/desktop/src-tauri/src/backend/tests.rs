@@ -1,5 +1,31 @@
 use super::*;
 
+static UI_LANG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct UiLangGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl UiLangGuard {
+    fn lock(lang: &str) -> Self {
+        let guard = UI_LANG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        set_ui_language(lang);
+        Self { _lock: guard }
+    }
+
+    fn set(&self, lang: &str) {
+        set_ui_language(lang);
+    }
+}
+
+impl Drop for UiLangGuard {
+    fn drop(&mut self) {
+        set_ui_language("zh-CN");
+    }
+}
+
 fn apply_fixture(store: &mut ProfileStore, body: &str) -> (usize, usize, Vec<String>) {
     let source = store.subscriptions[0].clone();
     let (nodes, skipped) = parse_subscription_with_report(body).unwrap();
@@ -339,12 +365,11 @@ fn network_rescue_options_default_enabled_and_report_localizes() {
         .enable_all()
         .build()
         .unwrap();
-    set_ui_language("en-US");
+    let _lang = UiLangGuard::lock("en-US");
     let report = rt.block_on(run_network_rescue(opts));
     assert!(!report.items.is_empty());
     assert!(report.summary.starts_with("Network rescue complete:"));
     assert!(report.items.iter().any(|it| it.id == "rules_and_cores"));
-    set_ui_language("zh-CN");
 }
 
 #[test]
@@ -788,7 +813,7 @@ fn dev_env_detection_identifies_all_presets_wsl_mirrored_applied_ids_and_en_note
     let mut routing = RoutingPreferences::default();
     netd_profiles::apply_coexistence_preset(&mut routing, "wsl2", true).unwrap();
 
-    set_ui_language("zh-CN");
+    let lang = UiLangGuard::lock("zh-CN");
     let res_zh = detect_dev_environments_from(&adapters, &procs, &[], Some(wslconfig), &routing);
     assert_eq!(res_zh.presets.len(), 5);
     assert_eq!(res_zh.wsl_networking_mode.as_deref(), Some("mirrored"));
@@ -797,18 +822,17 @@ fn dev_env_detection_identifies_all_presets_wsl_mirrored_applied_ids_and_en_note
         assert!(res_zh.detected_ids.contains(&expected.to_owned()), "missing {expected}");
     }
 
-    set_ui_language("en-US");
+    lang.set("en-US");
     let res_en = detect_dev_environments_from(&adapters, &procs, &[], Some(wslconfig), &routing);
     assert!(!res_en.detected_notes.is_empty());
     for note in &res_en.detected_notes {
         assert!(note.is_ascii(), "EN note contains non-ASCII/CJK characters: {note}");
     }
-    set_ui_language("zh-CN");
 }
 
 #[test]
 fn local_kill_outcome_messages_cover_clash_api_and_non_clash_engines() {
-    set_ui_language("zh-CN");
+    let lang = UiLangGuard::lock("zh-CN");
     let clash_single = build_local_kill_outcome(Some("sing-box"), Some(42), true, 1, false);
     assert!(clash_single.supported);
     assert_eq!(clash_single.count, 1);
@@ -824,13 +848,12 @@ fn local_kill_outcome_messages_cover_clash_api_and_non_clash_engines() {
     assert!(!xray_single.restarted_core);
     assert!(xray_single.message.contains("xray"));
 
-    set_ui_language("en-US");
+    lang.set("en-US");
     let hy2_reset = build_local_kill_outcome(Some("hysteria2"), None, false, 1, true);
     assert!(hy2_reset.supported);
     assert!(hy2_reset.restarted_core);
     assert_eq!(hy2_reset.engine.as_deref(), Some("hysteria2"));
     assert!(hy2_reset.message.is_ascii());
-    set_ui_language("zh-CN");
 }
 
 #[test]
