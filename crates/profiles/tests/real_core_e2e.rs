@@ -435,6 +435,232 @@ fn real_xray_binary_routes_traffic_and_blocks_blackhole_domains() {
     let _ = socks_handle.join();
 }
 
+fn decode_chunked_for_e2e(mut input: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let end = input.windows(2).position(|w| w == b"\r\n")?;
+        let hex = std::str::from_utf8(&input[..end]).ok()?.split(';').next()?.trim();
+        let size = usize::from_str_radix(hex, 16).ok()?;
+        input = &input[end + 2..];
+        if size == 0 {
+            return Some(out);
+        }
+        if input.len() < size + 2 || &input[size..size + 2] != b"\r\n" {
+            return None;
+        }
+        out.extend_from_slice(&input[..size]);
+        input = &input[size + 2..];
+    }
+}
+
+#[test]
+fn real_singbox_binary_routes_traffic_blocks_domains_and_serves_clash_api() {
+    let Ok(sb_bin) = std::env::var("NETD_E2E_SINGBOX") else {
+        eprintln!("Skipping real_singbox_binary_routes_traffic_blocks_domains_and_serves_clash_api (NETD_E2E_SINGBOX unset)");
+        return;
+    };
+
+    // 1. Start local HTTP echo server.
+    let echo_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    let echo_stop = Arc::new(AtomicBool::new(false));
+    let echo_stop_srv = echo_stop.clone();
+    echo_listener.set_nonblocking(true).unwrap();
+    let echo_handle = thread::spawn(move || {
+        while !echo_stop_srv.load(Ordering::Relaxed) {
+            match echo_listener.accept() {
+                Ok((mut conn, _)) => {
+                    let _ = conn.set_nonblocking(false);
+                    let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+                    let _ = read_until_http_header_end(&mut conn);
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 17\r\nConnection: close\r\n\r\nNETD_SINGBOX_PASS";
+                    let _ = conn.write_all(resp.as_bytes());
+                    let _ = conn.flush();
+                }
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(20)),
+                Err(_) => break,
+            }
+        }
+    });
+
+    // 2. Start local SOCKS5 upstream server.
+    let socks_hits = Arc::new(AtomicUsize::new(0));
+    let socks_stop = Arc::new(AtomicBool::new(false));
+    let (socks_addr, socks_handle) = spawn_local_socks5_upstream(socks_hits.clone(), socks_stop.clone());
+
+    // 3. Render real Netd sing-box v1.14+ config with Clash API + secret + blackhole rule.
+    let (local_socks_port, local_http_port) = pick_adjacent_free_ports();
+    let (clash_port, _) = pick_adjacent_free_ports();
+    let clash_addr: SocketAddr = format!("127.0.0.1:{clash_port}").parse().unwrap();
+    let clash_secret = "netd-e2e-clash-secret";
+    let node = NodeProfile {
+        id: "e2e-sb-upstream".to_owned(),
+        name: "E2E-SB-Upstream".to_owned(),
+        host: socks_addr.ip().to_string(),
+        port: socks_addr.port(),
+        source_id: None,
+        dialer_proxy_id: None,
+        kind: NodeKind::Socks5 {
+            username: None,
+            password: None,
+            tls: false,
+            sni: None,
+            allow_insecure: false,
+        },
+    };
+    let opts = RenderOptions {
+        route_mode: RouteMode::Global,
+        serve_local_proxy: true,
+        sidecar_socks_port: local_socks_port,
+        sidecar_http_port: Some(local_http_port),
+        proxy_ips: vec!["127.0.0.1/32".to_owned()],
+        block_domains: vec!["full:blocked.netd.test".to_owned()],
+        auto_bypass_lan: false,
+        exit_lock: true,
+        singbox_clash_api: Some(clash_addr.to_string()),
+        singbox_clash_secret: Some(clash_secret.to_owned()),
+        ..RenderOptions::default()
+    };
+    let (sb_cfg, _) = netd_profiles::singbox::build_singbox_config_with_nodes(
+        &node,
+        std::slice::from_ref(&node),
+        &opts,
+        &[],
+    )
+    .expect("sing-box config should render cleanly");
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("sing-box-e2e.json");
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&sb_cfg).unwrap()).unwrap();
+
+    struct SbChild(std::process::Child);
+    impl SbChild {
+        fn stop_and_read_stderr(&mut self) -> String {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+            let mut err = String::new();
+            if let Some(mut pipe) = self.0.stderr.take() {
+                let _ = pipe.read_to_string(&mut err);
+            }
+            err
+        }
+    }
+    impl Drop for SbChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let child = std::process::Command::new(&sb_bin)
+        .args(["run", "-c", &cfg_path.to_string_lossy()])
+        .current_dir(dir.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("failed to launch NETD_E2E_SINGBOX binary");
+    let mut guard = SbChild(child);
+
+    // 4. Wait for HTTP inbound & Clash API readiness (up to 6s).
+    let http_addr: SocketAddr = format!("127.0.0.1:{local_http_port}").parse().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        if let Ok(Some(exit)) = guard.0.try_wait() {
+            let stderr = guard.stop_and_read_stderr();
+            panic!("sing-box exited prematurely with {exit}; stderr: {stderr}");
+        }
+        if TcpStream::connect_timeout(&http_addr, Duration::from_millis(120)).is_ok()
+            && TcpStream::connect_timeout(&clash_addr, Duration::from_millis(120)).is_ok()
+        {
+            ready = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    if !ready {
+        let stderr = guard.stop_and_read_stderr();
+        panic!("sing-box HTTP/Clash API ports never became ready; stderr: {stderr}");
+    }
+
+    // 5. Allowed HTTP request routes through sing-box -> SOCKS5 upstream -> echo server.
+    let mut allowed = TcpStream::connect(http_addr).unwrap();
+    let _ = allowed.set_read_timeout(Some(Duration::from_secs(5)));
+    let req = format!("GET http://{echo_addr}/check HTTP/1.1\r\nHost: {echo_addr}\r\nConnection: close\r\n\r\n");
+    allowed.write_all(req.as_bytes()).unwrap();
+    allowed.flush().unwrap();
+    let mut resp_bytes = Vec::new();
+    let _ = allowed.read_to_end(&mut resp_bytes);
+    let resp_text = String::from_utf8_lossy(&resp_bytes);
+    if !resp_text.contains("NETD_SINGBOX_PASS") {
+        let stderr = guard.stop_and_read_stderr();
+        panic!("unexpected response via sing-box: {resp_text}; stderr: {stderr}");
+    }
+    let hits_after_allowed = socks_hits.load(Ordering::SeqCst);
+    assert!(hits_after_allowed >= 1, "expected SOCKS5 upstream hit >= 1 via sing-box");
+
+    // 6. Blackholed domain must be rejected without reaching upstream SOCKS5.
+    let mut blocked = TcpStream::connect(http_addr).unwrap();
+    let _ = blocked.set_read_timeout(Some(Duration::from_secs(3)));
+    let blk_req = "GET http://blocked.netd.test/ HTTP/1.1\r\nHost: blocked.netd.test\r\nConnection: close\r\n\r\n";
+    let _ = blocked.write_all(blk_req.as_bytes());
+    let _ = blocked.flush();
+    let mut blk_bytes = Vec::new();
+    let _ = blocked.read_to_end(&mut blk_bytes);
+    let blk_text = String::from_utf8_lossy(&blk_bytes);
+    assert!(!blk_text.contains("200 OK"), "blocked domain unexpectedly returned 200 OK via sing-box: {blk_text}");
+    assert_eq!(
+        socks_hits.load(Ordering::SeqCst),
+        hits_after_allowed,
+        "blackholed domain leaked to upstream proxy via sing-box"
+    );
+
+    // 7. Verify Clash API requires Bearer secret and returns parseable traffic totals.
+    let mut unauth = TcpStream::connect(clash_addr).unwrap();
+    let _ = unauth.set_read_timeout(Some(Duration::from_secs(3)));
+    unauth
+        .write_all(format!("GET /connections HTTP/1.1\r\nHost: {clash_addr}\r\nConnection: close\r\n\r\n").as_bytes())
+        .unwrap();
+    let mut unauth_raw = Vec::new();
+    let _ = unauth.read_to_end(&mut unauth_raw);
+    let unauth_str = String::from_utf8_lossy(&unauth_raw);
+    assert!(
+        unauth_str.starts_with("HTTP/1.1 401") || unauth_str.starts_with("HTTP/1.0 401"),
+        "expected Clash API to reject unauthenticated request, got: {unauth_str}"
+    );
+
+    let mut api = TcpStream::connect(clash_addr).unwrap();
+    let _ = api.set_read_timeout(Some(Duration::from_secs(3)));
+    api.write_all(
+        format!(
+            "GET /connections HTTP/1.1\r\nHost: {clash_addr}\r\nAuthorization: Bearer {clash_secret}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let mut api_raw = Vec::new();
+    let _ = api.read_to_end(&mut api_raw);
+    let sep = api_raw.windows(4).position(|w| w == b"\r\n\r\n").expect("Clash API HTTP header separator");
+    let hdrs = String::from_utf8_lossy(&api_raw[..sep]);
+    assert!(hdrs.starts_with("HTTP/1.1 200") || hdrs.starts_with("HTTP/1.0 200"), "unexpected Clash API status: {hdrs}");
+    let is_chunked = hdrs.to_ascii_lowercase().contains("transfer-encoding: chunked");
+    let body_bytes = if is_chunked {
+        decode_chunked_for_e2e(&api_raw[sep + 4..]).expect("valid chunked Clash API body")
+    } else {
+        api_raw[sep + 4..].to_vec()
+    };
+    let val: serde_json::Value = serde_json::from_slice(&body_bytes)
+        .expect("Clash API /connections body must parse as JSON");
+    let dl = val.get("downloadTotal").and_then(serde_json::Value::as_u64).unwrap_or(0);
+    let ul = val.get("uploadTotal").and_then(serde_json::Value::as_u64).unwrap_or(0);
+    assert!(dl > 0 && ul > 0, "expected non-zero sing-box Clash API traffic totals, got dl={dl} ul={ul}");
+
+    drop(guard);
+    echo_stop.store(true, Ordering::Relaxed);
+    socks_stop.store(true, Ordering::Relaxed);
+    let _ = echo_handle.join();
+    let _ = socks_handle.join();
+}
+
 #[test]
 fn webdav_http_put_and_get_roundtrip_with_basic_auth() {
     use netd_profiles::{WebDavConfig, webdav_download_json, webdav_upload_json};

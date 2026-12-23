@@ -135,6 +135,9 @@
       state.takeoverError = null;
       state.exitProbe = null;
       state.speedTest = null;
+      state.prevTraffic = null;
+      state.rxSpeed = 0;
+      state.txSpeed = 0;
       const n = (state.store.nodes || []).find((x) => x.id === id);
       const engaged = App.isPhaseActive(state.diag?.phase) || !!state.sysproxy?.journal_active || !!state.localCoreRunning;
       const name = n ? n.name : (isEn() ? "new node" : "新节点");
@@ -369,8 +372,10 @@
     $("btn-speed-test").disabled = true;
     $("btn-speed-test").textContent = tr("home.speeding", "测速中…");
     App.toast(isEn() ? "Running 10MB download speed test…" : "正在执行 10MB 真实下行测速…");
+    const context = App.connectionContext();
     try {
       const r = await invoke("run_speed_test");
+      if (context !== App.connectionContext() || state.busyPower) return;
       state.speedTest = r;
       App.toast(r.ok
         ? (isEn() ? `10MB Download: ${r.mbps.toFixed(1)} MB/s` : `10MB 实测下行：${r.mbps.toFixed(1)} MB/s`)
@@ -535,10 +540,22 @@
     if (!invoke) { renderAll(); return; }
     try {
       const b = await invoke("get_bootstrap");
-      state.appVersion = b.version || "1.9.0";
+      state.appVersion = b.version || "1.9.1";
       document.documentElement.dataset.platform = "windows";
+      const prevActiveId = state.store?.active_id ?? null;
+      const prevRmode = state.store?.routing?.routing_mode ?? null;
+      const prevTmode = state.store?.routing?.takeover_mode ?? null;
       state.env = b.env;
       state.store = b.store;
+      if (
+        prevActiveId != null
+        && (prevActiveId !== (b.store?.active_id ?? null)
+          || prevRmode !== (b.store?.routing?.routing_mode ?? null)
+          || prevTmode !== (b.store?.routing?.takeover_mode ?? null))
+      ) {
+        state.exitProbe = null;
+        state.speedTest = null;
+      }
       state.profileSets = b.profile_sets || { active_id: "default", profiles: [] };
       await App.hydrateTrafficHistory?.(b.traffic_history);
       state.crashNotice = b.crash_notice || null;

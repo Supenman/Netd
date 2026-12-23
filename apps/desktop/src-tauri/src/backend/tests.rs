@@ -1080,3 +1080,33 @@ rules:
     assert_eq!(route_info.mapped_load_balance_groups, vec!["BalGrp".to_owned()]);
 }
 
+#[test]
+fn detects_protected_programdata_and_missing_singbox_ruleset_errors() {
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("netd-desk-srs-{}-{uniq}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    assert!(metadata_exists_or_protected(fs::metadata(&dir)));
+    assert!(!metadata_exists_or_protected(fs::metadata(dir.join("missing"))));
+    let _ = fs::remove_dir_all(&dir);
+    assert!(metadata_exists_or_protected(Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "access denied"
+    ))));
+    assert!(!metadata_exists_or_protected(Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "not found"
+    ))));
+
+    assert!(is_missing_singbox_ruleset_error(
+        r"sing-box rule set unavailable: C:\ProgramData\Netd\sidecars\geosite-cn.srs. Install or update the rule sets before starting TUN."
+    ));
+    assert!(is_missing_singbox_ruleset_error("missing geosite-cn.srs rule set"));
+    assert!(!is_missing_singbox_ruleset_error(
+        "sing-box is not installed for NetdService."
+    ));
+    assert!(!is_missing_singbox_ruleset_error("network timeout"));
+}
+
+

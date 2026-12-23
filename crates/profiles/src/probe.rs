@@ -130,6 +130,8 @@ pub struct ExitProbeResult {
     pub error: Option<String>,
     #[serde(default)]
     pub clock_skew_secs: Option<i64>,
+    #[serde(default)]
+    pub route_override: Option<String>,
 }
 
 pub(crate) fn parse_cloudflare_trace(raw: &str) -> (Option<String>, Option<String>, Option<u64>) {
@@ -242,6 +244,7 @@ fn run_exit_probe(proxy: Option<&str>, bypass_env_proxy: bool) -> ExitProbeResul
                 country,
                 error: None,
                 clock_skew_secs,
+                route_override: None,
             }
         }
         Err(e) => ExitProbeResult {
@@ -251,6 +254,7 @@ fn run_exit_probe(proxy: Option<&str>, bypass_env_proxy: bool) -> ExitProbeResul
             country: None,
             error: Some(e.to_string()),
             clock_skew_secs: None,
+            route_override: None,
         },
     }
 }

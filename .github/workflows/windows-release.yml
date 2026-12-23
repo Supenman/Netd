@@ -142,11 +142,28 @@ jobs:
 
           Remove-Item $wintunZip, $xrayZip, "$deps\wintun-ext", "$deps\xray-ext" -Recurse -Force
 
-      - name: Run real Xray-core E2E integration test
+      - name: Run real Xray-core & sing-box E2E integration tests
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $env:NETD_E2E_XRAY = (Resolve-Path "target\release-deps\sidecars\xray.exe").Path
+
+          # Test-only sing-box v1.14.7 download in $RUNNER_TEMP (strictly never bundled into release artifacts)
+          $sbDir = Join-Path $env:RUNNER_TEMP "singbox-release-e2e"
+          New-Item -ItemType Directory -Path $sbDir -Force | Out-Null
+          $sbZip = Join-Path $sbDir "sing-box-1.14.7-windows-amd64.zip"
+          Invoke-WebRequest -Uri "https://github.com/SagerNet/sing-box/releases/download/v1.14.7/sing-box-1.14.7-windows-amd64.zip" -OutFile $sbZip
+          $sbActual = (Get-FileHash $sbZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($sbActual -ne "61b1041bf371c8c275fca15987419110a1a4f4fae3221d89b40c6b4b84cb9924") {
+            throw "sing-box E2E SHA-256 mismatch: $sbActual"
+          }
+          Expand-Archive -Path $sbZip -DestinationPath $sbDir -Force
+          $sbExe = Get-ChildItem -Path $sbDir -Filter "sing-box.exe" -Recurse | Select-Object -First 1
+          if (-not $sbExe) { throw "sing-box.exe not found in archive" }
+          $env:NETD_E2E_SINGBOX = $sbExe.FullName
+
           cargo test -p netd-profiles --test real_core_e2e --target x86_64-pc-windows-msvc --locked -- --nocapture
+          Remove-Item $sbDir -Recurse -Force -ErrorAction SilentlyContinue
 
       - name: Copy desktop binary for Inno Setup
         shell: pwsh

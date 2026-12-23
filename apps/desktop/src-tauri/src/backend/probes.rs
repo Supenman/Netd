@@ -291,7 +291,41 @@ pub fn probe_group_latency_sync(group_id: String) -> Option<u64> {
 
 pub fn probe_exit_sync() -> ExitProbeResult {
     let proxy = active_http_proxy();
-    netd_profiles::probe_exit_connectivity_with_proxy(proxy.as_deref())
+    let mut res = netd_profiles::probe_exit_connectivity_with_proxy(proxy.as_deref());
+    if res.reachable
+        && let Ok(store) = load_profiles()
+        && store.routing.routing_mode != "global"
+    {
+        let hit = netd_profiles::test_route_target(
+            "cloudflare.com",
+            &store.routing,
+            &store.nodes,
+            store.active_id.as_deref(),
+        );
+        let active_name = store
+            .active_id
+            .as_deref()
+            .and_then(|aid| store.nodes.iter().find(|n| n.id == aid))
+            .map(|n| n.name.as_str());
+        let diverted_by_group = hit.matched_by.starts_with("路由组")
+            && hit.node_name.as_deref() != active_name;
+        if diverted_by_group {
+            let group_name = hit
+                .matched_by
+                .strip_prefix("路由组 · ")
+                .unwrap_or(&hit.matched_by);
+            let target_node = hit
+                .node_name
+                .as_deref()
+                .unwrap_or(if hit.action == "direct" { "DIRECT" } else { "-" });
+            res.route_override = Some(if ui_is_en() {
+                format!("Routed by group \"{group_name}\" -> {target_node}")
+            } else {
+                format!("当前出口由路由组「{group_name}」分流至 {target_node}")
+            });
+        }
+    }
+    res
 }
 
 pub fn speed_test_sync() -> SpeedTestResult {

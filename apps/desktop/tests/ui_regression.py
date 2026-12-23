@@ -107,7 +107,7 @@ MOCK_INIT_JS = r"""
       invoke: async (cmd, args) => {
         if (cmd === "get_bootstrap") return {
           platform: "windows",
-          version: "1.9.0",
+          version: "1.9.1",
           env: { wintun_ready: true, xray_ready: true, singbox_ready: false, config_ready: true },
           store: currentStore(),
           profile_sets: buildProfileSets(),
@@ -292,7 +292,7 @@ MOCK_INIT_JS = r"""
           const isPre = store.routing.update_channel === "prerelease";
           const ver = isPre ? "1.10.0-rc.1" : "1.10.0";
           return {
-            current_version: "1.9.0",
+            current_version: "1.9.1",
             latest_version: ver,
             update_available: true,
             prerelease: isPre,
@@ -322,7 +322,7 @@ MOCK_INIT_JS = r"""
           { name: "System Clock Skew", ok: true, detail: "Within 90s (+1s)" }
         ];
         if (cmd === "get_quick_state") return {
-          sysproxy: { enabled: false, journal_active: false, server: null },
+          sysproxy: window.mockSysproxy || { enabled: false, journal_active: false, server: null },
           local_core_running: !!window.mockLocalEngine
         };
         if (cmd === "get_diagnostics") {
@@ -332,7 +332,10 @@ MOCK_INIT_JS = r"""
             uptime_secs: 3842 + tick * 2, engine: window.mockLocalEngine || "xray-core",
             wintun_ready: true, xray_ready: true, config_ready: true,
             rx_bytes: 120000000 + tick * 6400000, tx_bytes: 14000000 + tick * 920000,
-            sidecar_restarts: 0, last_error: window.mockPhase === "restoring" ? "Adapter: " + "X".repeat(240) : null
+            sidecar_restarts: 0,
+            last_error: window.mockLastError !== undefined
+              ? window.mockLastError
+              : (window.mockPhase === "restoring" ? "Adapter: " + "X".repeat(240) : null)
           };
         }
         if (cmd === "get_connections" && window.mockAccessLog) return [
@@ -667,6 +670,45 @@ def run_browser(url):
         page.evaluate("window.mockTrayEvent['netd://open-recovery']({})")
         assert page.locator("#btn-recover").is_visible(), "Tray recovery shortcut did not open Maintenance"
 
+        # Stale daemon .srs error is hidden while System Proxy is running normally.
+        page.locator('.nav-tab[data-page="home"]').click()
+        page.evaluate("""() => {
+          window.mockPhase = 'idle';
+          window.mockLocalEngine = 'sing-box';
+          window.mockSysproxy = { enabled: true, journal_active: true, server: '127.0.0.1:10809' };
+          window.mockLastError = 'sing-box rule set unavailable: C:\\\\ProgramData\\\\Netd\\\\sidecars\\\\geosite-cn.srs. Install or update the rule sets before starting TUN.';
+        }""")
+        page.evaluate("window.NetdApp.pollDiag()")
+        page.wait_for_function("document.getElementById('hero-title').textContent === '系统代理已开启'")
+        assert page.locator("#hero-fault").evaluate("(el) => el.hidden"), "Stale TUN error should stay hidden in healthy System Proxy mode"
+
+        # In TUN mode, missing .srs rule-set shows localized Chinese hint + Sync rule sets CTA.
+        page.evaluate("""() => {
+          window.mockPhase = 'Active';
+          window.mockLocalEngine = null;
+          window.mockSysproxy = null;
+        }""")
+        page.evaluate("window.NetdApp.pollDiag()")
+        page.wait_for_function("document.getElementById('hero-title').textContent === 'TUN 已连接'")
+        assert not page.locator("#hero-fault").evaluate("(el) => el.hidden"), "TUN mode should show missing .srs rule-set warning"
+        page.locator("#hero-fault-title").click()
+        assert "分流规则集尚未同步" in page.locator("#hero-fault-detail").inner_text()
+        assert page.locator("#hero-fault-maint").inner_text().strip() == "同步规则库"
+
+        # netd://sync changing active node clears stale exitProbe & speedTest card text.
+        page.evaluate("""() => {
+          delete window.mockLastError;
+          delete window.mockPhase;
+          window.NetdApp.state.store = { ...window.NetdApp.state.store, active_id: 'node-hk-1' };
+          window.NetdApp.state.exitProbe = { reachable: true, exit_ip: '203.0.113.9', country: 'JP', latency_ms: 38 };
+          window.NetdApp.state.speedTest = { ok: true, mbps: 2.7 };
+          window.NetdApp.renderHome();
+        }""")
+        page.wait_for_function("document.getElementById('home-exit-text').textContent.includes('2.7 MB/s')")
+        page.evaluate("window.mockTrayEvent['netd://sync']({})")
+        page.wait_for_function("document.getElementById('home-exit-text').textContent.includes('未验证真实出口')")
+        page.wait_for_function("document.getElementById('hero-fault').hidden")
+
         # 2. Nodes: single-row primary toolbar, host:port, sing-box requirement badge
         page.click('.nav-tab[data-page="nodes"]')
         page.wait_for_timeout(200)
@@ -816,7 +858,7 @@ def run_browser(url):
         page.wait_for_timeout(200)
         badges_text = page.locator("#env-badges").inner_text()
         assert "服务：运行中" in badges_text and "配置：缺失" not in badges_text, f"Unexpected env badges: {badges_text}"
-        assert "v1.9.0" in page.locator("#maint-version-badge").inner_text(), "Maintenance version badge missing v1.9.0"
+        assert "v1.9.1" in page.locator("#maint-version-badge").inner_text(), "Maintenance version badge missing v1.9.1"
 
         page.click("#btn-check-upd")
         page.wait_for_timeout(150)

@@ -631,5 +631,21 @@
     };
   }
 
-  Object.assign(App, { state, $, invoke, tr, isEn, NODE_METRICS_KEY, OOBE_DONE_KEY, SINGBOX_PROTOS, TRAFFIC_HIST_KEY, themeMediaQuery, buildCurvePath, buildSigBarsHTML, clearPendingTraffic, connectionContext, deriveSocksAddr, detectRegion, escapeHtml, fmtBytes, fmtBytesParts, fmtRelativeTime, fmtUptime, formatImportToast, formatRouteLabel, formatTraceNote, formatUwpText, generateLanPassword, hydrateTrafficHistory, isEditableTarget, isNodeRenderSupported, isPhaseActive, latencyTooltip, loadNodeMetrics, loadTrafficHistory, localPorts, nodeAvailability, protoInfo, recordDailyTraffic, recordLatency, regionLabel, resolveRouteGroupPreview, saveNodeMetrics, setSwitch, sortedNodes, toast, todayKey, withButtonBusy });
+  function formatServiceError(raw) {
+    const text = String(raw || "");
+    if (!text) return "";
+    if (/sing-box rule set unavailable/i.test(text)) {
+      return isEn()
+        ? "sing-box rule sets for TUN mode are not synced yet. Click \"Sync rule sets\" or switch to TUN again to sync automatically."
+        : "TUN 服务的 sing-box 分流规则集尚未同步。点击右侧「同步规则库」或直接重切 TUN 即可自动补齐。";
+    }
+    if (/sing-box is not installed for NetdService/i.test(text)) {
+      return isEn()
+        ? "sing-box is not deployed to the TUN background service yet. Open Settings -> Maintenance & Diagnostics to install or re-import it."
+        : "TUN 后台服务尚未部署 sing-box 扩展核心，请前往「设置 → 维护与诊断」安装或重新导入。";
+    }
+    return text;
+  }
+
+  Object.assign(App, { state, $, invoke, tr, isEn, NODE_METRICS_KEY, OOBE_DONE_KEY, SINGBOX_PROTOS, TRAFFIC_HIST_KEY, themeMediaQuery, buildCurvePath, buildSigBarsHTML, clearPendingTraffic, connectionContext, deriveSocksAddr, detectRegion, escapeHtml, fmtBytes, fmtBytesParts, fmtRelativeTime, fmtUptime, formatImportToast, formatRouteLabel, formatServiceError, formatTraceNote, formatUwpText, generateLanPassword, hydrateTrafficHistory, isEditableTarget, isNodeRenderSupported, isPhaseActive, latencyTooltip, loadNodeMetrics, loadTrafficHistory, localPorts, nodeAvailability, protoInfo, recordDailyTraffic, recordLatency, regionLabel, resolveRouteGroupPreview, saveNodeMetrics, setSwitch, sortedNodes, toast, todayKey, withButtonBusy });
 })();

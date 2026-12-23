@@ -158,18 +158,43 @@ async fn change_takeover_mode(
         }
         "tun" => {
             if let Some(config) = tun_config {
-                match send_command(Command::ApplyConfig {
-                    netd_toml: config.netd_toml,
-                    xray_json: config.xray_json,
-                    restart_if_active: true,
-                }).await? {
-                    Response::Ok { .. } | Response::Diagnostics { .. } => {}
-                    Response::Error { message } => return Err(message),
-                    _ => {
-                        return Err(bi(
-                            "应用 TUN 配置响应异常",
-                            "Unexpected response while applying TUN config",
-                        ).to_owned())
+                let netd_toml = config.netd_toml;
+                let xray_json = config.xray_json;
+                let mut retried_srs = false;
+                loop {
+                    match send_command(Command::ApplyConfig {
+                        netd_toml: netd_toml.clone(),
+                        xray_json: xray_json.clone(),
+                        restart_if_active: true,
+                    })
+                    .await?
+                    {
+                        Response::Ok { .. } | Response::Diagnostics { .. } => break,
+                        Response::Error { message }
+                            if !retried_srs && is_missing_singbox_ruleset_error(&message) =>
+                        {
+                            retried_srs = true;
+                            tokio::task::spawn_blocking(sync_singbox_rulesets_to_programdata_sync)
+                                .await
+                                .map_err(|e| e.to_string())??;
+                        }
+                        Response::Error { message }
+                            if message.contains("sing-box is not installed for NetdService") =>
+                        {
+                            return Err(bi(
+                                "TUN 后台服务尚未部署 sing-box 扩展核心，请前往「设置 → 维护与诊断」安装或重新导入。",
+                                "sing-box is not deployed to the TUN background service. Install or re-import it in Settings -> Maintenance & Diagnostics.",
+                            )
+                            .to_owned());
+                        }
+                        Response::Error { message } => return Err(message),
+                        _ => {
+                            return Err(bi(
+                                "应用 TUN 配置响应异常",
+                                "Unexpected response while applying TUN config",
+                            )
+                            .to_owned());
+                        }
                     }
                 }
             }

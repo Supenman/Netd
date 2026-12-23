@@ -91,7 +91,7 @@ impl Control {
         }
         let clear_err = matches!(
             request.command,
-            Command::Start | Command::Recover | Command::ApplyConfig { .. }
+            Command::Start | Command::Stop | Command::Recover | Command::ApplyConfig { .. }
         );
         let result = match request.command {
             Command::Start => self.start().await,

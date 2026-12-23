@@ -659,6 +659,7 @@ pub async fn run_network_health_check() -> Vec<(String, bool, String)> {
         exit_ip: None,
         country: None,
         clock_skew_secs: None,
+        route_override: None,
         error: Some(bi("检测任务异常", "Probe task panicked").to_owned()),
     });
     if probe.reachable {

@@ -65,6 +65,9 @@ pub async fn fetch_diagnostics() -> Result<Diagnostics, String> {
             diag.tx_bytes = tx_bytes;
             diag.rx_bytes = rx_bytes;
             diag.active_sessions = active_sessions;
+            if diag.phase == Phase::Idle && diag.pending_journal_changes == 0 {
+                diag.last_error = None;
+            }
         }
     }
     Ok(diag)
@@ -589,6 +592,9 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
         if let Some(ref xray_json) = rendered.xray_json {
             let _ = write_private_file(&dir.join("xray.draft.json"), xray_json.as_bytes());
         }
+    }
+    if !tun_active && store.routing.takeover_mode != "tun" {
+        return Ok(store);
     }
     match send_command(Command::ApplyConfig {
         netd_toml: rendered.netd_toml,

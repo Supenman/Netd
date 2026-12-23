@@ -115,21 +115,28 @@
 
     const restoring = String(phase).toLowerCase() === "restoring";
     const busy = state.busySetup || state.busyPower;
-    const fault = restoring || !!takeErr || !!state.diag?.last_error;
+    const showDiagErr = !!state.diag?.last_error && (restoring || active || prefTake === "tun");
+    const fault = restoring || !!takeErr || showDiagErr;
     const faultPanel = $("hero-fault");
     faultPanel.hidden = !fault || busy;
     if (!fault || busy) faultPanel.querySelector("details").open = false;
     const pending = state.diag?.pending_journal_changes ?? 0;
+    const rawDetail = restoring
+      ? state.diag?.last_error || takeErr || (isEn() ? "Open Maintenance to retry recovery." : "前往维护与诊断重试恢复。")
+      : takeErr || (showDiagErr ? state.diag?.last_error : "") || "";
+    const isMissingSrs = !restoring && /sing-box rule set unavailable|\.srs/i.test(rawDetail);
     $("hero-fault-title").textContent = restoring
       ? (isEn() ? `Recovery required · ${pending} pending` : `需要恢复网络 · 待恢复 ${pending} 项`)
       : takeErr ? (isEn() ? "Connection operation failed" : "连接操作失败")
         : (isEn() ? "Service details" : "服务提示");
-    $("hero-fault-detail").textContent = restoring
-      ? state.diag?.last_error || takeErr || (isEn() ? "Open Maintenance to retry recovery." : "前往维护与诊断重试恢复。")
-      : takeErr || state.diag?.last_error || "";
-    $("hero-fault-maint").textContent = restoring
+    $("hero-fault-detail").textContent = App.formatServiceError(rawDetail);
+    const faultBtn = $("hero-fault-maint");
+    faultBtn.dataset.action = restoring ? "recover" : isMissingSrs ? "sync-geo" : "diag";
+    faultBtn.textContent = restoring
       ? (isEn() ? "Open recovery" : "前往网络恢复")
-      : (isEn() ? "Diagnostics" : "查看诊断");
+      : isMissingSrs
+        ? (isEn() ? "Sync rule sets" : "同步规则库")
+        : (isEn() ? "Diagnostics" : "查看诊断");
     $("hero-title").textContent = state.busySetup
       ? tr("home.status_setup", "正在初始化服务")
       : state.busyPower
@@ -216,11 +223,12 @@
       exitEl.classList.remove("clickable");
     }
     const exitError = state.exitProbe && !state.exitProbe.reachable;
+    const exitOverride = state.exitProbe?.reachable ? (state.exitProbe.route_override || "") : "";
     exitEl.dataset.result = exitError ? "error" : state.exitProbe?.reachable ? "ok" : "pending";
     $("home-exit-error").textContent = exitError
       ? (engaged ? (isEn() ? "Proxy is still running. Check the node or retry exit probe." : "代理仍在运行。请检查节点或重试出口检测。") : (isEn() ? "Check local network and retry." : "请检查本机网络后重试。"))
-      : "";
-    $("home-exit-error").title = exitError ? state.exitProbe.error || "" : "";
+      : exitOverride;
+    $("home-exit-error").title = exitError ? state.exitProbe.error || "" : exitOverride;
 
     const r = state.store.routing || {};
     App.setSwitch($("sw-home-dns"), !!r.strict_dns);

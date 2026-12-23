@@ -132,9 +132,12 @@ pub(crate) use local_core::{
 pub(crate) use local_core::sysproxy_op_lock;
 pub(crate) use probes::active_http_proxy;
 pub(crate) use setup::{
-    curl_download_file, ensure_singbox_rulesets, is_srs_file, parse_sha256sum_for,
-    private_user_work_dir, sha256_file, update_geodata_background, verify_downloaded_geodata,
+    curl_download_file, ensure_singbox_rulesets, is_missing_singbox_ruleset_error, is_srs_file,
+    metadata_exists_or_protected, parse_sha256sum_for, private_user_work_dir, sha256_file,
+    update_geodata_background, verify_downloaded_geodata,
 };
+#[cfg(windows)]
+pub(crate) use setup::sync_singbox_rulesets_to_programdata_sync;
 #[cfg(test)]
 pub(crate) use support::{
     classify_conflicting_processes, dismiss_crash_notice_in, pending_crash_notice_in,

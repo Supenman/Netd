@@ -1581,3 +1581,75 @@ rules:
     );
     assert_eq!(route_info.mapped_load_balance_groups, vec!["Balanced".to_owned()]);
 }
+
+#[test]
+fn match_primary_select_group_follows_user_active_node_while_purpose_groups_stay_scoped() {
+    let yaml = r#"
+proxies:
+  - {name: TW-Residential, type: trojan, server: tw.example.com, port: 443, password: p1}
+  - {name: JP-Fast, type: trojan, server: jp.example.com, port: 443, password: p2}
+  - {name: US-AI, type: trojan, server: us.example.com, port: 443, password: p3}
+proxy-groups:
+  - name: 自动选择
+    type: url-test
+    proxies: [JP-Fast, TW-Residential]
+  - name: 节点选择
+    type: select
+    proxies: [自动选择, TW-Residential, JP-Fast]
+  - name: OpenAI
+    type: select
+    proxies: [US-AI, TW-Residential]
+rules:
+  - DOMAIN-SUFFIX,cloudflare.com,节点选择
+  - DOMAIN-SUFFIX,openai.com,OpenAI
+  - MATCH,节点选择
+"#;
+    let nodes = parse_subscription_text(yaml).unwrap();
+    let tw_id = nodes.iter().find(|n| n.name == "TW-Residential").unwrap().id.clone();
+    let jp_id = nodes.iter().find(|n| n.name == "JP-Fast").unwrap().id.clone();
+    let us_id = nodes.iter().find(|n| n.name == "US-AI").unwrap().id.clone();
+
+    let report = inspect_clash_routes(yaml, &nodes);
+    let primary = report.groups.iter().find(|g| g.name == "节点选择").unwrap();
+    assert_eq!(primary.action, GroupAction::DefaultProxy);
+
+    let openai = report.groups.iter().find(|g| g.name == "OpenAI").unwrap();
+    assert_eq!(openai.action, GroupAction::Node(us_id));
+
+    let mut routing = RoutingPreferences::default();
+    routing.route_groups = report.groups;
+    routing.node_latencies.insert(jp_id, 39);
+    routing.node_latencies.insert(tw_id.clone(), 236);
+
+    let cf = test_route_target("cloudflare.com", &routing, &nodes, Some(tw_id.as_str()));
+    assert_eq!(cf.node_name.as_deref(), Some("TW-Residential"));
+
+    let ai = test_route_target("api.openai.com", &routing, &nodes, Some(tw_id.as_str()));
+    assert_eq!(ai.node_name.as_deref(), Some("US-AI"));
+
+    // ACL4SSR-style chained MATCH -> 🐟 漏网之鱼 (select) -> 🚀 节点选择 (select) -> ♻️ 自动选择 (url-test)
+    let acl4ssr = r#"
+proxies:
+  - {name: TW-Residential, type: trojan, server: tw.example.com, port: 443, password: p1}
+  - {name: JP-Fast, type: trojan, server: jp.example.com, port: 443, password: p2}
+proxy-groups:
+  - name: ♻️ 自动选择
+    type: url-test
+    proxies: [JP-Fast, TW-Residential]
+  - name: 🚀 节点选择
+    type: select
+    proxies: [♻️ 自动选择, TW-Residential, JP-Fast]
+  - name: 🐟 漏网之鱼
+    type: select
+    proxies: [🚀 节点选择, DIRECT]
+rules:
+  - DOMAIN-SUFFIX,cloudflare.com,🚀 节点选择
+  - MATCH,🐟 漏网之鱼
+"#;
+    let acl_nodes = parse_subscription_text(acl4ssr).unwrap();
+    let acl_report = inspect_clash_routes(acl4ssr, &acl_nodes);
+    let sel = acl_report.groups.iter().find(|g| g.name == "🚀 节点选择").unwrap();
+    assert_eq!(sel.action, GroupAction::DefaultProxy);
+}
+
+

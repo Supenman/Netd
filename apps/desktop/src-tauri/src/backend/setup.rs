@@ -165,6 +165,25 @@ pub(crate) fn is_srs_file(path: &std::path::Path) -> bool {
         && header[3] != 0
 }
 
+pub(crate) fn metadata_exists_or_protected(res: std::io::Result<std::fs::Metadata>) -> bool {
+    match res {
+        Ok(_) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
+    }
+}
+
+pub(crate) fn is_missing_singbox_ruleset_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("sing-box rule set unavailable")
+        || (lower.contains(".srs") && lower.contains("rule set"))
+}
+
+#[cfg(windows)]
+fn protected_programdata_sidecars_present() -> bool {
+    metadata_exists_or_protected(fs::metadata(r"C:\ProgramData\Netd\sidecars"))
+        || metadata_exists_or_protected(fs::metadata(r"C:\ProgramData\Netd"))
+}
+
 pub(crate) fn sha256_file(path: &std::path::Path) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
@@ -703,11 +722,7 @@ pub fn install_singbox_sync(local_path: Option<String>) -> Result<String, String
             .ok_or_else(|| bi("压缩包中未找到 sing-box.exe", "sing-box.exe not found in archive").to_owned())?
     };
 
-    // Stop any running local core before replacing user_exe so Windows doesn't throw sharing violation (OS Error 32)
-    stop_local_core();
-    fs::copy(&staged_exe, &user_exe)
-        .map_err(|e| format!("{}: {e}", bi("写入 sing-box.exe 失败", "Failed to install sing-box.exe")))?;
-
+    // Download .srs rule-sets while any existing local proxy is still running.
     let active_proxy = active_http_proxy();
     let rules_ready = ensure_singbox_rulesets(
         &user_sidecars,
@@ -723,6 +738,11 @@ pub fn install_singbox_sync(local_path: Option<String>) -> Result<String, String
             ". Some .srs rule-sets could not be downloaded; update rule databases before using rule mode.",
         )
     };
+
+    // Stop any running local core before replacing user_exe so Windows doesn't throw sharing violation (OS Error 32)
+    stop_local_core();
+    fs::copy(&staged_exe, &user_exe)
+        .map_err(|e| format!("{}: {e}", bi("写入 sing-box.exe 失败", "Failed to install sing-box.exe")))?;
 
     let sha256 = sha256_file(&user_exe)?;
     let manifest = serde_json::json!({
@@ -765,7 +785,7 @@ pub fn install_singbox_sync(local_path: Option<String>) -> Result<String, String
         if is_srs_file(&src) {
             let src_esc = src.display().to_string().replace('\'', "''");
             ps_lines.push(format!(
-                "if (Test-Path -LiteralPath '{src_esc}') {{ Copy-Item -LiteralPath '{src_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\{srs}' -Force }}"
+                "if (Test-Path -LiteralPath '{src_esc}') {{ Copy-Item -LiteralPath '{src_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\{srs}' -Force; & icacls.exe 'C:\\ProgramData\\Netd\\sidecars\\{srs}' /reset | Out-Null }}"
             ));
         }
     }
@@ -804,6 +824,82 @@ pub fn install_singbox_sync(local_path: Option<String>) -> Result<String, String
     }
 }
 
+/// Ensures sing-box binary `.srs` rule-sets are present in `%LOCALAPPDATA%\Netd\sidecars\`
+/// (downloading through the active local proxy when available) and elevates to sync them
+/// into the protected `C:\ProgramData\Netd\sidecars\` directory for `NetdService`.
+#[cfg(windows)]
+pub(crate) fn sync_singbox_rulesets_to_programdata_sync() -> Result<usize, String> {
+    let active_proxy = active_http_proxy();
+    let user_sidecars = private_user_work_dir("sidecars");
+    fs::create_dir_all(&user_sidecars)
+        .map_err(|e| format!("{}: {e}", bi("创建规则库目录失败", "Failed to create rule data directory")))?;
+    let all_tags = ["geosite-cn", "geoip-cn", "geosite-category-ads-all"];
+    ensure_singbox_rulesets(&user_sidecars, active_proxy.as_deref(), &all_tags, false);
+
+    let required = ["geosite-cn.srs", "geoip-cn.srs"];
+    let missing_required: Vec<&str> = required
+        .into_iter()
+        .filter(|name| !is_srs_file(&user_sidecars.join(name)))
+        .collect();
+    if !missing_required.is_empty() {
+        return Err(if ui_is_en() {
+            format!(
+                "Missing required sing-box rule-sets ({}). Connect System Proxy or check network access, then retry.",
+                missing_required.join(", ")
+            )
+        } else {
+            format!(
+                "缺少必要的 sing-box 分流规则集（{}）。请先开启系统代理或检查网络连接后重试。",
+                missing_required.join("、")
+            )
+        });
+    }
+
+    let stage = private_user_work_dir("srs-stage");
+    let _ = fs::remove_dir_all(&stage);
+    fs::create_dir_all(&stage)
+        .map_err(|e| format!("{}: {e}", bi("创建临时目录失败", "Failed to create staging directory")))?;
+    let ps1 = stage.join("sync-srs.ps1");
+    let mut ps_lines = vec![
+        "$ErrorActionPreference = 'Stop'".to_owned(),
+        "New-Item -ItemType Directory -Path 'C:\\ProgramData\\Netd\\sidecars' -Force | Out-Null".to_owned(),
+    ];
+    let mut copied = 0usize;
+    for srs in ["geosite-cn.srs", "geoip-cn.srs", "geosite-category-ads-all.srs"] {
+        let src = user_sidecars.join(srs);
+        if is_srs_file(&src) {
+            copied += 1;
+            let src_esc = src.display().to_string().replace('\'', "''");
+            ps_lines.push(format!(
+                "Copy-Item -LiteralPath '{src_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\{srs}' -Force; & icacls.exe 'C:\\ProgramData\\Netd\\sidecars\\{srs}' /reset | Out-Null"
+            ));
+        }
+    }
+    let write_res = fs::write(&ps1, format!("\u{feff}{}", ps_lines.join("\r\n")))
+        .map_err(|e| format!("{}: {e}", bi("生成规则同步脚本失败", "Failed to write rule-set sync script")));
+    if let Err(err) = write_res {
+        let _ = fs::remove_dir_all(&stage);
+        return Err(err);
+    }
+    let ps1_esc = ps1.display().to_string().replace('\'', "''");
+    let elevate_cmd = format!(
+        "$p = Start-Process powershell.exe -Verb RunAs -PassThru -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','\"{ps1_esc}\"'; exit $p.ExitCode"
+    );
+    let ok = hidden_command("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &elevate_cmd])
+        .status()
+        .is_ok_and(|s| s.success());
+    let _ = fs::remove_dir_all(&stage);
+    if !ok {
+        return Err(bi(
+            "未完成规则集同步授权（请在管理员 UAC 弹窗点击“是”）",
+            "Rule-set sync authorization was canceled (click Yes on the UAC prompt)",
+        )
+        .to_owned());
+    }
+    Ok(copied)
+}
+
 
 /// Downloads the latest `geoip.dat` and `geosite.dat` from `Loyalsoldier/v2ray-rules-dat`
 /// (verified against `.sha256sum`) into `%LOCALAPPDATA%\Netd\sidecars\` and syncs to
@@ -838,22 +934,23 @@ fn update_geodata_with_options(app: Option<&tauri::AppHandle>, allow_uac_sync: b
         ensure_singbox_rulesets(&user_sidecars, active_proxy.as_deref(), &srs_tags, true);
 
     let mut pd_synced = false;
-    let pd_sidecars = PathBuf::from(r"C:\ProgramData\Netd\sidecars");
-    if allow_uac_sync && pd_sidecars.is_dir() {
+    let has_pd = protected_programdata_sidecars_present();
+    if allow_uac_sync && has_pd {
         let geoip_esc = stage.join("geoip.dat").to_string_lossy().replace('\'', "''");
         let geosite_esc = stage.join("geosite.dat").to_string_lossy().replace('\'', "''");
         let ps1 = stage.join("sync-geo.ps1");
         let mut ps_lines = vec![
             "$ErrorActionPreference = 'Stop'".to_owned(),
-            format!("Copy-Item -LiteralPath '{geoip_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\geoip.dat' -Force"),
-            format!("Copy-Item -LiteralPath '{geosite_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\geosite.dat' -Force"),
+            "if (Test-Path -LiteralPath 'C:\\ProgramData\\Netd') { New-Item -ItemType Directory -Path 'C:\\ProgramData\\Netd\\sidecars' -Force | Out-Null }".to_owned(),
+            format!("Copy-Item -LiteralPath '{geoip_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\geoip.dat' -Force; & icacls.exe 'C:\\ProgramData\\Netd\\sidecars\\geoip.dat' /reset | Out-Null"),
+            format!("Copy-Item -LiteralPath '{geosite_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\geosite.dat' -Force; & icacls.exe 'C:\\ProgramData\\Netd\\sidecars\\geosite.dat' /reset | Out-Null"),
         ];
         for srs in ["geosite-cn.srs", "geoip-cn.srs", "geosite-category-ads-all.srs"] {
             let src = user_sidecars.join(srs);
             if is_srs_file(&src) {
                 let src_esc = src.display().to_string().replace('\'', "''");
                 ps_lines.push(format!(
-                    "if (Test-Path -LiteralPath '{src_esc}') {{ Copy-Item -LiteralPath '{src_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\{srs}' -Force }}"
+                    "if (Test-Path -LiteralPath '{src_esc}') {{ Copy-Item -LiteralPath '{src_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\{srs}' -Force; & icacls.exe 'C:\\ProgramData\\Netd\\sidecars\\{srs}' /reset | Out-Null }}"
                 ));
             }
         }
@@ -886,7 +983,7 @@ fn update_geodata_with_options(app: Option<&tauri::AppHandle>, allow_uac_sync: b
             serde_json::json!({ "file": "", "stage": "done" }),
         );
     }
-    if pd_sidecars.is_dir() && !pd_synced {
+    if has_pd && !pd_synced {
         Ok(if ui_is_en() {
             format!("Verified & updated user GeoIP/GeoSite and {srs_ready}/{} .srs sets (TUN service directory sync not authorized)", srs_tags.len())
         } else {

@@ -114,6 +114,62 @@ fn fnv1a_u64(s: &str) -> u64 {
     if h == 0 { 1 } else { h }
 }
 
+const MAX_LOOPBACK_HTTP_BODY: usize = 2 * 1024 * 1024;
+
+pub(crate) fn decode_http_chunked(mut input: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let line_end = input.windows(2).position(|w| w == b"\r\n")?;
+        let size_line = std::str::from_utf8(&input[..line_end]).ok()?;
+        let hex = size_line.split(';').next()?.trim();
+        if hex.is_empty() {
+            return None;
+        }
+        let size = usize::from_str_radix(hex, 16).ok()?;
+        input = &input[line_end + 2..];
+        if size == 0 {
+            return Some(out);
+        }
+        if size > MAX_LOOPBACK_HTTP_BODY.saturating_sub(out.len()) {
+            return None;
+        }
+        let chunk_end = size.checked_add(2)?;
+        if input.len() < chunk_end || &input[size..chunk_end] != b"\r\n" {
+            return None;
+        }
+        out.extend_from_slice(&input[..size]);
+        input = &input[chunk_end..];
+    }
+}
+
+pub(crate) fn parse_http_loopback_body(raw: &[u8]) -> Option<String> {
+    let sep = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let header_bytes = &raw[..sep];
+    let body_bytes = &raw[sep + 4..];
+    let header_text = String::from_utf8_lossy(header_bytes);
+    let mut lines = header_text.lines();
+    let status_line = lines.next()?.trim();
+    if !status_line.starts_with("HTTP/") {
+        return None;
+    }
+    let status: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let is_chunked = lines.any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+        })
+    });
+    if is_chunked {
+        let decoded = decode_http_chunked(body_bytes)?;
+        Some(String::from_utf8_lossy(&decoded).into_owned())
+    } else {
+        Some(String::from_utf8_lossy(body_bytes).into_owned())
+    }
+}
+
 fn http_loopback_request(
     addr: &str,
     method: &str,
@@ -132,10 +188,8 @@ fn http_loopback_request(
         format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}Connection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).ok()?;
     let mut buf = Vec::new();
-    let _ = stream.take(2 * 1024 * 1024).read_to_end(&mut buf);
-    let raw = String::from_utf8_lossy(&buf);
-    let (_, body) = raw.split_once("\r\n\r\n")?;
-    Some(body.to_owned())
+    let _ = stream.take(MAX_LOOPBACK_HTTP_BODY as u64).read_to_end(&mut buf);
+    parse_http_loopback_body(&buf)
 }
 
 fn xray_logged_outbound(accepted: &str) -> Option<&str> {
@@ -152,7 +206,7 @@ fn xray_logged_outbound(accepted: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod connection_tests {
-    use super::xray_logged_outbound;
+    use super::{parse_http_loopback_body, xray_logged_outbound};
 
     #[test]
     fn reads_xray_outbound_without_fabricating_a_default() {
@@ -161,6 +215,33 @@ mod connection_tests {
             assert_eq!(xray_logged_outbound(&line), Some("exit"));
         }
         assert_eq!(xray_logged_outbound("tcp:example.test:443"), None);
+    }
+
+    #[test]
+    fn parses_plain_and_chunked_loopback_http_responses() {
+        let plain = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"ok\":true}\n  ";
+        assert_eq!(
+            parse_http_loopback_body(plain).as_deref(),
+            Some("{\"ok\":true}\n  ")
+        );
+
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\na;ext=1\r\n{\"download\r\n12\r\nTotal\":10485760,\"c\r\n0A\r\nonns\":[]}\n\r\n0\r\n\r\n";
+        assert_eq!(
+            parse_http_loopback_body(chunked).as_deref(),
+            Some("{\"downloadTotal\":10485760,\"conns\":[]}\n")
+        );
+
+        let unauth = b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\n\r\nno";
+        assert_eq!(parse_http_loopback_body(unauth), None);
+
+        let err500 = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 3\r\n\r\nerr";
+        assert_eq!(parse_http_loopback_body(err500), None);
+
+        let bad_chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nbad\r\n0\r\n\r\n";
+        assert_eq!(parse_http_loopback_body(bad_chunk), None);
+
+        let truncated_chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc";
+        assert_eq!(parse_http_loopback_body(truncated_chunk), None);
     }
 }
 

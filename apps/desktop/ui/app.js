@@ -145,8 +145,21 @@
   $("hero-node-pill")?.addEventListener("click", () => App.switchPage("nodes"));
 
   $("hero-fault-maint").addEventListener("click", () => {
-    if (String(state.diag?.phase).toLowerCase() === "restoring") {
+    const action = $("hero-fault-maint").dataset.action || (String(state.diag?.phase).toLowerCase() === "restoring" ? "recover" : "diag");
+    if (action === "recover") {
       App.openNetworkRecovery();
+    } else if (action === "sync-geo") {
+      App.withButtonBusy($("hero-fault-maint"), isEn() ? "Syncing…" : "正在同步…", async () => {
+        try {
+          const msg = await invoke("update_geodata");
+          state.takeoverError = null;
+          App.toast(msg);
+          await App.pollDiag();
+          App.renderAll();
+        } catch (e) {
+          App.toast(String(e), true);
+        }
+      });
     } else {
       App.switchPage("settings");
       App.switchSettingsTab("maint");
