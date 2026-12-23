@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
 PackageIdentifier: Supenman.Netd
-PackageVersion: 1.9.0
+PackageVersion: 1.9.1
 PackageLocale: en-US
 Publisher: Supenman
 PublisherUrl: https://github.com/Supenman/Netd
@@ -18,7 +18,7 @@ Tags:
 Installers:
   - Architecture: x64
     InstallerType: inno
-    InstallerUrl: https://github.com/Supenman/Netd/releases/download/v1.9.0/Netd-Setup-1.9.0-x64.exe
-    InstallerSha256: 1277b1b225226c8ea936106d6ad4feae46fb452357f41a5db68a49914f6b0a04
+    InstallerUrl: https://github.com/Supenman/Netd/releases/download/v1.9.1/Netd-Setup-1.9.1-x64.exe
+    InstallerSha256: 88ac026c3408fe071856ff09642d6cf8c35e5e5b45a2c29b7bd109c297141cc0
 ManifestType: singleton
 ManifestVersion: 1.6.0
