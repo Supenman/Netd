@@ -277,6 +277,15 @@ impl Control {
         if self.journal.phase() == Phase::Active {
             return Ok(());
         }
+        if self.journal.phase() == Phase::Restoring {
+            log::warn!("attempting automatic recovery of pending journal before starting TUN");
+            if let Err(err) = self.recover().await {
+                return Err(io::Error::other(format!(
+                    "recover the pending network journal before starting: {err}"
+                )));
+            }
+            self.last_error = None;
+        }
         if self.journal.phase() != Phase::Idle {
             return Err(io::Error::other(
                 self.last_error.clone().unwrap_or_else(|| {
@@ -439,6 +448,7 @@ impl Control {
         let mut wfp_apps: Vec<String> = config
             .dns_bypass_apps()
             .iter()
+            .filter(|p| Path::new(p).is_absolute())
             .map(|p| p.replace('/', "\\"))
             .collect();
         if !config.dns_bypass_apps().is_empty() {
@@ -637,6 +647,7 @@ impl Control {
         let report = self.journal.restore_with_failures(&mut self.network, |kind, error| {
             first_failure.get_or_insert_with(|| format!("{kind:?}: {error}"));
         })?;
+        netd_netctl::flush_dns_cache();
         if report.remaining != 0 {
             let detail = first_failure.as_deref().unwrap_or("unknown recovery error");
             return Err(io::Error::other(format!(

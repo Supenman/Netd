@@ -332,14 +332,14 @@ impl WindowsNetwork {
                 log::debug!("waiting for Wintun orphan cleanup: {error}");
             }
         }
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(8);
         while adapter_exists(id)? {
             if Instant::now() >= deadline {
                 return Err(io::Error::other(
                     "the journaled Wintun adapter is still present",
                 ));
             }
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(50));
         }
         Ok(())
     }
@@ -462,6 +462,24 @@ fn encode(value: impl Serialize) -> io::Result<Value> {
 fn decode<T: DeserializeOwned>(value: &Value) -> io::Result<T> {
     T::deserialize(value).map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
 }
+
+/// Best-effort flush of the Windows DNS Client (`dnscache`) resolver cache so
+/// synthetic FakeIP entries (`198.18.0.0/15`) do not linger after TUN stops.
+pub fn flush_dns_cache() {
+    #[cfg(windows)]
+    {
+        unsafe {
+            if let Ok(lib) = libloading::Library::new("dnsapi.dll") {
+                if let Ok(func) =
+                    lib.get::<unsafe extern "system" fn() -> i32>(b"DnsFlushResolverCache\0")
+                {
+                    let _ = func();
+                }
+            }
+        }
+    }
+}
+
 
 #[cfg(test)]
 mod tests {

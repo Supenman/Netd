@@ -46,6 +46,7 @@ fn probe_udp_node_via_sidecar_sync(
         route_mode: RouteMode::Global,
         sidecar_socks_port: socks_port,
         serve_local_proxy: true,
+        prefer_singbox_for_insecure: find_sidecar_exe("sing-box.exe").is_some(),
         ..RenderOptions::default()
     };
     let generated = render_node_configs_with_nodes(node, all_nodes, &opts).ok()?;

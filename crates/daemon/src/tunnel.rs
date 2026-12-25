@@ -128,10 +128,16 @@ impl Config {
             }
         }
         for app in &self.dns_bypass_apps {
-            if !Path::new(app).is_absolute() {
+            let trimmed = app.trim();
+            let is_abs = Path::new(trimmed).is_absolute();
+            let is_bare_exe = !trimmed.is_empty()
+                && !trimmed.contains(['/', '\\', ':', '\0'])
+                && !trimmed.chars().any(char::is_control)
+                && trimmed.to_ascii_lowercase().ends_with(".exe");
+            if !is_abs && !is_bare_exe {
                 return Err(io::Error::new(
                     ErrorKind::InvalidInput,
-                    "dns_bypass_apps entries must be absolute executable paths",
+                    "dns_bypass_apps entries must be absolute executable paths or .exe process names",
                 ));
             }
         }
@@ -202,20 +208,24 @@ impl Config {
             io::Error::new(ErrorKind::TimedOut, "application listener readiness probe timed out")
         })??;
         let mut targets: Vec<BypassTarget> = Vec::new();
-        for ip in [self.upstream.ip(), relay.ip()]
-            .into_iter()
-            .chain(
-                self.sidecar
-                    .iter()
-                    .flat_map(|s| s.extra_bypass_ips.iter().copied()),
-            )
-        {
+        for ip in [self.upstream.ip(), relay.ip()] {
             if !ip.is_loopback() {
                 let prefix = if ip.is_ipv4() { 32 } else { 128 };
                 let target = BypassTarget { ip, prefix, required: true };
                 if !targets.iter().any(|t| t.ip == ip && t.prefix == prefix) {
                     targets.push(target);
                 }
+            }
+        }
+        let extra_ips: Vec<IpAddr> = self
+            .sidecar
+            .iter()
+            .flat_map(|s| s.extra_bypass_ips.iter().copied())
+            .filter(|ip| !ip.is_loopback())
+            .collect();
+        for target in build_extra_bypass_targets(&extra_ips) {
+            if !targets.iter().any(|t| t.ip == target.ip && t.prefix == target.prefix) {
+                targets.push(target);
             }
         }
         let lan_defaults: &[&str] = if self.auto_bypass_lan {
@@ -259,6 +269,24 @@ impl Config {
         &self.dns_bypass_apps
     }
 
+}
+
+fn build_extra_bypass_targets(extra_ips: &[IpAddr]) -> Vec<BypassTarget> {
+    let has_ipv4 = extra_ips.iter().any(IpAddr::is_ipv4);
+    let mut out = Vec::new();
+    for &ip in extra_ips {
+        if ip.is_loopback() {
+            continue;
+        }
+        let prefix = if ip.is_ipv4() { 32 } else { 128 };
+        // On IPv4-only networks (or when roaming from dual-stack Wi-Fi to IPv4-only hotspot),
+        // an unreachable AAAA record must not abort TUN startup or block IPv4 route refresh.
+        let required = ip.is_ipv4() || !has_ipv4;
+        if !out.iter().any(|t: &BypassTarget| t.ip == ip && t.prefix == prefix) {
+            out.push(BypassTarget { ip, prefix, required });
+        }
+    }
+    out
 }
 
 fn parse_bypass_cidr(value: &str) -> io::Result<(IpAddr, u8)> {

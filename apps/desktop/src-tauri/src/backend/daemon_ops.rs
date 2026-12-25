@@ -495,6 +495,7 @@ pub(crate) fn tun_render_options(routing: RoutingPreferences) -> RenderOptions {
         singbox_ruleset_dir: Some(r"C:\ProgramData\Netd\sidecars".to_owned()),
         singbox_managed_rulesets: true,
         config_override_patch: routing.config_override_patch,
+        prefer_singbox_for_insecure: is_tun_singbox_ready(),
         ..RenderOptions::default()
     }
 }
@@ -560,6 +561,14 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
                 }
                 return Err(error);
             }
+            if sysproxy_status().is_ok_and(|s| s.journal_active) {
+                let expected = format!("127.0.0.1:{}", next_for_core.routing.effective_http_port());
+                if sysproxy_status().is_ok_and(|s| {
+                    s.journal_active && (!s.enabled || s.server.as_deref() != Some(expected.as_str()))
+                }) {
+                    let _ = sysproxy_enable(expected);
+                }
+            }
             Ok::<(), String>(())
         })
         .await
@@ -569,7 +578,14 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
     if let Err(error) = store.save_if_unchanged(&path, &previous) {
         if local_was_running {
             let prev_for_core = previous.clone();
-            let restore_res = tokio::task::spawn_blocking(move || start_local_core_for_store(&prev_for_core))
+            let restore_res = tokio::task::spawn_blocking(move || {
+                let res = start_local_core_for_store(&prev_for_core);
+                if res.is_ok() && sysproxy_status().is_ok_and(|s| s.journal_active) {
+                    let expected = format!("127.0.0.1:{}", prev_for_core.routing.effective_http_port());
+                    let _ = sysproxy_enable(expected);
+                }
+                res
+            })
                 .await
                 .map_err(|e| e.to_string())
                 .and_then(|r| r);
@@ -596,51 +612,70 @@ pub async fn switch_node_now(id: String, routing: RoutingPreferences) -> Result<
     if !tun_active && store.routing.takeover_mode != "tun" {
         return Ok(store);
     }
-    match send_command(Command::ApplyConfig {
-        netd_toml: rendered.netd_toml,
-        xray_json: rendered.xray_json,
-        restart_if_active: true,
-    })
-    .await
-    {
-        Ok(Response::Ok { .. } | Response::Diagnostics { .. }) => Ok(store),
-        Ok(Response::Error { message }) => {
-            if !tun_active || is_local_core_running() {
-                Ok(store)
-            } else {
-                previous.save_if_unchanged(&path, &store).map_err(|restore| {
-                    format!(
-                        "{}: {restore}",
-                        bi("恢复配置失败", "Failed to restore profile")
-                    )
-                })?;
-                Err(message)
+    let mut retried_srs = false;
+    loop {
+        match send_command(Command::ApplyConfig {
+            netd_toml: rendered.netd_toml.clone(),
+            xray_json: rendered.xray_json.clone(),
+            restart_if_active: true,
+        })
+        .await
+        {
+            Ok(Response::Ok { .. } | Response::Diagnostics { .. }) => return Ok(store),
+            Ok(Response::Error { message })
+                if tun_active && !retried_srs && is_missing_singbox_ruleset_error(&message) =>
+            {
+                retried_srs = true;
+                match tokio::task::spawn_blocking(sync_singbox_rulesets_to_programdata_sync).await {
+                    Ok(Ok(_)) => continue,
+                    Ok(Err(sync_err)) => {
+                        let _ = previous.save_if_unchanged(&path, &store);
+                        return Err(sync_err);
+                    }
+                    Err(join_err) => {
+                        let _ = previous.save_if_unchanged(&path, &store);
+                        return Err(join_err.to_string());
+                    }
+                }
             }
-        }
-        Ok(_) => {
-            if !tun_active || is_local_core_running() {
-                Ok(store)
-            } else {
-                previous.save_if_unchanged(&path, &store).map_err(|restore| {
-                    format!(
-                        "{}: {restore}",
-                        bi("恢复配置失败", "Failed to restore profile")
-                    )
-                })?;
-                Err(bi("热切换返回异常响应", "Unexpected response during hot reload").to_owned())
+            Ok(Response::Error { message }) => {
+                if !tun_active || is_local_core_running() {
+                    return Ok(store);
+                } else {
+                    previous.save_if_unchanged(&path, &store).map_err(|restore| {
+                        format!(
+                            "{}: {restore}",
+                            bi("恢复配置失败", "Failed to restore profile")
+                        )
+                    })?;
+                    return Err(message);
+                }
             }
-        }
-        Err(e) => {
-            if !tun_active || is_local_core_running() {
-                Ok(store)
-            } else {
-                previous.save_if_unchanged(&path, &store).map_err(|restore| {
-                    format!(
-                        "{}: {restore}",
-                        bi("恢复配置失败", "Failed to restore profile")
-                    )
-                })?;
-                Err(e)
+            Ok(_) => {
+                if !tun_active || is_local_core_running() {
+                    return Ok(store);
+                } else {
+                    previous.save_if_unchanged(&path, &store).map_err(|restore| {
+                        format!(
+                            "{}: {restore}",
+                            bi("恢复配置失败", "Failed to restore profile")
+                        )
+                    })?;
+                    return Err(bi("热切换返回异常响应", "Unexpected response during hot reload").to_owned());
+                }
+            }
+            Err(e) => {
+                if !tun_active || is_local_core_running() {
+                    return Ok(store);
+                } else {
+                    previous.save_if_unchanged(&path, &store).map_err(|restore| {
+                        format!(
+                            "{}: {restore}",
+                            bi("恢复配置失败", "Failed to restore profile")
+                        )
+                    })?;
+                    return Err(e);
+                }
             }
         }
     }

@@ -93,6 +93,13 @@ fn perform_safe_quit(app: AppHandle) {
     }
     flush_window_geometry(&app);
     tauri::async_runtime::spawn(async move {
+        #[cfg(windows)]
+        let _op_guard = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            backend::WINDOWS_PROXY_OPERATION.lock(),
+        )
+        .await
+        .ok();
         backend::stop_local_core();
         backend::restore_sysproxy_if_active();
         if let Ok(Ok(diag)) = tokio::time::timeout(
@@ -100,7 +107,7 @@ fn perform_safe_quit(app: AppHandle) {
             backend::fetch_diagnostics(),
         )
         .await
-            && diag.phase == Phase::Active
+            && matches!(diag.phase, Phase::Active | Phase::Preparing)
         {
             let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(3),

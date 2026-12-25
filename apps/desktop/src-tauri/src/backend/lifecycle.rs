@@ -745,7 +745,10 @@ pub fn spawn_background_auto_failover(app: tauri::AppHandle) {
             let Ok(store) = ProfileStore::load(&path) else {
                 continue;
             };
-            if !store.routing.auto_failover || store.nodes.len() < 2 {
+            if !store.routing.auto_failover
+                || store.nodes.len() < 2
+                || store.routing.routing_mode == "direct"
+            {
                 continue;
             }
             let interval_secs = u64::from(store.routing.failover_interval_secs.max(30));
@@ -795,15 +798,82 @@ pub fn spawn_background_auto_failover(app: tauri::AppHandle) {
                 continue;
             }
 
-            let before_best = if has_auto_group {
-                store
+            let now = std::time::Instant::now();
+            failed_cooldowns.retain(|_, ts| now.duration_since(*ts) < FAILOVER_COOLDOWN);
+
+            // In TUN mode when the active node is dead, running `ping_all()` would route all
+            // probes into the dead TUN adapter and fail 100%. Instead, keep TUN + Kill Switch
+            // active and hot-switch through up to 3 renderable backup candidates, verifying
+            // connectivity after each switch.
+            if tun_active && active_ms.is_none() {
+                failed_cooldowns.insert(active_id.clone(), now);
+                let tun_sb_ready = is_tun_singbox_ready();
+                let preview_opts = tun_render_options(store.routing.clone());
+                let is_tun_usable = |n: &NodeProfile| {
+                    n.id != active_id
+                        && n.is_render_supported()
+                        && (tun_sb_ready || !netd_profiles::needs_singbox(n, &store.nodes, &preview_opts))
+                };
+                let mut candidates: Vec<&NodeProfile> = store
                     .nodes
                     .iter()
-                    .filter_map(|n| store.routing.node_latencies.get(&n.id).map(|ms| (n.id.clone(), *ms)))
-                    .min_by_key(|(_, ms)| *ms)
-            } else {
-                None
-            };
+                    .filter(|n| {
+                        is_tun_usable(n)
+                            && failed_cooldowns
+                                .get(&n.id)
+                                .is_none_or(|ts| now.duration_since(*ts) >= FAILOVER_COOLDOWN)
+                    })
+                    .collect();
+                if candidates.is_empty() {
+                    candidates = store.nodes.iter().filter(|n| is_tun_usable(n)).collect();
+                }
+                candidates.sort_by_key(|n| {
+                    store
+                        .routing
+                        .node_latencies
+                        .get(&n.id)
+                        .copied()
+                        .unwrap_or(u64::MAX)
+                });
+                let cand_ids: Vec<(String, String)> = candidates
+                    .into_iter()
+                    .take(3)
+                    .map(|n| (n.id.clone(), n.name.clone()))
+                    .collect();
+                for (cand_id, cand_name) in cand_ids {
+                    let Ok(fresh) = ProfileStore::load(&path) else {
+                        break;
+                    };
+                    if !fresh.routing.auto_failover {
+                        break;
+                    }
+                    let routing = fresh.routing.clone();
+                    if rt.block_on(switch_node_now(cand_id.clone(), routing)).is_ok() {
+                        std::thread::sleep(Duration::from_secs(1));
+                        if let Some(ms) =
+                            netd_profiles::probe_direct_http_latency_ms(FAILOVER_PROBE_URL)
+                        {
+                            notify_windows_if_enabled(
+                                bi("已自动切换至备用节点", "Switched to Backup Node"),
+                                &if ui_is_en() {
+                                    format!(
+                                        "Primary node timed out; switched to {cand_name} ({ms} ms)."
+                                    )
+                                } else {
+                                    format!("当前主节点超时，已切换至 {cand_name}（{ms} ms）。")
+                                },
+                                "home",
+                                DesktopNotificationLevel::Warning,
+                            );
+                            let _ = app.emit("netd://sync", ());
+                            let _ = app.emit("netd://tray-sync", ());
+                            break;
+                        }
+                    }
+                    failed_cooldowns.insert(cand_id, std::time::Instant::now());
+                }
+                continue;
+            }
 
             let results = rt.block_on(ping_all(store.nodes.clone()));
             let Ok(fresh) = ProfileStore::load(&path) else {
@@ -830,28 +900,27 @@ pub fn spawn_background_auto_failover(app: tauri::AppHandle) {
                         .latency_ms
                         .map_or_else(String::new, |ms| format!(" ({ms} ms)"));
                     let routing = fresh.routing.clone();
-                    let _ = rt.block_on(switch_node_now(best.id.clone(), routing));
-                    notify_windows_if_enabled(
-                        bi("已自动切换至备用节点", "Switched to Backup Node"),
-                        &if ui_is_en() {
-                            format!("Primary node timed out; switched to {node_name}{ms_suffix}.")
-                        } else {
-                            format!("当前主节点超时，已切换至 {node_name}{ms_suffix}。")
-                        },
-                        "home",
-                        DesktopNotificationLevel::Warning,
-                    );
+                    if rt.block_on(switch_node_now(best.id.clone(), routing)).is_ok() {
+                        notify_windows_if_enabled(
+                            bi("已自动切换至备用节点", "Switched to Backup Node"),
+                            &if ui_is_en() {
+                                format!("Primary node timed out; switched to {node_name}{ms_suffix}.")
+                            } else {
+                                format!("当前主节点超时，已切换至 {node_name}{ms_suffix}。")
+                            },
+                            "home",
+                            DesktopNotificationLevel::Warning,
+                        );
+                        let _ = app.emit("netd://sync", ());
+                        let _ = app.emit("netd://tray-sync", ());
+                    }
+                }
+            } else if has_auto_group && should_reload_policy_groups(&store, &results) {
+                let routing = fresh.routing.clone();
+                if rt.block_on(switch_node_now(active_id, routing)).is_ok() {
                     let _ = app.emit("netd://sync", ());
                     let _ = app.emit("netd://tray-sync", ());
                 }
-            } else if has_auto_group
-                && (should_reload_policy_groups(&store, &results)
-                    || should_reload_auto_fastest(before_best.as_ref(), &results))
-            {
-                let routing = fresh.routing.clone();
-                let _ = rt.block_on(switch_node_now(active_id, routing));
-                let _ = app.emit("netd://sync", ());
-                let _ = app.emit("netd://tray-sync", ());
             }
         }
     });
@@ -859,6 +928,9 @@ pub fn spawn_background_auto_failover(app: tauri::AppHandle) {
 
 #[cfg(windows)]
 pub fn restore_sysproxy_if_active() {
+    let _op_guard = sysproxy_op_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Ok(path) = default_journal_path() {
         if let Ok(mut journal) = SysProxyJournal::open(path) {
             if journal.is_active() {
@@ -983,6 +1055,9 @@ pub fn spawn_local_network_watcher(app: tauri::AppHandle) {
 
         loop {
             std::thread::sleep(Duration::from_secs(3));
+            if INSTALLING_SINGBOX.load(std::sync::atomic::Ordering::SeqCst) {
+                continue;
+            }
 
             let local_running = is_local_core_running();
             let sp_active = sysproxy_status().ok().is_some_and(|s| s.journal_active);

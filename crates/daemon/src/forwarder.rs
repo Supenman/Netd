@@ -91,9 +91,17 @@ impl ForwarderConfig {
 
     fn is_bypass_app(&self, path: &str) -> bool {
         let norm = path.trim().replace('/', "\\");
+        let basename = norm.rsplit('\\').next().unwrap_or(&norm);
         self.bypass_apps.iter().any(|entry| {
             let e = entry.trim().replace('/', "\\");
-            !e.is_empty() && e.eq_ignore_ascii_case(&norm)
+            if e.is_empty() {
+                return false;
+            }
+            if e.contains('\\') {
+                e.eq_ignore_ascii_case(&norm)
+            } else {
+                e.eq_ignore_ascii_case(basename)
+            }
         })
     }
 
@@ -844,6 +852,9 @@ async fn handle_tcp(
         .as_ref()
         .is_some_and(|p| config.is_bypass_app(&p.path))
         && live_if_idx != 0;
+    if target.port() == DNS_PORT && !bypass_direct {
+        return handle_tcp_dns(local, config, stats).await;
+    }
     let (upstream, auth, app_route) = config.proxy_for(owner.as_ref());
     let route_label = if bypass_direct {
         Some("direct-app".to_owned())
@@ -1350,11 +1361,13 @@ async fn handle_udp_nat(
     };
 
     if bypass_direct {
+        const FAKE_REAL_CACHE_TTL: Duration = Duration::from_secs(300);
         let is_v6 = first_remote.is_ipv6();
         let std_sock = netd_netctl::bind_udp_direct_on_interface(is_v6, live_if_idx)?;
         let socket = TokioUdpSocket::from_std(std_sock)?;
         let mut remote_buf = vec![0u8; UDP_RECV_BUF_SIZE];
         let mut real_to_fake: HashMap<SocketAddr, SocketAddr> = HashMap::new();
+        let mut fake_to_real: HashMap<IpAddr, (Ipv4Addr, tokio::time::Instant)> = HashMap::new();
         loop {
             tokio::select! {
                 biased;
@@ -1372,28 +1385,51 @@ async fn handle_udp_nat(
                         break;
                     };
                     let send_dst = match config.fake_host(dst.ip()) {
-                        Some(Some(host)) => match resolve_real_ipv4(&host, &config).await {
-                            Ok(real_ip) => {
-                                let real = SocketAddr::new(IpAddr::V4(real_ip), dst.port());
-                                if real_to_fake.len() >= MAX_REAL_TO_FAKE_PER_SESSION
-                                    && !real_to_fake.contains_key(&real)
-                                {
-                                    if let Some(evict) = real_to_fake.keys().next().copied() {
-                                        real_to_fake.remove(&evict);
+                        Some(Some(host)) => {
+                            let now = tokio::time::Instant::now();
+                            let cached = fake_to_real
+                                .get(&dst.ip())
+                                .filter(|(_, ts)| now.saturating_duration_since(*ts) < FAKE_REAL_CACHE_TTL)
+                                .map(|(ip, _)| *ip);
+                            let real_ip = if let Some(ip) = cached {
+                                ip
+                            } else {
+                                match resolve_real_ipv4(&host, &config).await {
+                                    Ok(ip) => {
+                                        if fake_to_real.len() >= MAX_REAL_TO_FAKE_PER_SESSION
+                                            && !fake_to_real.contains_key(&dst.ip())
+                                        {
+                                            if let Some(evict) = fake_to_real.keys().next().copied() {
+                                                fake_to_real.remove(&evict);
+                                            }
+                                        }
+                                        fake_to_real.insert(dst.ip(), (ip, now));
+                                        ip
                                     }
+                                    Err(_) => continue,
                                 }
-                                real_to_fake.insert(real, dst);
-                                real
+                            };
+                            let real = SocketAddr::new(IpAddr::V4(real_ip), dst.port());
+                            if real_to_fake.len() >= MAX_REAL_TO_FAKE_PER_SESSION
+                                && !real_to_fake.contains_key(&real)
+                            {
+                                if let Some(evict) = real_to_fake.keys().next().copied() {
+                                    real_to_fake.remove(&evict);
+                                }
                             }
-                            Err(_) => continue,
-                        },
+                            real_to_fake.insert(real, dst);
+                            real
+                        }
                         Some(None) => continue,
                         None => dst,
                     };
                     if send_dst.is_ipv6() != is_v6 {
                         continue;
                     }
-                    socket.send_to(&payload, send_dst).await?;
+                    if let Err(err) = socket.send_to(&payload, send_dst).await {
+                        log::debug!("direct UDP send_to {send_dst} failed: {err}");
+                        continue;
+                    }
                     conn.record_tx(&stats, payload.len() as u64);
                 }
                 recv_res = socket.recv_from(&mut remote_buf) => {
@@ -1566,6 +1602,77 @@ async fn query_dns_over_tcp(query: &[u8], config: &ForwarderConfig) -> io::Resul
     Ok(resp)
 }
 
+async fn handle_tcp_dns(
+    mut local: TcpStream,
+    config: Arc<ForwarderConfig>,
+    stats: Arc<ForwarderStats>,
+) -> io::Result<()> {
+    loop {
+        let mut len_buf = [0u8; 2];
+        match tokio::time::timeout(DNS_TIMEOUT, local.read_exact(&mut len_buf)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Ok(()),
+        }
+        let qlen = usize::from(u16::from_be_bytes(len_buf));
+        if qlen == 0 {
+            continue;
+        }
+        let mut query = vec![0u8; qlen];
+        tokio::time::timeout(DNS_TIMEOUT, local.read_exact(&mut query))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TCP DNS query body timed out"))??;
+        stats.record_tx((2 + qlen) as u64);
+
+        let resp = if let Some(fake) = config.fake_ip.as_ref().and_then(|pool| pool.answer(&query)) {
+            fake
+        } else if let Some(proxy) = config.dns_proxy {
+            match query_dns_udp_proxy(proxy, &query).await {
+                Ok(r) if !r.is_empty() && (r.len() < 3 || (r[2] & 0x02) == 0) => r,
+                _ => query_dns_over_tcp(&query, &config).await?,
+            }
+        } else {
+            query_dns_over_tcp(&query, &config).await?
+        };
+        if resp.is_empty() || resp.len() > u16::MAX as usize {
+            return Ok(());
+        }
+        let mut framed = Vec::with_capacity(2 + resp.len());
+        framed.extend_from_slice(&(resp.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&resp);
+        tokio::time::timeout(DNS_TIMEOUT, local.write_all(&framed))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TCP DNS reply write timed out"))??;
+        stats.record_rx(framed.len() as u64);
+    }
+}
+
+/// Ensures a UDP DNS response fits within the Wintun L3 MTU (avoiding unfragmentable
+/// smoltcp UDP datagrams that would crash `tx_bridge`). Oversized responses are
+/// truncated cleanly with `TC=1` so the OS resolver (`dnscache`) retries over TCP.
+fn truncate_udp_dns_response(query: &[u8], resp: Vec<u8>, max_udp_payload: usize) -> Vec<u8> {
+    if resp.len() <= max_udp_payload || resp.len() < 12 {
+        return resp;
+    }
+    let mut out = Vec::with_capacity(max_udp_payload.min(512));
+    out.extend_from_slice(&resp[..12]);
+    // Set TC (Truncated) bit in header flags byte 2.
+    out[2] |= 0x02;
+    // Clear ANCOUNT, NSCOUNT, ARCOUNT so the packet is syntactically valid.
+    out[6..12].fill(0);
+    if let Some(q) = fakeip::parse_query(query)
+        && q.question_end <= query.len()
+        && 12 + (q.question_end - 12) <= max_udp_payload
+    {
+        out[4..6].copy_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&query[12..q.question_end]);
+    } else {
+        out[4..6].copy_from_slice(&0u16.to_be_bytes());
+    }
+    out
+}
+
 async fn handle_dns_query(
     query: Vec<u8>,
     local_addr: SocketAddr,
@@ -1591,9 +1698,13 @@ async fn handle_dns_query(
         return Ok(());
     }
 
+    // Standard Wintun MTU is 1400: leave room for IPv4 (20B) / IPv6 (40B) + UDP (8B) headers.
+    let max_udp_payload = if remote_addr.is_ipv6() { 1352 } else { 1372 };
+    let resp = truncate_udp_dns_response(&query, resp, max_udp_payload);
+    let rlen = resp.len() as u64;
     let mut sink = udp_tx.lock().await;
-    sink.send((resp.clone(), remote_addr, local_addr)).await?;
-    stats.record_rx(resp.len() as u64);
+    sink.send((resp, remote_addr, local_addr)).await?;
+    stats.record_rx(rlen);
     Ok(())
 }
 
@@ -1988,5 +2099,36 @@ mod tests {
         assert!(!capped.map.contains_key(&rxs[1].0));
         assert!(capped.map.contains_key(&rxs[2].0));
         let _ = &live_keepers;
+    }
+
+    #[test]
+    fn bypass_app_matches_bare_exe_and_udp_dns_truncates_with_tc_bit() {
+        let cfg = ForwarderConfig {
+            upstream: "127.0.0.1:10808".parse().unwrap(),
+            dns_server: "1.1.1.1".parse().unwrap(),
+            credentials: None,
+            bypass_apps: vec!["WeChat.exe".to_owned(), r"C:\Apps\Game.exe".to_owned()],
+            app_routes: Vec::new(),
+            underlay_if_index: Some(1),
+            dns_proxy: None,
+            fake_ip: None,
+            max_sessions: DEFAULT_MAX_SESSIONS,
+        };
+        assert!(cfg.is_bypass_app(r"C:\Program Files\Tencent\WeChat\wechat.exe"));
+        assert!(cfg.is_bypass_app(r"c:/apps/game.exe"));
+        assert!(!cfg.is_bypass_app(r"C:\Program Files\Other\game.exe"));
+
+        let query = fakeip::build_a_query(0x1234, "example.com").unwrap();
+        let mut oversized = vec![0u8; 1500];
+        oversized[0..2].copy_from_slice(&0x1234u16.to_be_bytes());
+        oversized[2] = 0x81; // QR=1, RD=1
+        oversized[3] = 0x80; // RA=1
+        oversized[4..6].copy_from_slice(&1u16.to_be_bytes());
+        oversized[6..8].copy_from_slice(&20u16.to_be_bytes());
+        let truncated = truncate_udp_dns_response(&query, oversized, 1372);
+        assert!(truncated.len() <= 1372);
+        assert_ne!(truncated[2] & 0x02, 0, "TC bit must be set on truncated UDP DNS reply");
+        assert_eq!(u16::from_be_bytes([truncated[4], truncated[5]]), 1);
+        assert_eq!(u16::from_be_bytes([truncated[6], truncated[7]]), 0);
     }
 }

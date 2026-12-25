@@ -112,10 +112,19 @@ fn build_stream_settings(
 }
 
 pub(crate) fn sanitize_outbound_tag(raw: &str) -> String {
-    raw.chars()
+    let cleaned: String = raw
+        .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .take(40)
-        .collect()
+        .collect();
+    if cleaned.len() <= 40 {
+        return cleaned;
+    }
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in raw.as_bytes() {
+        hash ^= u32::from(*b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{}-{hash:08x}", &cleaned[..31])
 }
 
 fn attach_xray_dialer_proxy(ob: &mut serde_json::Value, dialer_proxy: Option<&str>) {
@@ -343,7 +352,7 @@ fn build_node_outbound(
                 "address": addrs,
                 "peers": [{
                     "publicKey": public_key,
-                    "endpoint": format!("{}:{}", node.host, node.port)
+                    "endpoint": crate::format_host_port(&node.host, node.port)
                 }],
                 "mtu": mtu.unwrap_or(1420)
             });
@@ -413,17 +422,15 @@ fn build_node_outbound(
             if !udp_masks.is_empty() {
                 finalmask.insert("udp".to_owned(), serde_json::Value::Array(udp_masks));
             }
-            if up_mbps.is_some() || down_mbps.is_some() {
+            let has_brutal_up = up_mbps.is_some_and(|u| u > 0);
+            let has_brutal_down = down_mbps.is_some_and(|d| d > 0);
+            if has_brutal_up || has_brutal_down {
                 let mut qp = json!({ "congestion": "brutal" });
-                if let Some(up) = up_mbps {
-                    if *up > 0 {
-                        qp["brutalUp"] = json!(format!("{up} mbps"));
-                    }
+                if let Some(up) = up_mbps.filter(|u| *u > 0) {
+                    qp["brutalUp"] = json!(format!("{up} mbps"));
                 }
-                if let Some(down) = down_mbps {
-                    if *down > 0 {
-                        qp["brutalDown"] = json!(format!("{down} mbps"));
-                    }
+                if let Some(down) = down_mbps.filter(|d| *d > 0) {
+                    qp["brutalDown"] = json!(format!("{down} mbps"));
                 }
                 finalmask.insert("quicParams".to_owned(), qp);
             }
@@ -766,29 +773,38 @@ pub(crate) fn build_xray_config_with_nodes(
         .map(DnsUpstream::xray_address)
         .unwrap_or_else(|| opts.dns_server.clone());
     let mut dns_servers: Vec<serde_json::Value> = Vec::new();
-    if opts.route_mode == RouteMode::BypassCn {
-        let cn_addr = if parsed_dns.as_ref().is_some_and(|d| !matches!(d, DnsUpstream::Plain(_))) {
-            "https://223.5.5.5/dns-query"
+    if opts.route_mode == RouteMode::Direct {
+        if opts.dns_proxy_port.is_some() {
+            dns_servers.push(json!("223.5.5.5"));
+            dns_servers.push(json!(remote_dns_addr));
         } else {
-            "223.5.5.5"
-        };
-        dns_servers.push(json!({ "address": cn_addr, "domains": ["geosite:cn"] }));
-        // Deterministically force domestic AliDNS traffic (UDP 53 / DoH 443) onto the
-        // `direct` (freedom) outbound so it exits via the physical underlay NIC even if
-        // user/group rules or geoip data would otherwise redirect it.
-        rules.insert(
-            0,
-            json!({
-                "type": "field",
-                "ip": ["223.5.5.5/32"],
-                "port": "53,443",
-                "outboundTag": "direct"
-            }),
-        );
-    }
-    dns_servers.push(json!(remote_dns_addr));
-    if parsed_dns.as_ref().is_some_and(DnsUpstream::needs_bootstrap) {
-        dns_servers.push(json!("1.1.1.1"));
+            dns_servers.push(json!("localhost"));
+        }
+    } else {
+        if opts.route_mode == RouteMode::BypassCn {
+            let cn_addr = if parsed_dns.as_ref().is_some_and(|d| !matches!(d, DnsUpstream::Plain(_))) {
+                "https://223.5.5.5/dns-query"
+            } else {
+                "223.5.5.5"
+            };
+            dns_servers.push(json!({ "address": cn_addr, "domains": ["geosite:cn"] }));
+            // Deterministically force domestic AliDNS traffic (UDP 53 / DoH 443) onto the
+            // `direct` (freedom) outbound so it exits via the physical underlay NIC even if
+            // user/group rules or geoip data would otherwise redirect it.
+            rules.insert(
+                0,
+                json!({
+                    "type": "field",
+                    "ip": ["223.5.5.5/32"],
+                    "port": "53,443",
+                    "outboundTag": "direct"
+                }),
+            );
+        }
+        dns_servers.push(json!(remote_dns_addr));
+        if parsed_dns.as_ref().is_some_and(DnsUpstream::needs_bootstrap) {
+            dns_servers.push(json!("1.1.1.1"));
+        }
     }
     let dns = json!({ "servers": dns_servers });
 

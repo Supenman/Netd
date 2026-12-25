@@ -1119,15 +1119,16 @@
     if ($("btn-cd-block")) $("btn-cd-block").onclick = () => quickRouteHost(ruleTarget, "block");
     const bypassBtn = $("btn-cd-bypass-app");
     if (bypassBtn) {
-      bypassBtn.disabled = !traceApp;
+      const bypassTarget = (conn.process_path || "").trim() || traceApp;
+      bypassBtn.disabled = !bypassTarget;
       bypassBtn.onclick = () => {
-        if (!traceApp) return;
+        if (!bypassTarget) return;
         const cur = [...(state.store.routing?.bypass_apps || [])];
-        if (cur.includes(traceApp)) {
+        if (cur.some((item) => item.toLowerCase() === bypassTarget.toLowerCase())) {
           App.toast(isEn() ? "App already in WFP bypass list" : "该应用已在 WFP 绕过列表中");
           return;
         }
-        App.doApplyRouting({ bypass_apps: [...cur, traceApp] });
+        App.doApplyRouting({ bypass_apps: [...cur, bypassTarget] });
       };
     }
     if ($("btn-cd-trace")) {

@@ -1,14 +1,50 @@
 use super::*;
 
 #[cfg(windows)]
+pub(crate) static INSTALLING_SINGBOX: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+pub(crate) fn is_tun_singbox_ready() -> bool {
+    let data = PathBuf::from(r"C:\ProgramData\Netd\sidecars");
+    (data.join("sing-box.exe").is_file() && data.join("sing-box.manifest.json").is_file())
+        || private_user_work_dir("sidecars")
+            .join("sing-box.tun-ready")
+            .is_file()
+}
+
+/// Launches an elevated PowerShell script via UAC (`-Verb RunAs`) and reliably returns
+/// `Ok(false)` when the user cancels UAC (avoiding PowerShell's default exit code 0 on
+/// non-terminating `Start-Process` errors).
+#[cfg(windows)]
+fn run_elevated_powershell_script(ps1: &std::path::Path) -> Result<bool, String> {
+    let ps1_esc = ps1.display().to_string().replace('\'', "''");
+    let run_cmd = format!(
+        "$ErrorActionPreference = 'Stop'; try {{ $p = Start-Process powershell.exe -Verb RunAs -PassThru -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','\"{ps1_esc}\"'; if (-not $p) {{ exit 1 }}; exit $p.ExitCode }} catch {{ exit 1 }}"
+    );
+    let st = hidden_command("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &run_cmd,
+        ])
+        .status()
+        .map_err(|e| format!("{}: {e}", bi("请求管理员权限失败", "Failed to request elevation")))?;
+    Ok(st.success())
+}
+
+#[cfg(windows)]
 pub fn environment_status() -> EnvironmentStatus {
     let data = PathBuf::from(r"C:\ProgramData\Netd");
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(PathBuf::from));
     let local_sb = private_user_work_dir("sidecars").join("sing-box.exe").is_file();
-    let progdata_sb = data.join("sidecars").join("sing-box.exe").is_file()
-        && data.join("sidecars").join("sing-box.manifest.json").is_file();
+    let progdata_sb = is_tun_singbox_ready();
     let bundled_wintun = exe_dir.as_ref().is_some_and(|d| d.join("wintun.dll").is_file());
     let bundled_xray = exe_dir
         .as_ref()
@@ -584,20 +620,13 @@ pub fn setup_all_elevated() -> Result<String, String> {
     let ps_script = format!("\u{feff}{}", ps_lines.join("\r\n"));
     fs::write(&ps1, ps_script).map_err(|e| format!("{}: {e}", bi("生成安装脚本失败", "Failed to write install script")))?;
 
-    let ps1_esc = ps1.display().to_string().replace('\'', "''");
-    let run_cmd = format!(
-        "$p = Start-Process powershell.exe -Verb RunAs -PassThru -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','\"{ps1_esc}\"'; exit $p.ExitCode"
-    );
-    let st = hidden_command("powershell.exe")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &run_cmd])
-        .status()
-        .map_err(|e| format!("{}: {e}", bi("请求管理员权限失败", "Failed to request elevation")))?;
+    let elevated_ok = run_elevated_powershell_script(&ps1)?;
     let captured_err = fs::read_to_string(&err_log)
         .ok()
         .map(|s| s.trim().trim_start_matches('\u{feff}').to_owned())
         .filter(|s| !s.is_empty());
     let _ = fs::remove_dir_all(&stage);
-    if !st.success() {
+    if !elevated_ok {
         if let Some(detail) = captured_err {
             return Err(format!("{}: {detail}", bi("部署 NetdService 失败", "Failed to deploy NetdService")));
         }
@@ -739,10 +768,27 @@ pub fn install_singbox_sync(local_path: Option<String>) -> Result<String, String
         )
     };
 
+    struct SingboxInstallGuard;
+    impl Drop for SingboxInstallGuard {
+        fn drop(&mut self) {
+            INSTALLING_SINGBOX.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let local_was_running = is_local_core_running();
+    INSTALLING_SINGBOX.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _install_guard = SingboxInstallGuard;
+
     // Stop any running local core before replacing user_exe so Windows doesn't throw sharing violation (OS Error 32)
     stop_local_core();
-    fs::copy(&staged_exe, &user_exe)
-        .map_err(|e| format!("{}: {e}", bi("写入 sing-box.exe 失败", "Failed to install sing-box.exe")))?;
+    let copy_res = fs::copy(&staged_exe, &user_exe)
+        .map_err(|e| format!("{}: {e}", bi("写入 sing-box.exe 失败", "Failed to install sing-box.exe")));
+    if let Err(err) = copy_res {
+        if local_was_running && let Ok(store) = load_profiles() {
+            let _ = start_local_core_for_store(&store);
+        }
+        let _ = fs::remove_dir_all(&stage);
+        return Err(err);
+    }
 
     let sha256 = sha256_file(&user_exe)?;
     let manifest = serde_json::json!({
@@ -768,40 +814,43 @@ pub fn install_singbox_sync(local_path: Option<String>) -> Result<String, String
         "$wasRunning = $false".to_owned(),
         "$svc = Get-Service -Name 'NetdService' -ErrorAction SilentlyContinue".to_owned(),
         "if ($svc -and $svc.Status -ne 'Stopped') { $wasRunning = ($svc.Status -eq 'Running'); Stop-Service -Name 'NetdService' -Force -ErrorAction SilentlyContinue; try { $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15)) } catch {} }".to_owned(),
-        "New-Item -ItemType Directory -Path 'C:\\ProgramData\\Netd\\sidecars' -Force | Out-Null".to_owned(),
-        "& icacls.exe 'C:\\ProgramData\\Netd' /setowner '*S-1-5-32-544' /T /C | Out-Null".to_owned(),
-        "if ($LASTEXITCODE -ne 0) { throw \"icacls /setowner failed ($LASTEXITCODE)\" }".to_owned(),
-        "& icacls.exe 'C:\\ProgramData\\Netd' /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null".to_owned(),
-        "if ($LASTEXITCODE -ne 0) { throw \"icacls /grant failed ($LASTEXITCODE)\" }".to_owned(),
-        format!("Copy-Item -LiteralPath '{exe_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\sing-box.exe' -Force"),
-        "& icacls.exe 'C:\\ProgramData\\Netd\\sidecars\\sing-box.exe' /reset | Out-Null".to_owned(),
-        "if ($LASTEXITCODE -ne 0) { throw \"icacls /reset sing-box.exe failed ($LASTEXITCODE)\" }".to_owned(),
-        format!("Copy-Item -LiteralPath '{mf_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\sing-box.manifest.json' -Force"),
-        "& icacls.exe 'C:\\ProgramData\\Netd\\sidecars\\sing-box.manifest.json' /reset | Out-Null".to_owned(),
-        "if ($LASTEXITCODE -ne 0) { throw \"icacls /reset sing-box.manifest.json failed ($LASTEXITCODE)\" }".to_owned(),
+        "try {".to_owned(),
+        "  New-Item -ItemType Directory -Path 'C:\\ProgramData\\Netd\\sidecars' -Force | Out-Null".to_owned(),
+        "  & icacls.exe 'C:\\ProgramData\\Netd' /setowner '*S-1-5-32-544' /T /C | Out-Null".to_owned(),
+        "  if ($LASTEXITCODE -ne 0) { throw \"icacls /setowner failed ($LASTEXITCODE)\" }".to_owned(),
+        "  & icacls.exe 'C:\\ProgramData\\Netd' /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null".to_owned(),
+        "  if ($LASTEXITCODE -ne 0) { throw \"icacls /grant failed ($LASTEXITCODE)\" }".to_owned(),
+        format!("  Copy-Item -LiteralPath '{exe_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\sing-box.exe' -Force"),
+        "  & icacls.exe 'C:\\ProgramData\\Netd\\sidecars\\sing-box.exe' /reset | Out-Null".to_owned(),
+        "  if ($LASTEXITCODE -ne 0) { throw \"icacls /reset sing-box.exe failed ($LASTEXITCODE)\" }".to_owned(),
+        format!("  Copy-Item -LiteralPath '{mf_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\sing-box.manifest.json' -Force"),
+        "  & icacls.exe 'C:\\ProgramData\\Netd\\sidecars\\sing-box.manifest.json' /reset | Out-Null".to_owned(),
+        "  if ($LASTEXITCODE -ne 0) { throw \"icacls /reset sing-box.manifest.json failed ($LASTEXITCODE)\" }".to_owned(),
     ];
     for srs in ["geosite-cn.srs", "geoip-cn.srs", "geosite-category-ads-all.srs"] {
         let src = user_sidecars.join(srs);
         if is_srs_file(&src) {
             let src_esc = src.display().to_string().replace('\'', "''");
             ps_lines.push(format!(
-                "if (Test-Path -LiteralPath '{src_esc}') {{ Copy-Item -LiteralPath '{src_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\{srs}' -Force; & icacls.exe 'C:\\ProgramData\\Netd\\sidecars\\{srs}' /reset | Out-Null }}"
+                "  if (Test-Path -LiteralPath '{src_esc}') {{ Copy-Item -LiteralPath '{src_esc}' -Destination 'C:\\ProgramData\\Netd\\sidecars\\{srs}' -Force; & icacls.exe 'C:\\ProgramData\\Netd\\sidecars\\{srs}' /reset | Out-Null }}"
             ));
         }
     }
-    ps_lines.push("if ($wasRunning) { Start-Service -Name 'NetdService' -ErrorAction SilentlyContinue }".to_owned());
+    ps_lines.push("} finally {".to_owned());
+    ps_lines.push("  if ($wasRunning) { Start-Service -Name 'NetdService' -ErrorAction SilentlyContinue }".to_owned());
+    ps_lines.push("}".to_owned());
     fs::write(&ps1, format!("\u{feff}{}", ps_lines.join("\r\n")))
         .map_err(|e| format!("{}: {e}", bi("生成部署脚本失败", "Failed to generate deployment script")))?;
 
-    let ps1_esc = ps1.display().to_string().replace('\'', "''");
-    let run_cmd = format!(
-        "$p = Start-Process powershell.exe -Verb RunAs -PassThru -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','\"{ps1_esc}\"'; exit $p.ExitCode"
-    );
-    let elevated_ok = hidden_command("powershell.exe")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &run_cmd])
-        .status()
-        .is_ok_and(|s| s.success());
+    let elevated_ok = run_elevated_powershell_script(&ps1).unwrap_or(false);
     let _ = fs::remove_dir_all(&stage);
+
+    if elevated_ok {
+        let _ = fs::write(user_sidecars.join("sing-box.tun-ready"), &sha256);
+    }
+    if local_was_running && let Ok(store) = load_profiles() {
+        let _ = start_local_core_for_store(&store);
+    }
 
     if elevated_ok {
         Ok(if ui_is_en() {
@@ -881,14 +930,7 @@ pub(crate) fn sync_singbox_rulesets_to_programdata_sync() -> Result<usize, Strin
         let _ = fs::remove_dir_all(&stage);
         return Err(err);
     }
-    let ps1_esc = ps1.display().to_string().replace('\'', "''");
-    let elevate_cmd = format!(
-        "$p = Start-Process powershell.exe -Verb RunAs -PassThru -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','\"{ps1_esc}\"'; exit $p.ExitCode"
-    );
-    let ok = hidden_command("powershell.exe")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &elevate_cmd])
-        .status()
-        .is_ok_and(|s| s.success());
+    let ok = run_elevated_powershell_script(&ps1).unwrap_or(false);
     let _ = fs::remove_dir_all(&stage);
     if !ok {
         return Err(bi(
@@ -956,14 +998,7 @@ fn update_geodata_with_options(app: Option<&tauri::AppHandle>, allow_uac_sync: b
         }
         let script = format!("\u{feff}{}", ps_lines.join("\r\n"));
         if fs::write(&ps1, script).is_ok() {
-            let ps1_esc = ps1.to_string_lossy().replace('\'', "''");
-            let elevate_cmd = format!(
-                "$p = Start-Process powershell.exe -Verb RunAs -PassThru -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','\"{ps1_esc}\"'; exit $p.ExitCode"
-            );
-            pd_synced = hidden_command("powershell.exe")
-                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &elevate_cmd])
-                .status()
-                .is_ok_and(|s| s.success());
+            pd_synced = run_elevated_powershell_script(&ps1).unwrap_or(false);
         }
     }
 
@@ -1132,13 +1167,10 @@ pub fn download_and_install_update_sync(
     if let Some(handle) = app {
         let _ = handle.emit("netd://update-progress", serde_json::json!({ "stage": "launching" }));
     }
-    // Cleanly stop local core and restore WinINet system proxy before installer kills desktop
-    stop_local_core();
-    restore_sysproxy_if_active();
 
     let exe_esc = exe_path.display().to_string().replace('\'', "''");
     let launch_cmd = format!(
-        "Start-Process -FilePath '{exe_esc}' -Verb RunAs -ArgumentList '/SILENT','/CLOSEAPPLICATIONS','/RESTARTAPPLICATIONS','/RELAUNCH'"
+        "$ErrorActionPreference = 'Stop'; try {{ Start-Process -FilePath '{exe_esc}' -Verb RunAs -ArgumentList '/SILENT','/CLOSEAPPLICATIONS','/RELAUNCH' }} catch {{ exit 1 }}"
     );
     let st = hidden_command("powershell.exe")
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &launch_cmd])
@@ -1150,6 +1182,9 @@ pub fn download_and_install_update_sync(
             "Update authorization was canceled (click Yes on the UAC prompt)",
         ).to_owned());
     }
+    // Only after UAC succeeds and installer launches, cleanly stop local core and restore WinINet system proxy.
+    stop_local_core();
+    restore_sysproxy_if_active();
     Ok(bi(
         "安装包已校验并启动覆盖升级，稍后将自动重启 Netd",
         "Installer verified and launched; Netd will restart shortly",

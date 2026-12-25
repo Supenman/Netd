@@ -73,6 +73,9 @@ pub struct RenderOptions {
     /// Optional controlled RFC 7396 Merge Patch or RFC 6902 JSON Patch applied
     /// to generated core JSON (after validation against protected paths).
     pub config_override_patch: Option<String>,
+    /// When `sing-box` is installed, route TLS nodes with `allow_insecure: true`
+    /// through `sing-box` because Xray-core v26.11.9 removed `allowInsecure`.
+    pub prefer_singbox_for_insecure: bool,
 }
 
 impl Default for RenderOptions {
@@ -112,6 +115,7 @@ impl Default for RenderOptions {
             singbox_ruleset_dir: None,
             singbox_managed_rulesets: false,
             config_override_patch: None,
+            prefer_singbox_for_insecure: false,
         }
     }
 }
@@ -216,6 +220,42 @@ impl NodeKind {
             }
         )
     }
+
+    /// Returns true if this node requires TLS certificate verification bypass
+    /// (`allow_insecure: true`) on a protocol that Xray v26.11.9 no longer allows.
+    pub fn has_allow_insecure(&self) -> bool {
+        match self {
+            NodeKind::Vless {
+                security,
+                allow_insecure: true,
+                ..
+            } => security
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("tls")),
+            NodeKind::Vmess {
+                security,
+                allow_insecure: true,
+                ..
+            } => security
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("tls")),
+            NodeKind::Trojan {
+                allow_insecure: true,
+                ..
+            } => true,
+            NodeKind::Http {
+                tls: true,
+                allow_insecure: true,
+                ..
+            } => true,
+            NodeKind::Socks5 {
+                tls: true,
+                allow_insecure: true,
+                ..
+            } => true,
+            _ => false,
+        }
+    }
 }
 
 impl NodeProfile {
@@ -288,7 +328,11 @@ pub fn needs_singbox(
         }
     }
 
-    if primary_is_legacy_hy2 && (node.dialer_proxy_id.is_some() || has_secondary_node) {
+    if primary_is_legacy_hy2
+        && (node.dialer_proxy_id.is_some()
+            || has_secondary_node
+            || (opts.prefer_singbox_for_insecure && opts.allow_lan && opts.lan_auth.is_some()))
+    {
         return true;
     }
     if !primary_is_legacy_hy2 && secondary_has_legacy_hy2 {
@@ -299,7 +343,9 @@ pub fn needs_singbox(
         if !visited.insert(cur.id.as_str()) {
             continue;
         }
-        if cur.kind.requires_singbox() {
+        if cur.kind.requires_singbox()
+            || (opts.prefer_singbox_for_insecure && cur.kind.has_allow_insecure())
+        {
             return true;
         }
         if let Some(relay_ref) = cur.dialer_proxy_id.as_deref() {
@@ -367,17 +413,27 @@ impl DnsUpstream {
             Self::Plain(ip) => ip.to_string(),
             Self::Doh { url, .. } => url.clone(),
             Self::Dot { host, port } => {
-                if *port == 853 {
-                    format!("tls://{host}")
+                let h = if host.contains(':') && !host.starts_with('[') {
+                    format!("[{host}]")
                 } else {
-                    format!("tls://{host}:{port}")
+                    host.clone()
+                };
+                if *port == 853 {
+                    format!("tls://{h}")
+                } else {
+                    format!("tls://{h}:{port}")
                 }
             }
             Self::Doq { host, port } => {
-                if *port == 853 {
-                    format!("quic://{host}")
+                let h = if host.contains(':') && !host.starts_with('[') {
+                    format!("[{host}]")
                 } else {
-                    format!("quic://{host}:{port}")
+                    host.clone()
+                };
+                if *port == 853 {
+                    format!("quic://{h}")
+                } else {
+                    format!("quic://{h}:{port}")
                 }
             }
         }
@@ -515,9 +571,10 @@ fn append_runtime_toml(
 }
 
 fn app_listener_ports(opts: &RenderOptions) -> io::Result<Vec<Option<u16>>> {
+    let http_port = opts.effective_http_port();
     let mut available = (11000..11128).filter(|port| {
         *port != opts.sidecar_socks_port
-            && *port != opts.sidecar_socks_port.saturating_add(1)
+            && *port != http_port
             && Some(*port) != opts.dns_proxy_port
     });
     opts.route_groups
@@ -699,12 +756,12 @@ pub fn render_node_configs_with_nodes(
                 "socks5": socks5_obj,
                 "http": http_obj,
             });
-            if up_mbps.is_some() || down_mbps.is_some() {
+            if up_mbps.is_some_and(|u| u > 0) || down_mbps.is_some_and(|d| d > 0) {
                 let mut bw = serde_json::Map::new();
-                if let Some(u) = up_mbps {
+                if let Some(u) = up_mbps.filter(|u| *u > 0) {
                     bw.insert("up".to_owned(), json!(format!("{u} mbps")));
                 }
-                if let Some(d) = down_mbps {
+                if let Some(d) = down_mbps.filter(|d| *d > 0) {
                     bw.insert("down".to_owned(), json!(format!("{d} mbps")));
                 }
                 hy["bandwidth"] = serde_json::Value::Object(bw);
@@ -952,7 +1009,7 @@ fn append_bypass_toml(toml: &mut String, opts: &RenderOptions) {
         .bypass_apps
         .iter()
         .map(|s| s.trim())
-        .filter(|s| s.len() > 3 && s.as_bytes().get(1) == Some(&b':'))
+        .filter(|s| crate::routing::valid_app_selector(s))
         .map(|s| format!("\"{}\"", escape_toml(s)))
         .collect();
     if !valid_apps.is_empty() {

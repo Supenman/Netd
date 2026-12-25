@@ -1652,4 +1652,114 @@ rules:
     assert_eq!(sel.action, GroupAction::DefaultProxy);
 }
 
+#[test]
+fn batch1_p0_render_and_protocol_fixes() {
+    // 1. Outbound tag sanitization prevents collisions beyond 40 chars
+    let id_a = "vless-111111112222222233333333444444445555-node-alpha";
+    let id_b = "vless-111111112222222233333333444444445555-node-beta";
+    let tag_a = crate::sanitize_outbound_tag(id_a);
+    let tag_b = crate::sanitize_outbound_tag(id_b);
+    assert_ne!(tag_a, tag_b);
+    assert!(tag_a.len() <= 40 && tag_b.len() <= 40);
+
+    // 2. Bare .exe names are preserved in dns_bypass_apps
+    let vless = parse_node_uri(
+        "vless://11111111-2222-3333-4444-555555555555@198.51.100.1:443?security=tls&allowInsecure=1#InsecureVless",
+    )
+    .unwrap();
+    let mut opts = RenderOptions {
+        bypass_apps: vec!["WeChat.exe".to_owned(), r"C:\Apps\Game.exe".to_owned()],
+        ..RenderOptions::default()
+    };
+    let rendered_xray = render_node_configs(&vless, &opts).unwrap();
+    assert_eq!(rendered_xray.engine, EngineKind::Xray);
+    assert!(rendered_xray.netd_toml.contains("\"WeChat.exe\""));
+    assert!(rendered_xray.netd_toml.contains(r#""C:\\Apps\\Game.exe""#));
+
+    // 3. prefer_singbox_for_insecure switches allow_insecure TLS nodes to sing-box
+    opts.prefer_singbox_for_insecure = true;
+    let rendered_sb = render_node_configs(&vless, &opts).unwrap();
+    assert_eq!(rendered_sb.engine, EngineKind::SingBox);
+    let sb_json: serde_json::Value =
+        serde_json::from_str(rendered_sb.xray_json.as_deref().unwrap()).unwrap();
+    assert_eq!(sb_json["outbounds"][0]["tls"]["insecure"], true);
+
+    // 4. Hysteria2 + allow_lan + lan_auth routes to sing-box when sing-box is installed (avoids localhost 407)
+    let hy2 = parse_node_uri("hy2://pw@198.51.100.2:443?insecure=1#Hy2").unwrap();
+    let lan_opts = RenderOptions {
+        allow_lan: true,
+        lan_auth: Some(("user".to_owned(), "pass".to_owned())),
+        prefer_singbox_for_insecure: true,
+        ..RenderOptions::default()
+    };
+    assert!(needs_singbox(&hy2, &[], &lan_opts));
+
+    // 5. Direct mode sing-box DNS uses dns-direct as final (not proxy-detoured dns-remote)
+    let anytls = parse_node_uri("anytls://pw@198.51.100.3:443?sni=a.example.com#A").unwrap();
+    let direct_opts = RenderOptions {
+        route_mode: RouteMode::Direct,
+        ..RenderOptions::default()
+    };
+    let direct_out = render_node_configs(&anytls, &direct_opts).unwrap();
+    let direct_json: serde_json::Value =
+        serde_json::from_str(direct_out.xray_json.as_deref().unwrap()).unwrap();
+    assert_eq!(direct_json["dns"]["final"], "dns-direct");
+
+    // 6. Shadowsocks Clash obfs plugin maps to obfs-local with obfs/obfs-host keys
+    let ss_yaml = r#"
+proxies:
+  - name: SS-Obfs
+    type: ss
+    server: 198.51.100.4
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+    plugin: obfs
+    plugin-opts:
+      mode: tls
+      host: www.bing.com
+"#;
+    let ss_nodes = parse_subscription_text(ss_yaml).unwrap();
+    let ss_out = render_node_configs(&ss_nodes[0], &RenderOptions::default()).unwrap();
+    assert_eq!(ss_out.engine, EngineKind::SingBox);
+    let ss_json: serde_json::Value =
+        serde_json::from_str(ss_out.xray_json.as_deref().unwrap()).unwrap();
+    assert_eq!(ss_json["outbounds"][0]["plugin"], "obfs-local");
+    let po = ss_json["outbounds"][0]["plugin_opts"].as_str().unwrap();
+    assert!(po.contains("obfs=tls") && po.contains("obfs-host=www.bing.com"));
+
+    // 7. WireGuard Clash ipv6 + bare IP CIDR normalization + Xray IPv6 endpoint bracketing
+    let wg_yaml = r#"
+proxies:
+  - name: WG-Dual
+    type: wireguard
+    server: 2001:db8::1
+    port: 51820
+    ip: 172.16.0.2
+    ipv6: fd01::2
+    private-key: privkey
+    public-key: pubkey
+"#;
+    let wg_nodes = parse_subscription_text(wg_yaml).unwrap();
+    let wg_xray = render_node_configs(&wg_nodes[0], &RenderOptions::default()).unwrap();
+    let wg_xray_json: serde_json::Value =
+        serde_json::from_str(wg_xray.xray_json.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        wg_xray_json["outbounds"][0]["settings"]["peers"][0]["endpoint"],
+        "[2001:db8::1]:51820"
+    );
+    let (wg_sb_json, _) = crate::singbox::build_singbox_config_with_nodes(
+        &wg_nodes[0],
+        &wg_nodes,
+        &RenderOptions::default(),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        wg_sb_json["endpoints"][0]["address"],
+        serde_json::json!(["172.16.0.2/32", "fd01::2/128"])
+    );
+}
+
+
 

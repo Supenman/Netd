@@ -137,7 +137,9 @@ pub(crate) use setup::{
     update_geodata_background, verify_downloaded_geodata,
 };
 #[cfg(windows)]
-pub(crate) use setup::sync_singbox_rulesets_to_programdata_sync;
+pub(crate) use setup::{
+    INSTALLING_SINGBOX, is_tun_singbox_ready, sync_singbox_rulesets_to_programdata_sync,
+};
 #[cfg(test)]
 pub(crate) use support::{
     classify_conflicting_processes, dismiss_crash_notice_in, pending_crash_notice_in,

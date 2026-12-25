@@ -59,9 +59,19 @@ pub async fn serve(
             _ = refresh.tick(), if matches!(login, Login::ActiveConsole) => {
                 match login.sid() {
                     Ok(updated) if updated != sid => {
-                        pipe_descriptor(updated.as_deref())?.set_pipe_dacl(&pipe)?;
-                        disconnect(&pipe)?;
-                        sid = updated;
+                        match pipe_descriptor(updated.as_deref())
+                            .and_then(|d| d.set_pipe_dacl(&pipe))
+                        {
+                            Ok(()) => {
+                                if let Err(err) = disconnect(&pipe) {
+                                    log::warn!("named pipe disconnect during SID refresh failed: {err}");
+                                }
+                                sid = updated;
+                            }
+                            Err(err) => {
+                                log::warn!("failed to refresh named pipe DACL: {err}");
+                            }
+                        }
                     }
                     Ok(_) => {}
                     Err(err) => {
@@ -77,10 +87,18 @@ pub async fn serve(
             } => control.handle_power_signal(signal),
             _ = network.tick(), if control.needs_maintenance() => control.maintain().await,
             result = pipe.connect() => {
-                result?;
-                // Finish a bounded command before processing service shutdown.
-                let _ = serve_client(&mut pipe, control, login, sid.as_deref()).await;
-                disconnect(&pipe)?;
+                match result {
+                    Ok(()) => {
+                        // Finish a bounded command before processing service shutdown.
+                        let _ = serve_client(&mut pipe, control, login, sid.as_deref()).await;
+                    }
+                    Err(err) => {
+                        log::warn!("transient IPC pipe connect error (service stays online): {err}");
+                    }
+                }
+                if let Err(err) = disconnect(&pipe) {
+                    log::warn!("transient IPC pipe disconnect error: {err}");
+                }
             }
         }
     }

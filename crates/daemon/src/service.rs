@@ -18,7 +18,8 @@ use windows_service::{
 use crate::{control::PowerSignal, ipc::Login, run};
 
 pub const SERVICE_NAME: &str = "NetdService";
-const WAIT_HINT: Duration = Duration::from_secs(10);
+const WAIT_HINT: Duration = Duration::from_secs(30);
+const RESUME_DEDUP_WINDOW: Duration = Duration::from_secs(5);
 
 define_windows_service!(ffi_service_main, service_main);
 
@@ -39,12 +40,16 @@ fn service_main(_: Vec<OsString>) {
 fn run_service() -> io::Result<()> {
     let (stop, mut stopped) = watch::channel(());
     let (power_tx, power_rx) = watch::channel(PowerSignal::default());
+    let last_resume = std::sync::Mutex::new(None::<std::time::Instant>);
     let status = service_control_handler::register(SERVICE_NAME, move |control| match control {
         ServiceControl::Stop | ServiceControl::Shutdown | ServiceControl::Preshutdown => {
             stop.send_replace(());
             ServiceControlHandlerResult::NoError
         }
         ServiceControl::PowerEvent(PowerEventParam::Suspend) => {
+            if let Ok(mut ts) = last_resume.lock() {
+                *ts = None;
+            }
             power_tx.send_modify(|s| s.suspended = true);
             ServiceControlHandlerResult::NoError
         }
@@ -53,10 +58,20 @@ fn run_service() -> io::Result<()> {
             | PowerEventParam::ResumeSuspend
             | PowerEventParam::ResumeCritical,
         ) => {
-            power_tx.send_modify(|s| {
-                s.suspended = false;
-                s.resume_seq = s.resume_seq.wrapping_add(1);
+            let now = std::time::Instant::now();
+            let duplicate = last_resume.lock().is_ok_and(|mut ts| {
+                let dup = ts.is_some_and(|prev| now.duration_since(prev) < RESUME_DEDUP_WINDOW);
+                if !dup {
+                    *ts = Some(now);
+                }
+                dup
             });
+            if !duplicate {
+                power_tx.send_modify(|s| {
+                    s.suspended = false;
+                    s.resume_seq = s.resume_seq.wrapping_add(1);
+                });
+            }
             ServiceControlHandlerResult::NoError
         }
         ServiceControl::PowerEvent(_) | ServiceControl::Interrogate => {
@@ -90,12 +105,14 @@ fn run_service() -> io::Result<()> {
         log::error!("{SERVICE_NAME} stopped: {error}");
         let journal = Path::new(netd_netctl::JOURNAL_PATH);
         if crate::security::ensure_journal_directory(journal, true).is_ok() {
-            // The installer reads this file as soon as SCM reports Stopped.
-            // Leave existing files untouched, including any reparse points.
+            let log_path = service_error_log_path();
+            if std::fs::symlink_metadata(&log_path).is_ok_and(|m| m.file_type().is_file()) {
+                let _ = std::fs::remove_file(&log_path);
+            }
             if let Ok(mut file) = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(service_error_log_path())
+                .open(&log_path)
             {
                 let detail = crate::events::sanitize_log_message(&error.to_string());
                 let _ = writeln!(file, "{detail}");

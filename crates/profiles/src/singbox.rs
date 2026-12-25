@@ -337,7 +337,7 @@ pub fn build_singbox_config_with_nodes(
         }
 
         let rule_sets = build_builtin_rulesets(&referenced_rule_sets, opts);
-        let dns = build_singbox_dns(opts, opts.route_mode == RouteMode::BypassCn);
+        let dns = build_singbox_dns(opts, opts.route_mode);
 
         let mut inbounds = build_singbox_proxy_inbounds(opts);
         append_app_inbounds(&mut inbounds, app_ports);
@@ -377,7 +377,7 @@ pub fn build_singbox_config_with_nodes(
     }
 
     let rule_sets = build_builtin_rulesets(&referenced_rule_sets, opts);
-    let dns = build_singbox_dns(opts, false);
+    let dns = build_singbox_dns(opts, RouteMode::Direct);
     let mut inbounds = build_singbox_proxy_inbounds(opts);
     append_app_inbounds(&mut inbounds, app_ports);
     if let Some(dns_port) = opts.dns_proxy_port.filter(|p| *p != 0) {
@@ -500,7 +500,8 @@ fn build_singbox_ruleset(tag: &str, url: &str, opts: &RenderOptions) -> Value {
     })
 }
 
-fn build_singbox_dns(opts: &RenderOptions, split_cn: bool) -> Value {
+fn build_singbox_dns(opts: &RenderOptions, route_mode: RouteMode) -> Value {
+    let split_cn = route_mode == RouteMode::BypassCn;
     let parsed = crate::parse_dns_upstream(&opts.dns_server).ok();
     let needs_bootstrap = parsed
         .as_ref()
@@ -557,12 +558,14 @@ fn build_singbox_dns(opts: &RenderOptions, split_cn: bool) -> Value {
     // Use explicit UDP DNS when `dns_proxy_port` is configured (TUN mode, where OS DNS
     // points into Wintun and `type: local` risks self-recursion), and `local` otherwise.
     // Never set `"detour": "direct"` on typed DNS servers (sing-box rejects empty direct detours).
+    // Use `223.5.5.5` for direct TUN bootstrap so proxy hostnames resolve cleanly without
+    // GFW UDP/53 poisoning of foreign resolvers.
     let use_udp_direct = opts.dns_proxy_port.is_some();
     let dns_direct = if use_udp_direct {
         json!({
             "type": "udp",
             "tag": "dns-direct",
-            "server": if split_cn { "223.5.5.5" } else { "1.1.1.1" }
+            "server": "223.5.5.5"
         })
     } else {
         json!({
@@ -571,6 +574,12 @@ fn build_singbox_dns(opts: &RenderOptions, split_cn: bool) -> Value {
         })
     };
     let mut servers = vec![remote_server, dns_direct];
+    if route_mode == RouteMode::Direct {
+        return json!({
+            "servers": servers,
+            "final": "dns-direct"
+        });
+    }
     if split_cn {
         let encrypted = parsed
             .as_ref()
@@ -682,14 +691,27 @@ fn emit_node_with_chain(
             mtu,
             reserved,
         } => {
-            let addrs: Vec<&str> = local_address
+            let addrs: Vec<String> = local_address
                 .as_deref()
                 .unwrap_or("172.16.0.2/32")
                 .split(',')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .map(|a| {
+                    if a.contains('/') {
+                        a.to_owned()
+                    } else if a.contains(':') {
+                        format!("{a}/128")
+                    } else {
+                        format!("{a}/32")
+                    }
+                })
                 .collect();
-            let addrs = if addrs.is_empty() { vec!["172.16.0.2/32"] } else { addrs };
+            let addrs = if addrs.is_empty() {
+                vec!["172.16.0.2/32".to_owned()]
+            } else {
+                addrs
+            };
             let mut peer = json!({
                 "address": node.host,
                 "port": node.port,
@@ -1053,11 +1075,39 @@ fn build_single_outbound(node: &NodeProfile, tag: &str, detour: Option<&str>) ->
                 "password": password
             });
             if let Some(p) = plugin {
-                if !p.is_empty() {
-                    v["plugin"] = json!(p);
+                let p_trim = p.trim();
+                if !p_trim.is_empty() {
+                    let mapped_plugin = if p_trim.eq_ignore_ascii_case("obfs") {
+                        "obfs-local"
+                    } else {
+                        p_trim
+                    };
+                    v["plugin"] = json!(mapped_plugin);
                     if let Some(po) = plugin_opts {
-                        if !po.is_empty() {
-                            v["plugin_opts"] = json!(po);
+                        let po_trim = po.trim();
+                        if !po_trim.is_empty() {
+                            let normalized = if mapped_plugin.eq_ignore_ascii_case("obfs-local") {
+                                po_trim
+                                    .split(';')
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(|part| {
+                                        if let Some((k, val)) = part.split_once('=') {
+                                            match k.trim().to_ascii_lowercase().as_str() {
+                                                "mode" => format!("obfs={}", val.trim()),
+                                                "host" => format!("obfs-host={}", val.trim()),
+                                                _ => part.to_owned(),
+                                            }
+                                        } else {
+                                            part.to_owned()
+                                        }
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(";")
+                            } else {
+                                po_trim.to_owned()
+                            };
+                            v["plugin_opts"] = json!(normalized);
                         }
                     }
                 }
@@ -1845,7 +1895,7 @@ mod tests {
             .find(|s| s["tag"] == "dns-direct")
             .unwrap();
         assert_eq!(dns_direct["type"], "udp");
-        assert_eq!(dns_direct["server"], "1.1.1.1");
+        assert_eq!(dns_direct["server"], "223.5.5.5");
 
         let rules = cfg["route"]["rules"].as_array().unwrap();
         assert!(

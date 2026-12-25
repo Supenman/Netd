@@ -857,6 +857,7 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         singbox_ruleset_dir: Some(user_sidecars.to_string_lossy().into_owned()),
         singbox_managed_rulesets: true,
         config_override_patch: routing.config_override_patch.clone(),
+        prefer_singbox_for_insecure: find_sidecar_exe("sing-box.exe").is_some(),
         ..RenderOptions::default()
     };
     let generated = render_node_configs_with_nodes(node, &store.nodes, &opts).map_err(|e| {

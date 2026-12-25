@@ -1996,18 +1996,29 @@ fn map_to_node(map: &std::collections::HashMap<String, String>) -> Option<NodePr
             sni: map.get("sni").or_else(|| map.get("servername")).cloned(),
             allow_insecure: is_truthy(map.get("skip-cert-verify")),
         },
-        "wireguard" | "wg" => NodeKind::WireGuard {
-            secret_key: map.get("private-key")?.clone(),
-            public_key: map.get("public-key")?.clone(),
-            local_address: map.get("ip").cloned(),
-            mtu: map.get("mtu").and_then(|v| v.parse().ok()),
-            reserved: map.get("reserved").map(|s| {
-                s.trim_matches(|c| c == '[' || c == ']')
-                    .split(',')
-                    .filter_map(|x| x.trim().parse::<u8>().ok())
-                    .collect()
-            }),
-        },
+        "wireguard" | "wg" => {
+            let local_address = match (
+                map.get("ip").map(String::as_str).map(str::trim).filter(|s| !s.is_empty()),
+                map.get("ipv6").map(String::as_str).map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                (Some(v4), Some(v6)) => Some(format!("{v4},{v6}")),
+                (Some(v4), None) => Some(v4.to_owned()),
+                (None, Some(v6)) => Some(v6.to_owned()),
+                (None, None) => None,
+            };
+            NodeKind::WireGuard {
+                secret_key: map.get("private-key")?.clone(),
+                public_key: map.get("public-key")?.clone(),
+                local_address,
+                mtu: map.get("mtu").and_then(|v| v.parse().ok()),
+                reserved: map.get("reserved").map(|s| {
+                    s.trim_matches(|c| c == '[' || c == ']')
+                        .split(',')
+                        .filter_map(|x| x.trim().parse::<u8>().ok())
+                        .collect()
+                }),
+            }
+        }
         "hysteria2" | "hy2" => {
             let password = map.get("password").or_else(|| map.get("auth-str")).cloned().unwrap_or_default();
             if password.is_empty() {

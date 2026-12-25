@@ -267,19 +267,9 @@ pub fn inject_xray_outbound_interface(cfg_path: &Path, iface_alias: &str) -> io:
         route_obj.insert("auto_detect_interface".to_owned(), serde_json::json!(false));
         modified = true;
     } else if doc.get("server").is_some() && doc.get("socks5").is_some() {
-        // Hysteria2 client config: bind direct ACL outbound to physical underlay device.
-        // Check this BEFORE `outbounds` because subsequent rebinds find an existing `outbounds` array!
-        if let Some(root) = doc.as_object_mut() {
-            root.insert(
-                "outbounds".to_owned(),
-                serde_json::json!([{
-                    "name": "direct",
-                    "type": "direct",
-                    "direct": { "bindDevice": trimmed }
-                }]),
-            );
-            modified = true;
-        }
+        // Hysteria2 client configs do not support the server-only `outbounds` schema;
+        // do not mutate them with invalid top-level `outbounds`.
+        return Ok(false);
     } else if let Some(outbounds) = doc
         .get_mut("outbounds")
         .and_then(serde_json::Value::as_array_mut)
@@ -490,12 +480,10 @@ mod tests {
             r#"{ "server": "1.2.3.4:443", "socks5": { "listen": "127.0.0.1:10808" } }"#,
         )
         .unwrap();
-        assert!(inject_xray_outbound_interface(&hy_cfg, "Wi-Fi").unwrap());
-        assert!(inject_xray_outbound_interface(&hy_cfg, "Ethernet").unwrap());
+        assert!(!inject_xray_outbound_interface(&hy_cfg, "Wi-Fi").unwrap());
         let hy_parsed: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&hy_cfg).unwrap()).unwrap();
-        assert_eq!(hy_parsed["outbounds"][0]["direct"]["bindDevice"], "Ethernet");
-        assert!(hy_parsed["outbounds"][0].get("streamSettings").is_none());
+        assert!(hy_parsed.get("outbounds").is_none());
     }
 
     #[test]
