@@ -291,8 +291,14 @@ pub fn probe_group_latency_sync(group_id: String) -> Option<u64> {
 }
 
 pub fn probe_exit_sync() -> ExitProbeResult {
-    let proxy = active_http_proxy();
-    let mut res = netd_profiles::probe_exit_connectivity_with_proxy(proxy.as_deref());
+    let mut res = if is_local_core_running() {
+        let proxy = format!("http://127.0.0.1:{}", local_core_ports().1);
+        netd_profiles::probe_exit_connectivity_with_proxy(Some(&proxy))
+    } else {
+        // When local core is not running (e.g. TUN mode or direct check), probe directly
+        // so stale external WinINet proxy/PAC entries cannot hijack the TUN exit check.
+        netd_profiles::probe_exit_connectivity()
+    };
     if res.reachable
         && let Ok(store) = load_profiles()
         && store.routing.routing_mode != "global"
@@ -330,10 +336,50 @@ pub fn probe_exit_sync() -> ExitProbeResult {
 }
 
 pub fn speed_test_sync() -> SpeedTestResult {
-    let proxy = active_http_proxy();
+    let proxy = if is_local_core_running() {
+        Some(format!("http://127.0.0.1:{}", local_core_ports().1))
+    } else {
+        None
+    };
     netd_profiles::measure_download_speed_with_proxy(proxy.as_deref())
 }
 
+pub(crate) fn parse_wininet_http_proxy(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains('=') {
+        let mut https_val: Option<&str> = None;
+        let mut http_val: Option<&str> = None;
+        for part in trimmed.split(';') {
+            let p = part.trim();
+            if let Some((scheme, addr)) = p.split_once('=') {
+                let scheme_l = scheme.trim().to_ascii_lowercase();
+                let addr_t = addr.trim();
+                if addr_t.is_empty() {
+                    continue;
+                }
+                if scheme_l == "https" {
+                    https_val = Some(addr_t);
+                } else if scheme_l == "http" {
+                    http_val = Some(addr_t);
+                }
+            }
+        }
+        let chosen = https_val.or(http_val)?;
+        return Some(if chosen.contains("://") {
+            chosen.to_owned()
+        } else {
+            format!("http://{chosen}")
+        });
+    }
+    Some(if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        format!("http://{trimmed}")
+    })
+}
 
 pub(crate) fn active_http_proxy() -> Option<String> {
     if is_local_core_running() {
@@ -341,9 +387,7 @@ pub(crate) fn active_http_proxy() -> Option<String> {
     }
     sysproxy_status().ok().and_then(|sp| {
         if sp.enabled {
-            sp.server
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| if s.contains("://") { s } else { format!("http://{s}") })
+            sp.server.as_deref().and_then(parse_wininet_http_proxy)
         } else {
             None
         }

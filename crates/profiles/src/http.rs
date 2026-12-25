@@ -683,7 +683,7 @@ fn winhttp_open_request(
 
     let status_u16 = u16::try_from(status).unwrap_or(0);
     let ok = if allow_3xx {
-        (200..400).contains(&status_u16)
+        (200..400).contains(&status_u16) || matches!(status_u16, 403 | 429)
     } else {
         (200..300).contains(&status_u16)
     };
@@ -1217,7 +1217,7 @@ fn curl_get_response(
         let (code_hdr, headers, body) = split_curl_include_headers(&raw_stdout);
         let code = if code_hdr == 0 { 200 } else { code_hdr };
         let ok = if allow_3xx {
-            (200..400).contains(&code)
+            (200..400).contains(&code) || matches!(code, 403 | 429)
         } else {
             (200..300).contains(&code)
         };

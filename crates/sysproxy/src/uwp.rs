@@ -64,22 +64,47 @@ pub fn exempt_all(journal_path: &Path) -> io::Result<UwpLoopbackStatus> {
     let mut record = load_record(journal_path)?;
 
     let missing = missing_sids(&containers, &exempt);
-    for sid in missing {
-        if run_check_net_isolation(&["LoopbackExempt", "-a", &format!("-p={sid}")])?.is_ok() {
-            record.added_sids.insert(sid);
+    let mut succeeded = 0usize;
+    let mut first_err: Option<String> = None;
+    for sid in &missing {
+        match run_check_net_isolation(&["LoopbackExempt", "-a", &format!("-p={sid}")])? {
+            Ok(()) => {
+                record.added_sids.insert(sid.clone());
+                succeeded += 1;
+            }
+            Err(msg) => {
+                if first_err.is_none() {
+                    first_err = Some(msg);
+                }
+            }
         }
     }
     save_record(journal_path, &record)?;
+    if !missing.is_empty() && succeeded == 0 {
+        let detail = first_err
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "administrator privileges required for CheckNetIsolation".to_owned());
+        return Err(io::Error::new(ErrorKind::PermissionDenied, detail));
+    }
     status(journal_path)
 }
 
 /// Removes ONLY the AppContainer loopback exemptions previously added by Netd.
 pub fn restore(journal_path: &Path) -> io::Result<UwpLoopbackStatus> {
     let mut record = load_record(journal_path)?;
+    let total = record.added_sids.len();
     let mut remaining = BTreeSet::new();
+    let mut succeeded = 0usize;
+    let mut first_err: Option<String> = None;
     for sid in record.added_sids {
-        if run_check_net_isolation(&["LoopbackExempt", "-d", &format!("-p={sid}")])?.is_err() {
-            remaining.insert(sid);
+        match run_check_net_isolation(&["LoopbackExempt", "-d", &format!("-p={sid}")])? {
+            Ok(()) => succeeded += 1,
+            Err(msg) => {
+                if first_err.is_none() {
+                    first_err = Some(msg);
+                }
+                remaining.insert(sid);
+            }
         }
     }
     record.added_sids = remaining;
@@ -87,6 +112,12 @@ pub fn restore(journal_path: &Path) -> io::Result<UwpLoopbackStatus> {
         robust_remove(journal_path)?;
     } else {
         save_record(journal_path, &record)?;
+    }
+    if total > 0 && succeeded == 0 {
+        let detail = first_err
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "administrator privileges required for CheckNetIsolation".to_owned());
+        return Err(io::Error::new(ErrorKind::PermissionDenied, detail));
     }
     status(journal_path)
 }

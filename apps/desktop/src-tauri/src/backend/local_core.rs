@@ -17,6 +17,9 @@ static LOCAL_CORE_CHILD: OnceLock<Mutex<Option<LocalCoreHandle>>> = OnceLock::ne
 static LOCAL_CLASH_CONN_IDS: OnceLock<Mutex<std::collections::HashMap<u64, String>>> =
     OnceLock::new();
 static SYSPROXY_OP_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static LOCAL_CORE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LOCAL_CORE_INTENDED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn local_core_slot() -> &'static Mutex<Option<LocalCoreHandle>> {
     LOCAL_CORE_CHILD.get_or_init(|| Mutex::new(None))
@@ -28,6 +31,10 @@ fn clash_conn_ids_slot() -> &'static Mutex<std::collections::HashMap<u64, String
 
 pub(crate) fn sysproxy_op_lock() -> &'static Mutex<()> {
     SYSPROXY_OP_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+pub(crate) fn is_local_core_intended() -> bool {
+    LOCAL_CORE_INTENDED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 pub(crate) fn local_core_ports() -> (u16, u16) {
@@ -737,6 +744,8 @@ pub fn local_core_metrics() -> Option<(String, u64, u64, u64, usize)> {
 
 
 pub fn stop_local_core() {
+    LOCAL_CORE_INTENDED.store(false, std::sync::atomic::Ordering::SeqCst);
+    LOCAL_CORE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if let Ok(mut guard) = local_core_slot().lock() {
         if let Some(mut handle) = guard.take() {
             let _ = handle.child.kill();
@@ -987,13 +996,17 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         }
     }
 
-    // 2. Serialize stop -> write -> spawn -> JobObject bind -> port probe under the lock.
-    let mut guard = local_core_slot()
-        .lock()
-        .map_err(|_| bi("本地代理内核锁异常", "Local proxy core lock poisoned").to_owned())?;
-    if let Some(mut old) = guard.take() {
-        let _ = old.child.kill();
-        let _ = old.child.wait();
+    // 2. Bump generation and stop any previous handle under a brief lock, then release
+    // `local_core_slot()` before the up-to-18s readiness poll so UI/tray queries never block.
+    let my_gen = LOCAL_CORE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    {
+        let mut guard = local_core_slot()
+            .lock()
+            .map_err(|_| bi("本地代理内核锁异常", "Local proxy core lock poisoned").to_owned())?;
+        if let Some(mut old) = guard.take() {
+            let _ = old.child.kill();
+            let _ = old.child.wait();
+        }
     }
     for port in [opts.sidecar_socks_port, http_port] {
         TcpListener::bind(("127.0.0.1", port)).map_err(|error| {
@@ -1109,6 +1122,11 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
     let deadline = poll_start + Duration::from_secs(wait_secs);
     let mut ready = false;
     while std::time::Instant::now() < deadline {
+        if LOCAL_CORE_GEN.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(bi("本地代理内核启动已被取消", "Local proxy core startup was canceled").to_owned());
+        }
         if let Ok(Some(status)) = child.try_wait() {
             let detail = read_core_err();
             let extra = if detail.is_empty() { String::new() } else { format!(" ({detail})") };
@@ -1159,6 +1177,18 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         EngineKind::DirectSocks5 => "socks5",
     }
     .to_owned();
+    let mut guard = local_core_slot()
+        .lock()
+        .map_err(|_| bi("本地代理内核锁异常", "Local proxy core lock poisoned").to_owned())?;
+    if LOCAL_CORE_GEN.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(bi("本地代理内核启动已被取消", "Local proxy core startup was canceled").to_owned());
+    }
+    if let Some(mut old) = guard.take() {
+        let _ = old.child.kill();
+        let _ = old.child.wait();
+    }
     *guard = Some(LocalCoreHandle {
         child,
         #[cfg(windows)]
@@ -1183,5 +1213,6 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         socks_port: opts.sidecar_socks_port,
         http_port,
     });
+    LOCAL_CORE_INTENDED.store(true, std::sync::atomic::Ordering::SeqCst);
     Ok(())
 }

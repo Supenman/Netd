@@ -33,13 +33,38 @@ pub fn network_fingerprint_from_adapters(adapters: &[AdapterSnapshot]) -> Option
             let desc = a.description.to_ascii_lowercase();
             !name.starts_with("netd-")
                 && !name.contains("loopback")
+                && !name.contains("vethernet")
+                && !name.contains("wsl")
+                && !name.contains("tailscale")
+                && !name.contains("wireguard")
+                && !name.contains("zerotier")
+                && !name.contains("docker")
                 && !desc.contains("wintun")
+                && !desc.contains("hyper-v")
+                && !desc.contains("vmware")
+                && !desc.contains("virtualbox")
+                && !desc.contains("tailscale")
+                && !desc.contains("wireguard")
         })
-        .map(|a| {
-            let mut cidrs = a.cidrs.clone();
+        .filter_map(|a| {
+            let mut cidrs: Vec<String> = a
+                .cidrs
+                .iter()
+                .filter(|cidr| {
+                    let ip_part = cidr.split('/').next().unwrap_or(cidr).to_ascii_lowercase();
+                    !ip_part.starts_with("169.254.")
+                        && !ip_part.starts_with("127.")
+                        && !ip_part.starts_with("fe80:")
+                        && ip_part != "::1"
+                })
+                .cloned()
+                .collect();
+            if cidrs.is_empty() {
+                return None;
+            }
             cidrs.sort();
             cidrs.dedup();
-            format!("{}={}", a.friendly_name, cidrs.join(","))
+            Some(format!("{}={}", a.friendly_name, cidrs.join(",")))
         })
         .collect();
     if parts.is_empty() {

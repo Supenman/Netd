@@ -153,10 +153,17 @@ pub(crate) fn parse_release_info(
                 .filter(|u| is_trusted_asset_url(u))
                 .map(str::to_owned);
             if name.starts_with("Netd-Setup-") && name.ends_with(".exe") {
+                let lower = name.to_ascii_lowercase();
+                if lower.contains("arm64") || lower.contains("x86") {
+                    continue;
+                }
                 if let Some(url) = dl {
-                    installer_url = Some(url);
-                    installer_name = Some(name.to_owned());
-                    installer_size = a.get("size").and_then(serde_json::Value::as_u64);
+                    let prefer = lower.contains("x64") || installer_url.is_none();
+                    if prefer {
+                        installer_url = Some(url);
+                        installer_name = Some(name.to_owned());
+                        installer_size = a.get("size").and_then(serde_json::Value::as_u64);
+                    }
                 }
             } else if name == "SHA256SUMS.txt" {
                 sha256sums_url = dl;
@@ -181,8 +188,8 @@ pub(crate) fn parse_release_info(
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
 
-    let latest = tag.trim_start_matches('v').to_owned();
-    let current = current_version.trim_start_matches('v').to_owned();
+    let latest = tag.trim().trim_start_matches(['v', 'V']).to_owned();
+    let current = current_version.trim().trim_start_matches(['v', 'V']).to_owned();
     let update_available = is_newer_semver(&latest, &current);
     Ok(UpdateInfo {
         current_version: current,

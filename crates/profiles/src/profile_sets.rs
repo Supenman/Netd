@@ -342,14 +342,17 @@ pub fn import_profile_set_in(
     let chrome_lang = new_store.routing.language.clone();
     let chrome_adv = new_store.routing.ui_advanced_mode;
     if trimmed.starts_with('{') {
-        new_store.import_json_backup(trimmed)?;
-        if new_store.routing.theme.is_none() {
-            new_store.routing.theme = chrome_theme;
+        if new_store.import_json_backup(trimmed).is_ok() {
+            if new_store.routing.theme.is_none() {
+                new_store.routing.theme = chrome_theme;
+            }
+            if new_store.routing.language.is_none() {
+                new_store.routing.language = chrome_lang;
+            }
+            new_store.routing.ui_advanced_mode |= chrome_adv;
+        } else {
+            new_store.import_text(trimmed)?;
         }
-        if new_store.routing.language.is_none() {
-            new_store.routing.language = chrome_lang;
-        }
-        new_store.routing.ui_advanced_mode |= chrome_adv;
     } else {
         new_store.import_text(trimmed)?;
     }

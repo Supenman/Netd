@@ -1060,8 +1060,9 @@ pub fn spawn_local_network_watcher(app: tauri::AppHandle) {
             }
 
             let local_running = is_local_core_running();
+            let local_intended = is_local_core_intended();
             let sp_active = sysproxy_status().ok().is_some_and(|s| s.journal_active);
-            if !local_running && !sp_active {
+            if !local_running && !sp_active && !local_intended {
                 was_managing = false;
                 tracker = None;
                 continue;
@@ -1086,11 +1087,13 @@ pub fn spawn_local_network_watcher(app: tauri::AppHandle) {
             }
             let tr = tracker.as_mut().unwrap();
 
-            if !local_running && sp_active {
+            if !local_running && (sp_active || local_intended) {
                 let restarted_or_cleared = rt.block_on(async {
                     let _guard = WINDOWS_PROXY_OPERATION.lock().await;
+                    let now_sp = sysproxy_status().ok().is_some_and(|s| s.journal_active);
+                    let now_intended = is_local_core_intended();
                     if is_local_core_running()
-                        || !sysproxy_status().ok().is_some_and(|s| s.journal_active)
+                        || (!now_sp && !now_intended)
                         || fetch_diagnostics()
                             .await
                             .is_ok_and(|d| d.phase == Phase::Active)
@@ -1103,7 +1106,10 @@ pub fn spawn_local_network_watcher(app: tauri::AppHandle) {
                     {
                         return true;
                     }
-                    let _ = sysproxy_disable();
+                    stop_local_core();
+                    if now_sp {
+                        let _ = sysproxy_disable();
+                    }
                     notify_windows_if_enabled(
                         bi("本地代理内核已停止", "Local Proxy Core Stopped"),
                         bi(
@@ -1115,9 +1121,10 @@ pub fn spawn_local_network_watcher(app: tauri::AppHandle) {
                     );
                     true
                 });
+                // Reset sleep tracker timestamps so time spent waiting on locks doesn't look like system sleep.
+                tracker = None;
                 if !is_local_core_running() {
                     was_managing = false;
-                    tracker = None;
                 }
                 if restarted_or_cleared {
                     let _ = app.emit("netd://sync", ());
@@ -1155,6 +1162,7 @@ pub fn spawn_local_network_watcher(app: tauri::AppHandle) {
                     }
                     false
                 });
+                tracker = None;
                 if refreshed {
                     notify_windows_if_enabled(
                         bi("本地代理已自动恢复", "Local Proxy Reconnected"),

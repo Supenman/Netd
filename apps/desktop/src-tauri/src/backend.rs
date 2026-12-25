@@ -123,7 +123,9 @@ pub(crate) use lifecycle::{
     FAILOVER_COOLDOWN, LocalNetworkAction, NetworkChangeTracker, select_failover_peer,
     should_reload_auto_fastest,
 };
-pub(crate) use local_core::{find_port_owner, find_sidecar_exe, local_core_ports};
+pub(crate) use local_core::{
+    find_port_owner, find_sidecar_exe, is_local_core_intended, local_core_ports,
+};
 #[cfg(test)]
 pub(crate) use local_core::{
     build_local_kill_outcome, parse_tasklist_csv_name, parse_windows_netstat_pid,

@@ -855,7 +855,14 @@ fn parse_json_subscription_with_report(text: &str) -> (Vec<NodeProfile>, Vec<Str
                 .and_then(|t| t.get("headers"))
                 .and_then(|h| h.get("Host"))
                 .and_then(|v| v.as_str())
-                .or_else(|| tr.and_then(|t| t.get("host")).and_then(|v| v.as_str()))
+                .or_else(|| {
+                    tr.and_then(|t| t.get("host")).and_then(|v| {
+                        v.as_str().or_else(|| {
+                            v.as_array()
+                                .and_then(|arr| arr.iter().find_map(|item| item.as_str()))
+                        })
+                    })
+                })
                 .map(str::to_owned);
             let grpc_sn = tr.and_then(|t| t.get("service_name")).and_then(|v| v.as_str()).map(str::to_owned);
 
@@ -938,11 +945,20 @@ fn parse_json_subscription_with_report(text: &str) -> (Vec<NodeProfile>, Vec<Str
                     if password.is_empty() { continue; }
                     let obfs = o.get("obfs").and_then(|ob| ob.get("type")).and_then(|v| v.as_str()).map(str::to_owned);
                     let obfs_password = o.get("obfs").and_then(|ob| ob.get("password")).and_then(|v| v.as_str()).map(str::to_owned);
-                    let mport = o.get("server_ports").and_then(|v| {
-                        v.as_array()
-                            .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(","))
-                            .or_else(|| v.as_str().map(str::to_owned))
-                    }).filter(|s| !s.is_empty());
+                    let mport = o
+                        .get("server_ports")
+                        .and_then(|v| {
+                            v.as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|x| x.as_str())
+                                        .map(|s| s.trim().replace(':', "-"))
+                                        .collect::<Vec<_>>()
+                                        .join(",")
+                                })
+                                .or_else(|| v.as_str().map(|s| s.trim().replace(':', "-")))
+                        })
+                        .filter(|s| !s.is_empty());
                     NodeKind::Hysteria2 {
                         password,
                         sni,
@@ -2575,8 +2591,14 @@ pub fn extract_clash_rules(text: &str) -> ClashImportedRules {
         }
         let indent = raw_line.len() - raw_line.trim_start().len();
         if indent == 0 {
-            in_rules = trimmed == "rules:" || trimmed.starts_with("rules:#") || trimmed.starts_with("rules: ");
-            continue;
+            if in_rules && trimmed.starts_with('-') {
+                // Valid YAML allows 0-indent sequence items directly under `rules:`.
+            } else {
+                in_rules = trimmed == "rules:"
+                    || trimmed.starts_with("rules:#")
+                    || trimmed.starts_with("rules: ");
+                continue;
+            }
         }
         if !in_rules {
             continue;

@@ -334,20 +334,69 @@ impl RegKey {
 }
 
 pub fn force_disable_wininet_proxy() -> io::Result<bool> {
+    let jpath = default_journal_path().ok();
+    let _journal_lock = jpath
+        .as_deref()
+        .and_then(|p| crate::SysProxyJournal::open(p).ok());
     let mut backend = WindowsSysProxy::new();
     let state = backend.read()?;
-    let cleared = if state.enabled || state.server.is_some() {
-        backend.write(&ProxyState {
-            enabled: false,
-            server: None,
-            bypass: None,
-        })?;
+    let existing_flags = query_existing_conn_flags();
+    let has_auto_url = (existing_flags & PROXY_TYPE_AUTO_PROXY_URL) != 0;
+    let cleared = if state.enabled || state.server.is_some() || has_auto_url {
+        let mut empty_wide = wide("");
+        let mut options = [
+            INTERNET_PER_CONN_OPTIONW {
+                dwOption: INTERNET_PER_CONN_FLAGS,
+                Value: INTERNET_PER_CONN_OPTIONW_0 {
+                    dwValue: PROXY_TYPE_DIRECT,
+                },
+            },
+            INTERNET_PER_CONN_OPTIONW {
+                dwOption: INTERNET_PER_CONN_PROXY_SERVER,
+                Value: INTERNET_PER_CONN_OPTIONW_0 {
+                    pszValue: empty_wide.as_mut_ptr(),
+                },
+            },
+            INTERNET_PER_CONN_OPTIONW {
+                dwOption: INTERNET_PER_CONN_PROXY_BYPASS,
+                Value: INTERNET_PER_CONN_OPTIONW_0 {
+                    pszValue: empty_wide.as_mut_ptr(),
+                },
+            },
+        ];
+        let mut list = INTERNET_PER_CONN_OPTION_LISTW {
+            dwSize: size_of::<INTERNET_PER_CONN_OPTION_LISTW>() as u32,
+            pszConnection: null_mut(),
+            dwOptionCount: options.len() as u32,
+            dwOptionError: 0,
+            pOptions: options.as_mut_ptr(),
+        };
+        let ok = unsafe {
+            InternetSetOptionW(
+                null_mut(),
+                INTERNET_OPTION_PER_CONNECTION_OPTION,
+                std::ptr::from_mut(&mut list).cast(),
+                size_of::<INTERNET_PER_CONN_OPTION_LISTW>() as u32,
+            )
+        };
+        if ok == 0 {
+            backend.write(&ProxyState {
+                enabled: false,
+                server: None,
+                bypass: None,
+            })?;
+        }
+        if let Ok(key) = RegKey::open(KEY_SET_VALUE) {
+            let _ = key.delete_value("AutoConfigURL");
+        }
+        let _ = notify_wininet();
         true
     } else {
         false
     };
-    if let Ok(jpath) = default_journal_path() {
-        let _ = robust_remove(&jpath);
+    drop(_journal_lock);
+    if let Some(p) = jpath {
+        let _ = robust_remove(&p);
     }
     Ok(cleared)
 }

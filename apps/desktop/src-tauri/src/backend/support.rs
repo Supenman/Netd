@@ -395,16 +395,19 @@ pub async fn export_support_bundle() -> Result<SupportBundleResult, String> {
     }
 
     let generated_at_secs = now_unix_secs();
+    let wintun_ready = diag.as_ref().map_or(env_status.wintun_ready, |d| d.wintun_ready);
+    let xray_ready = diag.as_ref().map_or(env_status.xray_ready, |d| d.xray_ready);
+    let config_ready = diag.as_ref().map_or(env_status.config_ready, |d| d.config_ready);
     let bundle = serde_json::json!({
         "generated_at_secs": generated_at_secs,
         "app_version": env!("CARGO_PKG_VERSION"),
         "ui_engine": "tauri",
         "platform": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
-        "wintun_ready": env_status.wintun_ready,
-        "xray_ready": env_status.xray_ready,
+        "wintun_ready": wintun_ready,
+        "xray_ready": xray_ready,
         "singbox_ready": env_status.singbox_ready,
-        "config_ready": env_status.config_ready,
+        "config_ready": config_ready,
         "routing_summary": routing_summary,
         "diagnostics": diag,
         "connections_count": conns.len(),
@@ -586,11 +589,17 @@ pub async fn run_network_health_check() -> Vec<(String, bool, String)> {
 
     let (socks_port, http_port) = local_core_ports();
     let local_running = is_local_core_running();
-    if local_running {
+    if local_running || tun_active {
         items.push((
             bi("本地代理端口", "Local Proxy Ports").to_owned(),
             true,
-            if ui_is_en() {
+            if tun_active && !local_running {
+                if ui_is_en() {
+                    format!("TUN sidecar active on SOCKS5 :{socks_port} · HTTP :{http_port}")
+                } else {
+                    format!("TUN 守护内核正在监听 SOCKS5 :{socks_port} · HTTP :{http_port}")
+                }
+            } else if ui_is_en() {
                 format!("Listening on SOCKS5 :{socks_port} · HTTP :{http_port}")
             } else {
                 format!("正在监听 SOCKS5 :{socks_port} · HTTP :{http_port}")
@@ -884,9 +893,14 @@ pub struct NetworkRescueReport {
 
 fn check_geodata_presence() -> (bool, bool) {
     let user_sc = private_user_work_dir("sidecars");
+    let exe_sc = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("sidecars")));
     let has_geoip = user_sc.join("geoip.dat").is_file()
+        || exe_sc.as_ref().is_some_and(|d| d.join("geoip.dat").is_file())
         || Path::new(r"C:\ProgramData\Netd\sidecars\geoip.dat").is_file();
     let has_geosite = user_sc.join("geosite.dat").is_file()
+        || exe_sc.as_ref().is_some_and(|d| d.join("geosite.dat").is_file())
         || Path::new(r"C:\ProgramData\Netd\sidecars\geosite.dat").is_file();
     (has_geoip, has_geosite)
 }

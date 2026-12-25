@@ -44,12 +44,16 @@ pub fn measure_download_speed_with_proxy(proxy: Option<&str>) -> SpeedTestResult
         user_agent: "Netd-Desktop",
         headers: &[],
     };
+    let started = std::time::Instant::now();
+    let mut partial_bytes = 0u64;
     let mut sink = io::sink();
     match http_download_to_writer(
         "https://speed.cloudflare.com/__down?bytes=10485760",
         &opts,
         &mut sink,
-        |_, _| {},
+        |downloaded, _| {
+            partial_bytes = downloaded;
+        },
     ) {
         Ok(stats) if stats.bytes > 0 => {
             let secs = (stats.elapsed_ms.max(1) as f64) / 1000.0;
@@ -69,13 +73,28 @@ pub fn measure_download_speed_with_proxy(proxy: Option<&str>) -> SpeedTestResult
             elapsed_ms: 0,
             error: Some("测速返回空响应".to_owned()),
         },
-        Err(e) => SpeedTestResult {
-            ok: false,
-            mbps: 0.0,
-            bytes: 0,
-            elapsed_ms: 0,
-            error: Some(e.to_string()),
-        },
+        Err(e) => {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            if partial_bytes >= 256 * 1024 && elapsed_ms >= 500 {
+                let secs = (elapsed_ms as f64) / 1000.0;
+                let mbps = (partial_bytes as f64 / 1_048_576.0) / secs;
+                SpeedTestResult {
+                    ok: true,
+                    mbps: (mbps * 100.0).round() / 100.0,
+                    bytes: partial_bytes,
+                    elapsed_ms,
+                    error: None,
+                }
+            } else {
+                SpeedTestResult {
+                    ok: false,
+                    mbps: 0.0,
+                    bytes: partial_bytes,
+                    elapsed_ms,
+                    error: Some(e.to_string()),
+                }
+            }
+        }
     }
 }
 
@@ -109,8 +128,7 @@ pub fn fetch_subscription_with_meta_proxy(
     };
     let resp = http_get_response(trimmed, &opts)
         .map_err(|e| io::Error::new(e.kind(), format!("fetch subscription failed: {e}")))?;
-    let body = String::from_utf8(resp.body)
-        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+    let body = String::from_utf8_lossy(&resp.body).into_owned();
     let traffic = header_value(&resp.headers, "subscription-userinfo")
         .and_then(parse_subscription_userinfo);
     Ok(FetchedSubscription { body, traffic })

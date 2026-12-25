@@ -491,7 +491,8 @@ impl ProfileStore {
         traffic: Option<SubscriptionTraffic>,
     ) -> io::Result<SubscriptionSource> {
         let trimmed_url = url.trim();
-        if !(trimmed_url.starts_with("https://") || trimmed_url.starts_with("http://")) {
+        let lower_url = trimmed_url.to_ascii_lowercase();
+        if !(lower_url.starts_with("https://") || lower_url.starts_with("http://")) {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
                 "subscription URL must start with https:// or http://",
@@ -577,7 +578,8 @@ impl ProfileStore {
 
     pub fn update_subscription(&mut self, id: &str, name: &str, url: &str) -> io::Result<SubscriptionSource> {
         let trimmed_url = url.trim();
-        if !(trimmed_url.starts_with("https://") || trimmed_url.starts_with("http://")) {
+        let lower_url = trimmed_url.to_ascii_lowercase();
+        if !(lower_url.starts_with("https://") || lower_url.starts_with("http://")) {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
                 "订阅链接必须以 https:// 或 http:// 开头",
@@ -644,6 +646,11 @@ impl ProfileStore {
         for sub in incoming.subscriptions {
             if !self.subscriptions.iter().any(|s| s.url == sub.url) {
                 self.subscriptions.push(sub);
+            }
+        }
+        for pin in incoming.pinned_ids {
+            if self.nodes.iter().any(|n| n.id == pin) && !self.pinned_ids.contains(&pin) {
+                self.pinned_ids.push(pin);
             }
         }
         self.routing = incoming.routing;

@@ -126,24 +126,27 @@ async fn watch_with_netd(target: ProxyState) -> io::Result<()> {
                 match query_netd_phase().await {
                     Ok(Phase::Active) => {
                         consecutive_failures = 0;
-                        let mut journal = SysProxyJournal::open(&journal_path)?;
-                        if !journal.is_active() {
-                            journal.apply(&mut backend, target.clone())?;
+                        if let Ok(mut journal) = SysProxyJournal::open(&journal_path) {
+                            if !journal.is_active() {
+                                let _ = journal.apply(&mut backend, target.clone());
+                            }
                         }
                     }
                     Ok(_) => {
                         consecutive_failures = 0;
-                        let mut journal = SysProxyJournal::open(&journal_path)?;
-                        if journal.is_active() {
-                            let _ = journal.restore(&mut backend)?;
+                        if let Ok(mut journal) = SysProxyJournal::open(&journal_path) {
+                            if journal.is_active() {
+                                let _ = journal.restore(&mut backend);
+                            }
                         }
                     }
                     Err(_) => {
                         consecutive_failures = consecutive_failures.saturating_add(1);
                         if consecutive_failures >= 3 {
-                            let mut journal = SysProxyJournal::open(&journal_path)?;
-                            if journal.is_active() {
-                                let _ = journal.restore(&mut backend)?;
+                            if let Ok(mut journal) = SysProxyJournal::open(&journal_path) {
+                                if journal.is_active() {
+                                    let _ = journal.restore(&mut backend);
+                                }
                             }
                         }
                     }

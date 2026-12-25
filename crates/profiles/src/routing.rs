@@ -134,15 +134,8 @@ impl RouteGroup {
                 }
             }
             if let Some(pat) = filter {
-                let filtered: Vec<&'a NodeProfile> = scoped
+                return scoped
                     .into_iter()
-                    .filter(|n| crate::clash_yaml::clash_filter_matches(pat, &n.name))
-                    .collect();
-                if !filtered.is_empty() {
-                    return filtered;
-                }
-                return all_nodes
-                    .iter()
                     .filter(|n| crate::clash_yaml::clash_filter_matches(pat, &n.name))
                     .collect();
             }

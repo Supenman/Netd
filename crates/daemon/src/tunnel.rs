@@ -569,10 +569,18 @@ impl Tunnel {
             });
         }
         for row in self.bypasses.iter().filter(|row| row.owned) {
-            if !new.iter().any(|current| current.key == row.key)
-                && network.route_metric(&row.key)? == Some(ROUTE_METRIC)
-            {
-                network.apply_route(journal, &row.key, None)?;
+            if !new.iter().any(|current| current.key == row.key) {
+                match network.route_metric(&row.key) {
+                    Ok(Some(ROUTE_METRIC)) => {
+                        if let Err(err) = network.apply_route(journal, &row.key, None) {
+                            log::debug!("ignoring stale bypass route removal error: {err}");
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        log::debug!("ignoring stale bypass route lookup error: {err}");
+                    }
+                }
             }
         }
         self.bypasses = new;
@@ -611,8 +619,15 @@ impl Tunnel {
             return Ok(RefreshOutcome::NoChange);
         }
         let refresh = self.refresh.take().unwrap();
+        let prev_bypass_keys: Vec<RouteKey> = self.bypasses.iter().map(|b| b.key.clone()).collect();
         match self.install_bypasses(network, journal) {
             Ok(()) => {
+                let bypasses_changed = self.bypasses.len() != prev_bypass_keys.len()
+                    || self
+                        .bypasses
+                        .iter()
+                        .zip(&prev_bypass_keys)
+                        .any(|(cur, prev)| cur.key != *prev);
                 let new_idx = network.underlay_interface_index(Some(&self.interface)).ok();
                 self.forwarder.set_underlay_if_index(new_idx);
                 match network.addresses_ready(&self.interface, self.ipv6_enabled) {
@@ -629,13 +644,13 @@ impl Tunnel {
                     }
                     Err(error) => return Err(error),
                 }
-                if refresh.reason == RefreshReason::PowerResume {
+                if refresh.reason == RefreshReason::PowerResume || bypasses_changed {
                     if network.verify_and_restore_tunnel_routes(
                         journal,
                         &self.interface,
                         self.ipv6_enabled,
                     )? {
-                        log::info!("restored missing /1 TUN routes after power resume");
+                        log::info!("restored missing /1 TUN routes after network/power change");
                     }
                     if network.verify_and_restore_dns(
                         journal,
@@ -643,20 +658,33 @@ impl Tunnel {
                         self.dns_server,
                         self.ipv6_enabled,
                     )? {
-                        log::info!("restored Netd Wintun DNS settings after power resume");
+                        log::info!("restored Netd Wintun DNS settings after network/power change");
                     }
-                    if let Err(error) = self.rebuild_wfp() {
-                        return Ok(RefreshOutcome::NeedsTunnelRebuild {
-                            reason: format!("WFP rebuild failed after resume: {error}"),
-                        });
+                    if refresh.reason == RefreshReason::PowerResume {
+                        if let Err(error) = self.rebuild_wfp() {
+                            return Ok(RefreshOutcome::NeedsTunnelRebuild {
+                                reason: format!("WFP rebuild failed after resume: {error}"),
+                            });
+                        }
                     }
                 }
                 let new_alias = network.underlay_interface_alias(Some(&self.interface)).ok();
-                let outcome = classify_underlay_transition(
+                let mut outcome = classify_underlay_transition(
                     self.underlay_alias.as_deref(),
                     new_alias.as_deref(),
                     refresh.reason,
                 );
+                // Even when the physical adapter alias stays "Wi-Fi" (e.g. roaming between
+                // Wi-Fi APs or Modern Standby S0ix wake with a new DHCP gateway), a changed
+                // bypass route next-hop means old TCP/UDP sockets must be flushed and rebound.
+                if matches!(outcome, RefreshOutcome::NoChange) && bypasses_changed {
+                    if let Some(alias) = new_alias.clone().or_else(|| self.underlay_alias.clone()) {
+                        outcome = RefreshOutcome::Rebound {
+                            alias,
+                            power_resume: false,
+                        };
+                    }
+                }
                 if let Some(alias) = new_alias
                     && self
                         .underlay_alias

@@ -1761,5 +1761,88 @@ proxies:
     );
 }
 
+#[test]
+fn batch2_p1_profiles_and_parser_fixes() {
+    // 1. Sing-box JSON config imports cleanly into a new profile set (fallback from backup format)
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let sb_payload = r#"{
+      "outbounds": [
+        {
+          "type": "vless",
+          "tag": "SB-H2",
+          "server": "198.51.100.10",
+          "server_port": 443,
+          "uuid": "11111111-2222-3333-4444-555555555555",
+          "tls": { "enabled": true, "server_name": "edge.example.com" },
+          "transport": { "type": "http", "host": ["cdn.example.com"], "path": "/api" }
+        },
+        {
+          "type": "hysteria2",
+          "tag": "SB-Hy2",
+          "server": "198.51.100.11",
+          "server_port": 443,
+          "server_ports": ["20000:30000"],
+          "password": "secret"
+        }
+      ]
+    }"#;
+    let (_list, store, count) =
+        import_profile_set_in(tmp_dir.path(), "SingBox Import", sb_payload, true).unwrap();
+    assert_eq!(count, 2);
+    let vless = store.nodes.iter().find(|n| n.name == "SB-H2").unwrap();
+    if let NodeKind::Vless { ws_host, .. } = &vless.kind {
+        assert_eq!(ws_host.as_deref(), Some("cdn.example.com"));
+    } else {
+        panic!("expected VLESS node");
+    }
+    let hy2 = store.nodes.iter().find(|n| n.name == "SB-Hy2").unwrap();
+    if let NodeKind::Hysteria2 { mport, .. } = &hy2.kind {
+        assert_eq!(mport.as_deref(), Some("20000-30000"));
+    } else {
+        panic!("expected Hysteria2 node");
+    }
+
+    // 2. Clash binary format: mrs rule-providers are skipped; 0-indent rules are parsed
+    let yaml = "rule-providers:\n  bin:\n    type: http\n    behavior: domain\n    format: mrs\n    url: https://example.com/a.mrs\n  txt:\n    type: http\n    behavior: domain\n    format: yaml\n    url: https://example.com/a.yaml\nrules:\n- DOMAIN-SUFFIX,example.org,DIRECT\n- DOMAIN,blocked.test,REJECT\n";
+    let providers = crate::clash_yaml::extract_rule_providers(yaml);
+    assert_eq!(providers.len(), 1);
+    assert_eq!(providers[0].name, "txt");
+    let rules = extract_clash_rules(yaml);
+    assert!(rules.direct_domains.iter().any(|d| d == "domain:example.org"));
+    assert!(rules.block_domains.iter().any(|d| d == "full:blocked.test"));
+
+    // 3. RouteGroup::candidate_nodes stays strictly inside candidate_node_ids when node_filter is also set
+    let n1 = parse_node_uri("trojan://p1@198.51.100.1:443#JP-1").unwrap();
+    let n2 = parse_node_uri("trojan://p2@198.51.100.2:443#US-1").unwrap();
+    let group = RouteGroup {
+        id: "scoped".to_owned(),
+        name: "Scoped".to_owned(),
+        enabled: true,
+        domains: vec!["domain:example.com".to_owned()],
+        ips: Vec::new(),
+        apps: Vec::new(),
+        ports: Vec::new(),
+        action: GroupAction::AutoFastest,
+        exit_lock: true,
+        candidate_node_ids: vec![n1.id.clone()],
+        node_filter: Some("US".to_owned()),
+        probe_url: None,
+        tolerance_ms: None,
+    };
+    assert!(group.candidate_nodes(&[n1.clone(), n2.clone()]).is_empty());
+
+    // 4. Uppercase HTTPS:// subscription URL and pinned_ids preserved on JSON backup import
+    let mut orig = ProfileStore::default();
+    orig.nodes.push(n1.clone());
+    orig.pinned_ids.push(n1.id.clone());
+    orig.upsert_subscription("Sub", "HTTPS://EXAMPLE.COM/sub").unwrap();
+    let backup = orig.export_json_pretty().unwrap();
+    let mut restored = ProfileStore::default();
+    restored.import_json_backup(&backup).unwrap();
+    assert_eq!(restored.pinned_ids, vec![n1.id]);
+    assert_eq!(restored.subscriptions.len(), 1);
+}
+
+
 
 

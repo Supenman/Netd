@@ -42,6 +42,7 @@ pub struct Control {
     suspended: bool,
     last_resume_seq: u64,
     rebuild_timestamps: VecDeque<Instant>,
+    rebuild_pending: Option<(String, Instant)>,
 }
 
 impl Control {
@@ -56,6 +57,7 @@ impl Control {
             suspended: false,
             last_resume_seq: 0,
             rebuild_timestamps: VecDeque::new(),
+            rebuild_pending: None,
         };
         if let Err(error) = control.recover().await {
             log::error!(
@@ -94,14 +96,21 @@ impl Control {
             Command::Start | Command::Stop | Command::Recover | Command::ApplyConfig { .. }
         );
         let result = match request.command {
-            Command::Start => self.start().await,
-            Command::Stop | Command::Recover => self.recover().await,
+            Command::Start => {
+                self.rebuild_pending = None;
+                self.start().await
+            }
+            Command::Stop | Command::Recover => {
+                self.rebuild_pending = None;
+                self.recover().await
+            }
             Command::Status => Ok(()),
             Command::ApplyConfig {
                 netd_toml,
                 xray_json,
                 restart_if_active,
             } => {
+                self.rebuild_pending = None;
                 self.apply_config(&netd_toml, xray_json.as_deref(), restart_if_active)
                     .await
             }
@@ -175,6 +184,12 @@ impl Control {
         xray_json: Option<&str>,
         restart_if_active: bool,
     ) -> io::Result<()> {
+        if !restart_if_active && self.journal.phase() == Phase::Active {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot overwrite active TUN configuration with restart_if_active = false",
+            ));
+        }
         // Validate before touching any file on disk.
         let parsed = Config::parse_and_validate(netd_toml)?;
         let protected_dir = self
@@ -424,14 +439,19 @@ impl Control {
                 .apply_route(&mut self.journal, &route, Some(0))?;
         }
         if ipv6_enabled {
+            let mut applied_v6: Vec<RouteKey> = Vec::with_capacity(2);
             for prefix in ["::", "8000::"] {
                 let route = RouteKey::on_link(&interface, prefix.parse().unwrap(), 1);
                 if let Err(error) = self.network.apply_route(&mut self.journal, &route, Some(0)) {
                     log::warn!("skipping IPv6 /1 TUN route on this host: {error}");
+                    for prev in applied_v6.drain(..) {
+                        let _ = self.network.apply_route(&mut self.journal, &prev, None);
+                    }
                     ipv6_enabled = false;
                     self.tunnel.as_mut().unwrap().set_ipv6_enabled(false);
                     break;
                 }
+                applied_v6.push(route);
             }
         }
         if self.network.selected_interface(config.dns_server())? != interface {
@@ -498,11 +518,36 @@ impl Control {
     }
 
     pub fn needs_maintenance(&self) -> bool {
-        self.tunnel.is_some()
+        self.tunnel.is_some() || self.rebuild_pending.is_some()
     }
 
     pub async fn maintain(&mut self) {
         if self.suspended {
+            return;
+        }
+        if self.tunnel.is_none() {
+            if let Some((reason, due)) = self.rebuild_pending.clone() {
+                if Instant::now() < due {
+                    return;
+                }
+                if can_auto_rebuild(&mut self.rebuild_timestamps, Instant::now()) {
+                    log::warn!("retrying deferred TUN rebuild: {reason}");
+                    match self.start().await {
+                        Ok(()) => {
+                            self.rebuild_pending = None;
+                            self.last_error = None;
+                        }
+                        Err(err) => {
+                            log::warn!("deferred TUN rebuild attempt failed: {err}");
+                            self.last_error = Some(err.to_string());
+                            self.rebuild_pending = Some((reason, Instant::now() + Duration::from_secs(4)));
+                        }
+                    }
+                } else {
+                    self.rebuild_pending = None;
+                    self.last_error = Some(format!("TUN rebuild budget exhausted: {reason}"));
+                }
+            }
             return;
         }
         enum MaintainAction {
@@ -612,10 +657,17 @@ impl Control {
                     }
                     match self.start().await {
                         Ok(()) => {
+                            self.rebuild_pending = None;
                             self.last_error = None;
                             return;
                         }
-                        Err(err) => Err(err),
+                        Err(err) => {
+                            log::warn!("TUN rebuild start failed transiently; scheduling retry: {err}");
+                            self.last_error = Some(err.to_string());
+                            self.rebuild_pending =
+                                Some((reason, Instant::now() + Duration::from_secs(3)));
+                            return;
+                        }
                     }
                 } else {
                     Err(io::Error::other(format!(

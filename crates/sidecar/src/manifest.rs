@@ -132,10 +132,25 @@ pub fn verify_binary(protected_dir: &Path, manifest: &SidecarManifest) -> io::Re
         ));
     }
 
-    let mut file = OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .open(&path)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+    let mut backoff = std::time::Duration::from_millis(20);
+    let mut file = loop {
+        match OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+        {
+            Ok(f) => break f,
+            Err(err)
+                if matches!(err.raw_os_error(), Some(5 | 32))
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(std::time::Duration::from_millis(200));
+            }
+            Err(err) => return Err(err),
+        }
+    };
 
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];

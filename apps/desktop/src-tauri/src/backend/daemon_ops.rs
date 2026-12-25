@@ -841,7 +841,21 @@ pub async fn maybe_auto_connect_on_startup() {
         _ => "sysproxy",
     };
     if mode == "tun" {
-        let Ok(Response::Ok { phase }) = send_command(Command::Status).await else { return; };
+        let mut ready_phase = None;
+        for attempt in 0..15 {
+            match send_command(Command::Status).await {
+                Ok(Response::Ok { phase }) => {
+                    ready_phase = Some(phase);
+                    break;
+                }
+                _ => {
+                    if attempt < 14 {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
+            }
+        }
+        let Some(phase) = ready_phase else { return; };
         if phase != Phase::Idle {
             return;
         }

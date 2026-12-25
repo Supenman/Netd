@@ -787,6 +787,9 @@ pub fn extract_rule_providers(text: &str) -> Vec<ClashRuleProvider> {
             .and_then(value_to_scalar)
             .unwrap_or_else(|| "yaml".to_owned())
             .to_ascii_lowercase();
+        if format == "mrs" {
+            continue;
+        }
         out.push(ClashRuleProvider {
             name: name.trim().to_owned(),
             url,
