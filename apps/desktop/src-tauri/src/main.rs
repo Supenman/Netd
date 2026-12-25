@@ -120,12 +120,11 @@ fn perform_safe_quit(app: AppHandle) {
 }
 
 #[cfg(windows)]
+static LAST_TRAY_NODES_SIG: std::sync::OnceLock<std::sync::Mutex<String>> =
+    std::sync::OnceLock::new();
+
+#[cfg(windows)]
 fn rebuild_tray_nodes_submenu(app: &AppHandle, sub: &Submenu<tauri::Wry>, store: &ProfileStore) {
-    if let Ok(existing) = sub.items() {
-        for item in existing {
-            let _ = sub.remove(&item);
-        }
-    }
     let mut ordered = store.nodes.clone();
     ordered.sort_by(|a, b| {
         let rank = |node: &NodeProfile| (
@@ -135,7 +134,40 @@ fn rebuild_tray_nodes_submenu(app: &AppHandle, sub: &Submenu<tauri::Wry>, store:
         rank(b).cmp(&rank(a))
     });
     let has_nodes = !ordered.is_empty();
-    for n in ordered.into_iter().take(8) {
+    let top8: Vec<NodeProfile> = ordered.into_iter().take(8).collect();
+    let fastest_label = if has_nodes {
+        backend::bi("测速并选最快", "Benchmark & Select Fastest")
+    } else {
+        backend::bi("暂无可用节点", "No Nodes Available")
+    };
+    let mut sig = String::with_capacity(256);
+    sig.push_str(fastest_label);
+    sig.push('|');
+    if let Some(aid) = store.active_id.as_deref() {
+        sig.push_str(aid);
+    }
+    for n in &top8 {
+        sig.push('|');
+        sig.push_str(&n.id);
+        sig.push(':');
+        sig.push_str(&n.name);
+        sig.push(':');
+        sig.push_str(n.protocol_label());
+    }
+    let sig_slot = LAST_TRAY_NODES_SIG.get_or_init(|| std::sync::Mutex::new(String::new()));
+    if let Ok(mut prev) = sig_slot.lock() {
+        if *prev == sig {
+            return;
+        }
+        *prev = sig;
+    }
+
+    if let Ok(existing) = sub.items() {
+        for item in existing {
+            let _ = sub.remove(&item);
+        }
+    }
+    for n in top8 {
         let is_active = store.active_id.as_deref() == Some(n.id.as_str());
         let label = if is_active {
             format!("● {} [{}]", n.name, n.protocol_label())
@@ -151,15 +183,9 @@ fn rebuild_tray_nodes_submenu(app: &AppHandle, sub: &Submenu<tauri::Wry>, store:
             let _ = sub.append(&separator);
         }
     }
-    let (label, enabled) = if has_nodes {
-        (backend::bi("测速并选最快", "Benchmark & Select Fastest"), true)
-    } else {
-        (backend::bi("暂无可用节点", "No Nodes Available"), false)
-    };
-    if let Ok(item) = MenuItem::with_id(app, "fastest", label, enabled, None::<&str>) {
+    if let Ok(item) = MenuItem::with_id(app, "fastest", fastest_label, has_nodes, None::<&str>) {
         let _ = sub.append(&item);
     }
-
 }
 
 #[cfg(windows)]
@@ -1559,7 +1585,10 @@ fn main() {
                                     .filter_map(|r| r.latency_ms.map(|ms| (ms, r.id)))
                                     .min_by_key(|(ms, _)| *ms)
                                 {
-                                    let _ = backend::switch_node_now(best.1, store.routing).await;
+                                    let fresh_routing = backend::load_profiles()
+                                        .map(|s| s.routing)
+                                        .unwrap_or(store.routing);
+                                    let _ = backend::switch_node_now(best.1, fresh_routing).await;
                                     let diag = backend::fetch_diagnostics().await.ok();
                                     sync_tray_state(&h, diag.as_ref());
                                     let _ = h.emit("netd://sync", ());

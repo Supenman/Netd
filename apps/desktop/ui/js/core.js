@@ -5,7 +5,11 @@
   const tr = (key, fallback, vars) => window.NetdI18n?.t(key, vars) || fallback;
   const isEn = () => !!window.NetdI18n?.isEn?.();
 
-  const SINGBOX_PROTOS = new Set(["any_tls", "tuic", "shadow_tls", "hysteria1", "ssh", "wireguard", "masque"]);
+  const SINGBOX_PROTOS = new Set(["any_tls", "tuic", "shadow_tls", "hysteria1", "ssh"]);
+  function nodeRequiresSingbox(n) {
+    const k = protoInfo(n).key;
+    return SINGBOX_PROTOS.has(k) || (k === "shadowsocks" && (!!n?.plugin || !!n?.uot));
+  }
 
   const state = {
     page: "home",
@@ -290,13 +294,13 @@
     return html + "</span>";
   }
 
-  function recordLatency(id, ms) {
+  function recordLatency(id, ms, persist = true) {
     state.latencies[id] = ms == null ? "timeout" : ms;
     const arr = state.latHistory[id] || [];
     arr.push(ms == null ? null : ms);
     if (arr.length > 20) arr.shift();
     state.latHistory[id] = arr;
-    saveNodeMetrics();
+    if (persist) saveNodeMetrics();
   }
 
   function buildCurvePath(data, maxV, w, h) {
@@ -463,11 +467,11 @@
   }
   function localPorts() {
     const r = state.store?.routing || {};
-    const socks = Number(r.local_socks_port) >= 1024 && Number(r.local_socks_port) <= 65535
+    const socks = Number(r.local_socks_port) >= 1024 && Number(r.local_socks_port) <= 65500
       ? Number(r.local_socks_port) : 10808;
-    const rawHttp = Number(r.local_http_port) >= 1024 && Number(r.local_http_port) <= 65535
+    const rawHttp = Number(r.local_http_port) >= 1024 && Number(r.local_http_port) <= 65500
       ? Number(r.local_http_port) : 10809;
-    const http = rawHttp !== socks ? rawHttp : (socks < 65535 ? socks + 1 : socks - 1);
+    const http = rawHttp !== socks ? rawHttp : (socks < 65500 ? socks + 1 : socks - 1);
     const isReserved = (p) => p < 1024 || p === socks || p === http || p === 10553 || (p >= 11000 && p < 11128);
     let lanAuthSocks = 0;
     let lanAuthHttp = 0;
@@ -601,10 +605,9 @@
         re = null;
       }
       const matchFn = (n) => (re ? re.test(n.name) : n.name.toLowerCase().includes(patStr.toLowerCase()));
-      const matched = cands.filter(matchFn);
-      cands = candIds.length && !matched.length ? nodes.filter(matchFn) : matched;
+      cands = cands.filter(matchFn);
     }
-    const usable = cands.filter((n) => protoInfo(n.kind).key !== "masque");
+    const usable = cands.filter((n) => protoInfo(n).key !== "masque");
     const kind = g.action?.kind || "default_proxy";
     let picked = null;
     if (kind === "auto_fastest") {
@@ -647,5 +650,5 @@
     return text;
   }
 
-  Object.assign(App, { state, $, invoke, tr, isEn, NODE_METRICS_KEY, OOBE_DONE_KEY, SINGBOX_PROTOS, TRAFFIC_HIST_KEY, themeMediaQuery, buildCurvePath, buildSigBarsHTML, clearPendingTraffic, connectionContext, deriveSocksAddr, detectRegion, escapeHtml, fmtBytes, fmtBytesParts, fmtRelativeTime, fmtUptime, formatImportToast, formatRouteLabel, formatServiceError, formatTraceNote, formatUwpText, generateLanPassword, hydrateTrafficHistory, isEditableTarget, isNodeRenderSupported, isPhaseActive, latencyTooltip, loadNodeMetrics, loadTrafficHistory, localPorts, nodeAvailability, protoInfo, recordDailyTraffic, recordLatency, regionLabel, resolveRouteGroupPreview, saveNodeMetrics, setSwitch, sortedNodes, toast, todayKey, withButtonBusy });
+  Object.assign(App, { state, $, invoke, tr, isEn, NODE_METRICS_KEY, OOBE_DONE_KEY, SINGBOX_PROTOS, TRAFFIC_HIST_KEY, themeMediaQuery, buildCurvePath, buildSigBarsHTML, clearPendingTraffic, connectionContext, deriveSocksAddr, detectRegion, escapeHtml, fmtBytes, fmtBytesParts, fmtRelativeTime, fmtUptime, formatImportToast, formatRouteLabel, formatServiceError, formatTraceNote, formatUwpText, generateLanPassword, hydrateTrafficHistory, isEditableTarget, isNodeRenderSupported, isPhaseActive, latencyTooltip, loadNodeMetrics, loadTrafficHistory, localPorts, nodeAvailability, nodeRequiresSingbox, protoInfo, recordDailyTraffic, recordLatency, regionLabel, resolveRouteGroupPreview, saveNodeMetrics, setSwitch, sortedNodes, toast, todayKey, withButtonBusy });
 })();

@@ -14,7 +14,7 @@
     if (pref === "dark" || pref === "light") return pref;
     return themeMediaQuery?.matches ? "dark" : "light";
   }
-  function applyThemeUi(pref) {
+  function applyThemeUi(pref = state.store?.routing?.theme || "light") {
     const mode = (pref === "dark" || pref === "system") ? pref : "light";
     const resolved = resolveTheme(mode);
     document.documentElement.setAttribute("data-theme", resolved);
@@ -30,7 +30,7 @@
   function isAdvancedMode() {
     return !!state.store?.routing?.ui_advanced_mode;
   }
-  function applyUiModeUi(isAdv) {
+  function applyUiModeUi(isAdv = isAdvancedMode()) {
     const mode = isAdv ? "advanced" : "simple";
     document.documentElement.setAttribute("data-ui-mode", mode);
     try { localStorage.setItem("netd.uiMode", mode); } catch {}
@@ -85,6 +85,10 @@
     App.setSwitch($("sw-set-lock"), !!r.exit_lock);
     App.setSwitch($("sw-set-lan"), !!r.auto_bypass_lan);
     App.setSwitch($("sw-fake-ip"), !!r.fake_ip);
+    const isTunScope = App.isPhaseActive(state.diag?.phase) || r.takeover_mode === "tun";
+    $("sw-set-dns")?.closest(".hw-row")?.classList.toggle("mode-inactive", !isTunScope);
+    $("sw-set-lock")?.closest(".hw-row")?.classList.toggle("mode-inactive", !isTunScope);
+    $("sw-fake-ip")?.closest(".hw-row")?.classList.toggle("mode-inactive", !isTunScope);
     App.setSwitch($("sw-allow-lan"), !!r.allow_lan);
     App.setSwitch($("sw-block-ads"), !!r.block_ads);
     App.setSwitch($("sw-proto-netd"), !!state.protocolStatus?.netd_registered);
@@ -376,7 +380,19 @@
           card.style.display = "none";
           return;
         }
-        const hay = `${card.dataset.keywords || ""} ${card.textContent || ""}`.toLowerCase();
+        let hay = "";
+        if (advMode) {
+          hay = `${card.dataset.keywords || ""} ${card.textContent || ""}`.toLowerCase();
+        } else {
+          const parts = [];
+          const heading = card.querySelector(".card-heading, summary");
+          if (heading) parts.push(heading.textContent || "");
+          card.querySelectorAll(".hw-row, .hw-desc, button, .maint-row").forEach((el) => {
+            if (el.closest(".adv-only")) return;
+            parts.push(el.dataset?.keywords || "", el.textContent || "");
+          });
+          hay = parts.join(" ").toLowerCase();
+        }
         const hit = hay.includes(q);
         card.style.display = hit ? "" : "none";
         if (hit) {
@@ -744,9 +760,10 @@
     });
     if ($("oobe-exit-status")) {
       const ep = state.exitProbe;
+      const errMsg = state.takeoverError?.message ? App.formatServiceError(state.takeoverError.message) : "";
       $("oobe-exit-status").textContent = ep
         ? (ep.reachable ? `${ep.exit_ip || "-"} (${ep.country || "-"}) · ${ep.latency_ms || 0} ms` : (ep.error || (en ? "Unreachable" : "出口不可达")))
-        : "";
+        : errMsg;
     }
   }
 

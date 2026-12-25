@@ -1463,6 +1463,29 @@ def run_browser(url):
         assert simple_page.evaluate("document.documentElement.getAttribute('data-ui-mode')") == "simple"
         assert simple_page.locator("#page-home").is_visible(), "Returning to Simple Mode from Rules should redirect to Home"
 
+        # Batch 3 stabilization assertions: TUN-only badges, 65500 port cap, OOBE dismiss persistence, node credential editor
+        simple_page.click('.nav-tab[data-page="settings"]')
+        simple_page.wait_for_timeout(120)
+        simple_page.click('#settings-tabs [data-stab="general"]')
+        simple_page.wait_for_timeout(80)
+        assert simple_page.locator("#sw-set-dns").locator("xpath=..").locator(".scope-pill").count() == 1, "Missing TUN-only pill on strict DNS"
+        assert simple_page.locator("#sw-set-lock").locator("xpath=..").locator(".scope-pill").count() == 1, "Missing TUN-only pill on exit lock"
+        assert simple_page.locator("#input-socks-port").get_attribute("max") == "65500", "SOCKS port max must be 65500"
+        assert simple_page.locator("#input-http-port").get_attribute("max") == "65500", "HTTP port max must be 65500"
+        simple_page.evaluate("localStorage.removeItem(window.NetdApp.OOBE_DONE_KEY)")
+        simple_page.click("#btn-open-oobe")
+        simple_page.wait_for_timeout(80)
+        simple_page.click("#btn-oobe-close")
+        simple_page.wait_for_timeout(80)
+        assert simple_page.evaluate("localStorage.getItem(window.NetdApp.OOBE_DONE_KEY)") == "1", "Closing OOBE did not persist dismissal"
+        simple_page.click('.nav-tab[data-page="nodes"]')
+        simple_page.wait_for_timeout(100)
+        simple_page.evaluate("window.NetdApp.openNodeEditor('node-jp-1')")
+        simple_page.wait_for_timeout(80)
+        assert simple_page.locator("#ed-secret-wrap").is_visible(), "Node editor should expose credential input when editing existing node"
+        assert simple_page.locator("#ed-secret-label").inner_text() == "UUID"
+        simple_page.click("#btn-node-modal-close")
+
         browser.close()
         assert not errors, f"Runtime JS/console errors: {errors}"
     print("ALL NETD UI REGRESSION ASSERTIONS PASSED!")

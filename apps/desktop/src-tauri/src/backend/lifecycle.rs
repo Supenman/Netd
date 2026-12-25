@@ -275,9 +275,9 @@ pub fn try_acquire_single_instance_at(
     if let Ok(existing) = fs::read_to_string(&lock_path) {
         if let Some((port, token)) = parse_instance_lock(&existing) {
             let addr = SocketAddr::from(([127, 0, 0, 1], port));
-            if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
-                let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+            if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(2000)) {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(2000)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(2000)));
                 let cmd = match deep_link {
                     Some(raw)
                         if raw.len() <= 4096

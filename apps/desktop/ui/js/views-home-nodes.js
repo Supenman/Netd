@@ -163,6 +163,9 @@
     $("home-takeover-seg")?.querySelectorAll("[data-take]").forEach((b) => {
       b.classList.toggle("active", b.dataset.take === prefTake);
       b.disabled = state.busyPower || state.busySetup;
+      if (b.dataset.take === "port") {
+        b.style.display = (!App.isAdvancedMode?.() && prefTake === "port") ? "inline-flex" : "";
+      }
     });
     const timerEl = $("hero-timer");
     if (engaged && state.diag?.uptime_secs != null) {
@@ -290,7 +293,7 @@
           <div class="onboard-actions">
             <button class="btn-jade sm" id="btn-empty-paste">${isEn() ? "Import Clipboard" : "剪贴板一键导入"}</button>
             <button class="btn-soft sm" id="btn-empty-import">${isEn() ? "Add Subscription" : "输入订阅链接"}</button>
-            <button class="btn-soft sm" id="btn-empty-oobe">${isEn() ? "Setup Wizard" : "3 步上手向导"}</button>
+            <button class="btn-soft sm" id="btn-empty-oobe">${isEn() ? "Setup Wizard" : "2 步上手向导"}</button>
           </div>
         </div>`;
         $("btn-empty-paste")?.addEventListener("click", App.doPasteImport);
@@ -326,19 +329,23 @@
       }
     }
 
-    for (const surface of ["home", "nodes"]) {
-      const testButton = $(`btn-${surface}-ping`);
-      const switchButton = $(`btn-${surface}-fastest`);
-      testButton.disabled = switchButton.disabled = !!state.busyPing || !nodes.length;
-      testButton.textContent = state.busyPing === "measure"
-        ? tr("home.testing", "测速中…") : tr("home.btn_ping", "全部测速");
-      switchButton.textContent = state.busyPing === "switch"
-        ? (isEn() ? "Finding fastest…" : "正在选最快…") : tr("home.btn_fastest", "测速并切换");
-    }
+    syncLatencyButtons("home", nodes.length > 0);
+  }
+
+  function syncLatencyButtons(surface, hasNodes) {
+    const testButton = $(`btn-${surface}-ping`);
+    const switchButton = $(`btn-${surface}-fastest`);
+    if (!testButton || !switchButton) return;
+    testButton.disabled = switchButton.disabled = !!state.busyPing || !hasNodes;
+    testButton.textContent = state.busyPing === "measure"
+      ? tr("home.testing", "测速中…") : tr("home.btn_ping", "全部测速");
+    switchButton.textContent = state.busyPing === "switch"
+      ? (isEn() ? "Finding fastest…" : "正在选最快…") : tr("home.btn_fastest", "测速并切换");
   }
 
   function renderNodes() {
     const nodes = state.store.nodes || [];
+    syncLatencyButtons("nodes", nodes.length > 0);
     const regionCounts = {};
     nodes.forEach((n) => { const rg = App.detectRegion(n.name); regionCounts[rg] = (regionCounts[rg] || 0) + 1; });
     const order = ["香港", "日本", "新加坡", "台湾", "美国", "韩国", "欧洲", "其他"].filter((r) => regionCounts[r]);
@@ -463,7 +470,7 @@
       const isSel = n.id === state.store.active_id;
       const isPin = pins.has(n.id);
       const pi = App.protoInfo(n);
-      const needsSb = SINGBOX_PROTOS.has(pi.key) && !state.env.singbox_ready;
+      const needsSb = App.nodeRequiresSingbox(n) && !state.env.singbox_ready;
       const pinging = state.busyPingNodes.has(n.id);
       const lv = state.latencies[n.id];
       const msTxt = pinging
@@ -547,6 +554,11 @@
       try {
         const ms = await invoke("ping_node", { id, host: b.dataset.host, port: Number(b.dataset.port) });
         App.recordLatency(id, ms);
+        const routing = state.store.routing || (state.store.routing = {});
+        const cached = { ...(routing.node_latencies || {}) };
+        if (typeof ms === "number" && Number.isFinite(ms)) cached[id] = ms;
+        else delete cached[id];
+        routing.node_latencies = cached;
       } catch (err) {
         App.toast(String(err), true);
       } finally {
@@ -691,7 +703,6 @@
     state.lastModalTrigger = document.activeElement;
     state.createMode = false;
     $("ed-create-proto-row").classList.add("hidden");
-    $("ed-method-wrap").classList.add("hidden");
     const n = (state.store.nodes || []).find((x) => x.id === nodeId);
     if (!n) return;
     state.editingNode = JSON.parse(JSON.stringify(n));
@@ -699,6 +710,41 @@
     $("ed-node-name").value = n.name || "";
     $("ed-node-host").value = n.host || "";
     $("ed-node-port").value = n.port || 443;
+    const proto = String(n.protocol || "").toLowerCase();
+    const hasMethod = proto === "shadowsocks" || proto === "ssh" || proto === "http" || proto === "socks5";
+    const hasSecret = ["vless", "vmess", "trojan", "hysteria2", "any_tls", "tuic", "hysteria1", "shadowsocks", "shadow_tls", "ssh", "http", "socks5"].includes(proto);
+    $("ed-method-wrap").classList.toggle("hidden", !hasMethod);
+    if (hasMethod) {
+      if ($("ed-method-label")) {
+        $("ed-method-label").textContent = proto === "shadowsocks"
+          ? (isEn() ? "Cipher (SS)" : "加密方式（SS）")
+          : proto === "ssh"
+            ? (isEn() ? "SSH Username" : "SSH 用户名")
+            : (isEn() ? "Username (optional)" : "用户名（可选）");
+      }
+      $("ed-node-method").value = proto === "shadowsocks" ? (n.method || "") : (n.username || "");
+    }
+    $("ed-secret-wrap").classList.toggle("hidden", !hasSecret);
+    if (hasSecret) {
+      if ($("ed-secret-label")) {
+        $("ed-secret-label").textContent = (proto === "vless" || proto === "vmess")
+          ? "UUID"
+          : proto === "tuic"
+            ? (isEn() ? "UUID[:Password]" : "UUID[:密码]")
+            : (proto === "http" || proto === "socks5" || proto === "ssh")
+              ? (isEn() ? "Password (optional)" : "密码（可选）")
+              : (isEn() ? "Password" : "密码");
+      }
+      if (proto === "tuic") {
+        $("ed-node-secret").value = n.password ? `${n.uuid || ""}:${n.password}` : (n.uuid || "");
+      } else if (proto === "vless" || proto === "vmess") {
+        $("ed-node-secret").value = n.uuid || "";
+      } else if (proto === "hysteria1") {
+        $("ed-node-secret").value = n.auth || "";
+      } else {
+        $("ed-node-secret").value = n.password || "";
+      }
+    }
     const hasSni = ("sni" in n);
     const hasInsecure = ("allow_insecure" in n);
     $("ed-sni-wrap").classList.toggle("hidden", !hasSni);

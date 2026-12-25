@@ -61,10 +61,10 @@ Name: "{group}\Netd"; Filename: "{app}\netd-desktop.exe"; AppUserModelID: "dev.n
 Name: "{autodesktop}\Netd"; Filename: "{app}\netd-desktop.exe"; Tasks: desktopicon
 
 [Registry]
-Root: HKCR; Subkey: "netd"; ValueType: string; ValueData: "URL:Netd Protocol"; Flags: uninsdeletekey
-Root: HKCR; Subkey: "netd"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
-Root: HKCR; Subkey: "netd\DefaultIcon"; ValueType: string; ValueData: """{app}\netd-desktop.exe"",0"
-Root: HKCR; Subkey: "netd\shell\open\command"; ValueType: string; ValueData: """{app}\netd-desktop.exe"" --deep-link ""%1"""
+Root: HKCU; Subkey: "Software\Classes\netd"; ValueType: string; ValueData: "URL:Netd Protocol"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\netd"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\netd\DefaultIcon"; ValueType: string; ValueData: """{app}\netd-desktop.exe"",0"
+Root: HKCU; Subkey: "Software\Classes\netd\shell\open\command"; ValueType: string; ValueData: """{app}\netd-desktop.exe"" --deep-link ""%1"""
 
 [Run]
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\install-service.ps1"" -SourceDir ""{app}"" -InstallDir ""{app}"" -StartNow"; Flags: runhidden waituntilterminated; StatusMsg: "Registering NetdService..."
@@ -128,5 +128,7 @@ begin
     end;
     Exec('reg.exe', 'delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v NetdDesktop /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec('reg.exe', 'delete "HKCU\Software\Classes\netd" /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec('reg.exe', 'delete "HKCU\Software\Classes\clash" /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec('reg.exe', 'delete "HKCR\netd" /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end;
 end;

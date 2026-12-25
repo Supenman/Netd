@@ -627,14 +627,14 @@
               <div class="card settings-card" data-keywords="tunnel security dns doh dot doq fakeip wfp kill-switch lan 隧道 安全 加密 泄漏">
                 <h3 class="card-heading" data-i18n="set.tunnel_title">隧道与安全</h3>
                 <div class="hw-row" data-keywords="dns leak guard wfp 防泄漏">
-                  <span class="hw-label" data-i18n="set.dns_guard">防 DNS 泄漏 (WFP)</span>
+                  <span class="hw-label"><span data-i18n="set.dns_guard">防 DNS 泄漏 (WFP)</span> <span class="scope-pill" data-i18n="home.tun_only">仅 TUN</span></span>
                   <button class="hw-switch sm" id="sw-set-dns" role="switch" aria-checked="false">
                     <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
                   </button>
                 </div>
                 <div class="hairline"></div>
                 <div class="hw-row" data-keywords="exit lock kill-switch 出口 锁定">
-                  <span class="hw-label" data-i18n="set.exit_lock">出口锁定 (Kill-Switch)</span>
+                  <span class="hw-label"><span data-i18n="set.exit_lock">出口锁定 (Kill-Switch)</span> <span class="scope-pill" data-i18n="home.tun_only">仅 TUN</span></span>
                   <button class="hw-switch sm" id="sw-set-lock" role="switch" aria-checked="false">
                     <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
                   </button>
@@ -718,15 +718,15 @@
             <div class="hw-row wrap-row" data-keywords="local port socks http 10808 10809 本地 端口">
               <div class="flex-1">
                 <div class="hw-label" data-i18n="set.ports_title">本地代理端口 (SOCKS5 / HTTP)</div>
-                <div class="hw-desc" data-i18n="set.ports_desc">自定义本地监听端口（1024–65535，SOCKS5 与 HTTP 需互不相同）</div>
+                <div class="hw-desc" data-i18n="set.ports_desc">自定义本地监听端口（1024–65500，SOCKS5 与 HTTP 需互不相同）</div>
               </div>
               <label class="port-field">
                 <span class="sub-label">SOCKS5</span>
-                <input type="number" class="mini-input port-input mono" id="input-socks-port" min="1024" max="65535" value="10808" />
+                <input type="number" class="mini-input port-input mono" id="input-socks-port" min="1024" max="65500" value="10808" />
               </label>
               <label class="port-field">
                 <span class="sub-label">HTTP</span>
-                <input type="number" class="mini-input port-input mono" id="input-http-port" min="1024" max="65535" value="10809" />
+                <input type="number" class="mini-input port-input mono" id="input-http-port" min="1024" max="65500" value="10809" />
               </label>
               <button class="btn-jade sm" id="btn-ports-apply" type="button" data-i18n="set.apply">应用</button>
             </div>
@@ -1060,26 +1060,24 @@
           <button class="btn-soft sm" id="btn-node-modal-close" data-i18n="modal.cancel">取消</button>
         </div>
         <div class="modal-body">
-          <div class="field-2col hidden" id="ed-create-proto-row">
-            <div class="field-row">
-              <label data-i18n="node.proto">协议类型</label>
-              <select id="ed-node-proto" class="swiss-select">
-                <option value="vless">VLESS</option>
-                <option value="trojan">Trojan</option>
-                <option value="hysteria2">Hysteria2</option>
-                <option value="any_tls">AnyTLS (sing-box)</option>
-                <option value="tuic">TUIC v5 (sing-box)</option>
-                <option value="shadowsocks">Shadowsocks (SS)</option>
-                <option value="hysteria1">Hysteria1 (sing-box)</option>
-                <option value="ssh">SSH (sing-box)</option>
-                <option value="socks5">SOCKS5</option>
-                <option value="http">HTTP / HTTPS</option>
-              </select>
-            </div>
-            <div class="field-row" id="ed-secret-wrap">
-              <label id="ed-secret-label" data-i18n="node.secret">UUID / 密码</label>
-              <input type="text" id="ed-node-secret" class="mono" data-i18n-ph="node.secret_ph" placeholder="输入 UUID 或密码" />
-            </div>
+          <div class="field-row hidden" id="ed-create-proto-row">
+            <label data-i18n="node.proto">协议类型</label>
+            <select id="ed-node-proto" class="swiss-select">
+              <option value="vless">VLESS</option>
+              <option value="trojan">Trojan</option>
+              <option value="hysteria2">Hysteria2</option>
+              <option value="any_tls">AnyTLS (sing-box)</option>
+              <option value="tuic">TUIC v5 (sing-box)</option>
+              <option value="shadowsocks">Shadowsocks (SS)</option>
+              <option value="hysteria1">Hysteria1 (sing-box)</option>
+              <option value="ssh">SSH (sing-box)</option>
+              <option value="socks5">SOCKS5</option>
+              <option value="http">HTTP / HTTPS</option>
+            </select>
+          </div>
+          <div class="field-row hidden" id="ed-secret-wrap">
+            <label id="ed-secret-label" data-i18n="node.secret">UUID / 密码</label>
+            <input type="text" id="ed-node-secret" class="mono" data-i18n-ph="node.secret_ph" placeholder="输入 UUID 或密码" />
           </div>
           <div class="field-row hidden" id="ed-method-wrap">
             <label id="ed-method-label" data-i18n="node.method">加密方式（SS）</label>

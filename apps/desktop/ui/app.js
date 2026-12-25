@@ -83,7 +83,9 @@
         App.closeSubModal();
         App.closeNodeEditor();
         App.closeShortcutsModal();
-        App.closeOobeModal?.(false);
+        if (!$("oobe-modal-backdrop")?.classList.contains("hidden")) {
+          App.closeOobeModal?.(true);
+        }
         App.closeProfileModal?.();
         App.closeQrModal?.();
         App.closeConnectionDrawer?.();
@@ -249,7 +251,11 @@
     });
   };
 
-  $("node-search").addEventListener("input", App.renderNodes);
+  let nodeSearchTimer = null;
+  $("node-search").addEventListener("input", () => {
+    clearTimeout(nodeSearchTimer);
+    nodeSearchTimer = setTimeout(App.renderNodes, 120);
+  });
   $("btn-nodes-fastest").addEventListener("click", () => App.runNodeLatencyBatch("switch"));
   $("btn-nodes-ping").addEventListener("click", () => App.runNodeLatencyBatch("measure"));
   $("btn-toggle-import").addEventListener("click", () => $("import-drawer").classList.toggle("hidden"));
@@ -450,9 +456,9 @@
   const applyLocalPorts = async () => {
     const socks = Number($("input-socks-port")?.value);
     const http = Number($("input-http-port")?.value);
-    const valid = (p) => Number.isInteger(p) && p >= 1024 && p <= 65535;
+    const valid = (p) => Number.isInteger(p) && p >= 1024 && p <= 65500;
     if (!valid(socks) || !valid(http) || socks === http) {
-      App.toast(isEn() ? "Ports must be distinct integers in 1024–65535" : "SOCKS5 与 HTTP 端口须为 1024–65535 之间且互不相同的整数", true);
+      App.toast(isEn() ? "Ports must be distinct integers in 1024–65500" : "SOCKS5 与 HTTP 端口须为 1024–65500 之间且互不相同的整数", true);
       return;
     }
     const conflict = (p) => p === 10553 || (p >= 11000 && p < 11128);
@@ -477,9 +483,21 @@
   $("preset-ai").addEventListener("click", () => App.togglePreset("ai"));
   $("preset-dev").addEventListener("click", () => App.togglePreset("dev"));
   $("preset-media").addEventListener("click", () => App.togglePreset("media"));
-  $("btn-save-domains").addEventListener("click", () => {
+  const RULE_INPUT_IDS = [
+    "input-direct-domains",
+    "input-proxy-domains",
+    "input-block-domains",
+    "input-direct-ips",
+    "input-proxy-ips",
+    "input-block-ips",
+    "input-bypass-cidrs",
+  ];
+  RULE_INPUT_IDS.forEach((id) => {
+    $(id)?.addEventListener("input", (e) => { e.target.dataset.dirty = "1"; });
+  });
+  $("btn-save-domains").addEventListener("click", async () => {
     const parse = (s) => s.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
-    App.doApplyRouting({
+    const ok = await App.doApplyRouting({
       direct_domains: parse($("input-direct-domains").value),
       proxy_domains: parse($("input-proxy-domains").value),
       block_domains: parse($("input-block-domains").value),
@@ -488,6 +506,9 @@
       block_ips: parse($("input-block-ips")?.value || ""),
       bypass_cidrs: parse($("input-bypass-cidrs")?.value || ""),
     });
+    if (ok) {
+      RULE_INPUT_IDS.forEach((id) => { if ($(id)) delete $(id).dataset.dirty; });
+    }
   });
 
   const copyShell = async (label, txt) => { try { await navigator.clipboard.writeText(txt); App.toast(isEn() ? `Copied ${label} command` : `已复制 ${label} 代理命令`); } catch (e) { App.toast(String(e), true); } };
@@ -685,6 +706,31 @@
     state.editingNode.host = host;
     state.editingNode.port = port;
     state.editingNode.dialer_proxy_id = dialerProxyId;
+    const editProto = String(state.editingNode.protocol || "").toLowerCase();
+    const editSecret = $("ed-node-secret")?.value.trim() || "";
+    const editMethod = $("ed-node-method")?.value.trim() || "";
+    if (editProto === "vless" || editProto === "vmess") {
+      if (editSecret) state.editingNode.uuid = editSecret;
+    } else if (editProto === "tuic") {
+      if (editSecret) {
+        const colonIdx = editSecret.indexOf(":");
+        state.editingNode.uuid = colonIdx >= 0 ? editSecret.slice(0, colonIdx) : editSecret;
+        state.editingNode.password = colonIdx >= 0 ? editSecret.slice(colonIdx + 1) : "";
+      }
+    } else if (editProto === "hysteria1") {
+      if (editSecret) state.editingNode.auth = editSecret;
+    } else if (editProto === "shadowsocks") {
+      if (editMethod) state.editingNode.method = editMethod;
+      if (editSecret) state.editingNode.password = editSecret;
+    } else if (editProto === "ssh") {
+      state.editingNode.username = editMethod || state.editingNode.username || "root";
+      state.editingNode.password = editSecret || null;
+    } else if (editProto === "http" || editProto === "socks5") {
+      state.editingNode.username = editMethod || null;
+      state.editingNode.password = editSecret || null;
+    } else if (["trojan", "hysteria2", "any_tls", "shadow_tls"].includes(editProto)) {
+      if (editSecret) state.editingNode.password = editSecret;
+    }
     if ("sni" in state.editingNode) {
       const sni = $("ed-node-sni").value.trim();
       state.editingNode.sni = sni || null;
@@ -806,8 +852,10 @@
 
   $("btn-add-app")?.addEventListener("click", () => {
     const val = ($("input-bypass-app")?.value || "").trim().replace(/^"|"$/g, "");
-    if (!val || val.length < 4 || val.charAt(1) !== ":") {
-      App.toast(isEn() ? "Enter a valid Windows absolute path (e.g. C:\\...\\WeChat.exe)" : "请输入有效的 Windows 绝对路径（如 C:\\...\\WeChat.exe）", true);
+    const isAbsWin = /^[a-zA-Z]:[\\/]/.test(val) && val.length >= 4;
+    const isBareExe = /^[^\\/:*?"<>|\s]+\.exe$/i.test(val);
+    if (!isAbsWin && !isBareExe) {
+      App.toast(isEn() ? "Enter an .exe name or Windows path (e.g. WeChat.exe or C:\\...\\WeChat.exe)" : "请输入有效的进程名或 Windows 路径（如 WeChat.exe 或 C:\\...\\WeChat.exe）", true);
       return;
     }
     const cur = [...(state.store.routing.bypass_apps || [])];
@@ -819,9 +867,10 @@
     if (e.key === "Enter") { e.preventDefault(); $("btn-add-app")?.click(); }
   });
 
-  $("btn-save-bypass-cidrs")?.addEventListener("click", () => {
+  $("btn-save-bypass-cidrs")?.addEventListener("click", async () => {
     const items = ($("input-bypass-cidrs")?.value || "").split(/[,\n\s]+/).map((x) => x.trim()).filter(Boolean);
-    App.doApplyRouting({ bypass_cidrs: items });
+    const ok = await App.doApplyRouting({ bypass_cidrs: items });
+    if (ok && $("input-bypass-cidrs")) delete $("input-bypass-cidrs").dataset.dirty;
   });
   $("input-bypass-cidrs")?.addEventListener("keydown", (e) => {
     if (e.key === "Enter") { e.preventDefault(); $("btn-save-bypass-cidrs")?.click(); }
@@ -859,7 +908,7 @@
   $("rg-new-name")?.addEventListener("keydown", (e) => {
     if (e.key === "Enter") { e.preventDefault(); $("rg-new-save")?.click(); }
   });
-  $("rg-new-save")?.addEventListener("click", () => {
+  $("rg-new-save")?.addEventListener("click", async () => {
     const name = ($("rg-new-name")?.value || "").trim();
     if (!name) { App.toast(isEn() ? "Enter a route group name" : "请输入路由组名称", true); return; }
     const fields = ["rg-new-domains", "rg-new-ips", "rg-new-apps", "rg-new-ports"].map($);
@@ -877,10 +926,12 @@
       action: { kind: "default_proxy" },
       exit_lock: false,
     }];
-    $("rg-new-name").value = "";
-    fields.forEach((field) => { field.value = ""; });
-    $("rg-new-form")?.classList.add("hidden");
-    App.doApplyRouting({ route_groups: cur });
+    const ok = await App.doApplyRouting({ route_groups: cur });
+    if (ok) {
+      $("rg-new-name").value = "";
+      fields.forEach((field) => { field.value = ""; });
+      $("rg-new-form")?.classList.add("hidden");
+    }
   });
 
   $("btn-route-test")?.addEventListener("click", App.runRouteTest);
@@ -936,9 +987,9 @@
   });
 
   $("btn-open-oobe")?.addEventListener("click", () => App.openOobeModal(1));
-  $("btn-oobe-close")?.addEventListener("click", () => App.closeOobeModal(false));
+  $("btn-oobe-close")?.addEventListener("click", () => App.closeOobeModal(true));
   $("oobe-modal-backdrop")?.addEventListener("click", (e) => {
-    if (e.target === $("oobe-modal-backdrop")) App.closeOobeModal(false);
+    if (e.target === $("oobe-modal-backdrop")) App.closeOobeModal(true);
   });
   $("oobe-steps")?.querySelectorAll("[data-oobe-step]").forEach((b) => {
     b.addEventListener("click", () => {
@@ -1176,14 +1227,14 @@
   });
   $("btn-profile-create-blank")?.addEventListener("click", () => App.withButtonBusy($("btn-profile-create-blank"), null, async () => {
     const inp = $("profile-new-name");
-    await App.doCreateProfileSet?.(inp?.value || "", null);
-    if (inp) inp.value = "";
+    const ok = await App.doCreateProfileSet?.(inp?.value || "", null);
+    if (ok && inp) inp.value = "";
   }));
   $("btn-profile-create-clone")?.addEventListener("click", () => App.withButtonBusy($("btn-profile-create-clone"), null, async () => {
     const inp = $("profile-new-name");
     const activeId = state.profileSets?.active_id || "default";
-    await App.doCreateProfileSet?.(inp?.value || "", activeId);
-    if (inp) inp.value = "";
+    const ok = await App.doCreateProfileSet?.(inp?.value || "", activeId);
+    if (ok && inp) inp.value = "";
   }));
   $("btn-profile-import-submit")?.addEventListener("click", () => App.withButtonBusy($("btn-profile-import-submit"), null, async () => {
     const nameIn = $("profile-import-name");

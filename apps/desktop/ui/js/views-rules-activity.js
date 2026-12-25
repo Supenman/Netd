@@ -326,8 +326,11 @@
   }
   function syncRuleInput(id, arr) {
     const el = $(id);
-    if (el && document.activeElement !== el) {
-      el.value = (arr || []).join(", ");
+    const joined = (arr || []).join(", ");
+    if (el && document.activeElement !== el && (!el.dataset.dirty || el.dataset.synced !== joined)) {
+      el.value = joined;
+      el.dataset.synced = joined;
+      delete el.dataset.dirty;
     }
   }
 
@@ -362,7 +365,11 @@
       const cur = [...(state.store.routing.direct_domains || [])];
       const hasAll = gList.every((d) => cur.includes(d));
       const next = hasAll ? cur.filter((x) => !gList.includes(x)) : Array.from(new Set([...cur, ...gList]));
-      $("input-direct-domains").value = next.join(", ");
+      const el = $("input-direct-domains");
+      if (el) {
+        el.value = next.join(", ");
+        delete el.dataset.dirty;
+      }
       App.doApplyRouting({ direct_domains: next });
       return;
     }
@@ -370,7 +377,11 @@
     const cur = [...(state.store.routing.proxy_domains || [])];
     const hasAll = list.every((d) => cur.includes(d));
     const next = hasAll ? cur.filter((x) => !list.includes(x)) : Array.from(new Set([...cur, ...list]));
-    $("input-proxy-domains").value = next.join(", ");
+    const el = $("input-proxy-domains");
+    if (el) {
+      el.value = next.join(", ");
+      delete el.dataset.dirty;
+    }
     App.doApplyRouting({ proxy_domains: next });
   }
   async function quickRouteHosts(hosts, rtype) {

@@ -3,17 +3,28 @@
   const { state, $, invoke, tr, isEn, SINGBOX_PROTOS, TRAFFIC_HIST_KEY, themeMediaQuery } = App;
 
   function renderAll() {
+    App.applyUiModeUi?.();
+    App.applyThemeUi?.(state.store?.routing?.theme || "light");
     App.renderProfileSwitcher?.();
     App.renderGeodataMaintenance?.();
     if (!$("profile-modal-backdrop")?.classList.contains("hidden")) {
       App.renderProfileModal?.();
     }
-    App.renderHome();
-    App.renderNodes();
-    App.renderActivity();
-    App.renderTrafficHistory?.();
-    App.renderSettings();
-    App.renderRuleControls();
+    const page = state.page || "home";
+    if (page === "home") {
+      App.renderHome();
+    } else if (page === "nodes") {
+      App.renderNodes();
+    } else if (page === "activity") {
+      App.renderActivity();
+      App.renderTrafficHistory?.();
+    } else if (page === "settings") {
+      App.renderSettings();
+    } else if (page === "rules") {
+      App.renderRuleControls();
+    } else {
+      App.renderHome();
+    }
     App.renderMcpGlobalAlert?.();
   }
   async function refreshQuickState() {
@@ -95,11 +106,13 @@
       state.speedTest = null;
       App.toast(isEn() ? "Policy applied live (no UAC)" : "策略已实时生效（免 UAC）");
       renderAll();
+      return true;
     } catch (e) {
       const current = await invoke("get_bootstrap").catch(() => null);
       state.store = current?.store || { ...state.store, routing: previous };
       renderAll();
       App.toast(isEn() ? `Apply failed: ${e}` : `应用失败：${e}`, true);
+      return false;
     }
   }
 
@@ -165,7 +178,7 @@
         if (!liveIds.has(result.id)) continue;
         tested += 1;
         const latency = result.latency_ms;
-        App.recordLatency(result.id, latency);
+        App.recordLatency(result.id, latency, false);
         if (Number.isFinite(latency)) {
           cached[result.id] = latency;
           reachable += 1;
@@ -174,6 +187,7 @@
           delete cached[result.id];
         }
       }
+      App.saveNodeMetrics();
       state.store.routing.node_latencies = cached;
       if (operation === "measure") {
         state.nodeBatchResult = isEn()
@@ -584,7 +598,11 @@
       state.lanIp = b.lan_ip;
       state.protocolStatus = b.protocol_status || { netd_registered: false, clash_registered: false };
       invoke("set_close_to_tray", { enabled: state.closeToTray }).catch(() => {});
-      invoke("set_language", { lang: window.NetdI18n?.getLang?.() || "zh-CN" }).catch(() => {});
+      const persistedLang = b.store?.routing?.language;
+      if (persistedLang && persistedLang !== window.NetdI18n?.getLang?.()) {
+        window.NetdI18n?.applyI18n(persistedLang);
+      }
+      invoke("set_language", { lang: window.NetdI18n?.getLang?.() || persistedLang || "zh-CN" }).catch(() => {});
       const wdUrl = $("wd-url");
       if (wdUrl && document.activeElement !== wdUrl) wdUrl.value = state.webdav.url || "";
       const wdUser = $("wd-user");
@@ -749,6 +767,23 @@
     if (outcome.profile_sets) state.profileSets = outcome.profile_sets;
     if (outcome.store) state.store = outcome.store;
     state.subFilter = "all";
+    state.regionFilter = "all";
+    state.protoFilter = "all";
+    state.onlyPinned = false;
+    state.editingGroupId = null;
+    state.latencies = {};
+    const validIds = (state.store?.nodes || []).map((n) => n.id);
+    state.latHistory = App.loadNodeMetrics(validIds);
+    if (state.store?.routing?.node_latencies) {
+      Object.entries(state.store.routing.node_latencies).forEach(([id, ms]) => {
+        if (typeof ms === "number" && validIds.includes(id)) {
+          state.latencies[id] = ms;
+          if (!Array.isArray(state.latHistory[id]) || !state.latHistory[id].length) {
+            state.latHistory[id] = [ms];
+          }
+        }
+      });
+    }
     state.exitProbe = null;
     state.speedTest = null;
     state.takeoverError = null;
@@ -794,11 +829,11 @@
     } catch (e) { App.toast(String(e), true); }
   }
   async function doCreateProfileSet(name, cloneFromId = null) {
-    if (!invoke) return;
+    if (!invoke) return false;
     const trimmed = String(name || "").trim();
     if (!trimmed) {
       App.toast(isEn() ? "Enter a profile name first" : "请先输入配置集名称", true);
-      return;
+      return false;
     }
     try {
       const outcome = await invoke("create_profile_set", {
@@ -814,7 +849,8 @@
             ? (isEn() ? `Created & switched to "${trimmed}" (standby)` : `已创建并切换到「${trimmed}」（空配置集已安全待机）`)
             : (isEn() ? `Created & switched to "${trimmed}"` : `已创建并切换到配置集「${trimmed}」`))
       );
-    } catch (e) { App.toast(String(e), true); }
+      return true;
+    } catch (e) { App.toast(String(e), true); return false; }
   }
   async function doImportProfileSet(name, payload) {
     if (!invoke) return false;
