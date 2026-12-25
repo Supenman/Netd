@@ -107,7 +107,7 @@ MOCK_INIT_JS = r"""
       invoke: async (cmd, args) => {
         if (cmd === "get_bootstrap") return {
           platform: "windows",
-          version: "1.9.1",
+          version: "1.9.2",
           env: { wintun_ready: true, xray_ready: true, singbox_ready: false, config_ready: true },
           store: currentStore(),
           profile_sets: buildProfileSets(),
@@ -858,7 +858,7 @@ def run_browser(url):
         page.wait_for_timeout(200)
         badges_text = page.locator("#env-badges").inner_text()
         assert "服务：运行中" in badges_text and "配置：缺失" not in badges_text, f"Unexpected env badges: {badges_text}"
-        assert "v1.9.1" in page.locator("#maint-version-badge").inner_text(), "Maintenance version badge missing v1.9.1"
+        assert "v1.9.2" in page.locator("#maint-version-badge").inner_text(), "Maintenance version badge missing v1.9.2"
 
         page.click("#btn-check-upd")
         page.wait_for_timeout(150)

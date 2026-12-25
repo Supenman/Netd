@@ -554,7 +554,7 @@
     if (!invoke) { renderAll(); return; }
     try {
       const b = await invoke("get_bootstrap");
-      state.appVersion = b.version || "1.9.1";
+      state.appVersion = b.version || "1.9.2";
       document.documentElement.dataset.platform = "windows";
       const prevActiveId = state.store?.active_id ?? null;
       const prevRmode = state.store?.routing?.routing_mode ?? null;
