@@ -76,6 +76,9 @@ pub struct RenderOptions {
     /// When `sing-box` is installed, route TLS nodes with `allow_insecure: true`
     /// through `sing-box` because Xray-core v26.11.9 removed `allowInsecure`.
     pub prefer_singbox_for_insecure: bool,
+    /// Optional directory containing `geoip.dat` and `geosite.dat` for cores that
+    /// accept explicit GeoIP/GeoSite file paths (such as Hysteria2 ACL).
+    pub geodata_dir: Option<String>,
 }
 
 impl Default for RenderOptions {
@@ -116,6 +119,7 @@ impl Default for RenderOptions {
             singbox_managed_rulesets: false,
             config_override_patch: None,
             prefer_singbox_for_insecure: false,
+            geodata_dir: None,
         }
     }
 }
@@ -774,9 +778,27 @@ pub fn render_node_configs_with_nodes(
                     });
                 }
             }
+            let geodata_dir = opts
+                .geodata_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let acl_inline = build_hysteria2_acl(opts);
             if !acl_inline.is_empty() {
-                hy["acl"] = json!({ "inline": acl_inline });
+                let mut acl_obj = serde_json::Map::new();
+                acl_obj.insert("inline".to_owned(), json!(acl_inline));
+                if let Some(dir) = geodata_dir {
+                    let base = std::path::Path::new(dir);
+                    acl_obj.insert(
+                        "geoip".to_owned(),
+                        json!(base.join("geoip.dat").to_string_lossy()),
+                    );
+                    acl_obj.insert(
+                        "geosite".to_owned(),
+                        json!(base.join("geosite.dat").to_string_lossy()),
+                    );
+                }
+                hy["acl"] = serde_json::Value::Object(acl_obj);
             }
             if let Some(patch) = opts.config_override_patch.as_deref() {
                 let _ = apply_config_override_patch(EngineKind::Hysteria2, &mut hy, patch)?;
@@ -857,10 +879,13 @@ pub fn render_node_configs_with_nodes(
     }
 }
 
-fn format_hy2_domain_matcher(raw: &str) -> Option<String> {
+fn format_hy2_domain_matcher(raw: &str, allow_geosite: bool) -> Option<String> {
     let s = raw.trim();
-    if s.is_empty() || s.starts_with("geosite:") || s.starts_with("regexp:") || s.starts_with("keyword:") {
+    if s.is_empty() || s.starts_with("regexp:") || s.starts_with("keyword:") {
         return None;
+    }
+    if s.starts_with("geosite:") {
+        return allow_geosite.then(|| s.to_owned());
     }
     if let Some(full) = s.strip_prefix("full:") {
         Some(full.trim().to_owned())
@@ -872,6 +897,10 @@ fn format_hy2_domain_matcher(raw: &str) -> Option<String> {
 }
 
 pub(crate) fn build_hysteria2_acl(opts: &RenderOptions) -> Vec<String> {
+    let has_geodata = opts
+        .geodata_dir
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
     let mut lines = Vec::new();
     if opts.route_mode == RouteMode::Direct {
         // Exit-locked groups still route through Hysteria2 or reject even in Direct mode.
@@ -885,13 +914,13 @@ pub(crate) fn build_hysteria2_acl(opts: &RenderOptions) -> Vec<String> {
                 _ => "proxy",
             };
             for d in &g.domains {
-                if let Some(m) = format_hy2_domain_matcher(d) {
+                if let Some(m) = format_hy2_domain_matcher(d, has_geodata) {
                     lines.push(format!("{act}({m})"));
                 }
             }
             for ip in &g.ips {
                 let ip = ip.trim();
-                if !ip.is_empty() {
+                if !ip.is_empty() && (has_geodata || !ip.starts_with("geoip:")) {
                     lines.push(format!("{act}({ip})"));
                 }
             }
@@ -901,22 +930,24 @@ pub(crate) fn build_hysteria2_acl(opts: &RenderOptions) -> Vec<String> {
     }
 
     for ip in &opts.block_ips {
-        if !ip.trim().is_empty() {
-            lines.push(format!("reject({})", ip.trim()));
+        let ip = ip.trim();
+        if !ip.is_empty() && (has_geodata || !ip.starts_with("geoip:")) {
+            lines.push(format!("reject({ip})"));
         }
     }
     for d in &opts.block_domains {
-        if let Some(m) = format_hy2_domain_matcher(d) {
+        if let Some(m) = format_hy2_domain_matcher(d, has_geodata) {
             lines.push(format!("reject({m})"));
         }
     }
     for ip in &opts.proxy_ips {
-        if !ip.trim().is_empty() {
-            lines.push(format!("proxy({})", ip.trim()));
+        let ip = ip.trim();
+        if !ip.is_empty() && (has_geodata || !ip.starts_with("geoip:")) {
+            lines.push(format!("proxy({ip})"));
         }
     }
     for d in &opts.proxy_domains {
-        if let Some(m) = format_hy2_domain_matcher(d) {
+        if let Some(m) = format_hy2_domain_matcher(d, has_geodata) {
             lines.push(format!("proxy({m})"));
         }
     }
@@ -924,12 +955,13 @@ pub(crate) fn build_hysteria2_acl(opts: &RenderOptions) -> Vec<String> {
         lines.push(format!("direct({})", cidr));
     }
     for ip in &opts.direct_ips {
-        if !ip.trim().is_empty() {
-            lines.push(format!("direct({})", ip.trim()));
+        let ip = ip.trim();
+        if !ip.is_empty() && (has_geodata || !ip.starts_with("geoip:")) {
+            lines.push(format!("direct({ip})"));
         }
     }
     for d in &opts.direct_domains {
-        if let Some(m) = format_hy2_domain_matcher(d) {
+        if let Some(m) = format_hy2_domain_matcher(d, has_geodata) {
             lines.push(format!("direct({m})"));
         }
     }
@@ -943,15 +975,19 @@ pub(crate) fn build_hysteria2_acl(opts: &RenderOptions) -> Vec<String> {
             _ => "proxy",
         };
         for d in &g.domains {
-            if let Some(m) = format_hy2_domain_matcher(d) {
+            if let Some(m) = format_hy2_domain_matcher(d, has_geodata) {
                 lines.push(format!("{act}({m})"));
             }
         }
         for ip in &g.ips {
-            if !ip.trim().is_empty() {
-                lines.push(format!("{act}({})", ip.trim()));
+            let ip = ip.trim();
+            if !ip.is_empty() && (has_geodata || !ip.starts_with("geoip:")) {
+                lines.push(format!("{act}({ip})"));
             }
         }
+    }
+    if opts.block_ads && has_geodata {
+        lines.push("reject(geosite:category-ads-all)".to_owned());
     }
     // Always keep LAN / private / Tailscale developer networks direct.
     for cidr in [
@@ -972,6 +1008,10 @@ pub(crate) fn build_hysteria2_acl(opts: &RenderOptions) -> Vec<String> {
     }
     if opts.route_mode == RouteMode::BypassCn {
         lines.push("direct(suffix:cn)".to_owned());
+        if has_geodata {
+            lines.push("direct(geosite:cn)".to_owned());
+            lines.push("direct(geoip:cn)".to_owned());
+        }
     }
     lines
 }

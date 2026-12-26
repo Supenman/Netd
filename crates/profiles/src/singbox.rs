@@ -331,7 +331,21 @@ pub fn build_singbox_config_with_nodes(
                 "outbound": "direct"
             }));
             rules.push(json!({
-                "rule_set": [RULESET_GEOSITE_CN_TAG, RULESET_GEOIP_CN_TAG],
+                "rule_set": [RULESET_GEOSITE_CN_TAG],
+                "outbound": "direct"
+            }));
+            // sing-box 1.11+ does not implicitly resolve domains for IP/GeoIP rules.
+            // Resolve remaining unmatched domains here so unlisted domestic domains
+            // resolving to CN/private IPs match `geoip-cn` / `ip_is_private` -> direct.
+            rules.push(json!({
+                "action": "resolve"
+            }));
+            rules.push(json!({
+                "ip_is_private": true,
+                "outbound": "direct"
+            }));
+            rules.push(json!({
+                "rule_set": [RULESET_GEOIP_CN_TAG],
                 "outbound": "direct"
             }));
         }
@@ -1674,7 +1688,10 @@ mod tests {
         assert!(rule_sets.iter().any(|r| r["tag"] == "geosite-category-ads-all" && r["format"] == "binary"));
         let rules = cfg["route"]["rules"].as_array().unwrap();
         assert!(rules.iter().any(|r| r["rule_set"] == json!(["geosite-category-ads-all"]) && r["action"] == "reject"));
-        assert!(rules.iter().any(|r| r["rule_set"] == json!(["geosite-cn", "geoip-cn"]) && r["outbound"] == "direct"));
+        let geosite_idx = rules.iter().position(|r| r["rule_set"] == json!(["geosite-cn"]) && r["outbound"] == "direct").expect("geosite-cn direct rule");
+        let resolve_idx = rules.iter().position(|r| r["action"] == "resolve").expect("resolve action before geoip-cn");
+        let geoip_idx = rules.iter().position(|r| r["rule_set"] == json!(["geoip-cn"]) && r["outbound"] == "direct").expect("geoip-cn direct rule");
+        assert!(geosite_idx < resolve_idx && resolve_idx < geoip_idx, "expected geosite-cn -> resolve -> geoip-cn order");
         let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
         assert!(dns_rules.iter().any(|r| r["rule_set"] == json!(["geosite-cn"]) && r["server"] == "dns-local"));
     }

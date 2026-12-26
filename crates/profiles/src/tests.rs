@@ -1843,6 +1843,89 @@ fn batch2_p1_profiles_and_parser_fixes() {
     assert_eq!(restored.subscriptions.len(), 1);
 }
 
+#[test]
+fn domestic_direct_routing_regression_fixes() {
+    // 1. ACL4SSR nested select groups pointing to GlobalDirect -> DIRECT or AdBlock -> REJECT
+    // must resolve to Direct/Block instead of hijacking traffic to a proxy node.
+    let yaml = r#"
+proxies:
+  - { name: "🇭🇰 HK-01", type: trojan, server: 198.51.100.1, port: 443, password: p1 }
+  - { name: "🇯🇵 JP-01", type: trojan, server: 198.51.100.2, port: 443, password: p2 }
+proxy-groups:
+  - { name: "🚀 节点选择", type: select, proxies: ["♻️ 自动选择", "🇭🇰 HK-01", "🇯🇵 JP-01"] }
+  - { name: "♻️ 自动选择", type: url-test, proxies: ["🇭🇰 HK-01", "🇯🇵 JP-01"] }
+  - { name: "🎯 全球直连", type: select, proxies: [DIRECT, "🚀 节点选择"] }
+  - { name: "🛑 全球拦截", type: select, proxies: [REJECT, DIRECT] }
+  - { name: "📺 哔哩哔哩", type: select, proxies: ["🎯 全球直连", "🇭🇰 HK-01"] }
+  - { name: "🍃 应用净化", type: select, proxies: ["🛑 全球拦截", "🎯 全球直连"] }
+  - { name: "🌍 国外媒体", type: select, proxies: ["🚀 节点选择", "🇯🇵 JP-01"] }
+  - { name: "🐟 漏网之鱼", type: select, proxies: ["🚀 节点选择", "🎯 全球直连"] }
+rules:
+  - DOMAIN-SUFFIX,bilibili.com,📺 哔哩哔哩
+  - DOMAIN-SUFFIX,ads.example.cn,🍃 应用净化
+  - DOMAIN-SUFFIX,netflix.com,🌍 国外媒体
+  - GEOSITE,cn,🎯 全球直连
+  - GEOIP,CN,🎯 全球直连
+  - MATCH,🐟 漏网之鱼
+"#;
+    let nodes = parse_subscription_text(yaml).unwrap();
+    let groups = extract_clash_route_groups(yaml, &nodes);
+    let bili = groups.iter().find(|g| g.name == "📺 哔哩哔哩").unwrap();
+    assert_eq!(bili.action, GroupAction::Direct);
+    let purify = groups.iter().find(|g| g.name == "🍃 应用净化").unwrap();
+    assert_eq!(purify.action, GroupAction::Block);
+    let media = groups.iter().find(|g| g.name == "🌍 国外媒体").unwrap();
+    assert_eq!(media.action, GroupAction::DefaultProxy);
+    let direct_grp = groups.iter().find(|g| g.name == "🎯 全球直连").unwrap();
+    assert_eq!(direct_grp.action, GroupAction::Direct);
+    assert!(direct_grp.domains.contains(&"geosite:cn".to_owned()));
+    assert!(direct_grp.ips.contains(&"geoip:cn".to_owned()));
+
+    // 2. Hysteria2 allow_insecure=true with geodata_dir emits geoip.dat/geosite.dat + CN/ads ACL rules
+    let hy2 = parse_node_uri("hy2://pw@203.0.113.55:443?sni=hy.example.com&insecure=1#Hy2").unwrap();
+    let rendered = render_node_configs_with_nodes(
+        &hy2,
+        std::slice::from_ref(&hy2),
+        &RenderOptions {
+            route_mode: RouteMode::BypassCn,
+            block_ads: true,
+            geodata_dir: Some(r"C:\ProgramData\Netd\sidecars".to_owned()),
+            ..RenderOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rendered.engine, EngineKind::Hysteria2);
+    let hy_cfg: serde_json::Value = serde_json::from_str(rendered.xray_json.as_deref().unwrap()).unwrap();
+    assert!(hy_cfg["acl"]["geoip"].as_str().unwrap().ends_with("geoip.dat"));
+    assert!(hy_cfg["acl"]["geosite"].as_str().unwrap().ends_with("geosite.dat"));
+    let inline = hy_cfg["acl"]["inline"].as_array().unwrap();
+    assert!(inline.iter().any(|x| x == "direct(geosite:cn)"));
+    assert!(inline.iter().any(|x| x == "direct(geoip:cn)"));
+    assert!(inline.iter().any(|x| x == "reject(geosite:category-ads-all)"));
+
+    // 3. Xray TUN mode uses UseIP on direct freedom outbound and includes domain:cn in BypassCn
+    let trojan = parse_node_uri("trojan://pw@203.0.113.66:443#T1").unwrap();
+    let xray_out = render_node_configs_with_nodes(
+        &trojan,
+        std::slice::from_ref(&trojan),
+        &RenderOptions {
+            route_mode: RouteMode::BypassCn,
+            dns_proxy_port: Some(10553),
+            ..RenderOptions::default()
+        },
+    )
+    .unwrap();
+    let xv: serde_json::Value = serde_json::from_str(xray_out.xray_json.as_deref().unwrap()).unwrap();
+    let direct_ob = xv["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == "direct").unwrap();
+    assert_eq!(direct_ob["settings"]["domainStrategy"], "UseIP");
+    assert!(xv["routing"]["rules"].as_array().unwrap().iter().any(|r| r["domain"] == json!(["domain:cn"]) && r["outboundTag"] == "direct"));
+
+    // 4. Route tester surfaces runtime geosite:cn/geoip:cn evaluation for domestic .com domains
+    let routing = RoutingPreferences::default();
+    let res = test_route_target("baidu.com", &routing, std::slice::from_ref(&trojan), Some(&trojan.id));
+    assert!(res.trace.iter().any(|s| s.stage == "geosite_cn" && s.action.as_deref() == Some("direct")));
+}
+
 
 
 

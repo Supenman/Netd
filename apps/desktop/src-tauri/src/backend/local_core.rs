@@ -790,6 +790,21 @@ pub(crate) fn find_sidecar_exe(filename: &str) -> Option<PathBuf> {
     None
 }
 
+pub(crate) fn find_geodata_dir() -> Option<String> {
+    let mut candidates = vec![private_user_work_dir("sidecars")];
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("sidecars"));
+    }
+    candidates.push(PathBuf::from(r"C:\ProgramData\Netd\sidecars"));
+    candidates.push(PathBuf::from(r"C:\Program Files\Netd\sidecars"));
+    candidates
+        .into_iter()
+        .find(|dir| dir.join("geoip.dat").is_file() && dir.join("geosite.dat").is_file())
+        .map(|dir| dir.to_string_lossy().into_owned())
+}
+
 pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
     // 1. Validate node, ports, and render config BEFORE stopping any running core.
     let active_id = store
@@ -867,6 +882,7 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         singbox_managed_rulesets: true,
         config_override_patch: routing.config_override_patch.clone(),
         prefer_singbox_for_insecure: find_sidecar_exe("sing-box.exe").is_some(),
+        geodata_dir: find_geodata_dir(),
         ..RenderOptions::default()
     };
     let generated = render_node_configs_with_nodes(node, &store.nodes, &opts).map_err(|e| {

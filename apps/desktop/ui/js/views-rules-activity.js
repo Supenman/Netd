@@ -342,6 +342,21 @@
       button.classList.toggle("active", selected);
       button.setAttribute("aria-pressed", String(selected));
     });
+    const cnBarText = $("rules-cn-direct-text");
+    if (cnBarText) {
+      const en = isEn();
+      cnBarText.textContent = mode === "rule"
+        ? (en
+          ? "Built-in CN Direct active: mainland China domains (geosite:cn / .cn) and CN IPs (geoip:cn) route direct automatically, with domestic DNS split to 223.5.5.5."
+          : "内置国内直连已生效：中国大陆域名（geosite:cn / .cn）与国内 IP（geoip:cn）自动直连，国内域名使用 223.5.5.5 分流解析。")
+        : mode === "global"
+          ? (en
+            ? "Global mode active: built-in CN Direct is paused (only LAN bypass and explicit direct rules apply)."
+            : "当前为全局代理模式：内置国内直连已暂停（仅局域网与上方显式直连规则生效）。")
+          : (en
+            ? "Direct mode active: all traffic connects directly without going through proxy nodes."
+            : "当前为全局直连模式：全部流量直接连接，不经过代理节点。");
+    }
     syncRuleInput("input-direct-domains", prefs.direct_domains);
     syncRuleInput("input-proxy-domains", prefs.proxy_domains);
     syncRuleInput("input-block-domains", prefs.block_domains);

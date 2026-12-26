@@ -220,6 +220,10 @@
       App.doApplyRouting({ routing_mode: mode, bypass_cn: mode === "rule" });
     });
   });
+  $("btn-rules-open-geodata")?.addEventListener("click", () => {
+    App.switchPage("settings");
+    App.switchSettingsTab("maint");
+  });
   $("home-takeover-seg")?.querySelectorAll("[data-take]").forEach((b) => {
     b.addEventListener("click", () => {
       const target = b.dataset.take;

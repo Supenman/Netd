@@ -496,6 +496,11 @@ pub(crate) fn tun_render_options(routing: RoutingPreferences) -> RenderOptions {
         singbox_managed_rulesets: true,
         config_override_patch: routing.config_override_patch,
         prefer_singbox_for_insecure: is_tun_singbox_ready(),
+        geodata_dir: {
+            let pd = std::path::Path::new(r"C:\ProgramData\Netd\sidecars");
+            (pd.join("geoip.dat").is_file() && pd.join("geosite.dat").is_file())
+                .then(|| r"C:\ProgramData\Netd\sidecars".to_owned())
+        },
         ..RenderOptions::default()
     }
 }

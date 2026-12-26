@@ -3118,6 +3118,10 @@ pub fn inspect_clash_routes_with_providers(
                 (&mut group.apps, val.to_owned()),
             "DST-PORT" if crate::routing::parse_port_rule(val).is_some() =>
                 (&mut group.ports, val.to_owned()),
+            "GEOSITE" if val.eq_ignore_ascii_case("cn") || val.eq_ignore_ascii_case("category-ads-all") =>
+                (&mut group.domains, format!("geosite:{}", val.to_ascii_lowercase())),
+            "GEOIP" if val.eq_ignore_ascii_case("cn") || val.eq_ignore_ascii_case("private") =>
+                (&mut group.ips, format!("geoip:{}", val.to_ascii_lowercase())),
             _ => {
                 skipped_rules.push(entry.to_owned());
                 continue;
@@ -3151,6 +3155,59 @@ pub fn inspect_clash_routes_with_providers(
             .filter(|next| group_map.get(next).is_some_and(|sub| sub.group_type == "select"));
     }
 
+    // Walk nested `select` groups' default (first) entry with a cycle guard so
+    // ACL4SSR groups like `📺 哔哩哔哩 -> 🎯 全球直连 -> DIRECT` or
+    // `🍃 应用净化 -> 🛑 全球拦截 -> REJECT` resolve to Direct/Block instead of a proxy node.
+    fn resolve_select_default_target<'a>(
+        pg: &'a ClashProxyGroup,
+        group_map: &std::collections::HashMap<String, &'a ClashProxyGroup>,
+        primary_select_groups: &std::collections::HashSet<String>,
+        nodes: &[NodeProfile],
+    ) -> (Option<crate::GroupAction>, bool) {
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(pg.name.to_ascii_lowercase());
+        let mut current = pg;
+        loop {
+            let first = current.proxies.first().map(String::as_str).unwrap_or("").trim();
+            if first.is_empty() {
+                return (None, false);
+            }
+            if first.eq_ignore_ascii_case("DIRECT") {
+                return (Some(crate::GroupAction::Direct), false);
+            }
+            if first.eq_ignore_ascii_case("REJECT")
+                || first.eq_ignore_ascii_case("REJECT-DROP")
+                || first.eq_ignore_ascii_case("BLOCK")
+            {
+                return (Some(crate::GroupAction::Block), false);
+            }
+            let first_lower = first.to_ascii_lowercase();
+            if let Some(sub) = group_map.get(&first_lower).copied() {
+                if sub.group_type == "fallback" {
+                    return (Some(crate::GroupAction::Fallback), false);
+                }
+                if sub.group_type == "url-test" {
+                    return (Some(crate::GroupAction::AutoFastest), false);
+                }
+                if sub.group_type == "load-balance" {
+                    return (Some(crate::GroupAction::AutoFastest), true);
+                }
+                if primary_select_groups.contains(&first_lower) {
+                    return (Some(crate::GroupAction::DefaultProxy), false);
+                }
+                if !seen.insert(first_lower) {
+                    return (None, false);
+                }
+                current = sub;
+                continue;
+            }
+            if let Some(node) = nodes.iter().find(|n| n.name.eq_ignore_ascii_case(first)) {
+                return (Some(crate::GroupAction::Node(node.id.clone())), false);
+            }
+            return (None, false);
+        }
+    }
+
     let mut mapped_load_balance_groups = Vec::new();
     let mut out = Vec::new();
     for pg in &proxy_groups {
@@ -3167,34 +3224,27 @@ pub fn inspect_clash_routes_with_providers(
 
         let is_match_primary_select =
             pg.group_type == "select" && primary_select_groups.contains(&key);
+        let mut mapped_via_lb = false;
         let action = if is_match_primary_select {
             crate::GroupAction::DefaultProxy
         } else {
             match pg.group_type.as_str() {
                 "fallback" => crate::GroupAction::Fallback,
-                "url-test" | "load-balance" => crate::GroupAction::AutoFastest,
+                "url-test" => crate::GroupAction::AutoFastest,
+                "load-balance" => {
+                    mapped_via_lb = true;
+                    crate::GroupAction::AutoFastest
+                }
                 _ => {
-                    if first_proxy.eq_ignore_ascii_case("DIRECT") {
-                        crate::GroupAction::Direct
-                    } else if first_proxy.eq_ignore_ascii_case("REJECT")
-                        || first_proxy.eq_ignore_ascii_case("BLOCK")
-                    {
-                        crate::GroupAction::Block
-                    } else if let Some(sub) = first_nested {
-                        if sub.group_type == "fallback" {
-                            crate::GroupAction::Fallback
-                        } else if matches!(sub.group_type.as_str(), "url-test" | "load-balance") {
-                            crate::GroupAction::AutoFastest
-                        } else if let Some(first_cand) = candidate_node_ids.first() {
-                            crate::GroupAction::Node(first_cand.clone())
-                        } else {
-                            crate::GroupAction::DefaultProxy
-                        }
-                    } else if let Some(node) =
-                        nodes.iter().find(|n| n.name.eq_ignore_ascii_case(first_proxy))
-                    {
-                        crate::GroupAction::Node(node.id.clone())
-                    } else if !pg.use_providers.is_empty() || pg.include_all || pg.include_all_providers
+                    let (resolved, via_lb) =
+                        resolve_select_default_target(pg, &group_map, &primary_select_groups, nodes);
+                    mapped_via_lb = via_lb;
+                    if let Some(act) = resolved {
+                        act
+                    } else if first_nested.is_some()
+                        || !pg.use_providers.is_empty()
+                        || pg.include_all
+                        || pg.include_all_providers
                     {
                         if let Some(first_cand) = candidate_node_ids.first() {
                             crate::GroupAction::Node(first_cand.clone())
@@ -3207,15 +3257,9 @@ pub fn inspect_clash_routes_with_providers(
                 }
             }
         };
-        let mapped_via_lb = action != crate::GroupAction::DefaultProxy
-            && (pg.group_type == "load-balance"
-                || (pg.group_type != "fallback"
-                    && pg.group_type != "url-test"
-                    && !first_proxy.eq_ignore_ascii_case("DIRECT")
-                    && !first_proxy.eq_ignore_ascii_case("REJECT")
-                    && !first_proxy.eq_ignore_ascii_case("BLOCK")
-                    && first_nested.is_some_and(|sub| sub.group_type == "load-balance")));
-        if mapped_via_lb && !mapped_load_balance_groups.contains(&pg.name) {
+        if mapped_via_lb && action != crate::GroupAction::DefaultProxy
+            && !mapped_load_balance_groups.contains(&pg.name)
+        {
             mapped_load_balance_groups.push(pg.name.clone());
         }
 

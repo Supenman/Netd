@@ -543,6 +543,7 @@
       "全局代理兜底": "Global Fallback",
       "智能分流（中国大陆后缀）": "Rule Mode (.cn suffix)",
       "智能分流默认（非 CN 走主节点）": "Rule Mode Default",
+      "内置国内直连 (geosite:cn / geoip:cn)": "Built-in CN Direct (geosite:cn / geoip:cn)",
       "默认路由": "Default Route",
       "开发者 / 局域网 / Tailscale 域名": "Dev / LAN / Tailscale Domain",
     };
@@ -560,7 +561,8 @@
       const zhMap = {
         "disabled": "已停用",
         "direct mode skips non-exit-locked groups": "直连模式跳过未锁定的路由组",
-        "evaluated at runtime by core": "由核心在运行时按 GeoSite 规则判定",
+        "evaluated at runtime by core": "由核心在运行时按 GeoSite / GeoIP 规则判定",
+        "if matched by geosite:cn / geoip:cn at runtime, routes direct": "若运行时命中 geosite:cn / geoip:cn 则直连，否则走主节点",
         "auto_bypass_lan is disabled": "已关闭自动绕过局域网",
         "no active node; exit_lock fails closed to block": "未选中活动节点，出口锁阻断防泄漏",
         "no compatible node; exit_lock fails closed to block": "无可用兼容节点，出口锁阻断防泄漏",

@@ -647,7 +647,12 @@ pub(crate) fn build_xray_config_with_nodes(
         }
     }
 
-    outbounds.push(json!({ "tag": "direct", "protocol": "freedom" }));
+    let direct_outbound = if opts.dns_proxy_port.is_some() {
+        json!({ "tag": "direct", "protocol": "freedom", "settings": { "domainStrategy": "UseIP" } })
+    } else {
+        json!({ "tag": "direct", "protocol": "freedom" })
+    };
+    outbounds.push(direct_outbound);
     outbounds.push(json!({ "tag": "block", "protocol": "blackhole" }));
 
     let mut rules = Vec::new();
@@ -746,6 +751,11 @@ pub(crate) fn build_xray_config_with_nodes(
         if opts.route_mode == RouteMode::BypassCn {
             rules.push(json!({
                 "type": "field",
+                "domain": ["domain:cn"],
+                "outboundTag": "direct"
+            }));
+            rules.push(json!({
+                "type": "field",
                 "domain": ["geosite:cn"],
                 "outboundTag": "direct"
             }));
@@ -787,7 +797,7 @@ pub(crate) fn build_xray_config_with_nodes(
             } else {
                 "223.5.5.5"
             };
-            dns_servers.push(json!({ "address": cn_addr, "domains": ["geosite:cn"] }));
+            dns_servers.push(json!({ "address": cn_addr, "domains": ["geosite:cn", "domain:cn"] }));
             // Deterministically force domestic AliDNS traffic (UDP 53 / DoH 443) onto the
             // `direct` (freedom) outbound so it exits via the physical underlay NIC even if
             // user/group rules or geoip data would otherwise redirect it.

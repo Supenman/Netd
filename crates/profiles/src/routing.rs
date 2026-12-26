@@ -1470,14 +1470,32 @@ pub fn test_route_target_with_app(
             }
         }
 
+        // Built-in CN direct note (runtime GeoSite/GeoIP database inside core)
+        if route_mode == crate::RouteMode::BypassCn && !target.ends_with(".cn") {
+            trace.push(RouteTestStep {
+                stage: "geosite_cn".to_owned(),
+                label: "内置国内直连 (geosite:cn / geoip:cn)".to_owned(),
+                outcome: "skipped".to_owned(),
+                rule: Some("geosite:cn + geoip:cn".to_owned()),
+                action: Some("direct".to_owned()),
+                note: Some("evaluated at runtime by core".to_owned()),
+            });
+        }
+
         // Fallback by routing mode
-        let (fb_action, fb_label, fb_rule, fb_node) =
+        let (fb_action, fb_label, fb_rule, fb_node, fb_note) =
             if routing.routing_mode == "global" || !routing.bypass_cn {
-                ("proxy", "全局代理兜底", "MATCH -> proxy", default_node_name)
+                ("proxy", "全局代理兜底", "MATCH -> proxy", default_node_name, None)
             } else if target.ends_with(".cn") {
-                ("direct", "智能分流（中国大陆后缀）", "geosite:cn", None)
+                ("direct", "智能分流（中国大陆后缀）", "geosite:cn", None, None)
             } else {
-                ("proxy", "智能分流默认（非 CN 走主节点）", "MATCH -> proxy", default_node_name)
+                (
+                    "proxy",
+                    "智能分流默认（非 CN 走主节点）",
+                    "MATCH -> proxy",
+                    default_node_name,
+                    Some("if matched by geosite:cn / geoip:cn at runtime, routes direct"),
+                )
             };
         let outcome = claim_or_shadow(
             fb_action.to_owned(),
@@ -1492,7 +1510,7 @@ pub fn test_route_target_with_app(
             outcome,
             rule: Some(fb_rule.to_owned()),
             action: Some(fb_action.to_owned()),
-            note: None,
+            note: fb_note.map(str::to_owned),
         });
     }
 
