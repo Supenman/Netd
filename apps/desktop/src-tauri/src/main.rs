@@ -585,9 +585,25 @@ async fn ping_node(id: Option<String>, host: String, port: u16) -> Option<u64> {
 }
 
 #[tauri::command]
-async fn ping_all_nodes() -> Result<Vec<PingResult>, String> {
+async fn ping_all_nodes(app: AppHandle, ids: Option<Vec<String>>) -> Result<Vec<PingResult>, String> {
     let store = backend::load_profiles()?;
-    Ok(backend::ping_all(store.nodes).await)
+    let targets = match ids {
+        Some(list) if !list.is_empty() => {
+            let wanted: std::collections::HashSet<&str> = list.iter().map(String::as_str).collect();
+            store
+                .nodes
+                .iter()
+                .filter(|n| wanted.contains(n.id.as_str()))
+                .cloned()
+                .collect()
+        }
+        _ => store.nodes.clone(),
+    };
+    let app_emit = app.clone();
+    Ok(backend::ping_nodes_with_progress(targets, store.nodes, move |ev| {
+        let _ = app_emit.emit("netd://ping-progress", ev);
+    })
+    .await)
 }
 
 #[tauri::command]
@@ -691,6 +707,13 @@ async fn run_speed_test() -> Result<SpeedTestResult, String> {
     tokio::task::spawn_blocking(backend::speed_test_sync)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn speed_test_node(id: String) -> Result<SpeedTestResult, String> {
+    tokio::task::spawn_blocking(move || backend::speed_test_node_sync(id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1745,6 +1768,7 @@ fn main() {
             refresh_subs,
             probe_exit,
             run_speed_test,
+            speed_test_node,
             setup_all,
             install_singbox,
             update_geodata,

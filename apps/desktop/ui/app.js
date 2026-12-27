@@ -248,6 +248,22 @@
     if (message) App.switchPage("home");
     App.renderHome();
   });
+  window.__TAURI__?.event?.listen?.("netd://ping-progress", ({ payload }) => {
+    if (!payload || !payload.id) return;
+    App.recordLatency(payload.id, payload.latency_ms, false);
+    state.activePingStreamIds?.add(payload.id);
+    if (typeof payload.done === "number" && typeof payload.total === "number") {
+      state.pingProgress = { done: payload.done, total: payload.total };
+    }
+    if (state.page === "nodes") App.renderNodes();
+    else if (state.page === "home") App.renderHome();
+  });
+
+  document.addEventListener("click", (e) => {
+    document.querySelectorAll("details.node-more[open], details.nodes-manage[open]").forEach((det) => {
+      if (!det.contains(e.target)) det.open = false;
+    });
+  });
 
   const bindEnter = (inputId, handler) => {
     $(inputId)?.addEventListener("keydown", (e) => {
@@ -260,8 +276,56 @@
     clearTimeout(nodeSearchTimer);
     nodeSearchTimer = setTimeout(App.renderNodes, 120);
   });
-  $("btn-nodes-fastest").addEventListener("click", () => App.runNodeLatencyBatch("switch"));
-  $("btn-nodes-ping").addEventListener("click", () => App.runNodeLatencyBatch("measure"));
+  $("btn-nodes-ping").addEventListener("click", () => {
+    const visible = App.getFilteredNodes();
+    const total = (state.store.nodes || []).length;
+    const ids = visible.length > 0 && visible.length < total ? visible.map((n) => n.id) : null;
+    App.runNodeLatencyBatch("measure", ids);
+  });
+  $("btn-nodes-pick-fastest")?.addEventListener("click", () => {
+    $("nodes-manage-menu")?.removeAttribute("open");
+    App.doPickFastestNode();
+  });
+  let confirmPurgeTimer = null;
+  const resetPurgeConfirm = () => {
+    clearTimeout(confirmPurgeTimer);
+    confirmPurgeTimer = null;
+    state.confirmPurgeTo = false;
+    const btn = $("btn-nodes-purge-to");
+    if (btn) btn.textContent = tr("nodes.purge_to", "清理超时节点");
+  };
+  $("btn-nodes-purge-to")?.addEventListener("click", async () => {
+    const deadIds = (state.store.nodes || []).filter((n) => state.latencies[n.id] === "timeout").map((n) => n.id);
+    if (!deadIds.length) {
+      resetPurgeConfirm();
+      $("nodes-manage-menu")?.removeAttribute("open");
+      App.toast(isEn() ? "No timed-out nodes to purge" : "当前没有已测超时的节点");
+      return;
+    }
+    if (!state.confirmPurgeTo) {
+      state.confirmPurgeTo = true;
+      $("btn-nodes-purge-to").textContent = isEn() ? `Confirm Purge (${deadIds.length})?` : `确认清理 ${deadIds.length} 个?`;
+      clearTimeout(confirmPurgeTimer);
+      confirmPurgeTimer = setTimeout(resetPurgeConfirm, 4500);
+      return;
+    }
+    resetPurgeConfirm();
+    $("nodes-manage-menu")?.removeAttribute("open");
+    try {
+      state.store = await invoke("remove_nodes_bulk", { ids: deadIds });
+      App.toast(isEn() ? `Purged ${deadIds.length} timed-out nodes` : `已清理 ${deadIds.length} 个超时节点`);
+      App.renderAll();
+    } catch (err) { App.toast(String(err), true); }
+  });
+  $("nodes-view-seg")?.querySelectorAll("[data-view]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.dataset.view === "list" ? "list" : "card";
+      if (state.nodesView === next) return;
+      state.nodesView = next;
+      try { localStorage.setItem("netd.nodesView", next); } catch {}
+      App.renderNodes();
+    });
+  });
   $("btn-toggle-import").addEventListener("click", () => $("import-drawer").classList.toggle("hidden"));
   $("btn-paste-import").addEventListener("click", App.doPasteImport);
   const doFetchUrl = async () => {

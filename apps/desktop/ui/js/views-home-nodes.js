@@ -307,13 +307,18 @@
         list.innerHTML = top3.map((n) => {
           const isSel = n.id === state.store.active_id;
           const lv = state.latencies[n.id];
+          const tier = App.latencyTier(lv);
           const msTxt = typeof lv === "number" ? `${lv}ms` : lv === "timeout" ? (isEn() ? "Timeout" : "超时") : "--";
+          const sp = state.nodeSpeeds?.[n.id];
+          const spHtml = sp?.ok
+            ? `<span class="speed-badge ${App.speedTier(sp)} mono">${App.escapeHtml(App.formatSpeedMbps(sp.mbps))}</span>`
+            : "";
           const pi = App.protoInfo(n);
           return `<div class="qnode-row ${isSel ? "active" : ""}" data-id="${App.escapeHtml(n.id)}" role="button" tabindex="0">
             <span class="qnode-name" title="${App.escapeHtml(n.name)}">${App.escapeHtml(n.name)}</span>
             <span class="qnode-proto">${App.escapeHtml(pi.label)}</span>
-            <span class="qnode-ms mono">${msTxt}</span>
-            ${App.buildSigBarsHTML(n.id)}
+            <span class="lat-badge ${tier} mono" title="${App.escapeHtml(App.latencyTooltip(n.id))}"><i class="lat-dot"></i>${msTxt}</span>
+            ${spHtml}
             <span class="active-dot ${isSel ? "on" : ""}"></span>
           </div>`;
         }).join("");
@@ -332,15 +337,33 @@
     syncLatencyButtons("home", nodes.length > 0);
   }
 
+  function formatPingBusyText() {
+    const p = state.pingProgress;
+    if (p && p.total > 0 && p.done > 0) {
+      return isEn() ? `Testing ${p.done}/${p.total}…` : `测延迟 ${p.done}/${p.total}…`;
+    }
+    return tr("home.testing", "测延迟中…");
+  }
+
   function syncLatencyButtons(surface, hasNodes) {
     const testButton = $(`btn-${surface}-ping`);
     const switchButton = $(`btn-${surface}-fastest`);
-    if (!testButton || !switchButton) return;
-    testButton.disabled = switchButton.disabled = !!state.busyPing || !hasNodes;
-    testButton.textContent = state.busyPing === "measure"
-      ? tr("home.testing", "测速中…") : tr("home.btn_ping", "全部测速");
-    switchButton.textContent = state.busyPing === "switch"
-      ? (isEn() ? "Finding fastest…" : "正在选最快…") : tr("home.btn_fastest", "测速并切换");
+    const pickFastestMenuBtn = surface === "nodes" ? $("btn-nodes-pick-fastest") : null;
+    if (testButton) {
+      testButton.disabled = !!state.busyPing || !hasNodes;
+      testButton.textContent = state.busyPing === "measure"
+        ? formatPingBusyText()
+        : (surface === "nodes" ? tr("nodes.btn_ping", "测延迟") : tr("home.btn_ping", "测延迟"));
+    }
+    if (switchButton) {
+      switchButton.disabled = !!state.busyPing || !hasNodes;
+      switchButton.textContent = state.busyPing === "switch"
+        ? (isEn() ? "Finding fastest…" : "正在选最快…")
+        : tr("home.btn_fastest", "自动选最快");
+    }
+    if (pickFastestMenuBtn) {
+      pickFastestMenuBtn.disabled = !!state.busyPing || !hasNodes;
+    }
   }
 
   function renderNodes() {
@@ -406,61 +429,49 @@
     }
 
     const pp = $("proto-pills");
-    const protos = [["all", tr("nodes.all_protos", "全部协议")], ["vless", "VLESS"], ["vmess", "VMess"], ["trojan", "Trojan"], ["hysteria2", "Hysteria2"], ["any_tls", "AnyTLS"], ["tuic", "TUIC"], ["shadow_tls", "ShadowTLS"], ["shadowsocks", "SS"], ["hysteria1", "Hysteria1"], ["ssh", "SSH"], ["wireguard", "WireGuard"], ["masque", "MASQUE"], ["http", "HTTP"], ["socks5", "SOCKS5"]];
-    pp.innerHTML = `<select class="compact-select" id="node-protocol-filter" aria-label="${App.escapeHtml(tr("nodes.all_protos", "筛选节点协议"))}">
-      ${protos.map(([key, label]) => `<option value="${key}" ${state.protoFilter === key ? "selected" : ""}>${App.escapeHtml(label)}</option>`).join("")}
-      </select>` +
+    const presentProtos = new Set(nodes.map((n) => App.protoInfo(n).key));
+    if (state.protoFilter !== "all" && !presentProtos.has(state.protoFilter)) {
+      state.protoFilter = "all";
+    }
+    const allProtoDefs = [["vless", "VLESS"], ["vmess", "VMess"], ["trojan", "Trojan"], ["hysteria2", "Hysteria2"], ["any_tls", "AnyTLS"], ["tuic", "TUIC"], ["shadow_tls", "ShadowTLS"], ["shadowsocks", "SS"], ["hysteria1", "Hysteria1"], ["ssh", "SSH"], ["wireguard", "WireGuard"], ["masque", "MASQUE"], ["http", "HTTP"], ["socks5", "SOCKS5"]];
+    const protos = [["all", tr("nodes.all_protos", "全部协议")], ...allProtoDefs.filter(([k]) => presentProtos.has(k))];
+    const protoSelectHtml = protos.length > 2
+      ? `<select class="compact-select" id="node-protocol-filter" aria-label="${App.escapeHtml(tr("nodes.all_protos", "筛选节点协议"))}">
+          ${protos.map(([key, label]) => `<option value="${key}" ${state.protoFilter === key ? "selected" : ""}>${App.escapeHtml(label)}</option>`).join("")}
+        </select>`
+      : "";
+    pp.innerHTML = protoSelectHtml +
       `<button class="pill-chip ${state.sortLatency ? "active" : ""}" id="chip-sort-lat">${App.escapeHtml(tr("nodes.sort_lat", "按延迟排序"))}</button>` +
       `<button class="pill-chip ${state.onlyPinned ? "active" : ""}" id="chip-only-pin">${App.escapeHtml(tr("nodes.only_pin", "★ 仅收藏"))}</button>` +
-      `<button class="pill-chip ${state.hideTimeout ? "active" : ""}" id="chip-hide-to">${App.escapeHtml(tr("nodes.hide_to", "隐藏超时"))}</button>` +
-      `<button class="pill-chip" id="chip-purge-to" title="${isEn() ? "Remove timed-out nodes" : "一键移除已测速超时的节点"}">${App.escapeHtml(tr("nodes.purge_to", "清理超时"))}</button>`;
-    $("node-protocol-filter").addEventListener("change", (event) => {
+      `<button class="pill-chip ${state.hideTimeout ? "active" : ""}" id="chip-hide-to">${App.escapeHtml(tr("nodes.hide_to", "隐藏超时"))}</button>`;
+    $("node-protocol-filter")?.addEventListener("change", (event) => {
       state.protoFilter = event.target.value;
       renderNodes();
-      $("node-protocol-filter").focus();
+      $("node-protocol-filter")?.focus();
     });
     $("chip-sort-lat").addEventListener("click", () => { state.sortLatency = !state.sortLatency; localStorage.setItem("netd.sortLatency", state.sortLatency ? "1" : "0"); renderNodes(); });
     $("chip-only-pin").addEventListener("click", () => { state.onlyPinned = !state.onlyPinned; renderNodes(); });
     $("chip-hide-to").addEventListener("click", () => { state.hideTimeout = !state.hideTimeout; localStorage.setItem("netd.hideTimeout", state.hideTimeout ? "1" : "0"); renderNodes(); });
-    $("chip-purge-to").addEventListener("click", async () => {
-      const deadIds = (state.store.nodes || []).filter((n) => state.latencies[n.id] === "timeout").map((n) => n.id);
-      if (!deadIds.length) { App.toast(isEn() ? "No timed-out nodes to purge" : "当前没有已测超时的节点"); return; }
-      try {
-        state.store = await invoke("remove_nodes_bulk", { ids: deadIds });
-        App.toast(isEn() ? `Purged ${deadIds.length} timed-out nodes` : `已清理 ${deadIds.length} 个超时节点`);
-        App.renderAll();
-      } catch (err) { App.toast(String(err), true); }
-    });
 
-    const q = ($("node-search").value || "").trim().toLowerCase();
     const pins = new Set(state.store.pinned_ids || []);
-    let list = nodes.filter((n) => {
-      if (state.regionFilter !== "all" && App.detectRegion(n.name) !== state.regionFilter) return false;
-      if (state.protoFilter !== "all" && App.protoInfo(n).key !== state.protoFilter) return false;
-      if (state.subFilter !== "all" && n.source_id !== state.subFilter) return false;
-      if (state.onlyPinned && !pins.has(n.id)) return false;
-      if (state.hideTimeout && Object.prototype.hasOwnProperty.call(state.latencies, n.id) && state.latencies[n.id] === "timeout") return false;
-      if (q && !`${n.name} ${n.host} ${n.port}`.toLowerCase().includes(q)) return false;
-      return true;
-    });
-    list.sort((a, b) => {
-      const ap = pins.has(a.id) ? 0 : 1, bp = pins.has(b.id) ? 0 : 1;
-      if (ap !== bp) return ap - bp;
-      if (!state.sortLatency) return 0;
-      const al = typeof state.latencies[a.id] === "number" ? state.latencies[a.id] : 999999;
-      const bl = typeof state.latencies[b.id] === "number" ? state.latencies[b.id] : 999999;
-      return al - bl;
-    });
+    const list = App.getFilteredNodes();
+
+    const isListView = state.nodesView === "list";
+    $("btn-nodes-view-card")?.classList.toggle("active", !isListView);
+    $("btn-nodes-view-list")?.classList.toggle("active", isListView);
 
     const grid = $("nodes-grid");
+    grid.classList.toggle("list-view", isListView);
     const selected = nodes.find((node) => node.id === state.store.active_id);
     $("nodes-primary-label").textContent = selected?.name || tr("home.no_node", "未选节点");
     $("nodes-primary-label").title = selected?.name || "";
     $("nodes-filter-count").textContent = isEn() ? `${list.length} of ${nodes.length} shown` : `显示 ${list.length} / ${nodes.length} 个节点`;
+    const prog = state.pingProgress;
+    const progSuffix = prog && prog.total > 0 && prog.done > 0 ? ` ${prog.done}/${prog.total}` : "";
     $("nodes-batch-result").textContent = state.busyPing === "measure"
-      ? (isEn() ? "Testing node latencies…" : "正在测量节点延迟…")
+      ? (isEn() ? `Testing node latencies${progSuffix}…` : `正在测量节点延迟${progSuffix}…`)
       : state.busyPing === "switch"
-        ? (isEn() ? "Finding the fastest node…" : "正在测速并选择主节点…")
+        ? (isEn() ? `Finding the fastest node${progSuffix}…` : `正在测量并选择最快节点${progSuffix}…`)
         : state.nodeBatchResult;
     if (!list.length) {
       grid.innerHTML = `<div class="card empty-box" style="grid-column:1/-1">${isEn() ? "No matching nodes · Click Import to add a subscription or node URI" : "暂无匹配的节点 · 点击「导入」或直接粘贴订阅链接"}</div>`;
@@ -470,31 +481,52 @@
       const isSel = n.id === state.store.active_id;
       const isPin = pins.has(n.id);
       const pi = App.protoInfo(n);
+      const supported = App.isNodeRenderSupported(n);
       const needsSb = App.nodeRequiresSingbox(n) && !state.env.singbox_ready;
       const pinging = state.busyPingNodes.has(n.id);
+      const speeding = state.busySpeedNodes.has(n.id);
       const lv = state.latencies[n.id];
+      const latTier = pinging ? "idle" : App.latencyTier(lv);
       const msTxt = pinging
-        ? tr("home.testing", "测速中…")
-        : typeof lv === "number" ? `${lv}ms` : lv === "timeout" ? (isEn() ? "Timeout" : "超时") : (isEn() ? "Test" : "测速");
+        ? (isEn() ? "Ping…" : "测延迟…")
+        : typeof lv === "number" ? `${lv}ms` : lv === "timeout" ? (isEn() ? "Timeout" : "超时") : (isEn() ? "Ping" : "测延迟");
+      const sp = state.nodeSpeeds?.[n.id];
+      const spdTier = speeding ? "idle" : App.speedTier(sp);
+      const spdTxt = speeding
+        ? (isEn() ? "Testing…" : "测速中…")
+        : sp?.ok
+          ? App.formatSpeedMbps(sp.mbps)
+          : sp && !sp.ok
+            ? (isEn() ? "Failed" : "失败")
+            : (isEn() ? "Speed" : "测速");
+      const spdTitle = speeding
+        ? (isEn() ? "Measuring download speed for this node…" : "正在单独测试该节点下行速度…")
+        : sp?.ok
+          ? (isEn() ? `Download ${App.formatSpeedMbps(sp.mbps)} · Click to retest (won't disrupt active connection)` : `实测下行 ${App.formatSpeedMbps(sp.mbps)} · 点击重测（不中断当前连接）`)
+          : sp && !sp.ok
+            ? (sp.error ? `${sp.error} · ${isEn() ? "Click to retry" : "点击重试"}` : (isEn() ? "Speed test failed · Click to retry" : "测速失败 · 点击重试"))
+            : (isEn() ? "Test download speed for this node (won't interrupt active connection)" : "单独测试该节点下行速度（不中断当前连接）");
       const safeId = App.escapeHtml(n.id);
       const avail = App.nodeAvailability(n.id);
       const availHtml = avail.count >= 3
-        ? `<span class="node-avail-pill mono" title="${App.escapeHtml(isEn() ? `Availability ${avail.pct}% (${avail.okCount}/${avail.count})` : `历史可用率 ${avail.pct}% (${avail.okCount}/${avail.count})`)}">${avail.pct}%</span>`
+        ? `<span class="node-avail-pill mono adv-only" title="${App.escapeHtml(isEn() ? `Availability ${avail.pct}% (${avail.okCount}/${avail.count})` : `历史可用率 ${avail.pct}% (${avail.okCount}/${avail.count})`)}">${avail.pct}%</span>`
         : "";
-      return `<div class="card node-card ${isSel ? "active" : ""}" data-id="${safeId}">
+      const hostTitle = `${n.name} · ${n.host}:${n.port}`;
+      return `<div class="card node-card ${isSel ? "active" : ""} ${supported && !isSel ? "selectable" : ""}" data-id="${safeId}">
         <div class="node-card-top">
-          <span class="node-card-name" title="${App.escapeHtml(n.name)}">${App.escapeHtml(n.name)}</span>
           <button class="star-btn ${isPin ? "pinned" : ""}" data-pin="${safeId}" title="${isEn() ? "Pin node" : "置顶收藏"}">${isPin ? "★" : "☆"}</button>
+          <span class="node-card-name" title="${App.escapeHtml(hostTitle)}">${App.escapeHtml(n.name)}</span>
+          ${isSel ? `<span class="node-active-badge">${isEn() ? "Active" : "使用中"}</span>` : ""}
         </div>
-        <div class="node-host-line mono" title="${App.escapeHtml(n.host)}:${n.port}">${App.escapeHtml(n.host)}:${n.port}</div>
+        <div class="node-host-line mono adv-only" title="${App.escapeHtml(n.host)}:${n.port}">${App.escapeHtml(n.host)}:${n.port}</div>
         <div class="node-card-mid">
-          <div>
-            <span class="proto-pill">${pi.label}</span>${n.dialer_proxy_id ? `<span class="proto-pill" title="${isEn() ? "Chained relay proxy" : "链式代理中转"}">${isEn() ? "Chain" : "链式"}</span>` : ""}${needsSb ? `<span class="proto-pill warn" title="${isEn() ? "Install optional sing-box core in Settings → Maintenance" : "需在「设置 → 维护与诊断」安装 sing-box 扩展核心"}">${App.escapeHtml(tr("nodes.need_sb", "需 sing-box"))}</span>` : ""}${!App.isNodeRenderSupported(n) ? `<span class="proto-pill err" title="${App.escapeHtml(tr("nodes.unsupported_select_title", "该协议（MASQUE）当前暂不支持内核渲染"))}">${App.escapeHtml(tr("nodes.unsupported_render", "暂不支持渲染"))}</span>` : ""}
+          <div class="node-pills-wrap">
+            <span class="proto-pill">${pi.label}</span>${n.dialer_proxy_id ? `<span class="proto-pill" title="${isEn() ? "Chained relay proxy" : "链式代理中转"}">${isEn() ? "Chain" : "链式"}</span>` : ""}${needsSb ? `<span class="proto-pill warn" title="${isEn() ? "Install optional sing-box core in Settings → Maintenance" : "需在「设置 → 维护与诊断」安装 sing-box 扩展核心"}">${App.escapeHtml(tr("nodes.need_sb", "需 sing-box"))}</span>` : ""}${!supported ? `<span class="proto-pill err" title="${App.escapeHtml(tr("nodes.unsupported_select_title", "该协议（MASQUE）当前暂不支持内核渲染"))}">${App.escapeHtml(tr("nodes.unsupported_render", "暂不支持渲染"))}</span>` : ""}
           </div>
           <details class="row-actions node-more">
             <summary class="btn-soft sm">${isEn() ? "More" : "更多"}</summary>
             <div class="row-action-list">
-              ${App.isNodeRenderSupported(n) ? `<button class="copy-btn" data-qr="${safeId}" title="${isEn() ? "Show QR Code" : "生成分享二维码"}">${isEn() ? "QR" : "二维码"}</button>` : ""}
+              ${supported ? `<button class="copy-btn" data-qr="${safeId}" title="${isEn() ? "Show QR Code" : "生成分享二维码"}">${isEn() ? "QR" : "二维码"}</button>` : ""}
               <button class="copy-btn" data-share="${safeId}" title="${isEn() ? "Copy share URI" : "复制节点分享链接"}">${isEn() ? "URI" : "分享"}</button>
               <button class="copy-btn" data-edit="${safeId}" title="${isEn() ? "Edit node" : "编辑节点"}">${isEn() ? "Edit" : "编辑"}</button>
               <button class="copy-btn" data-copy="${App.escapeHtml(n.host)}:${n.port}" title="${isEn() ? "Copy server address" : "复制服务器地址"}">${isEn() ? "Copy" : "复制"}</button>
@@ -503,22 +535,43 @@
           </details>
         </div>
         <div class="node-card-bot">
-          <button class="node-lat-btn mono" data-ping="${safeId}" data-host="${App.escapeHtml(n.host)}" data-port="${n.port}" ${pinging ? "disabled" : ""} title="${App.escapeHtml(App.latencyTooltip(n.id))}">${msTxt}</button>
-          ${App.buildSigBarsHTML(n.id)}${availHtml}
+          <div class="node-metrics-group">
+            <button class="node-lat-btn lat-pill ${latTier} mono" data-ping="${safeId}" data-host="${App.escapeHtml(n.host)}" data-port="${n.port}" ${pinging ? "disabled" : ""} title="${App.escapeHtml(App.latencyTooltip(n.id))}"><i class="lat-dot"></i><span>${msTxt}</span></button>
+            <button class="node-speed-btn speed-pill ${spdTier} mono" data-speedtest="${safeId}" ${speeding || !supported ? "disabled" : ""} title="${App.escapeHtml(spdTitle)}">${App.escapeHtml(spdTxt)}</button>
+            ${availHtml}
+          </div>
           ${isSel
             ? `<span class="node-selected">${isEn() ? "Primary" : "主节点"}</span>`
-            : (!App.isNodeRenderSupported(n)
+            : (!supported
               ? `<button class="btn-soft sm" data-select-node="${safeId}" disabled title="${App.escapeHtml(tr("nodes.unsupported_select_title", "该协议（MASQUE）当前暂不支持内核渲染"))}">${isEn() ? "Unsupported" : "暂不支持"}</button>`
               : `<button class="btn-soft sm" data-select-node="${safeId}">${isEn() ? "Select" : "选用"}</button>`)}
         </div>
       </div>`;
     }).join("");
 
+    grid.querySelectorAll(".node-card.selectable").forEach((card) => {
+      card.addEventListener("click", (e) => {
+        if (e.target.closest("button, details, summary, a, input")) return;
+        App.doSwitchNode(card.dataset.id);
+      });
+    });
+    grid.querySelectorAll(".node-more").forEach((det) => {
+      det.addEventListener("toggle", () => {
+        if (!det.open) return;
+        grid.querySelectorAll(".node-more[open]").forEach((other) => {
+          if (other !== det) other.open = false;
+        });
+      });
+    });
     grid.querySelectorAll("[data-select-node]").forEach((button) => {
-      button.addEventListener("click", () => App.doSwitchNode(button.dataset.selectNode));
+      button.addEventListener("click", (e) => {
+        e.stopPropagation();
+        App.doSwitchNode(button.dataset.selectNode);
+      });
     });
     grid.querySelectorAll("[data-qr]").forEach((b) => b.addEventListener("click", (e) => {
       e.stopPropagation();
+      b.closest("details")?.removeAttribute("open");
       App.openNodeQrModal?.(b.dataset.qr);
     }));
     grid.querySelectorAll("[data-pin]").forEach((b) => b.addEventListener("click", async (e) => {
@@ -527,10 +580,12 @@
     }));
     grid.querySelectorAll("[data-copy]").forEach((b) => b.addEventListener("click", async (e) => {
       e.stopPropagation();
+      b.closest("details")?.removeAttribute("open");
       try { await navigator.clipboard.writeText(b.dataset.copy); App.toast(isEn() ? `Copied: ${b.dataset.copy}` : `已复制地址：${b.dataset.copy}`); } catch (err) { App.toast(String(err), true); }
     }));
     grid.querySelectorAll("[data-share]").forEach((b) => b.addEventListener("click", async (e) => {
       e.stopPropagation();
+      b.closest("details")?.removeAttribute("open");
       try {
         const uri = await invoke("export_node_uri", { id: b.dataset.share });
         await navigator.clipboard.writeText(uri);
@@ -539,11 +594,16 @@
     }));
     grid.querySelectorAll("[data-edit]").forEach((b) => b.addEventListener("click", (e) => {
       e.stopPropagation();
+      b.closest("details")?.removeAttribute("open");
       openNodeEditor(b.dataset.edit);
     }));
     grid.querySelectorAll("[data-del]").forEach((b) => b.addEventListener("click", async (e) => {
       e.stopPropagation();
       try { state.store = await invoke("remove_node", { id: b.dataset.del }); App.renderAll(); } catch (err) { App.toast(String(err), true); }
+    }));
+    grid.querySelectorAll("[data-speedtest]").forEach((b) => b.addEventListener("click", (e) => {
+      e.stopPropagation();
+      App.doSpeedTestNode(b.dataset.speedtest);
     }));
     grid.querySelectorAll("[data-ping]").forEach((b) => b.addEventListener("click", async (e) => {
       e.stopPropagation();

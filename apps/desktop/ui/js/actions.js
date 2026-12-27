@@ -161,15 +161,20 @@
     } catch (e) { App.toast(`${isEn() ? "Switch failed: " : "切换失败："}${e}`, true); }
   }
 
-  async function runNodeLatencyBatch(operation) {
+  async function runNodeLatencyBatch(operation, targetIds = null) {
     if (state.busyPing || !state.store.nodes.length) return;
+    const ids = Array.isArray(targetIds) && targetIds.length ? targetIds : null;
+    const totalCount = ids ? ids.length : state.store.nodes.length;
     state.busyPing = operation;
+    state.pingProgress = { done: 0, total: totalCount };
+    state.activePingStreamIds = new Set();
     state.nodeBatchResult = "";
     const initialNode = state.store.active_id;
     renderAll();
     try {
-      const results = await invoke("ping_all_nodes");
+      const results = await invoke("ping_all_nodes", ids ? { ids } : {});
       const liveIds = new Set(state.store.nodes.map((node) => node.id));
+      const streamedIds = state.activePingStreamIds || new Set();
       let best;
       const cached = { ...state.store.routing.node_latencies };
       let tested = 0;
@@ -178,8 +183,10 @@
         if (!liveIds.has(result.id)) continue;
         tested += 1;
         const latency = result.latency_ms;
-        App.recordLatency(result.id, latency, false);
-        if (Number.isFinite(latency)) {
+        if (!streamedIds.has(result.id)) {
+          App.recordLatency(result.id, latency, false);
+        }
+        if (typeof latency === "number" && Number.isFinite(latency)) {
           cached[result.id] = latency;
           reachable += 1;
           if (!best || latency < best.latency_ms) best = result;
@@ -195,7 +202,7 @@
           : `${reachable}/${tested} 个节点可达 · 延迟已更新`;
         App.toast(state.nodeBatchResult);
       } else if (!best) {
-        App.toast(isEn() ? "All nodes timed out" : "全部节点测速超时", true);
+        App.toast(isEn() ? "All nodes timed out" : "全部节点连接超时", true);
       } else if (operation !== "failover" || (
         state.store.routing.auto_failover && state.store.active_id === initialNode
       )) {
@@ -206,8 +213,76 @@
       App.toast(String(e), true);
     } finally {
       state.busyPing = null;
+      state.pingProgress = null;
+      state.activePingStreamIds = null;
       renderAll();
     }
+  }
+
+  async function doSpeedTestNode(id) {
+    if (!id || state.busySpeedNodes.has(id)) return;
+    const node = (state.store.nodes || []).find((n) => n.id === id);
+    if (!node) return;
+    if (!App.isNodeRenderSupported(node)) {
+      App.toast(
+        isEn()
+          ? "This node protocol is not supported for speed testing"
+          : "该节点协议暂不支持测速",
+        true
+      );
+      return;
+    }
+    state.busySpeedNodes.add(id);
+    renderAll();
+    try {
+      const res = await invoke("speed_test_node", { id });
+      App.recordNodeSpeed(id, res);
+      if (res?.ok) {
+        App.toast(
+          isEn()
+            ? `${node.name}: ${App.formatSpeedMbps(res.mbps)}`
+            : `${node.name} 实测下载：${App.formatSpeedMbps(res.mbps)}`
+        );
+      } else {
+        App.toast(
+          res?.error || (isEn() ? `${node.name}: speed test failed` : `${node.name} 测速失败`),
+          true
+        );
+      }
+    } catch (e) {
+      const msg = String(e);
+      App.recordNodeSpeed(id, { ok: false, mbps: 0, error: msg });
+      App.toast(msg, true);
+    } finally {
+      state.busySpeedNodes.delete(id);
+      renderAll();
+    }
+  }
+
+  async function doPickFastestNode() {
+    const visible = App.getFilteredNodes().filter((n) => App.isNodeRenderSupported(n));
+    const pool = visible.length ? visible : (state.store.nodes || []).filter((n) => App.isNodeRenderSupported(n));
+    if (!pool.length) return;
+    let best = null;
+    let bestMs = Infinity;
+    for (const n of pool) {
+      const lv = state.latencies[n.id];
+      if (typeof lv === "number" && Number.isFinite(lv) && lv < bestMs) {
+        best = n;
+        bestMs = lv;
+      }
+    }
+    if (best) {
+      if (best.id === state.store.active_id) {
+        App.toast(isEn() ? "Current node already has the lowest latency" : "当前主节点已是延迟最低");
+      } else {
+        await doSwitchNode(best.id);
+      }
+      return;
+    }
+    // None tested yet: measure the visible pool and switch to the fastest reachable node.
+    const ids = pool.length < (state.store.nodes || []).length ? pool.map((n) => n.id) : null;
+    await runNodeLatencyBatch("switch", ids);
   }
 
   async function ensureActiveNodeAfterImport() {
@@ -578,6 +653,7 @@
       }
       const validIds = (b.store?.nodes || []).map((n) => n.id);
       state.latHistory = App.loadNodeMetrics(validIds);
+      state.nodeSpeeds = App.loadNodeSpeeds(validIds);
       if (b.store?.routing?.node_latencies) {
         Object.entries(b.store.routing.node_latencies).forEach(([id, ms]) => {
           if (typeof ms === "number" && validIds.includes(id)) {
@@ -653,6 +729,8 @@
     $("toast")?.classList.add("hidden");
     state.cfgPatchFeedback = null;
     state.cfgPreviewError = null;
+    state.nodeBatchResult = "";
+    state.confirmPurgeTo = false;
     ["rescue-results", "health-results", "oobe-health-list"].forEach((id) => {
       const el = $(id);
       if (el) el.innerHTML = "";
@@ -774,6 +852,7 @@
     state.latencies = {};
     const validIds = (state.store?.nodes || []).map((n) => n.id);
     state.latHistory = App.loadNodeMetrics(validIds);
+    state.nodeSpeeds = App.loadNodeSpeeds(validIds);
     if (state.store?.routing?.node_latencies) {
       Object.entries(state.store.routing.node_latencies).forEach(([id, ms]) => {
         if (typeof ms === "number" && validIds.includes(id)) {
@@ -900,5 +979,5 @@
     } catch (e) { App.toast(String(e), true); }
   }
 
-  Object.assign(App, { applyBatchConnRule, applyLanguageChange, bootstrap, chooseImportMode, closeDeepLinkModal, closeProfileModal, closeQrModal, doApplyRouting, doCreateProfileSet, doDeleteProfileSet, doHealthCheck, doImportProfileSet, doInstallSingbox, doPasteImport, doProbeExit, doRenameProfileSet, doSaveRouting, doSetTakeover, doSetupAll, doSpeedTest, doSwitchNode, doSwitchProfileSet, doTogglePower, ensureActiveNodeAfterImport, importWithPreview, openDeepLinkModal, openNodeQrModal, openProfileModal, pollActivity, pollDiag, refreshQuickState, renderAll, runNodeLatencyBatch, scanClipboardQr, scanImageFileQr });
+  Object.assign(App, { applyBatchConnRule, applyLanguageChange, bootstrap, chooseImportMode, closeDeepLinkModal, closeProfileModal, closeQrModal, doApplyRouting, doCreateProfileSet, doDeleteProfileSet, doHealthCheck, doImportProfileSet, doInstallSingbox, doPasteImport, doPickFastestNode, doProbeExit, doRenameProfileSet, doSaveRouting, doSetTakeover, doSetupAll, doSpeedTest, doSpeedTestNode, doSwitchNode, doSwitchProfileSet, doTogglePower, ensureActiveNodeAfterImport, importWithPreview, openDeepLinkModal, openNodeQrModal, openProfileModal, pollActivity, pollDiag, refreshQuickState, renderAll, runNodeLatencyBatch, scanClipboardQr, scanImageFileQr });
 })();

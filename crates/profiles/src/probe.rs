@@ -34,21 +34,38 @@ pub fn measure_download_speed() -> SpeedTestResult {
 }
 
 pub fn measure_download_speed_with_proxy(proxy: Option<&str>) -> SpeedTestResult {
+    run_download_speed_test(proxy, 10_485_760, 10_000, 15_000)
+}
+
+/// Measures single-node download throughput (in MB/s) through an ephemeral node proxy
+/// using a lighter 5 MiB payload and 6s cap so users can compare individual nodes
+/// quickly without burning excessive traffic or interrupting their active session.
+pub fn measure_node_speed_with_proxy(proxy: Option<&str>) -> SpeedTestResult {
+    run_download_speed_test(proxy, 5_242_880, 5_000, 6_000)
+}
+
+fn run_download_speed_test(
+    proxy: Option<&str>,
+    target_bytes: u64,
+    connect_timeout_ms: u32,
+    timeout_ms: u32,
+) -> SpeedTestResult {
     let opts = HttpRequestOptions {
         proxy,
         direct: proxy.is_none(),
         https_only: true,
-        connect_timeout_ms: 10_000,
-        timeout_ms: 15_000,
-        max_bytes: Some(32 * 1024 * 1024),
+        connect_timeout_ms,
+        timeout_ms,
+        max_bytes: Some(target_bytes.saturating_mul(2).max(16 * 1024 * 1024)),
         user_agent: "Netd-Desktop",
         headers: &[],
     };
+    let url = format!("https://speed.cloudflare.com/__down?bytes={target_bytes}");
     let started = std::time::Instant::now();
     let mut partial_bytes = 0u64;
     let mut sink = io::sink();
     match http_download_to_writer(
-        "https://speed.cloudflare.com/__down?bytes=10485760",
+        &url,
         &opts,
         &mut sink,
         |downloaded, _| {
@@ -75,7 +92,7 @@ pub fn measure_download_speed_with_proxy(proxy: Option<&str>) -> SpeedTestResult
         },
         Err(e) => {
             let elapsed_ms = started.elapsed().as_millis() as u64;
-            if partial_bytes >= 256 * 1024 && elapsed_ms >= 500 {
+            if partial_bytes >= 256 * 1024 && elapsed_ms >= 300 {
                 let secs = (elapsed_ms as f64) / 1000.0;
                 let mbps = (partial_bytes as f64 / 1_048_576.0) / secs;
                 SpeedTestResult {

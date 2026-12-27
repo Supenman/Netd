@@ -185,9 +185,9 @@
             </div>
             <div class="quick-node-list" id="home-node-list"></div>
             <div class="card-foot-actions">
-              <button class="btn-jade sm" id="btn-home-fastest" data-i18n="home.btn_fastest">测速并切换</button>
+              <button class="btn-jade sm" id="btn-home-fastest" data-i18n="home.btn_fastest">自动选最快</button>
               <button class="btn-soft sm simple-only" id="btn-home-quick-import" type="button" data-i18n="home.btn_quick_import">导入订阅</button>
-              <button class="btn-soft sm adv-only" id="btn-home-ping" data-i18n="home.btn_ping">全部测速</button>
+              <button class="btn-soft sm adv-only" id="btn-home-ping" data-i18n="home.btn_ping">测延迟</button>
             </div>
           </div>
 
@@ -271,14 +271,15 @@
           </div>
           <div class="toolbar-spacer"></div>
           <div class="nodes-toolbar-actions">
-            <button class="btn-soft" id="btn-nodes-ping" title="只更新节点延迟" data-i18n-title="nodes.ping_title" data-i18n="home.btn_ping">全部测速</button>
-            <button class="btn-soft" id="btn-nodes-fastest" title="测速后切到延迟最低的节点" data-i18n-title="nodes.fastest_title" data-i18n="home.btn_fastest">测速并切换</button>
+            <button class="btn-soft" id="btn-nodes-ping" title="批量测试当前列表节点的真实代理延迟（不切换节点）" data-i18n-title="nodes.ping_title" data-i18n="nodes.btn_ping">测延迟</button>
           </div>
-          <details class="row-actions nodes-manage">
+          <details class="row-actions nodes-manage" id="nodes-manage-menu">
             <summary class="btn-soft" data-i18n="nodes.manage_library">管理</summary>
             <div class="row-action-list">
+              <button class="btn-soft sm" id="btn-nodes-pick-fastest" title="直接切到已测延迟最低的节点（未测延迟时自动测量）" data-i18n-title="nodes.fastest_title" data-i18n="nodes.pick_fastest">选用最快节点</button>
               <button class="btn-soft sm" id="btn-manage-subs" data-i18n="nodes.manage_subs">管理订阅</button>
               <button class="btn-soft sm" id="btn-add-node" data-i18n="nodes.add">+ 新建</button>
+              <button class="btn-danger sm" id="btn-nodes-purge-to" title="移除所有已测超时的节点（需二次确认）" data-i18n-title="nodes.purge_to_title" data-i18n="nodes.purge_to">清理超时节点</button>
             </div>
           </details>
           <button class="btn-jade" id="btn-toggle-import" data-i18n="nodes.import">导入</button>
@@ -326,6 +327,10 @@
           </div>
           <span id="nodes-batch-result" role="status"></span>
           <span class="mono" id="nodes-filter-count"></span>
+          <div class="mini-seg nodes-view-seg" id="nodes-view-seg" role="group" aria-label="节点视图" data-i18n-aria="nodes.view_aria">
+            <button type="button" class="mseg-btn active" id="btn-nodes-view-card" data-view="card" data-i18n="nodes.view_card">卡片</button>
+            <button type="button" class="mseg-btn" id="btn-nodes-view-list" data-view="list" data-i18n="nodes.view_list">列表</button>
+          </div>
         </div>
         <div class="nodes-grid" id="nodes-grid"></div>
       </section>

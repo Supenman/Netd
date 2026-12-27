@@ -406,8 +406,27 @@ MOCK_INIT_JS = r"""
           { timestamp_secs: 1765140012, level: "WARN", message: "DNS fallback check" }
         ];
         if (cmd === "ping_all_nodes") {
-          await new Promise(resolve => setTimeout(resolve, 250));
-          return [{ id: "node-jp-1", latency_ms: 84 }, { id: "node-hk-1", latency_ms: 12 }];
+          const allRes = [
+            { id: "node-jp-1", latency_ms: 84 },
+            { id: "node-hk-1", latency_ms: 12 }
+          ];
+          const wanted = Array.isArray(args?.ids) && args.ids.length ? new Set(args.ids) : null;
+          const res = wanted ? allRes.filter((r) => wanted.has(r.id)) : allRes;
+          await new Promise(resolve => setTimeout(resolve, 150));
+          if (window.mockTrayEvent?.["netd://ping-progress"]) {
+            res.forEach((r, idx) => {
+              window.mockTrayEvent["netd://ping-progress"]({
+                payload: { id: r.id, latency_ms: r.latency_ms, done: idx + 1, total: res.length }
+              });
+            });
+          }
+          await new Promise(resolve => setTimeout(resolve, 120));
+          return res;
+        }
+        if (cmd === "speed_test_node") {
+          window.mockNodeSpeedTests = (window.mockNodeSpeedTests || 0) + 1;
+          await new Promise(resolve => setTimeout(resolve, 120));
+          return { ok: true, mbps: 18.4, bytes: 5242880, elapsed_ms: 280, error: null };
         }
         if (cmd === "switch_node") {
           window.mockNodeSwitches = (window.mockNodeSwitches || 0) + 1;
@@ -709,28 +728,57 @@ def run_browser(url):
         page.wait_for_function("document.getElementById('home-exit-text').textContent.includes('未验证真实出口')")
         page.wait_for_function("document.getElementById('hero-fault').hidden")
 
-        # 2. Nodes: single-row primary toolbar, host:port, sing-box requirement badge
+        # 2. Nodes: clean toolbar (no duplicate switch button), real latency + single-node speed test, card/list toggle
         page.click('.nav-tab[data-page="nodes"]')
         page.wait_for_timeout(200)
         search_box = page.locator("#node-search").bounding_box()
         imp_box = page.locator("#btn-toggle-import").bounding_box()
         assert abs(search_box["y"] - imp_box["y"]) < 10, f"Import button wrapped onto 2nd row: {search_box} vs {imp_box}"
+        assert page.locator("#btn-nodes-fastest").count() == 0, "Redundant Test & Switch button should be removed from Nodes toolbar"
         nodes_text = page.locator("#nodes-grid").inner_text()
-        assert "jp1.example.net:443" in nodes_text, "Node host:port subtitle missing"
+        assert "jp1.example.net:443" in nodes_text, "Node host:port subtitle missing in Advanced mode"
         assert "需 sing-box" in nodes_text, "Missing sing-box requirement chip for AnyTLS node"
 
         page.locator("#btn-nodes-ping").click()
-        assert page.locator("#btn-nodes-ping").inner_text() == "测速中…"
-        assert page.locator("#btn-nodes-fastest").inner_text() == "测速并切换"
+        assert "测延迟" in page.locator("#btn-nodes-ping").inner_text()
         page.wait_for_function("document.getElementById('nodes-batch-result').textContent.includes('延迟已更新')")
         assert page.locator("#nodes-primary-label").inner_text() == "日本 东京 IEPL 01"
-        assert page.locator('.node-card[data-id="node-hk-1"] [data-ping]').inner_text() == "12ms"
-        assert page.evaluate("window.mockNodeSwitches || 0") == 0, "Test All invoked a node switch"
+        hk_lat = page.locator('.node-card[data-id="node-hk-1"] [data-ping]')
+        assert hk_lat.inner_text().strip() == "12ms"
+        assert "good" in (hk_lat.get_attribute("class") or ""), "Fast latency should be jade/good tier"
+        assert page.evaluate("window.mockNodeSwitches || 0") == 0, "Test Latency invoked a node switch"
 
-        page.locator("#btn-nodes-fastest").click()
+        # Single-node download speed test without switching active node
+        hk_spd = page.locator('.node-card[data-id="node-hk-1"] [data-speedtest="node-hk-1"]')
+        hk_spd.click()
+        page.wait_for_function("document.querySelector('.node-card[data-id=\"node-hk-1\"] [data-speedtest]')?.textContent?.includes('18.4 MB/s')")
+        assert "good" in (hk_spd.get_attribute("class") or ""), "High speed result should be jade/good tier"
+        assert page.evaluate("window.mockNodeSwitches || 0") == 0, "Single-node speed test should not switch active node"
+        assert page.evaluate("window.mockNodeSpeedTests || 0") == 1, "Single-node speed test should invoke speed_test_node once"
+
+        # Pick Fastest inside Manage dropdown uses measured latencies directly
+        page.locator("#nodes-manage-menu > summary").click()
+        page.locator("#btn-nodes-pick-fastest").click()
         page.wait_for_function("document.getElementById('nodes-primary-label').textContent === '香港 专线 BGP 02'")
-        assert page.evaluate("window.mockNodeSwitches") == 1, "Test & Switch should apply the fastest node once"
+        assert page.evaluate("window.mockNodeSwitches") == 1, "Pick Fastest should switch to the lowest-latency node once"
+
+        # 2-step confirmation guard on Purge Timed-Out inside Manage dropdown
+        page.evaluate("window.NetdApp.state.latencies['node-us-1'] = 'timeout'; window.NetdApp.renderNodes();")
+        page.locator("#nodes-manage-menu > summary").click()
+        page.locator("#btn-nodes-purge-to").click()
+        assert "确认清理 1 个" in page.locator("#btn-nodes-purge-to").inner_text(), "Purge Timed-Out must require 2-step confirmation"
+        page.locator("#nodes-manage-menu > summary").click()
+        page.evaluate("window.NetdApp.state.latencies['node-us-1'] = 148; window.NetdApp.state.confirmPurgeTo = false; window.NetdApp.renderNodes();")
+
+        # Card <-> List view toggle + responsive width check in both modes
+        page.locator("#btn-nodes-view-list").click()
+        assert "list-view" in (page.locator("#nodes-grid").get_attribute("class") or ""), "List view class not applied"
         page.set_viewport_size({"width": 820, "height": 560})
+        assert page.locator("#nodes-grid").evaluate(
+            "(grid) => grid.scrollWidth <= grid.clientWidth"
+        ), "Node list rows exceeded the minimum window width"
+        page.locator("#btn-nodes-view-card").click()
+        assert "list-view" not in (page.locator("#nodes-grid").get_attribute("class") or ""), "Card view toggle failed"
         assert page.locator("#nodes-grid").evaluate(
             "(grid) => grid.scrollWidth <= grid.clientWidth"
         ), "Node cards exceeded the minimum window width"

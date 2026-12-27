@@ -32,7 +32,8 @@
     pendingDeepLink: null,
     lastSyncedTheme: null,
     latencies: {},      // id -> number | "timeout"
-    latHistory: {},     // id -> Array<number|null> (max 10)
+    latHistory: {},     // id -> Array<number|null> (max 20)
+    nodeSpeeds: {},     // id -> { mbps, ok, error }
     conns: [],
     logs: [],
     prevTraffic: null,
@@ -48,6 +49,7 @@
     onlyPinned: false,
     sortLatency: localStorage.getItem("netd.sortLatency") === "1",
     hideTimeout: localStorage.getItem("netd.hideTimeout") === "1",
+    nodesView: localStorage.getItem("netd.nodesView") === "list" ? "list" : "card",
     onlyActiveConns: localStorage.getItem("netd.onlyActiveConns") === "1",
     actSort: localStorage.getItem("netd.actSort") || "recent",
     actRouteFilter: "all",
@@ -57,12 +59,16 @@
     actProtoFilter: "all",
     logLevelFilter: "all",
     confirmClear: false,
+    confirmPurgeTo: false,
     confirmRecover: false,
     busyPower: false,
     takeoverError: null,
     busyPing: null,
+    pingProgress: null,
+    activePingStreamIds: null,
     nodeBatchResult: "",
     busyPingNodes: new Set(),
+    busySpeedNodes: new Set(),
     busyProbe: false,
     busySpeed: false,
     busySetup: false,
@@ -197,6 +203,7 @@
   }
 
   const NODE_METRICS_KEY = "netd.nodeMetrics.v1";
+  const NODE_SPEEDS_KEY = "netd.nodeSpeeds.v1";
   const OOBE_DONE_KEY = "netd.oobeDone.v1";
 
   function loadNodeMetrics(validIds) {
@@ -221,6 +228,66 @@
     } catch {}
   }
 
+  function loadNodeSpeeds(validIds) {
+    try {
+      const raw = JSON.parse(localStorage.getItem(NODE_SPEEDS_KEY) || "{}");
+      if (!raw || typeof raw !== "object") return {};
+      const validSet = Array.isArray(validIds) ? new Set(validIds) : null;
+      const cleaned = {};
+      Object.entries(raw).forEach(([id, rec]) => {
+        if (validSet && !validSet.has(id)) return;
+        if (!rec || typeof rec !== "object") return;
+        if (typeof rec.ok !== "boolean") return;
+        cleaned[id] = {
+          ok: rec.ok,
+          mbps: typeof rec.mbps === "number" && Number.isFinite(rec.mbps) ? rec.mbps : 0,
+          error: typeof rec.error === "string" ? rec.error : null,
+        };
+      });
+      return cleaned;
+    } catch { return {}; }
+  }
+
+  function saveNodeSpeeds() {
+    try {
+      localStorage.setItem(NODE_SPEEDS_KEY, JSON.stringify(state.nodeSpeeds || {}));
+    } catch {}
+  }
+
+  function recordNodeSpeed(id, res) {
+    if (!id || !res || typeof res !== "object") return;
+    state.nodeSpeeds[id] = {
+      ok: !!res.ok,
+      mbps: typeof res.mbps === "number" && Number.isFinite(res.mbps) ? res.mbps : 0,
+      error: res.error || null,
+    };
+    saveNodeSpeeds();
+  }
+
+  function latencyTier(v) {
+    if (typeof v === "number" && Number.isFinite(v)) {
+      if (v < 150) return "good";
+      if (v < 350) return "warn";
+      return "bad";
+    }
+    if (v === "timeout") return "bad";
+    return "idle";
+  }
+
+  function speedTier(rec) {
+    if (!rec) return "idle";
+    if (!rec.ok) return "bad";
+    if (rec.mbps >= 10) return "good";
+    if (rec.mbps >= 3) return "warn";
+    return "low";
+  }
+
+  function formatSpeedMbps(mbps) {
+    const n = Number(mbps) || 0;
+    if (n > 0 && n < 0.1) return `${n.toFixed(2)} MB/s`;
+    return `${n.toFixed(1)} MB/s`;
+  }
+
   function nodeAvailability(nodeId) {
     const hist = state.latHistory[nodeId] || [];
     if (!hist.length) return { count: 0, okCount: 0, pct: 0, avg: null };
@@ -232,15 +299,15 @@
 
   function latencyTooltip(nodeId) {
     const hist = state.latHistory[nodeId] || [];
-    if (!hist.length) return isEn() ? "Click to test latency" : "点击测速";
+    if (!hist.length) return isEn() ? "Click to test real proxy latency" : "点击测试该节点真实代理延迟";
     const ok = hist.filter((x) => typeof x === "number");
     const avail = Math.round((ok.length / hist.length) * 100);
-    if (!ok.length) return isEn() ? `Last ${hist.length} tests timed out (0% avail)` : `最近 ${hist.length} 次均超时 (可用率 0%)`;
+    if (!ok.length) return isEn() ? `Last ${hist.length} tests timed out (0% avail) · Click to retest` : `最近 ${hist.length} 次均超时 (可用率 0%) · 点击重测`;
     const min = Math.min(...ok), max = Math.max(...ok);
     const avg = Math.round(ok.reduce((a, b) => a + b, 0) / ok.length);
     return isEn()
-      ? `Last ${hist.length}: min ${min}ms · avg ${avg}ms · max ${max}ms · avail ${avail}%`
-      : `最近 ${hist.length} 次：最小 ${min}ms · 均值 ${avg}ms · 最大 ${max}ms · 可用率 ${avail}%`;
+      ? `Last ${hist.length}: min ${min}ms · avg ${avg}ms · max ${max}ms · avail ${avail}% · Click to retest`
+      : `最近 ${hist.length} 次：最小 ${min}ms · 均值 ${avg}ms · 最大 ${max}ms · 可用率 ${avail}% · 点击重测`;
   }
 
   function buildSigBarsHTML(nodeId) {
@@ -325,6 +392,29 @@
       const bl = typeof state.latencies[b.id] === "number" ? state.latencies[b.id] : 999999;
       return al - bl;
     });
+  }
+  function getFilteredNodes() {
+    const nodes = state.store?.nodes || [];
+    const q = ($("node-search")?.value || "").trim().toLowerCase();
+    const pins = new Set(state.store?.pinned_ids || []);
+    const list = nodes.filter((n) => {
+      if (state.regionFilter !== "all" && detectRegion(n.name) !== state.regionFilter) return false;
+      if (state.protoFilter !== "all" && protoInfo(n).key !== state.protoFilter) return false;
+      if (state.subFilter !== "all" && n.source_id !== state.subFilter) return false;
+      if (state.onlyPinned && !pins.has(n.id)) return false;
+      if (state.hideTimeout && Object.prototype.hasOwnProperty.call(state.latencies, n.id) && state.latencies[n.id] === "timeout") return false;
+      if (q && !`${n.name} ${n.host} ${n.port}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+    list.sort((a, b) => {
+      const ap = pins.has(a.id) ? 0 : 1, bp = pins.has(b.id) ? 0 : 1;
+      if (ap !== bp) return ap - bp;
+      if (!state.sortLatency) return 0;
+      const al = typeof state.latencies[a.id] === "number" ? state.latencies[a.id] : 999999;
+      const bl = typeof state.latencies[b.id] === "number" ? state.latencies[b.id] : 999999;
+      return al - bl;
+    });
+    return list;
   }
   const themeMediaQuery = window.matchMedia?.("(prefers-color-scheme: dark)") || null;
   function escapeHtml(s = "") {
@@ -652,5 +742,5 @@
     return text;
   }
 
-  Object.assign(App, { state, $, invoke, tr, isEn, NODE_METRICS_KEY, OOBE_DONE_KEY, SINGBOX_PROTOS, TRAFFIC_HIST_KEY, themeMediaQuery, buildCurvePath, buildSigBarsHTML, clearPendingTraffic, connectionContext, deriveSocksAddr, detectRegion, escapeHtml, fmtBytes, fmtBytesParts, fmtRelativeTime, fmtUptime, formatImportToast, formatRouteLabel, formatServiceError, formatTraceNote, formatUwpText, generateLanPassword, hydrateTrafficHistory, isEditableTarget, isNodeRenderSupported, isPhaseActive, latencyTooltip, loadNodeMetrics, loadTrafficHistory, localPorts, nodeAvailability, nodeRequiresSingbox, protoInfo, recordDailyTraffic, recordLatency, regionLabel, resolveRouteGroupPreview, saveNodeMetrics, setSwitch, sortedNodes, toast, todayKey, withButtonBusy });
+  Object.assign(App, { state, $, invoke, tr, isEn, NODE_METRICS_KEY, NODE_SPEEDS_KEY, OOBE_DONE_KEY, SINGBOX_PROTOS, TRAFFIC_HIST_KEY, themeMediaQuery, buildCurvePath, buildSigBarsHTML, clearPendingTraffic, connectionContext, deriveSocksAddr, detectRegion, escapeHtml, fmtBytes, fmtBytesParts, fmtRelativeTime, fmtUptime, formatImportToast, formatRouteLabel, formatServiceError, formatSpeedMbps, formatTraceNote, formatUwpText, generateLanPassword, getFilteredNodes, hydrateTrafficHistory, isEditableTarget, isNodeRenderSupported, isPhaseActive, latencyTier, latencyTooltip, loadNodeMetrics, loadNodeSpeeds, loadTrafficHistory, localPorts, nodeAvailability, nodeRequiresSingbox, protoInfo, recordDailyTraffic, recordLatency, recordNodeSpeed, regionLabel, resolveRouteGroupPreview, saveNodeMetrics, saveNodeSpeeds, setSwitch, sortedNodes, speedTier, toast, todayKey, withButtonBusy });
 })();
