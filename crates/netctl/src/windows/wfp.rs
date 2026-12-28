@@ -25,12 +25,12 @@ use windows_sys::core::GUID;
 
 use super::ip;
 
-const DNS_PORT: u16 = 53;
+const DNS_PORTS: [u16; 2] = [53, 853];
 const WEIGHT_PERMIT: u8 = 10;
 const WEIGHT_BLOCK: u8 = 1;
 
 /// Dynamic WFP session (`FWPM_SESSION_FLAG_DYNAMIC`) that blocks outbound DNS
-/// (port 53) outside the Netd Wintun interface and loopback.
+/// (port 53) and DNS-over-TLS (port 853) outside the Netd Wintun interface and loopback.
 ///
 /// Because the session is dynamic, the Windows Base Filtering Engine kernel
 /// automatically removes the sublayer and all filters on `Drop` or if `netd`
@@ -50,7 +50,7 @@ impl WfpDnsGuard {
         let mut tun_luid: u64 = unsafe { luid.Value };
 
         let mut name = wide("Netd Strict DNS Guard");
-        let mut desc = wide("Dynamic WFP session preventing DNS leaks outside Netd TUN");
+        let mut desc = wide("Dynamic WFP session preventing DNS/DoT leaks outside Netd TUN");
         let session = FWPM_SESSION0 {
             displayData: FWPM_DISPLAY_DATA0 {
                 name: name.as_mut_ptr(),
@@ -78,7 +78,7 @@ impl WfpDnsGuard {
         let install = (|| -> io::Result<()> {
             let sublayer_key = new_guid()?;
             let mut sl_name = wide("Netd DNS Guard Sublayer");
-            let mut sl_desc = wide("Dynamic sublayer for Netd strict DNS leak prevention");
+            let mut sl_desc = wide("Dynamic sublayer for Netd strict DNS/DoT leak prevention");
             let sublayer = FWPM_SUBLAYER0 {
                 subLayerKey: sublayer_key,
                 displayData: FWPM_DISPLAY_DATA0 {
@@ -95,71 +95,73 @@ impl WfpDnsGuard {
                 FWPM_LAYER_ALE_AUTH_CONNECT_V4,
                 FWPM_LAYER_ALE_AUTH_CONNECT_V6,
             ] {
-                // 1. Permit DNS over the Netd Wintun interface.
-                let mut permit_tun = [
-                    cond_remote_port(DNS_PORT),
-                    cond_local_interface(&mut tun_luid),
-                ];
-                add_filter(
-                    guard.engine,
-                    layer,
-                    sublayer_key,
-                    "Netd Permit TUN DNS",
-                    FWP_ACTION_PERMIT,
-                    WEIGHT_PERMIT,
-                    &mut permit_tun,
-                )?;
-
-                // 2. Permit loopback DNS (local stub resolvers).
-                let mut permit_loopback = [
-                    cond_remote_port(DNS_PORT),
-                    cond_loopback(),
-                ];
-                add_filter(
-                    guard.engine,
-                    layer,
-                    sublayer_key,
-                    "Netd Permit Loopback DNS",
-                    FWP_ACTION_PERMIT,
-                    WEIGHT_PERMIT,
-                    &mut permit_loopback,
-                )?;
-
-                // 3. Permit explicitly configured per-app DNS bypass executables.
-                for app_path in bypass_apps {
-                    let app_id = match AppIdBlob::from_path(app_path) {
-                        Ok(id) => id,
-                        Err(error) => {
-                            log::warn!("skipping missing WFP DNS bypass app `{app_path}`: {error}");
-                            continue;
-                        }
-                    };
-                    let mut permit_app = [
-                        cond_remote_port(DNS_PORT),
-                        cond_app_id(app_id.as_ptr()),
+                for dns_port in DNS_PORTS {
+                    // 1. Permit DNS/DoT over the Netd Wintun interface.
+                    let mut permit_tun = [
+                        cond_remote_port(dns_port),
+                        cond_local_interface(&mut tun_luid),
                     ];
                     add_filter(
                         guard.engine,
                         layer,
                         sublayer_key,
-                        "Netd Permit App DNS Bypass",
+                        "Netd Permit TUN DNS",
                         FWP_ACTION_PERMIT,
                         WEIGHT_PERMIT,
-                        &mut permit_app,
+                        &mut permit_tun,
+                    )?;
+
+                    // 2. Permit loopback DNS/DoT (local stub resolvers).
+                    let mut permit_loopback = [
+                        cond_remote_port(dns_port),
+                        cond_loopback(),
+                    ];
+                    add_filter(
+                        guard.engine,
+                        layer,
+                        sublayer_key,
+                        "Netd Permit Loopback DNS",
+                        FWP_ACTION_PERMIT,
+                        WEIGHT_PERMIT,
+                        &mut permit_loopback,
+                    )?;
+
+                    // 3. Permit explicitly configured per-app DNS bypass executables.
+                    for app_path in bypass_apps {
+                        let app_id = match AppIdBlob::from_path(app_path) {
+                            Ok(id) => id,
+                            Err(error) => {
+                                log::warn!("skipping missing WFP DNS bypass app `{app_path}`: {error}");
+                                continue;
+                            }
+                        };
+                        let mut permit_app = [
+                            cond_remote_port(dns_port),
+                            cond_app_id(app_id.as_ptr()),
+                        ];
+                        add_filter(
+                            guard.engine,
+                            layer,
+                            sublayer_key,
+                            "Netd Permit App DNS Bypass",
+                            FWP_ACTION_PERMIT,
+                            WEIGHT_PERMIT,
+                            &mut permit_app,
+                        )?;
+                    }
+
+                    // 4. Block all other outbound port-53/853 DNS traffic (SMHNR / DoT leak guard).
+                    let mut block_other = [cond_remote_port(dns_port)];
+                    add_filter(
+                        guard.engine,
+                        layer,
+                        sublayer_key,
+                        "Netd Block External DNS",
+                        FWP_ACTION_BLOCK,
+                        WEIGHT_BLOCK,
+                        &mut block_other,
                     )?;
                 }
-
-                // 4. Block all other outbound port-53 DNS traffic (SMHNR leak guard).
-                let mut block_other = [cond_remote_port(DNS_PORT)];
-                add_filter(
-                    guard.engine,
-                    layer,
-                    sublayer_key,
-                    "Netd Block External DNS",
-                    FWP_ACTION_BLOCK,
-                    WEIGHT_BLOCK,
-                    &mut block_other,
-                )?;
             }
             Ok(())
         })();

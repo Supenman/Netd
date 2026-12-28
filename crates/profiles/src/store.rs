@@ -65,6 +65,8 @@ pub struct RoutingPreferences {
     #[serde(default)]
     pub block_ads: bool,
     #[serde(default)]
+    pub block_webrtc: bool,
+    #[serde(default)]
     pub direct_ips: Vec<String>,
     #[serde(default)]
     pub proxy_ips: Vec<String>,
@@ -175,6 +177,7 @@ impl Default for RoutingPreferences {
             dns_server: None,
             auto_failover: false,
             block_ads: false,
+            block_webrtc: false,
             direct_ips: Vec::new(),
             proxy_ips: Vec::new(),
             node_strategy: None,

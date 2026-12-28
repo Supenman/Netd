@@ -322,6 +322,17 @@ pub fn build_singbox_config_with_nodes(
                 "action": "reject"
             }));
         }
+        if opts.block_webrtc {
+            rules.push(json!({
+                "network": "udp",
+                "port": [3478, 5349, 19302],
+                "action": "reject"
+            }));
+            rules.push(json!({
+                "domain_keyword": ["stun."],
+                "action": "reject"
+            }));
+        }
 
         if opts.route_mode == RouteMode::BypassCn {
             push_unique_ruleset(&mut referenced_rule_sets, RULESET_GEOSITE_CN_TAG);

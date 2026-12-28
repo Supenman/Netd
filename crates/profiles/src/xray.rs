@@ -729,6 +729,30 @@ pub(crate) fn build_xray_config_with_nodes(
                 "outboundTag": "block"
             }));
         }
+        if opts.block_webrtc {
+            rules.push(json!({
+                "type": "field",
+                "network": "udp",
+                "port": "3478,5349,19302",
+                "outboundTag": "block"
+            }));
+            rules.push(json!({
+                "type": "field",
+                "domain": [
+                    "domain:stun.l.google.com",
+                    "domain:stun1.l.google.com",
+                    "domain:stun2.l.google.com",
+                    "domain:stun3.l.google.com",
+                    "domain:stun4.l.google.com",
+                    "domain:stun.miwifi.com",
+                    "domain:stun.qq.com",
+                    "domain:stun.cloudflare.com",
+                    "domain:global.stun.twilio.com",
+                    "stun."
+                ],
+                "outboundTag": "block"
+            }));
+        }
         if opts.auto_bypass_lan {
             rules.push(json!({
                 "type": "field",

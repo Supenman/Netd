@@ -1510,14 +1510,25 @@ def run_browser(url):
         simple_page.wait_for_timeout(150)
         assert simple_page.evaluate("document.documentElement.getAttribute('data-ui-mode')") == "simple"
         assert simple_page.locator("#page-home").is_visible(), "Returning to Simple Mode from Rules should redirect to Home"
+        # Simple Mode 2-column Home layout: Active Nodes sits to the right of Speed card, Switches sits below Speed card
+        spd_box = simple_page.locator(".speed-card").bounding_box()
+        sw_box = simple_page.locator(".switches-card").bounding_box()
+        act_box = simple_page.locator(".active-nodes-card").bounding_box()
+        assert spd_box and sw_box and act_box and act_box["x"] > spd_box["x"] + 100 and sw_box["y"] > spd_box["y"] + 80, (
+            f"Simple Mode Home should use balanced 2-column grid: speed={spd_box}, switches={sw_box}, nodes={act_box}"
+        )
 
-        # Batch 3 stabilization assertions: TUN-only badges, 65500 port cap, OOBE dismiss persistence, node credential editor
+        # Batch 3 stabilization assertions: TUN-only badges, WebRTC guard toggle, 65500 port cap, OOBE dismiss persistence, node credential editor
         simple_page.click('.nav-tab[data-page="settings"]')
         simple_page.wait_for_timeout(120)
         simple_page.click('#settings-tabs [data-stab="general"]')
         simple_page.wait_for_timeout(80)
         assert simple_page.locator("#sw-set-dns").locator("xpath=..").locator(".scope-pill").count() == 1, "Missing TUN-only pill on strict DNS"
         assert simple_page.locator("#sw-set-lock").locator("xpath=..").locator(".scope-pill").count() == 1, "Missing TUN-only pill on exit lock"
+        assert simple_page.locator("#sw-block-webrtc").is_visible(), "WebRTC leak guard toggle should be visible in Settings"
+        simple_page.click("#sw-block-webrtc")
+        simple_page.wait_for_function("window.NetdApp.state.store?.routing?.block_webrtc === true")
+        assert simple_page.locator("#sw-block-webrtc").get_attribute("aria-checked") == "true"
         assert simple_page.locator("#input-socks-port").get_attribute("max") == "65500", "SOCKS port max must be 65500"
         assert simple_page.locator("#input-http-port").get_attribute("max") == "65500", "HTTP port max must be 65500"
         simple_page.evaluate("localStorage.removeItem(window.NetdApp.OOBE_DONE_KEY)")

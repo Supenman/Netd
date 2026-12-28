@@ -1926,6 +1926,40 @@ rules:
     assert!(res.trace.iter().any(|s| s.stage == "geosite_cn" && s.action.as_deref() == Some("direct")));
 }
 
+#[test]
+fn block_webrtc_emits_stun_udp_rules_for_all_engines() {
+    let opts = RenderOptions {
+        route_mode: RouteMode::BypassCn,
+        block_webrtc: true,
+        ..RenderOptions::default()
+    };
+
+    // Xray
+    let vless = parse_node_uri("vless://11111111-1111-1111-1111-111111111111@203.0.113.10:443?security=tls&sni=x.example.com#X1").unwrap();
+    let xray_gen = render_node_configs_with_nodes(&vless, std::slice::from_ref(&vless), &opts).unwrap();
+    let xv: serde_json::Value = serde_json::from_str(xray_gen.xray_json.as_deref().unwrap()).unwrap();
+    let xrules = xv["routing"]["rules"].as_array().unwrap();
+    assert!(xrules.iter().any(|r| r["network"] == "udp" && r["port"] == "3478,5349,19302" && r["outboundTag"] == "block"));
+    assert!(xrules.iter().any(|r| r["outboundTag"] == "block" && r["domain"].to_string().contains("stun.miwifi.com")));
+
+    // sing-box
+    let anytls = parse_node_uri("anytls://pw@203.0.113.20:443?sni=sb.example.com#SB1").unwrap();
+    let sb_gen = render_node_configs_with_nodes(&anytls, std::slice::from_ref(&anytls), &opts).unwrap();
+    let sv: serde_json::Value = serde_json::from_str(sb_gen.xray_json.as_deref().unwrap()).unwrap();
+    let srules = sv["route"]["rules"].as_array().unwrap();
+    assert!(srules.iter().any(|r| r["network"] == "udp" && r["port"] == json!([3478, 5349, 19302]) && r["action"] == "reject"));
+    assert!(srules.iter().any(|r| r["domain_keyword"] == json!(["stun."]) && r["action"] == "reject"));
+
+    // Hysteria2 ACL (legacy unpinned insecure Hysteria2 uses native Hysteria2 engine + inline ACL)
+    let hy2 = parse_node_uri("hysteria2://pw@203.0.113.30:443?sni=hy.example.com&insecure=1#HY1").unwrap();
+    let hy_gen = render_node_configs_with_nodes(&hy2, std::slice::from_ref(&hy2), &opts).unwrap();
+    let hv: serde_json::Value = serde_json::from_str(hy_gen.xray_json.as_deref().unwrap()).unwrap();
+    let acl = hv["acl"]["inline"].as_array().unwrap();
+    assert!(acl.iter().any(|x| x == "reject(all, udp/3478)"));
+    assert!(acl.iter().any(|x| x == "reject(suffix:stun.miwifi.com)"));
+}
+
+
 
 
 

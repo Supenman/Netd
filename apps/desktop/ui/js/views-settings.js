@@ -83,12 +83,14 @@
     App.setSwitch($("sw-desktop-notify"), r.desktop_notifications !== false);
     App.setSwitch($("sw-set-dns"), !!r.strict_dns);
     App.setSwitch($("sw-set-lock"), !!r.exit_lock);
+    App.setSwitch($("sw-block-webrtc"), !!r.block_webrtc);
     App.setSwitch($("sw-set-lan"), !!r.auto_bypass_lan);
     App.setSwitch($("sw-fake-ip"), !!r.fake_ip);
     const isTunScope = App.isPhaseActive(state.diag?.phase) || r.takeover_mode === "tun";
     $("sw-set-dns")?.closest(".hw-row")?.classList.toggle("mode-inactive", !isTunScope);
     $("sw-set-lock")?.closest(".hw-row")?.classList.toggle("mode-inactive", !isTunScope);
     $("sw-fake-ip")?.closest(".hw-row")?.classList.toggle("mode-inactive", !isTunScope);
+    $("set-sysproxy-leak-hint")?.classList.toggle("hidden", isTunScope);
     App.setSwitch($("sw-allow-lan"), !!r.allow_lan);
     App.setSwitch($("sw-block-ads"), !!r.block_ads);
     App.setSwitch($("sw-proto-netd"), !!state.protocolStatus?.netd_registered);

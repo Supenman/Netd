@@ -438,6 +438,8 @@
   $("btn-theme-system")?.addEventListener("click", () => App.doSaveRouting({ theme: "system" }));
   $("sw-set-dns").addEventListener("click", () => App.doApplyRouting({ strict_dns: !state.store.routing.strict_dns }));
   $("sw-set-lock").addEventListener("click", () => App.doApplyRouting({ exit_lock: !state.store.routing.exit_lock }));
+  $("sw-block-webrtc")?.addEventListener("click", () => App.doApplyRouting({ block_webrtc: !state.store.routing.block_webrtc }));
+  $("btn-set-switch-tun")?.addEventListener("click", () => App.doSetTakeover("tun"));
   $("sw-set-lan").addEventListener("click", () => App.doApplyRouting({ auto_bypass_lan: !state.store.routing.auto_bypass_lan }));
   $("sw-fake-ip")?.addEventListener("click", () => App.doApplyRouting({ fake_ip: !state.store.routing.fake_ip }));
 

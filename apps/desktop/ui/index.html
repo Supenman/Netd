@@ -186,8 +186,8 @@
             <div class="quick-node-list" id="home-node-list"></div>
             <div class="card-foot-actions">
               <button class="btn-jade sm" id="btn-home-fastest" data-i18n="home.btn_fastest">自动选最快</button>
+              <button class="btn-soft sm" id="btn-home-ping" data-i18n="home.btn_ping">测延迟</button>
               <button class="btn-soft sm simple-only" id="btn-home-quick-import" type="button" data-i18n="home.btn_quick_import">导入订阅</button>
-              <button class="btn-soft sm adv-only" id="btn-home-ping" data-i18n="home.btn_ping">测延迟</button>
             </div>
           </div>
 
@@ -601,50 +601,41 @@
                   </div>
                 </div>
               </div>
-
-              <div class="card settings-card compact" data-keywords="theme appearance dark light system language shortcuts 主题 外观 语言 快捷键">
-                <div class="hw-row" data-keywords="theme appearance dark light system 主题 深色 浅色 系统">
-                  <span class="hw-label" data-i18n="set.appearance">外观主题</span>
-                  <div class="seg-group raised-active">
-                    <button class="seg-btn active" id="btn-theme-light" data-i18n="set.theme.light">浅色仪表</button>
-                    <button class="seg-btn" id="btn-theme-dark" data-i18n="set.theme.dark">深色暗夜</button>
-                    <button class="seg-btn" id="btn-theme-system" data-i18n="set.theme.system">跟随系统</button>
-                  </div>
-                </div>
-                <div class="hairline"></div>
-                <div class="hw-row" data-keywords="language english chinese zh en 语言 中文">
-                  <span class="hw-label" data-i18n="set.language">界面语言</span>
-                  <div class="seg-group raised-active" id="lang-seg">
-                    <button class="seg-btn active" id="btn-lang-zh">中文</button>
-                    <button class="seg-btn" id="btn-lang-en">English</button>
-                  </div>
-                </div>
-                <div class="hairline"></div>
-                <div class="hw-row" data-keywords="shortcuts hotkey keyboard ctrl+k ctrl+f 快捷键 键盘">
-                  <span class="hw-label" data-i18n="set.shortcuts_lbl">键盘快捷键</span>
-                  <button class="btn-soft sm" id="btn-open-shortcuts" data-i18n="set.shortcuts_btn">查看 (?)</button>
-                </div>
-                <div class="hairline"></div>
-                <div class="hw-row" data-keywords="wizard oobe onboarding setup guide 新手 引导 向导">
-                  <span class="hw-label" data-i18n="set.oobe_lbl">新手引导向导</span>
-                  <button class="btn-soft sm" id="btn-open-oobe" data-i18n="set.oobe_btn">运行向导</button>
-                </div>
-              </div>
             </div>
 
             <div class="settings-col">
-              <div class="card settings-card" data-keywords="tunnel security dns doh dot doq fakeip wfp kill-switch lan 隧道 安全 加密 泄漏">
+              <div class="card settings-card" data-keywords="tunnel security dns webrtc stun doh dot doq fakeip wfp kill-switch lan 隧道 安全 加密 泄漏">
                 <h3 class="card-heading" data-i18n="set.tunnel_title">隧道与安全</h3>
-                <div class="hw-row" data-keywords="dns leak guard wfp 防泄漏">
-                  <span class="hw-label"><span data-i18n="set.dns_guard">防 DNS 泄漏 (WFP)</span> <span class="scope-pill" data-i18n="home.tun_only">仅 TUN</span></span>
+                <div class="leak-mode-hint hidden" id="set-sysproxy-leak-hint">
+                  <span data-i18n="set.sysproxy_leak_hint">当前为「系统代理」模式，防 DNS 泄漏、出口锁定与完整 UDP 防护需切换至 TUN 网卡后生效。</span>
+                  <button type="button" class="link-btn" id="btn-set-switch-tun" data-i18n="set.switch_tun_btn">切至 TUN</button>
+                </div>
+                <div class="hw-row" data-keywords="dns leak guard wfp dot 53 853 防泄漏">
+                  <div>
+                    <span class="hw-label"><span data-i18n="set.dns_guard">防 DNS 泄漏</span> <span class="scope-pill" data-i18n="home.tun_only">仅 TUN</span></span>
+                    <div class="hw-desc" data-i18n="set.dns_guard_desc">内核层封堵 53 / 853 端口直连查询，防止本地 DNS 泄露</div>
+                  </div>
                   <button class="hw-switch sm" id="sw-set-dns" role="switch" aria-checked="false">
                     <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
                   </button>
                 </div>
                 <div class="hairline"></div>
                 <div class="hw-row" data-keywords="exit lock kill-switch 出口 锁定">
-                  <span class="hw-label"><span data-i18n="set.exit_lock">出口锁定 (Kill-Switch)</span> <span class="scope-pill" data-i18n="home.tun_only">仅 TUN</span></span>
+                  <div>
+                    <span class="hw-label"><span data-i18n="set.exit_lock">出口锁定</span> <span class="scope-pill" data-i18n="home.tun_only">仅 TUN</span></span>
+                    <div class="hw-desc" data-i18n="set.exit_lock_desc">TUN 异常或断线时阻断物理网卡直连，避免瞬间暴露真实 IP</div>
+                  </div>
                   <button class="hw-switch sm" id="sw-set-lock" role="switch" aria-checked="false">
+                    <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
+                  </button>
+                </div>
+                <div class="hairline"></div>
+                <div class="hw-row" data-keywords="webrtc stun udp leak 隐私 防泄漏">
+                  <div>
+                    <span class="hw-label" data-i18n="set.webrtc_guard">防 WebRTC / STUN 泄露</span>
+                    <div class="hw-desc" data-i18n="set.webrtc_guard_desc">拦截常见 STUN / WebRTC UDP 探测，避免规则模式下暴露真实 IP</div>
+                  </div>
+                  <button class="hw-switch sm" id="sw-block-webrtc" role="switch" aria-checked="false">
                     <span class="hw-track"><span class="hw-led"></span><span class="hw-knob"><span class="hw-knob-dish"></span></span></span>
                   </button>
                 </div>
@@ -680,6 +671,35 @@
                   <button class="btn-soft sm" id="btn-dns-custom-apply" data-i18n="set.apply">应用</button>
                 </div>
                 <button class="btn-outline-full" id="btn-gen-health" data-i18n="set.health_btn">网络体检</button>
+              </div>
+
+              <div class="card settings-card compact" data-keywords="theme appearance dark light system language shortcuts 主题 外观 语言 快捷键">
+                <div class="hw-row" data-keywords="theme appearance dark light system 主题 深色 浅色 系统">
+                  <span class="hw-label" data-i18n="set.appearance">外观主题</span>
+                  <div class="seg-group raised-active">
+                    <button class="seg-btn active" id="btn-theme-light" data-i18n="set.theme.light">浅色仪表</button>
+                    <button class="seg-btn" id="btn-theme-dark" data-i18n="set.theme.dark">深色暗夜</button>
+                    <button class="seg-btn" id="btn-theme-system" data-i18n="set.theme.system">跟随系统</button>
+                  </div>
+                </div>
+                <div class="hairline"></div>
+                <div class="hw-row" data-keywords="language english chinese zh en 语言 中文">
+                  <span class="hw-label" data-i18n="set.language">界面语言</span>
+                  <div class="seg-group raised-active" id="lang-seg">
+                    <button class="seg-btn active" id="btn-lang-zh">中文</button>
+                    <button class="seg-btn" id="btn-lang-en">English</button>
+                  </div>
+                </div>
+                <div class="hairline"></div>
+                <div class="hw-row" data-keywords="shortcuts hotkey keyboard ctrl+k ctrl+f 快捷键 键盘">
+                  <span class="hw-label" data-i18n="set.shortcuts_lbl">键盘快捷键</span>
+                  <button class="btn-soft sm" id="btn-open-shortcuts" data-i18n="set.shortcuts_btn">查看 (?)</button>
+                </div>
+                <div class="hairline"></div>
+                <div class="hw-row" data-keywords="wizard oobe onboarding setup guide 新手 引导 向导">
+                  <span class="hw-label" data-i18n="set.oobe_lbl">新手引导向导</span>
+                  <button class="btn-soft sm" id="btn-open-oobe" data-i18n="set.oobe_btn">运行向导</button>
+                </div>
               </div>
             </div>
           </div>

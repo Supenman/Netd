@@ -39,6 +39,7 @@ pub struct RenderOptions {
     pub sidecar_manifest: String,
     pub xray_config_path: String,
     pub block_ads: bool,
+    pub block_webrtc: bool,
     pub direct_ips: Vec<String>,
     pub proxy_ips: Vec<String>,
     pub bypass_apps: Vec<String>,
@@ -101,6 +102,7 @@ impl Default for RenderOptions {
             sidecar_manifest: "sidecars/xray.manifest.json".to_owned(),
             xray_config_path: r"C:\ProgramData\Netd\sidecars\xray.local.json".to_owned(),
             block_ads: false,
+            block_webrtc: false,
             direct_ips: Vec::new(),
             proxy_ips: Vec::new(),
             bypass_apps: Vec::new(),
@@ -672,6 +674,7 @@ pub fn render_node_configs_with_nodes(
 
     let requires_policy_engine = opts.route_mode != RouteMode::Global
         || opts.block_ads
+        || opts.block_webrtc
         || !opts.block_domains.is_empty()
         || !opts.block_ips.is_empty()
         || !opts.direct_domains.is_empty()
@@ -988,6 +991,24 @@ pub(crate) fn build_hysteria2_acl(opts: &RenderOptions) -> Vec<String> {
     }
     if opts.block_ads && has_geodata {
         lines.push("reject(geosite:category-ads-all)".to_owned());
+    }
+    if opts.block_webrtc {
+        for port in ["udp/3478", "udp/5349", "udp/19302"] {
+            lines.push(format!("reject(all, {port})"));
+        }
+        for domain in [
+            "stun.l.google.com",
+            "stun1.l.google.com",
+            "stun2.l.google.com",
+            "stun3.l.google.com",
+            "stun4.l.google.com",
+            "stun.miwifi.com",
+            "stun.qq.com",
+            "stun.cloudflare.com",
+            "global.stun.twilio.com",
+        ] {
+            lines.push(format!("reject(suffix:{domain})"));
+        }
     }
     // Always keep LAN / private / Tailscale developer networks direct.
     for cidr in [

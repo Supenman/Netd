@@ -95,7 +95,20 @@
     const nodes = state.store.nodes || [];
     const activeNode = nodes.find((n) => n.id === state.store.active_id);
     const activeLat = activeNode ? state.latencies[activeNode.id] : null;
-    const engineTag = state.diag?.engine ? ` · ${state.diag.engine}` : "";
+    const isAdv = !!App.isAdvancedMode?.();
+    const inferredEngine = (() => {
+      if (!activeNode) return null;
+      const pk = App.protoInfo(activeNode).key;
+      if (pk === "hysteria2") return "hysteria2";
+      if (App.nodeRequiresSingbox(activeNode)) return "sing-box";
+      return "xray";
+    })();
+    const activeEngine = active
+      ? (state.diag?.engine || inferredEngine)
+      : (spActive || portActive)
+        ? (state.localCoreEngine || inferredEngine)
+        : null;
+    const engineTag = activeEngine ? ` · ${activeEngine}` : "";
     const relayNode = activeNode?.dialer_proxy_id
       ? nodes.find((x) => x.id === activeNode.dialer_proxy_id || x.name.toLowerCase() === String(activeNode.dialer_proxy_id).toLowerCase())
       : null;
@@ -151,14 +164,18 @@
                 ? tr("home.status_port", "本地代理已开启")
                 : tr("home.status_idle", "未接管 · 待机");
     $("hero-sub").textContent = active
-      ? `${isEn() ? "Wintun · Full system" : "Wintun · 全系统接管"}${engineTag}${chainTag}`
+      ? (isAdv
+        ? `${isEn() ? "Wintun · Full system" : "Wintun · 全系统接管"}${engineTag}${chainTag}`
+        : (isEn() ? "All apps protected via TUN" : "全部应用已通过虚拟网卡保护"))
       : spActive
-        ? `WinINet · ${state.sysproxy?.server || `127.0.0.1:${httpPort}`}${engineTag}${chainTag}`
+        ? (isAdv
+          ? `WinINet · ${state.sysproxy?.server || `127.0.0.1:${httpPort}`}${engineTag}${chainTag}`
+          : (isEn() ? "Browsers & desktop apps proxied" : "浏览器与日常应用已走代理"))
         : portActive
           ? `SOCKS5 :${socksPort} / HTTP :${httpPort}${engineTag}${chainTag}`
           : !activeNode
             ? (isEn() ? "Import or select a node" : "导入或选择节点")
-            : "";
+            : (isEn() ? "Flip the switch on the left to connect" : "点击左侧开关开启保护");
 
     $("home-takeover-seg")?.querySelectorAll("[data-take]").forEach((b) => {
       b.classList.toggle("active", b.dataset.take === prefTake);
@@ -264,26 +281,29 @@
           modeTag.textContent = isEn() ? "Service Off" : "服务未启";
           modeTag.classList.add("warn");
         } else {
-          modeTag.textContent = "WFP TUN";
+          modeTag.textContent = isAdv ? "WFP TUN" : (isEn() ? "Full TUN" : "全局网卡");
         }
       } else if (prefTake === "port") {
         modeTag.textContent = isEn() ? "Local Port" : "本地端口";
         modeTag.classList.add("neutral");
       } else {
-        modeTag.textContent = tr("home.no_uac", "免 UAC");
+        modeTag.textContent = isAdv
+          ? tr("home.no_uac", "免 UAC")
+          : tr("home.ready_tag", "即开即用");
       }
     }
     const curStrat = r.node_strategy || (r.auto_failover ? "failover" : "fixed");
     $("home-strategy-seg")?.querySelectorAll(".mseg-btn").forEach((b) => b.classList.toggle("active", b.dataset.strat === curStrat));
 
-    // Top 3 quick nodes
+    // Quick nodes list (5 in spacious Simple Mode 2-col layout, 4 in Advanced Mode)
     const list = $("home-node-list");
     if (list) {
-      const top3 = App.sortedNodes().slice(0, 3);
+      const quickLimit = isAdv ? 4 : 5;
+      const topQuick = App.sortedNodes().slice(0, quickLimit);
       if ($("home-nodes-count")) {
-        $("home-nodes-count").textContent = nodes.length ? `${top3.length}/${nodes.length}` : "";
+        $("home-nodes-count").textContent = nodes.length ? `${topQuick.length}/${nodes.length}` : "";
       }
-      if (!top3.length) {
+      if (!topQuick.length) {
         list.innerHTML = `<div class="onboard-box">
           <div class="onboard-steps">
             <div class="onboard-step"><span class="onboard-num">1</span><span>${isEn() ? "Paste a subscription URL or import from clipboard" : "粘贴订阅链接或从剪贴板导入节点"}</span></div>
@@ -304,7 +324,7 @@
         });
         $("btn-empty-oobe")?.addEventListener("click", () => App.openOobeModal?.(1));
       } else {
-        list.innerHTML = top3.map((n) => {
+        list.innerHTML = topQuick.map((n) => {
           const isSel = n.id === state.store.active_id;
           const lv = state.latencies[n.id];
           const tier = App.latencyTier(lv);
@@ -541,7 +561,7 @@
             ${availHtml}
           </div>
           ${isSel
-            ? `<span class="node-selected">${isEn() ? "Primary" : "主节点"}</span>`
+            ? `<span class="node-selected list-only-active">${isEn() ? "Active" : "使用中"}</span>`
             : (!supported
               ? `<button class="btn-soft sm" data-select-node="${safeId}" disabled title="${App.escapeHtml(tr("nodes.unsupported_select_title", "该协议（MASQUE）当前暂不支持内核渲染"))}">${isEn() ? "Unsupported" : "暂不支持"}</button>`
               : `<button class="btn-soft sm" data-select-node="${safeId}">${isEn() ? "Select" : "选用"}</button>`)}

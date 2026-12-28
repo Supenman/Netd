@@ -222,16 +222,19 @@ async fn change_takeover_mode(
 pub struct QuickTakeoverState {
     pub sysproxy: SysProxyStatus,
     pub local_core_running: bool,
+    pub local_core_engine: Option<String>,
 }
 
 pub fn quick_takeover_state() -> QuickTakeoverState {
+    let running = is_local_core_running();
     QuickTakeoverState {
         sysproxy: sysproxy_status().unwrap_or(SysProxyStatus {
             enabled: false,
             server: None,
             journal_active: false,
         }),
-        local_core_running: is_local_core_running(),
+        local_core_running: running,
+        local_core_engine: if running { local_core_engine() } else { None },
     }
 }
 

@@ -49,6 +49,16 @@ pub(crate) fn local_core_ports() -> (u16, u16) {
         .unwrap_or((10808, 10809))
 }
 
+pub fn local_core_engine() -> Option<String> {
+    let mut guard = local_core_slot().lock().ok()?;
+    let handle = guard.as_mut()?;
+    if handle.child.try_wait().ok().flatten().is_some() {
+        *guard = None;
+        return None;
+    }
+    Some(handle.engine.clone())
+}
+
 pub(crate) fn parse_windows_netstat_pid(output: &str, port: u16) -> Option<u32> {
     let suffix = format!(":{port}");
     for line in output.lines() {
@@ -864,6 +874,7 @@ pub fn start_local_core_for_store(store: &ProfileStore) -> Result<(), String> {
         block_domains: routing.block_domains.clone(),
         block_ips: routing.block_ips.clone(),
         block_ads: routing.block_ads,
+        block_webrtc: routing.block_webrtc,
         direct_ips: routing.direct_ips.clone(),
         proxy_ips: routing.proxy_ips.clone(),
         bypass_apps: routing.bypass_apps.clone(),

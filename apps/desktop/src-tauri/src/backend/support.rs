@@ -337,6 +337,7 @@ pub async fn export_support_bundle() -> Result<SupportBundleResult, String> {
             "exit_lock": r.exit_lock,
             "auto_failover": r.auto_failover,
             "block_ads": r.block_ads,
+            "block_webrtc": r.block_webrtc,
             "nodes_count": s.nodes.len(),
             "subscriptions_count": s.subscriptions.len(),
             "route_groups_count": r.route_groups.len(),

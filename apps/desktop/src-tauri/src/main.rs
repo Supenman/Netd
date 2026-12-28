@@ -40,6 +40,7 @@ struct AppBootstrap {
     traffic_history: netd_profiles::TrafficHistory,
     settings: backend::SettingsSnapshot,
     local_core_running: bool,
+    local_core_engine: Option<String>,
     uwp_text: String,
     webdav: WebDavConfig,
     lan_ip: Option<String>,
@@ -61,9 +62,11 @@ struct McpWatcherWake(std::sync::Mutex<std::sync::mpsc::Sender<()>>);
 
 #[cfg(windows)]
 struct TrayMenuHandles {
+    menu: Menu<tauri::Wry>,
     status_hdr: MenuItem<tauri::Wry>,
     take_toggle: MenuItem<tauri::Wry>,
     mcp_pending: MenuItem<tauri::Wry>,
+    mcp_shown: AtomicBool,
     takeover_submenu: Submenu<tauri::Wry>,
     routing_submenu: Submenu<tauri::Wry>,
     take_sysproxy: CheckMenuItem<tauri::Wry>,
@@ -74,6 +77,7 @@ struct TrayMenuHandles {
     mode_direct: CheckMenuItem<tauri::Wry>,
     nodes_submenu: Submenu<tauri::Wry>,
     copy_proxy: MenuItem<tauri::Wry>,
+    copy_proxy_shown: AtomicBool,
     network_rescue: MenuItem<tauri::Wry>,
     show: MenuItem<tauri::Wry>,
     open_settings: MenuItem<tauri::Wry>,
@@ -300,14 +304,35 @@ fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
         let _ = tray.set_tooltip(Some(tooltip));
     }
     if let Some(h) = app.try_state::<TrayMenuHandles>() {
+        let short_node = node_name.map(|s| {
+            let mut chars = s.chars();
+            let head: String = chars.by_ref().take(18).collect();
+            if chars.next().is_some() {
+                format!("{head}…")
+            } else {
+                head
+            }
+        });
         let hdr_text = if engaged {
-            format!(
-                "{take_lbl} · ↓ {} ↑ {}",
-                backend::format_rate_compact(rx_bps),
-                backend::format_rate_compact(tx_bps)
-            )
+            let has_rate = rx_bps > 0 || tx_bps > 0;
+            match (short_node.as_deref(), has_rate) {
+                (Some(n), true) => format!(
+                    "{take_lbl} · {n} · ↓{}",
+                    backend::format_rate_compact(rx_bps)
+                ),
+                (Some(n), false) => format!("{take_lbl} · {n}"),
+                (None, true) => format!(
+                    "{take_lbl} · ↓ {} ↑ {}",
+                    backend::format_rate_compact(rx_bps),
+                    backend::format_rate_compact(tx_bps)
+                ),
+                (None, false) => take_lbl.to_owned(),
+            }
         } else {
-            take_lbl.to_owned()
+            match short_node.as_deref() {
+                Some(n) => format!("{take_lbl} · {n}"),
+                None => take_lbl.to_owned(),
+            }
         };
         let _ = h.status_hdr.set_text(hdr_text);
         let toggle_label = if engaged {
@@ -320,17 +345,36 @@ fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
             format!("连接（{preferred_label}）")
         };
         let _ = h.take_toggle.set_text(toggle_label);
-        let mcp_lbl = if mcp_pending_count > 0 {
-            if backend::ui_is_en() {
+        let want_mcp = mcp_pending_count > 0;
+        if want_mcp {
+            let mcp_lbl = if backend::ui_is_en() {
                 format!("MCP Pending ({mcp_pending_count})")
             } else {
                 format!("MCP 待审批 ({mcp_pending_count})")
+            };
+            let _ = h.mcp_pending.set_text(mcp_lbl);
+            let _ = h.mcp_pending.set_enabled(true);
+            if !h.mcp_shown.swap(true, Ordering::SeqCst) {
+                let _ = h.menu.insert(&h.mcp_pending, 2);
             }
-        } else {
-            backend::bi("MCP 待审批：无", "MCP Approvals: None").to_owned()
-        };
-        let _ = h.mcp_pending.set_text(mcp_lbl);
-        let _ = h.mcp_pending.set_enabled(mcp_pending_count > 0);
+        } else if h.mcp_shown.swap(false, Ordering::SeqCst) {
+            let _ = h.menu.remove(&h.mcp_pending);
+        }
+        let want_copy_proxy = store.routing.ui_advanced_mode;
+        if want_copy_proxy {
+            let _ = h.copy_proxy.set_text(backend::bi("复制终端代理命令", "Copy Terminal Proxy Cmd"));
+            if !h.copy_proxy_shown.swap(true, Ordering::SeqCst) {
+                let pos = h
+                    .menu
+                    .items()
+                    .ok()
+                    .and_then(|items| items.iter().position(|it| it.id().as_ref() == "network_rescue"))
+                    .unwrap_or(6);
+                let _ = h.menu.insert(&h.copy_proxy, pos);
+            }
+        } else if h.copy_proxy_shown.swap(false, Ordering::SeqCst) {
+            let _ = h.menu.remove(&h.copy_proxy);
+        }
         let _ = h.takeover_submenu.set_text(backend::bi("接管方式", "Takeover Mode"));
         let _ = h.take_sysproxy.set_text(backend::bi("系统代理", "System Proxy"));
         let _ = h.take_port.set_text(backend::bi("仅本地端口", "Local Ports Only"));
@@ -344,7 +388,6 @@ fn sync_tray_state(app: &AppHandle, diag_opt: Option<&Diagnostics>) {
         let _ = h.mode_global.set_text(backend::bi("全局模式", "Global Proxy"));
         let _ = h.mode_direct.set_text(backend::bi("直连模式", "Direct"));
         let _ = h.nodes_submenu.set_text(backend::bi("节点", "Nodes"));
-        let _ = h.copy_proxy.set_text(backend::bi("复制终端代理命令", "Copy Terminal Proxy Cmd"));
         let _ = h.network_rescue.set_text(backend::bi("网络急救箱", "Network Rescue Kit"));
         let _ = h.show.set_text(backend::bi("打开 Netd", "Show Netd"));
         let _ = h.open_settings.set_text(backend::bi("设置", "Settings"));
@@ -420,6 +463,7 @@ async fn get_bootstrap(pending: tauri::State<'_, PendingDeepLink>) -> Result<App
                 }
             })
             .unwrap_or_else(|_| backend::bi("UWP 状态不可用", "UWP status unavailable").to_owned());
+        let local_running = backend::is_local_core_running();
         AppBootstrap {
             platform: std::env::consts::OS,
             env: settings.env_status.clone(),
@@ -427,7 +471,8 @@ async fn get_bootstrap(pending: tauri::State<'_, PendingDeepLink>) -> Result<App
             profile_sets: backend::list_profile_sets().unwrap_or_default(),
             traffic_history: backend::load_traffic_history(),
             settings,
-            local_core_running: backend::is_local_core_running(),
+            local_core_running: local_running,
+            local_core_engine: if local_running { backend::local_core_engine() } else { None },
             uwp_text,
             webdav: backend::load_webdav_config(),
             lan_ip: backend::detect_lan_ipv4(),
@@ -1454,16 +1499,18 @@ fn main() {
             let menu = Menu::with_items(
                 app,
                 &[
-                    &status_hdr, &take_toggle, &mcp_pending, &PredefinedMenuItem::separator(app)?,
+                    &status_hdr, &take_toggle, &PredefinedMenuItem::separator(app)?,
                     &nodes_submenu, &takeover_submenu, &routing_submenu, &PredefinedMenuItem::separator(app)?,
-                    &copy_proxy, &network_rescue, &PredefinedMenuItem::separator(app)?,
+                    &network_rescue, &PredefinedMenuItem::separator(app)?,
                     &show, &open_settings, &PredefinedMenuItem::separator(app)?, &quit,
                 ],
             )?;
             app.manage(TrayMenuHandles {
+                menu: menu.clone(),
                 status_hdr,
                 take_toggle,
                 mcp_pending,
+                mcp_shown: AtomicBool::new(false),
                 takeover_submenu,
                 routing_submenu,
                 take_sysproxy,
@@ -1474,6 +1521,7 @@ fn main() {
                 mode_direct,
                 nodes_submenu,
                 copy_proxy,
+                copy_proxy_shown: AtomicBool::new(false),
                 network_rescue,
                 show,
                 open_settings,

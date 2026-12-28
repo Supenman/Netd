@@ -27,12 +27,27 @@
     }
     App.renderMcpGlobalAlert?.();
   }
+  let autoProbeTimer = null;
+  function scheduleAutoExitProbe(delayMs = 900) {
+    clearTimeout(autoProbeTimer);
+    const expectedCtx = App.connectionContext();
+    autoProbeTimer = setTimeout(() => {
+      if (state.busyPower || state.busyProbe) return;
+      if (state.exitProbe) return;
+      if (App.connectionContext() !== expectedCtx) return;
+      const engaged = App.isPhaseActive(state.diag?.phase) || !!state.sysproxy?.journal_active || !!state.localCoreRunning;
+      if (!engaged) return;
+      doProbeExit(true);
+    }, delayMs);
+  }
+
   async function refreshQuickState() {
     if (!invoke) return;
     try {
       const q = await invoke("get_quick_state");
       state.sysproxy = q.sysproxy;
       state.localCoreRunning = !!q.local_core_running;
+      state.localCoreEngine = q.local_core_engine || null;
     } catch {}
   }
 
@@ -70,6 +85,9 @@
     }
     state.busyPower = false;
     renderAll();
+    if (mode !== "off" && !state.takeoverError) {
+      scheduleAutoExitProbe(900);
+    }
   }
 
   async function doTogglePower() {
@@ -151,13 +169,17 @@
       state.prevTraffic = null;
       state.rxSpeed = 0;
       state.txSpeed = 0;
+      await refreshQuickState();
       const n = (state.store.nodes || []).find((x) => x.id === id);
       const engaged = App.isPhaseActive(state.diag?.phase) || !!state.sysproxy?.journal_active || !!state.localCoreRunning;
       const name = n ? n.name : (isEn() ? "new node" : "新节点");
       App.toast(engaged
-        ? (isEn() ? `Switched to ${name}` : `已切换到 ${name}（免 UAC 热生效）`)
+        ? (isEn() ? `Switched to ${name}` : `已切换到 ${name}`)
         : (isEn() ? `Selected ${name} (standby)` : `已选中 ${name}（待机中，拨动总览开关即可连接）`));
       renderAll();
+      if (engaged) {
+        scheduleAutoExitProbe(900);
+      }
     } catch (e) { App.toast(`${isEn() ? "Switch failed: " : "切换失败："}${e}`, true); }
   }
 
@@ -434,25 +456,35 @@
     await importWithPreview(text, /^https?:\/\//i.test(text) && !text.includes("\n"));
   }
 
-  async function doProbeExit() {
+  async function doProbeExit(silent = false) {
+    const isSilent = silent === true;
     if (state.busyProbe) return;
     state.busyProbe = true;
-    $("btn-probe-exit").disabled = true;
-    $("btn-probe-exit").textContent = tr("home.probing", "探测中…");
+    const btn = $("btn-probe-exit");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = tr("home.probing", "探测中…");
+    }
     const context = App.connectionContext();
     try {
       const r = await invoke("probe_exit");
       if (context !== App.connectionContext() || state.busyPower) return;
       state.exitProbe = r;
-      App.toast(r.reachable
-        ? (isEn() ? `Exit IP: ${r.exit_ip} (${r.country} · ${r.latency_ms}ms)` : `真实出口：${r.exit_ip} (${r.country} · ${r.latency_ms}ms)`)
-        : (r.error || (isEn() ? "Exit probe failed" : "出口探测失败")), !r.reachable);
+      if (!isSilent) {
+        App.toast(r.reachable
+          ? (isEn() ? `Exit IP: ${r.exit_ip} (${r.country} · ${r.latency_ms}ms)` : `真实出口：${r.exit_ip} (${r.country} · ${r.latency_ms}ms)`)
+          : (r.error || (isEn() ? "Exit probe failed" : "出口探测失败")), !r.reachable);
+      }
       App.renderHome();
-    } catch (e) { App.toast(String(e), true); }
+    } catch (e) {
+      if (!isSilent) App.toast(String(e), true);
+    }
     finally {
       state.busyProbe = false;
-      $("btn-probe-exit").disabled = false;
-      $("btn-probe-exit").textContent = tr("home.probe_exit", "检测出口");
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = tr("home.probe_exit", "检测出口");
+      }
     }
   }
   async function doSpeedTest() {
@@ -668,6 +700,7 @@
       state.autostart = b.settings.autostart;
       state.sysproxy = b.settings.sysproxy;
       state.localCoreRunning = !!b.local_core_running;
+      state.localCoreEngine = b.local_core_engine || null;
       state.gitProxy = b.settings.git_proxy;
       state.uwpText = b.uwp_text;
       state.webdav = b.webdav || {};
