@@ -288,7 +288,7 @@ pub fn parse_subscription_with_report(input: &str) -> io::Result<(Vec<NodeProfil
     }
     let mut skipped = Vec::new();
     let mut nodes = Vec::new();
-    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+    if looks_like_json_or_jsonc(trimmed) {
         let (json_nodes, json_skipped) = parse_json_subscription_with_report(trimmed);
         nodes.extend(json_nodes);
         skipped.extend(json_skipped);
@@ -303,7 +303,7 @@ pub fn parse_subscription_with_report(input: &str) -> io::Result<(Vec<NodeProfil
         nodes.extend(surge_nodes);
         skipped.extend(surge_skipped);
     }
-    if nodes.is_empty() && trimmed.contains("proxies:") {
+    if nodes.is_empty() && (trimmed.contains("proxies:") || trimmed.contains("\"proxies\"")) {
         let (yaml_nodes, yaml_skipped) = parse_clash_yaml_proxies_with_report(trimmed);
         nodes.extend(yaml_nodes);
         skipped.extend(yaml_skipped);
@@ -311,7 +311,7 @@ pub fn parse_subscription_with_report(input: &str) -> io::Result<(Vec<NodeProfil
     if nodes.is_empty() {
         let decoded_raw = decode_base64_utf8(trimmed).unwrap_or_else(|_| trimmed.to_owned());
         let decoded = decoded_raw.trim_start_matches('\u{feff}').trim();
-        if decoded.starts_with('{') || decoded.starts_with('[') {
+        if looks_like_json_or_jsonc(decoded) {
             let (json_nodes, json_skipped) = parse_json_subscription_with_report(decoded);
             nodes.extend(json_nodes);
             skipped.extend(json_skipped);
@@ -326,7 +326,7 @@ pub fn parse_subscription_with_report(input: &str) -> io::Result<(Vec<NodeProfil
             nodes.extend(surge_nodes);
             skipped.extend(surge_skipped);
         }
-        if nodes.is_empty() && decoded.contains("proxies:") {
+        if nodes.is_empty() && (decoded.contains("proxies:") || decoded.contains("\"proxies\"")) {
             let (yaml_nodes, yaml_skipped) = parse_clash_yaml_proxies_with_report(decoded);
             nodes.extend(yaml_nodes);
             skipped.extend(yaml_skipped);
@@ -341,7 +341,10 @@ pub fn parse_subscription_with_report(input: &str) -> io::Result<(Vec<NodeProfil
                     if err.kind() == ErrorKind::Unsupported {
                         if let Some((scheme, _)) = l.split_once("://") {
                             let s = scheme.to_ascii_lowercase();
-                            if !skipped.iter().any(|x| x == &s) {
+                            if is_valid_uri_scheme(&s)
+                                && !matches!(s.as_str(), "http" | "https")
+                                && !skipped.iter().any(|x| x == &s)
+                            {
                                 skipped.push(s);
                             }
                         }
@@ -353,14 +356,43 @@ pub fn parse_subscription_with_report(input: &str) -> io::Result<(Vec<NodeProfil
     skipped.sort();
     skipped.dedup();
     if nodes.is_empty() {
-        let msg = if skipped.is_empty() {
-            "未识别到可导入的代理节点（支持 Clash YAML / Sing-box JSON / SIP008 / Surge / WireGuard .conf / Base64 / URI）".to_owned()
+        let lower_head = trimmed.chars().take(256).collect::<String>().to_ascii_lowercase();
+        let msg = if !skipped.is_empty() {
+            format!("未找到可用代理节点（检测到暂不支持协议：{}）", skipped.join(", "))
+        } else if lower_head.starts_with("<!doctype") || lower_head.starts_with("<html") || lower_head.contains("<head>") {
+            "订阅链接返回了网页内容而非节点列表（可能链接已过期、被防火墙拦截或需要登录验证）".to_owned()
+        } else if let Some(api_err) = extract_json_error_hint(trimmed) {
+            format!("订阅返回了错误响应（{api_err}），未包含可用节点")
         } else {
-            format!("未找到 Xray 可用节点（检测到暂不支持协议：{}）", skipped.join(", "))
+            "未识别到可导入的代理节点（支持 Clash YAML/JSON / Sing-box / Xray JSON / SIP008 / Surge / WireGuard / Base64 / 节点 URI）".to_owned()
         };
         return Err(io::Error::new(ErrorKind::InvalidData, msg));
     }
     Ok((nodes, skipped))
+}
+
+fn is_valid_uri_scheme(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && s.len() <= 32
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn extract_json_error_hint(text: &str) -> Option<String> {
+    if !text.starts_with('{') {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(text).ok()?;
+    for key in ["message", "msg", "error", "detail"] {
+        if let Some(s) = val.get(key).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            let clean: String = s.chars().take(80).collect();
+            return Some(clean);
+        }
+    }
+    None
 }
 
 pub fn parse_subscription_text(input: &str) -> io::Result<Vec<NodeProfile>> {
@@ -770,18 +802,438 @@ fn parse_wireguard_conf(text: &str) -> Option<NodeProfile> {
     })
 }
 
+fn looks_like_json_or_jsonc(s: &str) -> bool {
+    s.starts_with('{') || s.starts_with('[') || s.starts_with("//") || s.starts_with("/*")
+}
+
+fn strip_jsonc_comments(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut no_comments = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if in_str {
+            let c = input[i..].chars().next().unwrap();
+            no_comments.push(c);
+            if esc {
+                esc = false;
+            } else if ch == b'\\' {
+                esc = true;
+            } else if ch == b'"' {
+                in_str = false;
+            }
+            i += c.len_utf8();
+            continue;
+        }
+        if ch == b'"' {
+            in_str = true;
+            no_comments.push('"');
+            i += 1;
+            continue;
+        }
+        if ch == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        let c = input[i..].chars().next().unwrap();
+        no_comments.push(c);
+        i += c.len_utf8();
+    }
+
+    // Strip trailing commas before `}` or `]` outside string literals.
+    let nb = no_comments.as_bytes();
+    let mut out = String::with_capacity(no_comments.len());
+    let mut j = 0;
+    in_str = false;
+    esc = false;
+    while j < nb.len() {
+        let ch = nb[j];
+        if in_str {
+            let c = no_comments[j..].chars().next().unwrap();
+            out.push(c);
+            if esc {
+                esc = false;
+            } else if ch == b'\\' {
+                esc = true;
+            } else if ch == b'"' {
+                in_str = false;
+            }
+            j += c.len_utf8();
+            continue;
+        }
+        if ch == b'"' {
+            in_str = true;
+            out.push('"');
+            j += 1;
+            continue;
+        }
+        if ch == b',' {
+            let mut k = j + 1;
+            while k < nb.len() && nb[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < nb.len() && (nb[k] == b'}' || nb[k] == b']') {
+                j += 1;
+                continue;
+            }
+        }
+        let c = no_comments[j..].chars().next().unwrap();
+        out.push(c);
+        j += c.len_utf8();
+    }
+    out
+}
+
+fn json_u16(val: Option<&serde_json::Value>) -> u16 {
+    match val {
+        Some(serde_json::Value::Number(n)) => n.as_u64().and_then(|x| u16::try_from(x).ok()).unwrap_or(0),
+        Some(serde_json::Value::String(s)) => s.trim().parse::<u16>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn first_port_from_mport(raw: &str) -> u16 {
+    for part in raw.split(',') {
+        let token = part.trim();
+        let head = token.split(['-', ':']).next().unwrap_or("").trim();
+        if let Ok(p) = head.parse::<u16>()
+            && p > 0
+        {
+            return p;
+        }
+    }
+    0
+}
+
+fn parse_xray_json_outbound(
+    o: &serde_json::Value,
+    fallback_name: Option<&str>,
+    nodes: &mut Vec<NodeProfile>,
+    skipped: &mut Vec<String>,
+) -> bool {
+    let Some(proto_raw) = o.get("protocol").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let proto = proto_raw.trim().to_ascii_lowercase();
+    if matches!(proto.as_str(), "freedom" | "blackhole" | "dns" | "direct" | "block" | "") {
+        return true;
+    }
+    let tag = o
+        .get("tag")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("proxy"));
+    let settings = o.get("settings");
+    let stream = o.get("streamSettings");
+    let network = stream
+        .and_then(|s| s.get("network"))
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let security = stream
+        .and_then(|s| s.get("security"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+        .map(|s| s.to_ascii_lowercase());
+    let tls_obj = stream.and_then(|s| s.get("tlsSettings"));
+    let reality_obj = stream.and_then(|s| s.get("realitySettings"));
+    let sec_obj = reality_obj.or(tls_obj);
+    let sni = sec_obj
+        .and_then(|t| t.get("serverName"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let fingerprint = sec_obj
+        .and_then(|t| t.get("fingerprint"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let alpn: Vec<String> = tls_obj
+        .and_then(|t| t.get("alpn"))
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default();
+    let allow_insecure = tls_obj
+        .and_then(|t| t.get("allowInsecure"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let public_key = reality_obj
+        .and_then(|r| r.get("publicKey"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let short_id = reality_obj
+        .and_then(|r| r.get("shortId"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let spider_x = reality_obj
+        .and_then(|r| r.get("spiderX"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let ws = stream.and_then(|s| s.get("wsSettings"));
+    let hu = stream.and_then(|s| s.get("httpupgradeSettings"));
+    let xh = stream.and_then(|s| s.get("xhttpSettings"));
+    let h2 = stream.and_then(|s| s.get("httpSettings"));
+    let ws_path = ws
+        .or(hu)
+        .or(xh)
+        .or(h2)
+        .and_then(|t| t.get("path"))
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let ws_host = ws
+        .and_then(|t| t.get("headers").and_then(|h| h.get("Host")).or_else(|| t.get("host")))
+        .or_else(|| hu.and_then(|t| t.get("host")))
+        .or_else(|| xh.and_then(|t| t.get("host")))
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            h2.and_then(|t| t.get("host"))
+                .and_then(|v| v.as_array().and_then(|a| a.first()).and_then(|x| x.as_str()))
+        })
+        .map(str::to_owned);
+    let xhttp_mode = xh
+        .and_then(|t| t.get("mode"))
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let grpc = stream.and_then(|s| s.get("grpcSettings"));
+    let grpc_service_name = grpc
+        .and_then(|g| g.get("serviceName"))
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let grpc_multi_mode = grpc
+        .and_then(|g| g.get("multiMode"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let dialer_proxy_id = stream
+        .and_then(|s| s.get("sockopt"))
+        .and_then(|so| so.get("dialerProxy"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    match proto.as_str() {
+        "vless" | "vmess" => {
+            if let Some(vnext) = settings.and_then(|s| s.get("vnext")).and_then(|v| v.as_array()) {
+                for entry in vnext {
+                    let host = entry.get("address").and_then(|v| v.as_str()).unwrap_or("").trim().to_owned();
+                    let port = json_u16(entry.get("port"));
+                    let user = entry.get("users").and_then(|u| u.as_array()).and_then(|a| a.first());
+                    let uuid = user.and_then(|u| u.get("id")).and_then(|v| v.as_str()).unwrap_or("").trim().to_owned();
+                    if host.is_empty() || port == 0 || uuid.is_empty() {
+                        continue;
+                    }
+                    let name = fallback_name
+                        .or(tag)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("{host}:{port}"));
+                    let kind = if proto == "vless" {
+                        NodeKind::Vless {
+                            uuid,
+                            flow: user.and_then(|u| u.get("flow")).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_owned),
+                            security: security.clone(),
+                            sni: sni.clone(),
+                            network: network.clone(),
+                            encryption: user.and_then(|u| u.get("encryption")).and_then(|v| v.as_str()).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none")).map(str::to_owned),
+                            alpn: alpn.clone(),
+                            xhttp_mode: xhttp_mode.clone(),
+                            grpc_multi_mode,
+                            public_key: public_key.clone(),
+                            short_id: short_id.clone(),
+                            fingerprint: fingerprint.clone(),
+                            spider_x: spider_x.clone(),
+                            ws_path: ws_path.clone(),
+                            ws_host: ws_host.clone(),
+                            grpc_service_name: grpc_service_name.clone(),
+                            allow_insecure,
+                        }
+                    } else {
+                        NodeKind::Vmess {
+                            uuid,
+                            alter_id: json_u16(user.and_then(|u| u.get("alterId"))),
+                            cipher: user.and_then(|u| u.get("security")).and_then(|v| v.as_str()).map(str::to_owned),
+                            security: security.clone(),
+                            sni: sni.clone(),
+                            alpn: alpn.clone(),
+                            grpc_multi_mode,
+                            fingerprint: fingerprint.clone(),
+                            network: network.clone(),
+                            ws_path: ws_path.clone(),
+                            ws_host: ws_host.clone(),
+                            grpc_service_name: grpc_service_name.clone(),
+                            allow_insecure,
+                        }
+                    };
+                    nodes.push(NodeProfile {
+                        id: make_id_unique(&proto, &host, port, &name),
+                        name,
+                        host,
+                        port,
+                        source_id: None,
+                        dialer_proxy_id: dialer_proxy_id.clone(),
+                        kind,
+                    });
+                }
+            }
+        }
+        "trojan" | "shadowsocks" | "socks" | "http" => {
+            if let Some(servers) = settings.and_then(|s| s.get("servers")).and_then(|v| v.as_array()) {
+                for srv in servers {
+                    let host = srv.get("address").and_then(|v| v.as_str()).unwrap_or("").trim().to_owned();
+                    let port = json_u16(srv.get("port"));
+                    if host.is_empty() || port == 0 {
+                        continue;
+                    }
+                    let name = fallback_name
+                        .or(tag)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("{host}:{port}"));
+                    let kind = match proto.as_str() {
+                        "trojan" => {
+                            let password = srv.get("password").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                            if password.is_empty() { continue; }
+                            NodeKind::Trojan {
+                                password,
+                                sni: sni.clone(),
+                                alpn: alpn.clone(),
+                                grpc_multi_mode,
+                                fingerprint: fingerprint.clone(),
+                                network: network.clone(),
+                                ws_path: ws_path.clone(),
+                                ws_host: ws_host.clone(),
+                                grpc_service_name: grpc_service_name.clone(),
+                                allow_insecure,
+                            }
+                        }
+                        "shadowsocks" => {
+                            let method = srv.get("method").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                            let password = srv.get("password").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                            if method.is_empty() { continue; }
+                            NodeKind::Shadowsocks {
+                                method,
+                                password,
+                                plugin: None,
+                                plugin_opts: None,
+                                uot: false,
+                            }
+                        }
+                        "socks" => {
+                            let u = srv.get("users").and_then(|v| v.as_array()).and_then(|a| a.first());
+                            NodeKind::Socks5 {
+                                username: u.and_then(|x| x.get("user")).and_then(|v| v.as_str()).map(str::to_owned),
+                                password: u.and_then(|x| x.get("pass")).and_then(|v| v.as_str()).map(str::to_owned),
+                                tls: security.is_some(),
+                                sni: sni.clone(),
+                                allow_insecure,
+                            }
+                        }
+                        _ => {
+                            let u = srv.get("users").and_then(|v| v.as_array()).and_then(|a| a.first());
+                            NodeKind::Http {
+                                username: u.and_then(|x| x.get("user")).and_then(|v| v.as_str()).map(str::to_owned),
+                                password: u.and_then(|x| x.get("pass")).and_then(|v| v.as_str()).map(str::to_owned),
+                                tls: security.is_some(),
+                                sni: sni.clone(),
+                                allow_insecure,
+                            }
+                        }
+                    };
+                    nodes.push(NodeProfile {
+                        id: make_id_unique(&proto, &host, port, &name),
+                        name,
+                        host,
+                        port,
+                        source_id: None,
+                        dialer_proxy_id: dialer_proxy_id.clone(),
+                        kind,
+                    });
+                }
+            }
+        }
+        other => {
+            if !skipped.iter().any(|x| x == other) {
+                skipped.push(other.to_owned());
+            }
+        }
+    }
+    true
+}
+
 fn parse_json_subscription_with_report(text: &str) -> (Vec<NodeProfile>, Vec<String>) {
+    let stripped = strip_jsonc_comments(text);
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&stripped) else {
+        return (Vec::new(), Vec::new());
+    };
+    parse_json_value_with_report(&val, None)
+}
+
+fn parse_json_value_with_report(
+    val: &serde_json::Value,
+    fallback_name: Option<&str>,
+) -> (Vec<NodeProfile>, Vec<String>) {
     let mut nodes = Vec::new();
     let mut skipped = Vec::new();
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(text) else {
+
+    // 0. Top-level JSON array: v2rayN/Hiddify/V2Box array of configs OR array of proxy objects
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            let item_remark = item
+                .get("remarks")
+                .or_else(|| item.get("ps"))
+                .or_else(|| item.get("name"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if item.get("outbounds").is_some()
+                || item.get("servers").is_some()
+                || item.get("endpoints").is_some()
+                || item.get("proxies").is_some()
+            {
+                let (n, s) = parse_json_value_with_report(item, item_remark);
+                nodes.extend(n);
+                skipped.extend(s);
+            } else if item.get("protocol").is_some() {
+                parse_xray_json_outbound(item, item_remark, &mut nodes, &mut skipped);
+            } else if item.get("server").is_some() && item.get("type").is_some() {
+                let wrapped = serde_json::json!({ "outbounds": [item] });
+                let (n, s) = parse_json_value_with_report(&wrapped, item_remark);
+                nodes.extend(n);
+                skipped.extend(s);
+            }
+        }
         return (nodes, skipped);
-    };
+    }
+
+    // 0b. Clash JSON: { "proxies": [ ... ] }
+    if val.get("proxies").and_then(|v| v.as_array()).is_some() {
+        if let Ok(serialized) = serde_json::to_string(val) {
+            let (cn, cs) = parse_clash_yaml_proxies_with_report(&serialized);
+            nodes.extend(cn);
+            skipped.extend(cs);
+            if !nodes.is_empty() {
+                return (nodes, skipped);
+            }
+        }
+    }
 
     // 1. SIP008 Shadowsocks JSON: { "servers": [ ... ] }
     if let Some(servers) = val.get("servers").and_then(|v| v.as_array()) {
         for s in servers {
             let host = s.get("server").and_then(|v| v.as_str()).unwrap_or("").trim().to_owned();
-            let port = s.get("server_port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+            let port = json_u16(s.get("server_port").or_else(|| s.get("port")));
             let method = s.get("method").and_then(|v| v.as_str()).unwrap_or("").trim().to_owned();
             let password = s.get("password").and_then(|v| v.as_str()).unwrap_or("").to_owned();
             if host.is_empty() || port == 0 || method.is_empty() {
@@ -812,20 +1264,47 @@ fn parse_json_subscription_with_report(text: &str) -> (Vec<NodeProfile>, Vec<Str
         return (nodes, skipped);
     }
 
-    // 2. Sing-box JSON: { "outbounds": [ ... ] }
+    let doc_remark = fallback_name.or_else(|| {
+        val.get("remarks")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    });
+
+    // 2. Sing-box JSON or Xray/V2Ray JSON: { "outbounds": [ ... ] }
     if let Some(outbounds) = val.get("outbounds").and_then(|v| v.as_array()) {
         for o in outbounds {
+            if o.get("type").is_none() && o.get("protocol").is_some() {
+                parse_xray_json_outbound(o, doc_remark, &mut nodes, &mut skipped);
+                continue;
+            }
             let ty = o.get("type").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
             if matches!(ty.as_str(), "direct" | "block" | "dns" | "selector" | "urltest" | "") {
                 continue;
             }
             let tag = o.get("tag").and_then(|v| v.as_str()).unwrap_or("").trim().to_owned();
             let host = o.get("server").and_then(|v| v.as_str()).unwrap_or("").trim().to_owned();
-            let port = o.get("server_port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+            let mut port = json_u16(o.get("server_port").or_else(|| o.get("port")));
+            if port == 0 {
+                if let Some(sp) = o.get("server_ports") {
+                    let joined = sp
+                        .as_array()
+                        .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(","))
+                        .or_else(|| sp.as_str().map(str::to_owned))
+                        .unwrap_or_default();
+                    port = first_port_from_mport(&joined);
+                }
+            }
             if host.is_empty() || port == 0 {
                 continue;
             }
-            let name = if tag.is_empty() { format!("{host}:{port}") } else { tag };
+            let name = if !tag.is_empty() {
+                tag
+            } else if let Some(rem) = doc_remark {
+                rem.to_owned()
+            } else {
+                format!("{host}:{port}")
+            };
             let dialer_proxy_id = o.get("detour").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_owned);
             let tls = o.get("tls");
             let tls_on = tls.and_then(|t| t.get("enabled")).and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1120,11 +1599,10 @@ fn parse_json_subscription_with_report(text: &str) -> (Vec<NodeProfile>, Vec<Str
                 .unwrap_or("")
                 .trim()
                 .to_owned();
-            let port = first_peer
-                .and_then(|p| p.get("port"))
-                .and_then(|v| v.as_u64())
-                .or_else(|| ep.get("server_port").and_then(|v| v.as_u64()))
-                .unwrap_or(0) as u16;
+            let port = {
+                let p = json_u16(first_peer.and_then(|p| p.get("port")));
+                if p > 0 { p } else { json_u16(ep.get("server_port")) }
+            };
             let public_key = first_peer
                 .and_then(|p| p.get("public_key"))
                 .and_then(|v| v.as_str())

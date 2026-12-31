@@ -1959,6 +1959,126 @@ fn block_webrtc_emits_stun_udp_rules_for_all_engines() {
     assert!(acl.iter().any(|x| x == "reject(suffix:stun.miwifi.com)"));
 }
 
+#[test]
+fn parses_clash_json_xray_json_and_singbox_jsonc_subscriptions() {
+    // 1. Clash JSON with proxy-groups containing "url": "http://..."
+    let clash_json = r#"{
+        "proxies": [
+            { "name": "HK-JSON", "type": "vless", "server": "203.0.113.10", "port": 443, "uuid": "11111111-1111-1111-1111-111111111111", "tls": true, "servername": "hk.example.com" },
+            { "name": "JP-JSON", "type": "hysteria2", "server": "203.0.113.11", "port": 8443, "password": "pw", "sni": "jp.example.com" }
+        ],
+        "proxy-groups": [
+            { "name": "Auto", "type": "url-test", "url": "http://www.gstatic.com/generate_204", "proxies": ["HK-JSON", "JP-JSON"] }
+        ]
+    }"#;
+    let (clash_nodes, clash_skipped) = parse_subscription_with_report(clash_json).unwrap();
+    assert_eq!(clash_nodes.len(), 2);
+    assert_eq!(clash_nodes[0].name, "HK-JSON");
+    assert_eq!(clash_nodes[1].name, "JP-JSON");
+    assert!(clash_skipped.is_empty());
+
+    // 2. Sing-box JSONC with leading comment, trailing commas, string server_port, and Hysteria2 server_ports omitting server_port
+    let sb_jsonc = r#"// Generated sing-box subscription
+    {
+        /* outbound list */
+        "outbounds": [
+            {
+                "type": "urltest",
+                "tag": "auto",
+                "url": "http://www.gstatic.com/generate_204",
+                "outbounds": ["SB-HY2-Mport", "SB-StrPort"],
+            },
+            {
+                "type": "hysteria2",
+                "tag": "SB-HY2-Mport",
+                "server": "hy2.example.com",
+                "server_ports": ["20000:40000"],
+                "password": "secret",
+                "tls": { "enabled": true, "server_name": "hy2.example.com" },
+            },
+            {
+                "type": "trojan",
+                "tag": "SB-StrPort",
+                "server": "tr.example.com",
+                "server_port": "443",
+                "password": "tpw",
+                "tls": { "enabled": true, "server_name": "tr.example.com" },
+            },
+        ],
+    }"#;
+    let (sb_nodes, sb_skipped) = parse_subscription_with_report(sb_jsonc).unwrap();
+    assert_eq!(sb_nodes.len(), 2);
+    assert_eq!(sb_nodes[0].name, "SB-HY2-Mport");
+    assert_eq!(sb_nodes[0].port, 20000);
+    assert_eq!(sb_nodes[1].name, "SB-StrPort");
+    assert_eq!(sb_nodes[1].port, 443);
+    assert!(sb_skipped.is_empty());
+
+    // 3. Xray / V2Ray JSON array of configs (v2rayN / Hiddify style)
+    let xray_array = r#"[
+        {
+            "remarks": "Xray-VLESS-01",
+            "outbounds": [
+                {
+                    "tag": "proxy",
+                    "protocol": "vless",
+                    "settings": {
+                        "vnext": [{
+                            "address": "203.0.113.20",
+                            "port": 443,
+                            "users": [{ "id": "22222222-2222-2222-2222-222222222222", "flow": "xtls-rprx-vision", "encryption": "none" }]
+                        }]
+                    },
+                    "streamSettings": {
+                        "network": "tcp",
+                        "security": "reality",
+                        "realitySettings": { "serverName": "www.microsoft.com", "publicKey": "PBK123", "shortId": "aa11", "fingerprint": "chrome" }
+                    }
+                },
+                { "tag": "direct", "protocol": "freedom" }
+            ]
+        },
+        {
+            "remarks": "Xray-SS-02",
+            "outbounds": [
+                {
+                    "tag": "proxy",
+                    "protocol": "shadowsocks",
+                    "settings": {
+                        "servers": [{ "address": "203.0.113.21", "port": 8388, "method": "aes-256-gcm", "password": "sspw" }]
+                    }
+                }
+            ]
+        }
+    ]"#;
+    let (xray_nodes, xray_skipped) = parse_subscription_with_report(xray_array).unwrap();
+    assert_eq!(xray_nodes.len(), 2);
+    assert_eq!(xray_nodes[0].name, "Xray-VLESS-01");
+    assert_eq!(xray_nodes[1].name, "Xray-SS-02");
+    assert!(xray_skipped.is_empty());
+}
+
+#[test]
+fn subscription_errors_never_report_json_url_fields_as_protocols() {
+    let json_with_url = r#"{
+        "proxy-groups": [
+            { "name": "Auto", "type": "url-test", "url": "http://www.gstatic.com/generate_204" }
+        ]
+    }"#;
+    let err = parse_subscription_with_report(json_with_url).unwrap_err().to_string();
+    assert!(!err.contains("\"url\""), "unexpected scheme leak in error: {err}");
+    assert!(!err.contains("http"), "unexpected http scheme leak in error: {err}");
+
+    let api_err = r#"{ "code": 401, "message": "token expired", "url": "http://panel.example.com" }"#;
+    let err2 = parse_subscription_with_report(api_err).unwrap_err().to_string();
+    assert!(err2.contains("token expired"), "expected api message in error: {err2}");
+    assert!(!err2.contains("\"url\""), "unexpected scheme leak in error: {err2}");
+
+    let html = "<!DOCTYPE html><html><head><title>Just a moment</title></head><body>Check</body></html>";
+    let err3 = parse_subscription_with_report(html).unwrap_err().to_string();
+    assert!(err3.contains("网页"), "expected webpage hint in error: {err3}");
+}
+
 
 
 

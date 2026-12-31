@@ -11,16 +11,17 @@ pub fn import_text(text: String) -> Result<ProfileStore, String> {
 
 pub fn import_url(url: String) -> Result<ProfileStore, String> {
     let proxy = active_http_proxy();
-    let fetched = fetch_subscription_with_meta_proxy(&url, proxy.as_deref())
+    let (_, traffic, nodes, _, _, _, _) = fetch_and_parse_subscription_url(&url, proxy.as_deref())
         .map_err(|e| format!("{}: {e}", bi("拉取订阅失败", "Failed to fetch subscription")))?;
     let path = default_store_path().map_err(|e| format!("{}: {e}", bi("解析路径失败", "Failed to resolve profile path")))?;
     let (store, ()) = ProfileStore::edit(&path, |store| {
-        let sub = store
-            .upsert_subscription_meta("", &url, fetched.traffic)
-            ?;
-        store
-            .import_text_with_source(&fetched.body, Some(&sub.id))
-            ?;
+        let sub = store.upsert_subscription_meta("", &url, traffic)?;
+        let mut sourced = nodes;
+        for node in &mut sourced {
+            node.source_id = Some(sub.id.clone());
+        }
+        store.nodes.retain(|n| n.source_id.as_deref() != Some(sub.id.as_str()));
+        upsert_nodes_into(store, sourced);
         Ok(())
     }).map_err(|e| e.to_string())?;
     Ok(store)
@@ -90,20 +91,19 @@ pub(crate) fn merge_clash_route_groups(store: &mut ProfileStore, groups: Vec<Rou
     count
 }
 
+type ParsedSubPayload = (
+    Vec<NodeProfile>,
+    Vec<String>,
+    std::collections::HashMap<String, Vec<String>>,
+    usize,
+    Vec<String>,
+);
+
 pub(crate) fn parse_clash_and_providers(
     body: &str,
     proxy: Option<&str>,
-) -> Result<
-    (
-        Vec<NodeProfile>,
-        Vec<String>,
-        std::collections::HashMap<String, Vec<String>>,
-        usize,
-        Vec<String>,
-    ),
-    String,
-> {
-    let provider_report = if body.contains("proxy-providers:") {
+) -> Result<ParsedSubPayload, String> {
+    let provider_report = if body.contains("proxy-providers:") || body.contains("\"proxy-providers\"") {
         netd_profiles::expand_clash_proxy_providers(body, proxy)
     } else {
         netd_profiles::ClashProxyProviderReport::default()
@@ -132,6 +132,59 @@ pub(crate) fn parse_clash_and_providers(
         provider_report.provider_names.len(),
         provider_report.failed_providers,
     ))
+}
+
+/// Fetches a subscription URL with the default `ClashMeta/1.18` UA, and if the
+/// server responds with a payload that yields no usable nodes (e.g. airports
+/// that only serve Base64 or Sing-box formats for specific User-Agents),
+/// automatically retries with `v2rayN` and `sing-box` User-Agents.
+pub(crate) fn fetch_and_parse_subscription_url(
+    url: &str,
+    proxy: Option<&str>,
+) -> Result<
+    (
+        String,
+        Option<SubscriptionTraffic>,
+        Vec<NodeProfile>,
+        Vec<String>,
+        std::collections::HashMap<String, Vec<String>>,
+        usize,
+        Vec<String>,
+    ),
+    String,
+> {
+    let primary = fetch_subscription_with_meta_proxy(url, proxy).map_err(|e| e.to_string())?;
+    match parse_clash_and_providers(&primary.body, proxy) {
+        Ok((nodes, skipped, provider_node_names, provider_count, provider_failed)) => Ok((
+            primary.body,
+            primary.traffic,
+            nodes,
+            skipped,
+            provider_node_names,
+            provider_count,
+            provider_failed,
+        )),
+        Err(primary_err) => {
+            for ua in ["v2rayN/6.50", "sing-box/1.11.0"] {
+                if let Ok(alt) = netd_profiles::fetch_subscription_with_meta_proxy_ua(url, proxy, ua) {
+                    if let Ok((nodes, skipped, provider_node_names, provider_count, provider_failed)) =
+                        parse_clash_and_providers(&alt.body, proxy)
+                    {
+                        return Ok((
+                            alt.body,
+                            alt.traffic.or(primary.traffic),
+                            nodes,
+                            skipped,
+                            provider_node_names,
+                            provider_count,
+                            provider_failed,
+                        ));
+                    }
+                }
+            }
+            Err(primary_err)
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -245,20 +298,29 @@ impl PreparedImport {
 
 pub fn prepare_import(input: String, is_url: bool) -> Result<serde_json::Value, String> {
     let proxy = active_http_proxy();
-    let (body, subscription) = if is_url {
-        let fetched =
-            fetch_subscription_with_meta_proxy(&input, proxy.as_deref()).map_err(|e| e.to_string())?;
-        (fetched.body, Some((input, fetched.traffic)))
+    let (body, subscription, nodes, skipped_protocols, provider_node_names, provider_count, provider_failed) = if is_url {
+        let (raw_body, traffic, nodes, skipped, pnames, pcount, pfailed) =
+            fetch_and_parse_subscription_url(&input, proxy.as_deref())?;
+        let expanded = if (raw_body.contains("rule-providers:") || raw_body.contains("\"rule-providers\""))
+            && raw_body.contains("RULE-SET,")
+        {
+            netd_profiles::expand_clash_rule_providers(&raw_body, proxy.as_deref()).0
+        } else {
+            raw_body
+        };
+        (expanded, Some((input, traffic)), nodes, skipped, pnames, pcount, pfailed)
     } else {
-        (input, None)
+        let expanded = if (input.contains("rule-providers:") || input.contains("\"rule-providers\""))
+            && input.contains("RULE-SET,")
+        {
+            netd_profiles::expand_clash_rule_providers(&input, proxy.as_deref()).0
+        } else {
+            input
+        };
+        let (nodes, skipped, pnames, pcount, pfailed) =
+            parse_clash_and_providers(&expanded, proxy.as_deref())?;
+        (expanded, None, nodes, skipped, pnames, pcount, pfailed)
     };
-    let body = if body.contains("rule-providers:") && body.contains("RULE-SET,") {
-        netd_profiles::expand_clash_rule_providers(&body, proxy.as_deref()).0
-    } else {
-        body
-    };
-    let (nodes, skipped_protocols, provider_node_names, provider_count, provider_failed) =
-        parse_clash_and_providers(&body, proxy.as_deref())?;
     let prepared = PreparedImport {
         text: body,
         nodes,
@@ -366,17 +428,16 @@ pub(crate) fn prepare_subscription_refresh(
     source: netd_profiles::SubscriptionSource,
     proxy: Option<&str>,
 ) -> std::io::Result<SubscriptionRefresh> {
-    let fetched = fetch_subscription_with_meta_proxy(&source.url, proxy).map_err(|error| {
-        std::io::Error::other(if ui_is_en() {
-            format!("Failed to refresh {}: {error}", source.name)
-        } else {
-            format!("刷新 {} 失败: {error}", source.name)
-        })
-    })?;
-    let (nodes, skipped, provider_node_names, _, _) =
-        parse_clash_and_providers(&fetched.body, proxy).map_err(std::io::Error::other)?;
+    let (body, traffic, nodes, skipped, provider_node_names, _, _) =
+        fetch_and_parse_subscription_url(&source.url, proxy).map_err(|error| {
+            std::io::Error::other(if ui_is_en() {
+                format!("Failed to refresh {}: {error}", source.name)
+            } else {
+                format!("刷新 {} 失败: {error}", source.name)
+            })
+        })?;
     let rules = if source.import_route_groups {
-        netd_profiles::expand_clash_rule_providers_for_refresh(&fetched.body, proxy)
+        netd_profiles::expand_clash_rule_providers_for_refresh(&body, proxy)
     } else {
         None
     };
@@ -385,7 +446,7 @@ pub(crate) fn prepare_subscription_refresh(
         nodes,
         skipped,
         rules,
-        traffic: fetched.traffic,
+        traffic,
         provider_node_names,
     })
 }

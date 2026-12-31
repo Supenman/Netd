@@ -125,6 +125,14 @@ pub fn fetch_subscription_with_meta_proxy(
     url: &str,
     proxy: Option<&str>,
 ) -> io::Result<FetchedSubscription> {
+    fetch_subscription_with_meta_proxy_ua(url, proxy, "ClashMeta/1.18")
+}
+
+pub fn fetch_subscription_with_meta_proxy_ua(
+    url: &str,
+    proxy: Option<&str>,
+    user_agent: &str,
+) -> io::Result<FetchedSubscription> {
     let trimmed = url.trim();
     let lower = trimmed.to_ascii_lowercase();
     if !(lower.starts_with("https://") || lower.starts_with("http://")) {
@@ -140,7 +148,7 @@ pub fn fetch_subscription_with_meta_proxy(
         connect_timeout_ms: 10_000,
         timeout_ms: 15_000,
         max_bytes: Some(16_777_216),
-        user_agent: "ClashMeta/1.18",
+        user_agent,
         headers: &[],
     };
     let resp = http_get_response(trimmed, &opts)
