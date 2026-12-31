@@ -2079,6 +2079,38 @@ fn subscription_errors_never_report_json_url_fields_as_protocols() {
     assert!(err3.contains("网页"), "expected webpage hint in error: {err3}");
 }
 
+#[test]
+fn parses_clash_verge_yaml_with_duplicate_keys_zero_indent_and_ports_only_hy2() {
+    // Go yaml.v3 (Clash Verge / Mihomo) accepts duplicate keys in other sections,
+    // zero-indent `- ` sequence items under `proxies:`, and Hysteria2 `ports` without `port`.
+    let clash_verge_yaml = r#"
+port: 7890
+dns:
+  enable: true
+  enable: true
+proxies:
+- { "name": "HK-ZeroIndent", "type": "vless", "server": "203.0.113.50", "port": 443, "uuid": "11111111-1111-1111-1111-111111111111", "tls": true, "servername": "hk.example.com" }
+- name: "JP-HY2-PortsOnly"
+  type: hysteria2
+  server: 203.0.113.51
+  ports: 20000-40000
+  password: secret
+  sni: jp.example.com
+proxy-groups:
+- { "name": "Auto", "type": "url-test", "url": "http://www.gstatic.com/generate_204", "proxies": ["HK-ZeroIndent", "JP-HY2-PortsOnly"] }
+"#;
+    let (nodes, skipped) = parse_subscription_with_report(clash_verge_yaml).unwrap();
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(nodes[0].name, "HK-ZeroIndent");
+    assert_eq!(nodes[1].name, "JP-HY2-PortsOnly");
+    assert_eq!(nodes[1].port, 20000);
+    assert!(skipped.is_empty());
+
+    let groups = extract_clash_proxy_groups(clash_verge_yaml);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].name, "Auto");
+}
+
 
 
 

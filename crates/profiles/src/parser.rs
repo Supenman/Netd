@@ -2328,11 +2328,11 @@ fn parse_clash_yaml_proxies_with_report(text: &str) -> (Vec<NodeProfile>, Vec<St
         }
         let indent = raw_line.bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
         if indent == 0 {
-            if trimmed.starts_with("proxies:") {
+            if trimmed.starts_with("proxies:") || trimmed.starts_with("\"proxies\":") || trimmed.starts_with("'proxies':") {
                 in_proxies = true;
                 proxy_indent = None;
                 continue;
-            } else if in_proxies {
+            } else if in_proxies && !(trimmed == "-" || trimmed.starts_with("- ")) {
                 flush(&mut current, &mut nodes, &mut skipped);
                 break;
             }
@@ -2350,8 +2350,8 @@ fn parse_clash_yaml_proxies_with_report(text: &str) -> (Vec<NodeProfile>, Vec<St
             flush(&mut current, &mut nodes, &mut skipped);
             let rest = strip_unquoted_inline_comment(rest).trim();
             if rest.starts_with('{') && rest.ends_with('}') {
-                let inner = &rest[1..rest.len() - 1];
-                let map = parse_flow_map(inner);
+                let map = crate::clash_yaml::parse_single_yaml_proxy_map(rest)
+                    .unwrap_or_else(|| parse_flow_map(&rest[1..rest.len() - 1]));
                 if let Some(node) = map_to_node(&map) {
                     nodes.push(node);
                 } else if let Some(t) = map.get("type") {
@@ -2459,8 +2459,17 @@ fn parse_kv(line: &str) -> Option<(String, String)> {
 
 fn map_to_node(map: &std::collections::HashMap<String, String>) -> Option<NodeProfile> {
     let kind_str = map.get("type")?.to_ascii_lowercase();
-    let host = map.get("server")?.clone();
-    let port: u16 = map.get("port")?.parse().ok()?;
+    let host = map.get("server")?.trim().to_owned();
+    let port: u16 = map
+        .get("port")
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .or_else(|| {
+            map.get("ports")
+                .or_else(|| map.get("mport"))
+                .map(|raw| first_port_from_mport(raw))
+                .filter(|&p| p > 0)
+        })?;
     if host.is_empty() || port == 0 {
         return None;
     }
@@ -2477,7 +2486,7 @@ fn map_to_node(map: &std::collections::HashMap<String, String>) -> Option<NodePr
             allow_insecure: is_truthy(map.get("skip-cert-verify")),
         },
         "ss" | "shadowsocks" => NodeKind::Shadowsocks {
-            method: map.get("cipher")?.clone(),
+            method: map.get("cipher").or_else(|| map.get("method"))?.clone(),
             password: map.get("password")?.clone(),
             plugin: map.get("plugin").cloned().filter(|s| !s.is_empty()),
             plugin_opts: map.get("plugin-opts").cloned().filter(|s| !s.is_empty()),

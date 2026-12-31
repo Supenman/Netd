@@ -518,9 +518,69 @@ pub fn flatten_proxy_mapping(map: &Mapping) -> HashMap<String, String> {
     out
 }
 
-/// Extracts `proxies:` entries using standard `serde_yaml_ng` (supporting YAML anchors/merges).
+fn extract_top_level_yaml_section(text: &str, key: &str) -> Option<String> {
+    let cleaned = text.trim_start_matches('\u{feff}');
+    let mut lines = Vec::new();
+    let mut capturing = false;
+    let prefix_plain = format!("{key}:");
+    let prefix_dq = format!("\"{key}\":");
+    let prefix_sq = format!("'{key}':");
+    for raw in cleaned.lines() {
+        let trimmed = raw.trim();
+        let is_zero_indent = !raw.starts_with(' ') && !raw.starts_with('\t');
+        if is_zero_indent && !trimmed.is_empty() && !trimmed.starts_with('#') {
+            if trimmed.starts_with(&prefix_plain)
+                || trimmed.starts_with(&prefix_dq)
+                || trimmed.starts_with(&prefix_sq)
+            {
+                capturing = true;
+                lines.push(raw.to_owned());
+                continue;
+            }
+            if capturing {
+                if trimmed == "-" || trimmed.starts_with("- ") {
+                    lines.push(raw.to_owned());
+                    continue;
+                }
+                break;
+            }
+        } else if capturing {
+            if raw.starts_with('\t') {
+                let tab_count = raw.bytes().take_while(|&b| b == b'\t').count();
+                lines.push(format!("{}{}", "  ".repeat(tab_count), &raw[tab_count..]));
+            } else {
+                lines.push(raw.to_owned());
+            }
+        }
+    }
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n"))
+    }
+}
+
+fn parse_yaml_section_root(text: &str, key: &str) -> Option<Mapping> {
+    if let Some(root) = parse_yaml_root(text) {
+        if mapping_get(&root, key).is_some() {
+            return Some(root);
+        }
+    }
+    let section = extract_top_level_yaml_section(text, key)?;
+    parse_yaml_root(&section)
+}
+
+/// Parses a single YAML/JSON flow-style proxy object (`{ ... }`) into a flattened map.
+pub fn parse_single_yaml_proxy_map(flow_item: &str) -> Option<HashMap<String, String>> {
+    let val: Value = serde_yaml_ng::from_str(flow_item).ok()?;
+    let map = val.as_mapping()?;
+    Some(flatten_proxy_mapping(map))
+}
+
+/// Extracts `proxies:` entries using standard `serde_yaml_ng` (supporting YAML anchors/merges,
+/// and falling back to an isolated `proxies:` slice when another section has non-strict YAML).
 pub fn extract_yaml_proxy_maps(text: &str) -> Option<Vec<HashMap<String, String>>> {
-    let root = parse_yaml_root(text)?;
+    let root = parse_yaml_section_root(text, "proxies")?;
     let proxies = mapping_get(&root, "proxies")?.as_sequence()?;
     let mut out = Vec::with_capacity(proxies.len());
     for item in proxies {
@@ -553,7 +613,7 @@ fn value_is_true(val: Option<&Value>) -> bool {
 
 /// Extracts `proxy-groups:` entries using standard `serde_yaml_ng` (supporting YAML anchors/merges).
 pub fn extract_yaml_proxy_groups(text: &str) -> Option<Vec<ClashProxyGroup>> {
-    let root = parse_yaml_root(text)?;
+    let root = parse_yaml_section_root(text, "proxy-groups")?;
     let groups = mapping_get(&root, "proxy-groups")?.as_sequence()?;
     let mut out = Vec::with_capacity(groups.len());
     for item in groups {
@@ -609,7 +669,7 @@ pub fn extract_yaml_proxy_groups(text: &str) -> Option<Vec<ClashProxyGroup>> {
 
 /// Extracts Clash `proxy-providers:` definitions from YAML.
 pub fn extract_proxy_providers(text: &str) -> Vec<ClashProxyProvider> {
-    let Some(root) = parse_yaml_root(text) else {
+    let Some(root) = parse_yaml_section_root(text, "proxy-providers") else {
         return Vec::new();
     };
     let Some(providers) = mapping_get(&root, "proxy-providers").and_then(Value::as_mapping) else {
@@ -758,7 +818,7 @@ pub fn expand_clash_proxy_providers(text: &str, proxy: Option<&str>) -> ClashPro
 
 /// Extracts Clash `rule-providers:` definitions from YAML.
 pub fn extract_rule_providers(text: &str) -> Vec<ClashRuleProvider> {
-    let Some(root) = parse_yaml_root(text) else {
+    let Some(root) = parse_yaml_section_root(text, "rule-providers") else {
         return Vec::new();
     };
     let Some(providers) = mapping_get(&root, "rule-providers").and_then(Value::as_mapping) else {

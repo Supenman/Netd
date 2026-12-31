@@ -135,9 +135,9 @@ pub(crate) fn parse_clash_and_providers(
 }
 
 /// Fetches a subscription URL with the default `ClashMeta/1.18` UA, and if the
-/// server responds with a payload that yields no usable nodes (e.g. airports
-/// that only serve Base64 or Sing-box formats for specific User-Agents),
-/// automatically retries with `v2rayN` and `sing-box` User-Agents.
+/// server responds with HTTP 4xx or a payload that yields no usable nodes (e.g.
+/// airports tuned specifically for Clash Verge / Mihomo / v2rayN / sing-box),
+/// automatically retries with compatible client User-Agents.
 pub(crate) fn fetch_and_parse_subscription_url(
     url: &str,
     proxy: Option<&str>,
@@ -153,38 +153,55 @@ pub(crate) fn fetch_and_parse_subscription_url(
     ),
     String,
 > {
-    let primary = fetch_subscription_with_meta_proxy(url, proxy).map_err(|e| e.to_string())?;
-    match parse_clash_and_providers(&primary.body, proxy) {
-        Ok((nodes, skipped, provider_node_names, provider_count, provider_failed)) => Ok((
-            primary.body,
-            primary.traffic,
-            nodes,
-            skipped,
-            provider_node_names,
-            provider_count,
-            provider_failed,
-        )),
-        Err(primary_err) => {
-            for ua in ["v2rayN/6.50", "sing-box/1.11.0"] {
-                if let Ok(alt) = netd_profiles::fetch_subscription_with_meta_proxy_ua(url, proxy, ua) {
-                    if let Ok((nodes, skipped, provider_node_names, provider_count, provider_failed)) =
-                        parse_clash_and_providers(&alt.body, proxy)
-                    {
-                        return Ok((
-                            alt.body,
-                            alt.traffic.or(primary.traffic),
-                            nodes,
-                            skipped,
-                            provider_node_names,
-                            provider_count,
-                            provider_failed,
-                        ));
-                    }
-                }
+    const FALLBACK_UAS: [&str; 4] = [
+        "clash-verge/v2.0.3",
+        "mihomo/1.19.0",
+        "v2rayN/6.50",
+        "sing-box/1.11.0",
+    ];
+    let (primary_err, primary_traffic) = match fetch_subscription_with_meta_proxy(url, proxy) {
+        Ok(primary) => match parse_clash_and_providers(&primary.body, proxy) {
+            Ok((nodes, skipped, provider_node_names, provider_count, provider_failed)) => {
+                return Ok((
+                    primary.body,
+                    primary.traffic,
+                    nodes,
+                    skipped,
+                    provider_node_names,
+                    provider_count,
+                    provider_failed,
+                ));
             }
-            Err(primary_err)
+            Err(err) => (err, primary.traffic),
+        },
+        Err(err) => {
+            let msg = err.to_string();
+            // Only retry alternative User-Agents on HTTP 4xx rejection (fast server response),
+            // not on network/DNS/timeout errors where retrying would multiply latency.
+            if !(msg.contains("HTTP 400") || msg.contains("HTTP 403") || msg.contains("HTTP 406")) {
+                return Err(msg);
+            }
+            (msg, None)
+        }
+    };
+    for ua in FALLBACK_UAS {
+        if let Ok(alt) = netd_profiles::fetch_subscription_with_meta_proxy_ua(url, proxy, ua) {
+            if let Ok((nodes, skipped, provider_node_names, provider_count, provider_failed)) =
+                parse_clash_and_providers(&alt.body, proxy)
+            {
+                return Ok((
+                    alt.body,
+                    alt.traffic.or(primary_traffic),
+                    nodes,
+                    skipped,
+                    provider_node_names,
+                    provider_count,
+                    provider_failed,
+                ));
+            }
         }
     }
+    Err(primary_err)
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
